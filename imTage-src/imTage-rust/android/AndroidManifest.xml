@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.imtage.gallery" android:versionCode="10012" android:versionName="1.0.12">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-feature android:glEsVersion="0x00030000" android:required="false" />
+    <application android:label="imTage" android:icon="@drawable/imtage" android:hasCode="true"
+        android:enableOnBackInvokedCallback="true"
+        android:allowBackup="false" android:usesCleartextTraffic="false" android:extractNativeLibs="false"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name="org.imtage.gallery.GalleryActivity" android:exported="true"
+            android:configChanges="orientation|keyboardHidden|screenSize|keyboard|density|screenLayout|fontScale"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="imtage_app" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

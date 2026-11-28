@@ -1,0 +1,10 @@
+* text=auto
+*.md text eol=lf
+*.ps1 text eol=crlf
+*.yaml text eol=lf
+*.json text eol=lf
+*.sql text eol=lf
+*.go text eol=lf
+*.png binary
+*.ico binary
+*.csv text eol=lf

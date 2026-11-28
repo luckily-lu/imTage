@@ -1,0 +1,60 @@
+# Local tools, models, private data and build products
+/imTage-tools/*
+!/imTage-tools/imTage-*.ps1
+!/imTage-tools/imTage-*.py
+!/imTage-tools/imTage-run-result.schema.json
+/imTage-app/
+/imTage-data/
+/imTage-models/
+/imTage-index/
+/imTage-cache/
+/imTage-media/
+/imTage-incoming/
+/imTage-backups/
+/imTage-temp/
+/imTage-run/
+/imTage-sample/
+/imTage-build-cache/
+/imTage-dist/
+/imTage-logs/
+/imTage-worktrees/
+/imTage-tests/imTage-environment-smoke/
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.p12
+*.pfx
+key.properties
+local.properties
+**/.venv/
+**/__pycache__/
+**/.dart_tool/
+**/build/
+**/.gradle/
+**/.flutter-plugins-dependencies
+**/node_modules/
+
+# Keep dependency lock files tracked.
+
+# Flutter generated native intermediates
+**/flutter/ephemeral/
+
+# IDE metadata generated with Android scaffold
+**/*.iml
+
+# Local shortcut to the complete Windows runtime.
+/imTage.lnk
+
+# Local personal development docs, AI rules, and unused dev assets
+/AGENTS.md
+/imTage-项目.md
+/imTage-docs/
+/imTage-assets/imTage-icon-master.png
+/imTage-assets/imTage-图标清单.md
+/imTage-assets/imTage-tagging-policy.json
+/imTage-assets/imTage-tag-zh/imTage-tags-zh.csv
+/imTage-assets/imTage-tag-zh/imTage-tags-zh-uncertain.csv
+/imTage-assets/imTage-tag-zh/imTage-标签中文-译名约定.md
+/imTage-assets/imTage-tag-zh/imTage-标签中文-说明.md

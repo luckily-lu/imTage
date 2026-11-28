@@ -1,0 +1,368 @@
+/* 让材质、内容同时淡出，又不把整个顶栏变成一个隔绝背景采样的透明组。 */
+@property --gh-chrome {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 1;
+}
+@property --nav-a {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 1;
+}
+/* 固定文档占位，折叠发生在滚动视口中。玻璃直接采样下方的照片。 */
+#page-head.glass-header {
+  --gh-chrome: 1;
+  --gh-expanded: 146px;
+  --gh-compact: 70px;
+  --gh-leading: var(--pad, 30px);
+  --gh-rise: 0px;
+  --gh-title-y: 34px;
+  --gh-title-size: 44px;
+  --gh-context-y: 96px;
+  --gh-command-y: 43px;
+  --gh-command-space: 202px;
+  --gh-button-size: 44px;
+  --gh-paper: 1;
+  --gh-aux: 1;
+  --gh-aux-shift: 0px;
+  --gh-sort-shift: 0px;
+  --gh-blur: 0px;
+  --gh-fringe-blur: 0px;
+  --gh-feather: 0px;
+  --gh-ink: 19;
+  --gh-secondary: 91;
+  --gh-halo: 255;
+  --gh-halo-opacity: 0;
+  --gh-tint: 255;
+  --gh-tint-opacity: 0;
+  position: sticky;
+  top: calc(var(--gh-compact) - var(--gh-expanded));
+  z-index: 4;
+  height: var(--gh-expanded);
+  min-height: 0;
+  box-sizing: border-box;
+  padding: 0;
+  display: block;
+  overflow: visible;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  pointer-events: none;
+  transition: height 220ms var(--motion, ease), --gh-chrome var(--chrome-time, 260ms) var(--motion, ease);
+}
+body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
+.glass-header :is(#heading, #context, #batch, .sm-surface, .sm-outline, [data-morph-field]),
+.glass-header :is(#play-btn, #more) > span,
+.glass-header #nav-back > span,
+.glass-header #nav-back::before, .glass-header #nav-back::after {
+  opacity: calc(var(--gh-chrome) * var(--nav-a, 1));
+}
+.glass-header #nav-back { box-shadow: 0 2px 6px rgb(15 23 42 / calc(.08 * var(--gh-chrome) * var(--nav-a, 1))), 0 6px 16px -4px rgb(15 23 42 / calc(.12 * var(--gh-chrome) * var(--nav-a, 1))); }
+
+.glass-header > .gh-material {
+  position: absolute;
+  inset: var(--gh-rise) 0 calc(-1 * var(--gh-feather));
+  pointer-events: none;
+}
+.glass-header > .gh-paper { background: #fff; opacity: calc(var(--gh-paper) * var(--gh-chrome)); }
+.glass-header > .gh-lens {
+  opacity: var(--gh-chrome);
+  -webkit-backdrop-filter: blur(var(--gh-blur)) saturate(2.08) brightness(1.06);
+  backdrop-filter: blur(var(--gh-blur)) saturate(2.08) brightness(1.06);
+  mask-image: linear-gradient(#000 0%, #000 58%, rgb(0 0 0 / .72) 76%, rgb(0 0 0 / .24) 89%, transparent 100%);
+}
+.glass-header > .gh-tint {
+  opacity: var(--gh-chrome);
+  background: linear-gradient(
+    to bottom,
+    rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / var(--gh-tint-opacity)) 0%,
+    rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / calc(var(--gh-tint-opacity) * .78)) 50%,
+    rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / calc(var(--gh-tint-opacity) * .42)) 74%,
+    transparent 100%
+  );
+}
+
+#page-head.glass-header > .title-block {
+  position: absolute;
+  inset: 0 var(--gh-command-space) 0 var(--gh-leading);
+  translate: none;
+  min-width: 0;
+  z-index: 1;
+}
+.glass-header .heading-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  position: absolute;
+  inset: calc(var(--gh-rise) + var(--gh-title-y)) 0 auto;
+}
+.glass-header .title-block {
+  --gh-halo-color: rgb(var(--gh-halo) var(--gh-halo) var(--gh-halo) / var(--gh-halo-opacity));
+}
+#page-head.glass-header[data-halo="true"] .title-block {
+  text-shadow: 0 1px 10px rgb(255 255 255 / calc(.68 * var(--gh-halo-opacity))), 0 0 2px rgb(255 255 255 / calc(.52 * var(--gh-halo-opacity)));
+}
+#page-head.glass-header #heading {
+  margin: 0;
+  color: rgb(var(--gh-ink) var(--gh-ink) var(--gh-ink));
+  font-size: var(--gh-title-size);
+  font-weight: 700;
+  letter-spacing: -.02em;
+  line-height: 1.15;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.glass-header #context {
+  position: absolute;
+  top: calc(var(--gh-rise) + var(--gh-context-y));
+  inset-inline: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 20px;
+  margin: 0;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  color: rgb(var(--gh-secondary) var(--gh-secondary) var(--gh-secondary));
+  transition: inset-inline-start 200ms var(--motion, ease);
+}
+.glass-header .title-block:has(#nav-back:not([hidden])) #context {
+  inset-inline-start: 44px;
+}
+.glass-header #context > #count, .glass-header #context > i {
+  opacity: var(--gh-aux);
+  translate: 0 var(--gh-aux-shift);
+}
+.glass-header #context > #count {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.glass-header #context > i {
+  display: block;
+  width: 3px;
+  height: 3px;
+  flex: none;
+  background: currentColor;
+  border-radius: 100%;
+}
+.glass-header :is(#sort, #pending-library-update) {
+  translate: var(--gh-sort-shift) 0;
+}
+.glass-header #sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: inherit;
+  text-shadow: inherit;
+  background: transparent;
+  line-height: 18px;
+  transition: background-color 140ms ease, transform 120ms var(--motion, ease);
+}
+.glass-header #sort:hover { background: rgb(var(--gh-ink) var(--gh-ink) var(--gh-ink) / .08); }
+.glass-header #sort:active { transform: scale(.96); }
+.glass-header #sort svg { width: 12px; height: 12px; }
+.glass-header #pending-library-update {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--accent, #007aff);
+  background: rgb(0 122 255 / .12);
+  border: 1px solid rgb(0 122 255 / .16);
+  text-shadow: none;
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--motion, ease);
+}
+.glass-header #pending-library-update:hover { background: rgb(0 122 255 / .20); }
+.glass-header #pending-library-update:active { transform: scale(.96); }
+.glass-header button { pointer-events: auto; }
+.glass-header #commands, #page-head.glass-header > #batch {
+  position: absolute;
+  inset: calc(var(--gh-rise) + var(--gh-command-y)) var(--gh-leading) auto auto;
+  z-index: 1;
+  transform: none;
+  translate: var(--gh-cmd-shift, 0px) 0;
+  display: flex;
+  gap: 9px;
+  align-items: center;
+}
+.glass-header #commands button, .glass-header #nav-back {
+  flex: none;
+  box-sizing: border-box;
+  height: var(--gh-button-size);
+  color: #111114;
+  border-radius: 999px;
+  font-weight: 600;
+  transition: transform 150ms var(--motion, ease), color 150ms ease;
+}
+.glass-header #commands button:active, .glass-header #nav-back:active { transform: scale(.94); }
+.glass-header #commands .round, .glass-header #nav-back {
+  width: var(--gh-button-size);
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+}
+.glass-header #commands #play-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 17px 0 14px;
+  font-size: 14px;
+}
+.glass-header #commands svg, .glass-header #nav-back svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.glass-header #commands #play-btn svg { width: 16px; height: 16px; }
+.glass-header #nav-back {
+  width: 34px;
+  height: 34px;
+}
+.glass-header #nav-back:not([hidden]) {
+  animation: nav-back-in 220ms var(--motion, ease);
+}
+@keyframes nav-back-in {
+  from { --nav-a: 0; transform: translateX(-8px) scale(.86); }
+  to { --nav-a: 1; transform: none; }
+}
+.glass-header #nav-back svg { width: 16px; height: 16px; stroke-width: 2; }
+.glass-header [hidden] { display: none !important; }
+
+/* Frameless Windows 11 beautified 36px frosted-glass titlebar */
+:root { --win-bar-h: 0px; }
+html.win-frameless:not([data-fullscreen="true"]) { --win-bar-h: 36px; }
+.gh-drag-area { display: none; }
+#win-resize-nw, #win-resize-n, #win-resize-ne, #win-titlebar { display: none; }
+html.win-frameless:not([data-fullscreen="true"]) #page-head.glass-header {
+  --gh-expanded: 172px;
+  --gh-compact: 102px;
+  --gh-button-size: 42px;
+}
+#app[data-tags-ws="true"] #page-head.glass-header {
+  --gh-expanded: 118px;
+}
+html.win-frameless:not([data-fullscreen="true"]) #app[data-tags-ws="true"] #page-head.glass-header {
+  --gh-expanded: 140px;
+}
+html.win-frameless:not([data-fullscreen="true"]) .gh-drag-area {
+  display: block;
+  position: absolute;
+  inset: var(--gh-rise) 0 0;
+  z-index: 0;
+  pointer-events: auto;
+  cursor: default;
+}
+html.win-frameless #win-resize-nw,
+html.win-frameless #win-resize-ne {
+  display: block;
+  position: fixed;
+  top: 0; width: 10px; height: 10px;
+  z-index: 31;
+}
+html.win-frameless #win-resize-nw { left: 0; cursor: nwse-resize; }
+html.win-frameless #win-resize-ne { right: 0; cursor: nesw-resize; }
+html.win-frameless #win-resize-n {
+  display: block;
+  position: fixed;
+  top: 0; left: 10px; right: 10px; height: 5px;
+  z-index: 30;
+  cursor: ns-resize;
+}
+html.win-frameless:is([data-maximized="true"], [data-fullscreen="true"]) :is(#win-resize-nw, #win-resize-n, #win-resize-ne) { display: none; }
+html.win-frameless #win-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  position: fixed;
+  top: 0; left: 0; right: 0; height: 36px;
+  padding: 0 6px 0 18px;
+  z-index: 10;
+  color: #202227;
+  user-select: none;
+  -webkit-user-select: none;
+  background: rgb(255 255 255 / calc(.78 - var(--gh-progress, 0) * .60));
+  border-bottom: 1px solid rgb(15 23 42 / calc(.06 + var(--gh-progress, 0) * .02));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .88);
+  transition: opacity var(--chrome-time, 260ms) var(--motion, ease);
+}
+html.win-frameless #win-titlebar .win-brand {
+  flex: none;
+  display: inline-flex; align-items: center;
+  color: inherit;
+  cursor: grab;
+  text-shadow: 0 1px 8px rgb(255 255 255 / calc(.55 * var(--gh-progress, 0)));
+}
+html.win-frameless #win-titlebar .win-brand-name { font-size: 13px; font-weight: 600; letter-spacing: .015em; line-height: 1; }
+html.win-frameless #win-titlebar .win-drag-center {
+  flex: 1; height: 100%; min-width: 40px;
+  display: grid; place-items: center;
+  cursor: grab;
+}
+html.win-frameless #win-titlebar:active .win-brand,
+html.win-frameless #win-titlebar:active .win-drag-center { cursor: grabbing; }
+html.win-frameless #win-titlebar .win-drag-pill {
+  display: block;
+  width: 38px; height: 3.5px; border-radius: 999px;
+  background: rgb(28 32 42 / .18);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .68);
+  transition: width 180ms var(--motion, ease), background-color 160ms ease;
+}
+html.win-frameless #win-titlebar .win-drag-center:hover .win-drag-pill {
+  width: 52px;
+  background: rgb(28 32 42 / .34);
+}
+html.win-frameless #win-controls {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+html.win-frameless #win-controls button {
+  width: 36px; height: 26px;
+  display: inline-grid; place-items: center;
+  border-radius: 999px;
+  color: inherit;
+  transition: background-color 140ms ease, color 140ms ease, transform 130ms var(--motion, ease);
+}
+html.win-frameless #win-controls button svg { width: 13px; height: 13px; stroke-width: 1.9; }
+html.win-frameless #win-controls button:hover { background: rgb(15 23 42 / .08); color: #000; }
+html.win-frameless #win-controls button:active { transform: scale(.93); }
+html.win-frameless #win-controls #win-close:hover { background: #ef4444; color: #fff; }
+html.win-frameless #win-controls #win-close:active { background: #dc2626; color: #fff; }
+body.settings-visible #win-titlebar { opacity: 0; pointer-events: none; }
+html.win-frameless[data-fullscreen="true"] #win-titlebar { display: none; }
+
+@media (max-width: 740px) {
+  #page-head.glass-header { --gh-expanded: 126px; --gh-compact: 65px; --gh-button-size: 39px; --gh-command-space: 174px; }
+  html.win-frameless:not([data-fullscreen="true"]) #page-head.glass-header { --gh-expanded: 158px; --gh-compact: 96px; --gh-button-size: 38px; }
+  #app[data-tags-ws="true"] #page-head.glass-header { --gh-expanded: 102px; }
+  html.win-frameless:not([data-fullscreen="true"]) #app[data-tags-ws="true"] #page-head.glass-header { --gh-expanded: 130px; }
+  .glass-header #commands { gap: 6px; }
+  .glass-header #commands #play-btn { padding-inline: 11px; gap: 5px; }
+}
+@media (max-width: 420px) {
+  #page-head.glass-header { --gh-leading: 10px; --gh-button-size: 35px; --gh-command-space: 152px; }
+  .glass-header #commands { gap: 4px; }
+  .glass-header #commands #play-btn { padding-inline: 9px; }
+}
+@media (forced-colors: active) {
+  .glass-header > .gh-material { display: none; }
+  #page-head.glass-header { background: Canvas; }
+  #page-head.glass-header #heading, .glass-header #context { color: CanvasText; }
+  .glass-header button { color: ButtonText; border: 1px solid ButtonText; }
+}

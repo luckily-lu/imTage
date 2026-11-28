@@ -1,0 +1,7 @@
+[workspace]
+members = ["client", "host", "worker", "app"]
+resolver = "2"
+
+[profile.release]
+debug = 0
+strip = "debuginfo"

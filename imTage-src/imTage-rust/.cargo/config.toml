@@ -1,0 +1,2 @@
+[build]
+target-dir = "../../imTage-build-cache/imTage-rust-target"

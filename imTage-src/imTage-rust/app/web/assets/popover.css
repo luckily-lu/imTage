@@ -1,0 +1,181 @@
+@property --ap-a {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 1;
+}
+.album-menu-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  overscroll-behavior: contain;
+  color-scheme: light;
+}
+.album-menu-layer::backdrop { background: transparent; pointer-events: none; }
+.album-menu-list {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  padding: 5px;
+  width: max-content;
+  min-width: min(176px, 82%);
+  max-width: calc(100% - 16px);
+  color: #131314;
+  border-radius: 18px;
+  font: 400 14px/1.35 var(--ui-font);
+  --ap-a: 1;
+}
+.album-menu-list:focus { outline: none; }
+.album-menu-list.liquid-glass::before,
+.album-menu-list.liquid-glass::after,
+.album-menu-list > .album-menu-options {
+  opacity: var(--ap-a);
+}
+.album-menu-sep {
+  height: 1px;
+  margin: 4px 10px;
+  background: rgb(0 0 0 / .09);
+  flex: none;
+}
+.album-menu-icon-gap {
+  display: inline-block;
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+.album-menu-options {
+  position: relative;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: 13px;
+}
+.album-menu-options::-webkit-scrollbar { width: 7px; height: 7px; }
+.album-menu-options::-webkit-scrollbar-track { background: transparent; margin: 4px 0; }
+.album-menu-options::-webkit-scrollbar-thumb {
+  background: rgb(28 32 44 / .22);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
+}
+.album-menu-options::-webkit-scrollbar-thumb:hover {
+  background: rgb(28 32 44 / .40);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+#viewer .album-menu-options::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / .24);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+#viewer .album-menu-options::-webkit-scrollbar-thumb:hover {
+  background: rgb(255 255 255 / .44);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.album-menu-hover {
+  position: absolute;
+  left: 0; right: 0; top: 0;
+  height: var(--hover-h, 38px);
+  transform: translateY(var(--hover-y, 0px));
+  border-radius: 14px;
+  background: rgb(40 40 49 / .085);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 0;
+  transition: transform 160ms var(--motion, ease), height 160ms var(--motion, ease), opacity 120ms ease;
+}
+/* Both dialogs own button rules. Keep menu rows identical in and out of the top layer. */
+:is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: start;
+  flex: none;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 14px;
+  outline: none;
+  box-shadow: none;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background-color 120ms ease, transform 120ms var(--motion, ease);
+  animation: menu-row-in 150ms var(--motion, ease) backwards;
+  animation-delay: calc(var(--row-i, 0) * 7ms);
+}
+@keyframes menu-row-in {
+  from { opacity: 0; transform: scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+html[data-reduce="true"] :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option { animation: none; }
+}
+:is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:is(:hover,:focus-visible) {
+  background: transparent;
+}
+:is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:focus-visible {
+  outline: 1.5px solid #4c4d545e;
+  outline-offset: -2px;
+}
+:is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:active { background: #22232b1c; transform: scale(.985); }
+.album-menu-option svg.album-symbol { display: block; flex: none; width: 18px; height: 18px; stroke-width: 1.85; }
+.album-menu-option .album-menu-mark {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  margin-inline-start: auto;
+  padding-inline-start: 16px;
+  color: #38383d;
+  font-size: 12px;
+}
+.album-menu-mark svg.album-symbol { color: #111113; stroke-width: 2.2; }
+#viewer .album-menu-list {
+  border-radius: 10px;
+  padding: 4px;
+}
+#viewer .album-menu-options {
+  border-radius: 7px;
+}
+#viewer .album-menu-list .album-menu-option {
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+}
+#viewer .album-menu-sep { background: rgb(255 255 255 / .08); }
+#viewer .album-menu-hover {
+  border-radius: 7px;
+  background: rgb(255 255 255 / .08);
+}
+#viewer .album-menu-list .album-menu-option:is(:hover,:focus-visible) { background: transparent; }
+#viewer .album-menu-list .album-menu-option:focus-visible { outline: 1.5px solid #5b9bff; }
+#viewer .album-menu-list .album-menu-option:active { background: rgb(255 255 255 / .14); }
+#viewer .album-menu-option .album-menu-mark { color: rgb(236 236 242 / .55); }
+#viewer .album-menu-mark svg.album-symbol { color: #5b9bff; }
+@media (forced-colors: active) {
+  .album-menu-list { background: Canvas; color: CanvasText; outline: 1px solid CanvasText; }
+  :is(#viewer,#settings-modal,body) .album-menu-list .album-menu-option:focus-visible { outline: 2px solid Highlight; }
+}

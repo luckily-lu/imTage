@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>imTage · Windows 相册</title>
+  <link rel="stylesheet" href="./assets/album.css">
+  <link rel="stylesheet" href="./assets/sections.css">
+  <link rel="stylesheet" href="./assets/viewer.css">
+  <link rel="stylesheet" href="./assets/glass-header.css">
+  <link rel="stylesheet" href="./assets/settings.css">
+  <link rel="stylesheet" href="./assets/popover.css">
+  <link rel="stylesheet" href="./assets/glass-material.css">
+  <link rel="stylesheet" href="./assets/search-morph.css">
+  <script defer src="./assets/glass-material.js"></script>
+  <script defer src="./assets/icons.js"></script>
+  <script defer src="./assets/media.js"></script>
+  <script defer src="./assets/popover.js"></script>
+  <script defer src="./assets/sections.js"></script>
+  <script defer src="./assets/viewer.js"></script>
+  <script defer src="./assets/actions.js"></script>
+  <script defer src="./assets/settings.js"></script>
+  <script defer src="./assets/glass-header.js"></script>
+  <script defer src="./assets/search-morph.js"></script>
+  <script defer src="./assets/album.js"></script>
+</head>
+<body>
+  <div id="app">
+    <main id="scroller" tabindex="-1">
+      <header id="page-head">
+        <div class="title-block"><div class="heading-line"><button id="nav-back" class="round" aria-label="返回上一级" hidden><span data-icon="back"></span></button><h1 id="heading" aria-live="polite">照片</h1></div>
+          <div id="context"><span id="count"></span><i></i><button id="sort" aria-haspopup="menu"><span id="sort-name">最新导入</span><span data-icon="chevron"></span></button><span id="selection-hint" hidden>单击增减选择 · Shift 连选</span></div>
+        </div>
+        <div id="commands" role="group" aria-label="浏览工具">
+          <div data-morph-field role="search">
+            <button id="search-btn" data-morph-toggle class="round" type="button" title="搜索当前范围（Ctrl+F）" aria-label="搜索当前范围" aria-expanded="false" aria-controls="find"><span data-icon="search"></span></button>
+            <input id="find" type="search" placeholder="搜索照片、标签或文件夹" aria-label="搜索当前范围" autocomplete="off" inert>
+            <button id="close-search" data-morph-close type="button" title="关闭搜索（Esc）" aria-label="关闭搜索" inert><span data-icon="x"></span></button>
+          </div>
+          <button id="play-btn" class="primary"><span data-icon="play"></span><span>播放</span></button>
+          <button id="more" class="round" title="浏览选项" aria-label="浏览选项" aria-haspopup="menu"><span data-icon="more"></span></button>
+        </div>
+        <div id="batch" hidden><button id="select-range" type="button" class="liquid-glass">全选</button><button id="cancel-selection" type="button" class="liquid-glass">完成</button></div>
+      </header>
+      <div id="active-filters" aria-label="当前筛选条件" hidden></div>
+      <div id="section-body"></div>
+      <div id="wall" aria-label="照片墙"></div>
+      <div id="empty" hidden></div>
+    </main>
+    <div id="wall-scrollbar" aria-hidden="true"><div class="wall-sb-thumb"></div></div>
+    <div id="win-resize-nw" aria-hidden="true"></div>
+    <div id="win-resize-n" aria-hidden="true"></div>
+    <div id="win-resize-ne" aria-hidden="true"></div>
+    <div id="win-titlebar" role="banner" aria-label="窗口标题栏">
+      <div class="win-brand">
+        <span class="win-brand-name">imTage</span>
+      </div>
+      <div class="win-drag-center" title="拖动以移动窗口，双击最大化/还原">
+        <span class="win-drag-pill" aria-hidden="true"></span>
+      </div>
+      <div id="win-controls" role="group" aria-label="窗口控制">
+        <button id="win-min" type="button" title="最小化" aria-label="最小化"><span data-icon="winMin"></span></button>
+        <button id="win-max" type="button" title="最大化" aria-label="最大化"><span data-icon="winMax"></span></button>
+        <button id="win-close" type="button" title="关闭" aria-label="关闭"><span data-icon="x"></span></button>
+      </div>
+    </div>
+    <div id="dock">
+      <span class="dock-nav-surface liquid-glass" aria-hidden="true"></span>
+      <nav id="navigation" aria-label="相册导航"></nav>
+      <div id="selection-actions" role="group" aria-label="所选照片操作" hidden>
+        <button id="batch-fav" type="button"><span data-icon="heart"></span><span>收藏</span></button>
+        <button id="batch-bin" type="button"><span data-icon="trash"></span><span>移入回收站</span></button>
+      </div>
+      <span class="dock-settings-surface liquid-glass" aria-hidden="true"></span>
+      <button id="settings-button" type="button" title="设置" aria-label="设置" aria-haspopup="dialog"><span data-icon="settings"></span></button>
+    </div>
+    <div id="flash" role="status" hidden><span></span><button id="undo" hidden>撤销</button></div>
+  </div>
+  <dialog id="settings-modal"></dialog>
+  <dialog id="viewer"></dialog><input id="import-files" type="file" accept="image/*" multiple hidden>
+</body>
+</html>
