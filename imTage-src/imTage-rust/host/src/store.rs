@@ -17,6 +17,12 @@ use std::{
 
 pub type Shared = Arc<Host>;
 
+const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
+    concat!(env!("CARGO_PKG_VERSION"), "-rtx4070s")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagBackend {
     Cuda,
@@ -1066,7 +1072,7 @@ impl Host {
         .sum::<u64>();
         let tagging = self.tagger.brief(&db)?;
         Ok(json!({
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": DISPLAY_VERSION,
             "photoCount": counts.0,
             "sourceCount": counts.1,
             "trashCount": counts.2,

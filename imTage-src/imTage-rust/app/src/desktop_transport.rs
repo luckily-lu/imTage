@@ -20,6 +20,11 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsa
 const INDEX: &str = include_str!("../web/index.html");
 const APP_ICON: &[u8] = include_bytes!("../../../../imTage-assets/imTage-icon.png");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
+    concat!(env!("CARGO_PKG_VERSION"), "-rtx4070s")
+} else {
+    APP_VERSION
+};
 const REPO_URL: &str = "https://github.com/luckily-lu/imTage";
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_LATEST_RELEASE_PATH: &str = "/repos/luckily-lu/imTage/releases/latest";
@@ -124,7 +129,7 @@ fn index() -> Response<Vec<u8>> {
         .join("\n")
         .replace(
             "<html lang=\"zh-CN\">",
-            "<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\">",
+            &format!("<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\" data-app-version=\"{DISPLAY_VERSION}\">"),
         )
         .replace("./assets/", "/assets/")
         .replace("/assets/media.js", "/assets/host-library.js")
@@ -605,7 +610,7 @@ fn check_github_update() -> Result<Value, (StatusCode, String)> {
                 let published_at = data["published_at"].as_str().unwrap_or("");
                 let notes = data["body"].as_str().map(summarize_notes).unwrap_or_default();
                 return Ok(json!({
-                    "currentVersion": APP_VERSION,
+                    "currentVersion": DISPLAY_VERSION,
                     "latestVersion": latest,
                     "hasUpdate": has_update,
                     "noRelease": false,
@@ -656,7 +661,7 @@ fn check_github_update() -> Result<Value, (StatusCode, String)> {
                     .unwrap_or(REPO_URL)
                     .to_owned();
                 return Ok(json!({
-                    "currentVersion": APP_VERSION,
+                    "currentVersion": DISPLAY_VERSION,
                     "latestVersion": latest,
                     "hasUpdate": has_update,
                     "noRelease": false,
@@ -669,7 +674,7 @@ fn check_github_update() -> Result<Value, (StatusCode, String)> {
                 }));
             }
             Ok(json!({
-                "currentVersion": APP_VERSION,
+                "currentVersion": DISPLAY_VERSION,
                 "latestVersion": Value::Null,
                 "hasUpdate": false,
                 "noRelease": true,
@@ -684,7 +689,7 @@ fn check_github_update() -> Result<Value, (StatusCode, String)> {
             "GitHub API 访问受限，请稍后再试或直接打开源站查看".to_owned(),
         )),
         404 => Ok(json!({
-            "currentVersion": APP_VERSION,
+            "currentVersion": DISPLAY_VERSION,
             "latestVersion": Value::Null,
             "hasUpdate": false,
             "noRelease": true,

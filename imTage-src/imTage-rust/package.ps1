@@ -63,7 +63,11 @@ try {
             Get-BuildDirectory (Join-Path $cache 'imTage-rust-target')
         }
         BuildEnv CARGO_TARGET_DIR $target
-        Run cargo @('build','--locked','--release','--workspace','--bins')
+        $buildArgs = @('build','--locked','--release','--workspace','--bins')
+        if ($buildTensorRt) {
+            $buildArgs += @('--features','imtage-app/rtx4070s,imtage-host/rtx4070s')
+        }
+        Run cargo $buildArgs
         foreach ($name in 'imtage','imtage-host','imtage-worker') {
             Stage (Get-Item (Join-Path $target "release/$name.exe")) $desktop
         }
