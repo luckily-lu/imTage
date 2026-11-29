@@ -108,6 +108,10 @@ try {
             if (!(Test-Path -LiteralPath $selection)) {
                 Set-Content -Encoding ascii -LiteralPath $selection -Value 'tensorrt-mixed'
             }
+            $localPort = Join-Path $desktop 'local-port.txt'
+            if (!(Test-Path -LiteralPath $localPort)) {
+                Set-Content -Encoding ascii -LiteralPath $localPort -Value '48763'
+            }
             [void](Get-BuildDirectory (Join-Path $runtime 'engine-cache'))
         }
         Write-Output (Join-Path $desktop 'imtage.exe')
