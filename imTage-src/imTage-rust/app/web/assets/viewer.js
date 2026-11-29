@@ -429,6 +429,8 @@
       outgoingFrame = null;
       events.abort();
       if (fullscreenOwned && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      // The dialog is reused. Release filled exit effects before hiding it or notifying callers.
+      for (const effect of dialog.getAnimations()) effect.cancel();
       if (dialog.open) dialog.close();
       dialog.classList.remove("av-panel-open", "av-panel-instant", "av-opening", "av-returning", "av-hud-hidden", "av-play-mode", "av-film-open");
       dialog.replaceChildren();
@@ -1355,8 +1357,6 @@
       closing.finished.catch(() => {}).then(() => {
         if (currentSession !== session) return;
         dismiss();
-        dialog.classList.remove("av-returning");
-        for (const effect of dialog.getAnimations()) effect.cancel();
       });
     }
 
