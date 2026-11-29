@@ -1,0 +1,31 @@
+name: 功能建议 / Feature Request
+description: 提出新功能想法或交互体验改进建议 / Suggest a feature or UX improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进建议！注意 imTage 当前聚焦于**本地离线静态图片（PNG / JPEG）图库与 AI 标签工作台**，暂不规划视频转码与云盘同步。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点 / Use Case & Motivation
+      description: 你在整理或浏览本地图库时遇到了什么不顺手的地方？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的实现方式 / Proposed Solution
+      description: 你希望在哪个界面、以什么交互方式提供该能力？
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明或参考截图 / Additional Context
+      description: 可选，如有界面草图或参考交互可附在这里

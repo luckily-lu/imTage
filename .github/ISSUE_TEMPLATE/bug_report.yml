@@ -1,0 +1,59 @@
+name: Bug 反馈 / Bug Report
+description: 报告安装、浏览、看图器或本地 AI 打标中的异常问题 / Report a bug or crash
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先查看 [README 常见问题](../../README.md#常见问题)，确认当前版本是否已包含该修复。
+
+  - type: input
+    id: version
+    attributes:
+      label: imTage 版本 / Version
+      description: 可在应用内「设置 → 关于」查看
+      placeholder: "例如：v1.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式 / Install Method
+      options:
+        - Windows 联网安装器 (imTage-Setup-x64-*.exe)
+        - Windows 离线组件包安装（ZIP 放安装器同目录）
+        - 无模型纯图库模式
+        - 从源码自行构建
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 系统与显卡环境 / OS & GPU
+      description: 涉及 AI 打标或界面渲染问题时请尽量填写具体显卡型号
+      placeholder: "例如：Windows 11 24H2 x64 · RTX 4070 SUPER / RX 7800 XT"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤 / Description & Steps to Reproduce
+      description: 请简述实际发生了什么、预期行为是什么，以及如何稳定复现
+      placeholder: |
+        1. 打开 imTage 并导入 ...
+        2. 点击 ...
+        3. 实际现象：...
+        4. 预期现象：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志、报错信息或截图 / Logs or Screenshots
+      description: 请勿上传包含个人敏感图片原图或私人图库数据的文件；安装问题可附带 /LOG 输出片段
+      render: text

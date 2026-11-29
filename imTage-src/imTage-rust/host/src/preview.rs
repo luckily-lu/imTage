@@ -532,7 +532,9 @@ mod tests {
 
     #[test]
     fn preview_smoke_with_sample_library_image() {
-        let sample_dir = Path::new(r"D:\Ai\imTage\imTage-sample");
+        let sample_dir = std::env::var_os("IMTAGE_SAMPLE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../imTage-sample"));
         if !sample_dir.is_dir() {
             return;
         }

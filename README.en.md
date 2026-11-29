@@ -1,0 +1,241 @@
+<div align="center">
+
+<img src="imTage-assets/imTage-icon.png" width="76" alt="imTage Logo" />
+
+<h1>imTage</h1>
+
+<p>
+  <strong>Offline Local Photo Library &amp; AI Auto-Tagging Workspace</strong><br />
+  Zero-Copy Native Rust Indexing · Local CL Tagger v2 Auto-Tagging · Frosted-Glass Gallery &amp; Pure-Black Viewer
+</p>
+
+<p align="center">
+  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.0" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-stack.svg" alt="Engine Rust WebView2" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-gpu.svg" alt="DirectML AMD NVIDIA" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-offline.svg" alt="Windows x64 100% Offline" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-license.svg" alt="License MIT" height="26" />
+</p>
+
+<p>
+  <a href="README.md">简体中文</a> · <strong>English</strong> &nbsp;|&nbsp;
+  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>Download Windows Installer (v1.1.0)</strong></a> ·
+  <a href="#visual-tour">Visual Tour</a> ·
+  <a href="#why-imtage">Why imTage</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="#build-from-source">Build</a>
+</p>
+
+</div>
+
+---
+
+<a id="visual-tour"></a>
+
+## Visual Tour
+
+### Masonry Photo Wall × Pure-Black Photo Viewer
+
+<table width="100%">
+  <tr>
+    <td colspan="2" align="center">
+      <img src="imTage-illustrate/demo-gallery-viewer.gif" width="100%" alt="imTage masonry photo wall and pure-black viewer demo" />
+      <sub><strong>From Gallery to Pure-Black Viewer</strong> · Smooth masonry browsing with single-click entry to the viewer &amp; tag sidebar</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="imTage-illustrate/gallery-wall.webp" width="100%" alt="Masonry photo wall" />
+      <sub><strong>Masonry Wall</strong> · Adjustable density, frosted header &amp; capsule dock</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="imTage-illustrate/dark-viewer.webp" width="100%" alt="Pure-black photo viewer" />
+      <sub><strong>Pure-Black Viewer</strong> · Cursor zoom, slideshow &amp; AI confidence sidebar</sub>
+    </td>
+  </tr>
+</table>
+
+- **Keyboard & Batch Ergonomics**: Sort by Latest / Relevance / Random, scroll smoothly with `↑` / `↓`, double-click + `Shift` for batch favorites/recycle, and press `Ctrl+R` for an incremental full-library rescan.
+- **Two-Layer Delete Protection**: Move items to the in-app recycle bin (`Delete`, undo with `Ctrl+Z`, originals untouched), or explicitly send files to the Windows Recycle Bin when ready.
+
+### Liquid-Glass Filter × Two-Level Tag Workspace
+
+<table width="100%">
+  <tr>
+    <td colspan="2" align="center">
+      <img src="imTage-illustrate/demo-overview.gif" width="100%" alt="imTage liquid-glass tag filter popover and tag workspace demo" />
+      <sub><strong>Live Filtering &amp; Taxonomy Drill-Down</strong> · Anchored liquid-glass filter popover and in-place tag workspace</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="imTage-illustrate/tag-workspace.webp" width="100%" alt="Tag workspace categories" />
+      <sub><strong>Tag Workspace</strong> · v3 category strip &amp; bilingual frosted tag cards</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="imTage-illustrate/tag-subcategories.webp" width="100%" alt="Multi-select subcategory filtering" />
+      <sub><strong>Multi-Select Subcategories</strong> · In-place expansion with cinema spotlight</sub>
+    </td>
+  </tr>
+</table>
+
+- **Multi-Dimensional Filtering**: Combine include/exclude tags, folder scope, and live search across filenames, bilingual tags, and aliases.
+- **Human Edits Always Win**: Manually added or blocked tags are never overwritten by AI re-runs and hold top priority when selecting representative tag covers.
+
+---
+
+<a id="why-imtage"></a>
+
+## Why imTage
+
+<table width="100%">
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Zero-Copy Indexing · 100% Offline Privacy</strong><br />
+      Originals stay untouched in their real disk paths — each folder maps cleanly to a library directory with zero duplication. Indexing, thumbnails, and AI inference run strictly locally with no accounts, cloud uploads, or telemetry.
+    </td>
+    <td width="50%" valign="top">
+      <strong>One-Click Local AI Tagging · AMD &amp; NVIDIA DirectML</strong><br />
+      The online installer bundles CL Tagger v2 and a shared DirectML runtime that auto-selects your Direct3D 12 discrete GPU, with adaptive <code>8 → 4 → 2 → 1</code> batch backoff under VRAM pressure.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Native Rust Engine · Dual-Channel Storage</strong><br />
+      Desktop shell, library host, and worker are all built in Rust. The wall streams WebP thumbnails from consolidated <code>.pack</code> archives, while covers render on-demand high-res previews backed by a 300 MB disk LRU cache.
+    </td>
+    <td width="50%" valign="top">
+      <strong>Browse First, Tag Quietly · Works Without Models</strong><br />
+      Browse immediately once thumbnails are packed while AI tagging runs silently in the background. Even without an AI model or discrete GPU, importing, browsing, favorites, manual tagging, and recycle bin workflows work out of the box.
+    </td>
+  </tr>
+</table>
+
+---
+
+<a id="quick-start"></a>
+
+## Quick Start
+
+imTage provides a self-contained Windows online installer — no Python setup or manual DLL hunting required:
+
+1. **Download the Installer**: Grab `imTage-Setup-x64-v1.1.0.exe` from [GitHub Releases](https://github.com/luckily-lu/imTage/releases/latest).
+2. **Auto-Provision & Self-Check**: Accept the **CL Tagger v2** model license and pick an install folder. The installer downloads and SHA-256 verifies `imTage-v1.1.0-Model.zip` and `imTage-DirectML-v1.zip`, bootstraps WebView2 if missing, and runs a real inference check on your auto-selected AMD / NVIDIA discrete GPU.
+3. **Import Folders**: Launch `imTage`, click **Import Folder**, and choose your local image directories to browse immediately.
+
+> [!TIP]
+> - **Offline Setup**: Place `imTage-v1.1.0-Model.zip` and `imTage-DirectML-v1.zip` from the matching Release beside the installer EXE for local verification and installation.
+> - **No-Model Mode**: Importing, masonry browsing, favorites, manual tagging, and recycle bin workflows all work without AI models configured.
+
+| Requirement | Details |
+| --- | --- |
+| **OS** | Windows 10 / 11 (64-bit x64) |
+| **UI Runtime** | Microsoft Edge WebView2 (pre-installed on Windows 11; bootstrapped automatically if missing) |
+| **GPU (Recommended)** | Direct3D 12 capable AMD Radeon or NVIDIA GeForce discrete GPU (CUDA also supported in source/portable builds) |
+| **Supported Formats** | Static `PNG`, `JPEG` (`.jpg` / `.jpeg`) |
+
+---
+
+<a id="ai-hardware"></a>
+
+## AI Auto-Tagging & Hardware
+
+- **Default Model**: [CL Tagger v2 (`cella110n/cl_tagger_v2`, `v2_00`)](https://huggingface.co/cella110n/cl_tagger_v2) (`model.onnx`, `model.onnx.data`, `model_vocabulary.json`), paired with the bundled Chinese vocabulary table at `imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv`.
+- **GPU Runtime**: Driven by an isolated Rust ONNX Runtime worker (`imtage-worker.exe`), defaulting to shared AMD / NVIDIA DirectML (`directml-auto`); source and portable builds also support NVIDIA CUDA.
+- **Model License**: CL Tagger v2 is independently licensed by **cella110n** under the [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md).
+
+---
+
+<a id="faq"></a>
+
+## Scope & FAQ
+
+<details>
+<summary><strong>Which file formats are supported? Are videos or cloud sync planned?</strong></summary>
+
+imTage focuses exclusively on local static images (`PNG` and `JPEG`). Video playback/transcoding, public internet hosting, and cloud sync are intentionally out of scope.
+
+</details>
+
+<details>
+<summary><strong>What happens if I move, replace, or delete original files on disk?</strong></summary>
+
+imTage never copies your originals. After adding, replacing, or removing files in Windows Explorer, press `Ctrl+R` (or click `••• → Refresh & Scan`) to run an incremental rescan and sync library state.
+
+</details>
+
+<details>
+<summary><strong>Will upgrading overwrite my library, favorites, or manual tags?</strong></summary>
+
+No. Running a newer installer pre-fills your existing installation directory, verifies and reuses matching model files, and preserves your database, favorites, and manual tag edits.
+
+</details>
+
+<details>
+<summary><strong>Can I browse my library from a phone over LAN?</strong></summary>
+
+The Windows host includes LAN HTTPS sharing, UDP discovery, and one-time pairing codes. The companion Android arm64 client is built in-repo and currently awaits physical-device verification.
+
+</details>
+
+---
+
+<a id="roadmap"></a>
+
+## Roadmap
+
+- [x] **Windows x64 Native Desktop App**: Masonry wall, two-level tag workspace, pure-black viewer, incremental rescan, and two-layer recycle bin
+- [x] **One-Click Online Installer & Multi-Vendor GPU Tagging**: CL Tagger v2 + DirectML (AMD / NVIDIA auto-selection) + post-install self-check
+- [x] **Dual-Channel Storage Pipeline**: `.pack` thumbnail archives + on-demand 300 MB LRU preview cache
+- [ ] **Android arm64 LAN Companion App**: Complete real-device QA (LAN discovery, pairing/sync, touch gestures, and UI polish)
+- [ ] **Large-Scale Performance Initiative**: Dedicated GPU batch residency, prefetching, and search optimization for libraries of hundreds of thousands of images
+
+---
+
+<a id="build-from-source"></a>
+
+## Architecture & Build from Source
+
+<details>
+<summary><strong>Expand repository structure &amp; PowerShell build commands (for developers)</strong></summary>
+
+### Repository Layout
+
+- `imTage-src/imTage-rust/`: Rust workspace source
+  - `app/`: Windows WebView2 desktop shell (embedded frontend) and Android native shell
+  - `host/`: SQLite library index, `.pack` thumbnail store, on-demand preview cache, and HTTP/HTTPS API (see [host/README.md](imTage-src/imTage-rust/host/README.md))
+  - `worker/`: CL Tagger v2 ONNX Runtime (DirectML / CUDA) inference worker
+  - `client/`: LAN incremental sync and offline cache client library
+  - `android/`: Android APK manifest configuration
+  - `package.ps1`: Unified build script for Windows, DirectML, Online Installer, and Android
+- `imTage-assets/`: App icons, v3 tag categories, tag aliases, and CL Tagger v2 Chinese vocabulary
+
+### Build Commands
+
+From the repository root using PowerShell 7 with Rust / MSVC configured:
+
+```powershell
+# Build Windows x64 runtime bundle
+pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Windows
+
+# Build Windows x64 DirectML runtime component (shared by AMD & NVIDIA)
+pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
+
+# Build Windows online installer & Release component archives (requires Inno Setup 7.1.1 x64)
+pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
+
+# Build Android arm64 APK (experimental)
+pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
+```
+
+Build outputs are written to `imTage-dist/` (git-ignored). See also: [Host API Reference](imTage-src/imTage-rust/host/README.md) · [DirectML Component Guide](imTage-src/imTage-rust/windows-amd/README.md) · [Windows Installer Guide](imTage-src/imTage-rust/windows-installer/README.md).
+
+</details>
+
+---
+
+## License & Acknowledgments
+
+- **imTage source code** is released under the [MIT License](LICENSE) (Copyright © 2026 luckily-lu).
+- **CL Tagger v2** by [cella110n](https://huggingface.co/cella110n/cl_tagger_v2) is licensed under [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md); **ONNX Runtime DirectML** and upstream Rust crates remain subject to their respective licenses.
