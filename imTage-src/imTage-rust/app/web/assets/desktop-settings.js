@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   const key = "imtage.browsing";
-  const FALLBACK_VERSION = "1.0.12";
+  const FALLBACK_VERSION = "1.1.0";
   const REPO_URL = "https://github.com/luckily-lu/imTage";
   let pendingDrop, presentDrop;
   window.addEventListener("imtage-folder-drop", event => {
@@ -580,7 +580,8 @@
         tagRefs.current.textContent = `正在处理：${t.current.folder ? t.current.folder + " / " : ""}${t.current.name}`;
         tagRefs.current.hidden = false;
       } else if (t.state === "loading_model") {
-        tagRefs.current.textContent = "正在启动 CL Tagger v2 CUDA 推理会话…";
+        const provider = t.clDetails?.backend?.startsWith("directml") ? "DirectML" : "CUDA";
+        tagRefs.current.textContent = `正在启动 CL Tagger v2 ${provider} 推理会话…`;
         tagRefs.current.hidden = false;
       } else {
         tagRefs.current.hidden = true;
@@ -669,7 +670,7 @@
         hero.append(make("p", "tag-error-banner", "推理异常：" + t.lastError));
       }
       if (!t.clReady) {
-        hero.append(make("p", "tag-error-banner", "缺少模型或 CUDA 运行时，无法启动自动打标（不影响浏览与人工整理）。"));
+        hero.append(make("p", "tag-error-banner", "缺少模型或 GPU 运行时，无法启动自动打标（不影响浏览与人工整理）。"));
       }
 
       const actionsBar = make("div", "tag-actions");
@@ -792,9 +793,15 @@
 
       // 4. Engine & runtime
       const d = t.clDetails || {};
+      const provider = {
+        "directml-auto": "DirectML · 自动选择显卡",
+        directml: "AMD DirectML",
+        "directml-nvidia": "NVIDIA DirectML",
+        cuda: "NVIDIA CUDA",
+      }[d.backend] || "GPU 推理";
       groups.push(group("推理引擎", [
         row("CL Tagger v2 模型", "model.onnx 与词表文件", d.model ? "就绪" : "缺失"),
-        row("CUDA 运行时", "ONNX Runtime CUDA 提供程序", d.runtime ? "就绪" : "缺失"),
+        row("GPU 运行时", `ONNX Runtime · ${provider}`, d.runtime ? "已安装" : "缺失"),
         row("推理进程状态", "空闲或暂停后会自动退出以释放显存", t.workerRunning ? "运行中（GPU 已加载）" : "休眠中"),
       ]));
 
@@ -1022,7 +1029,13 @@
           row("当前版本", "imTage Windows 原生桌面版", "v" + version),
           updateRow,
         ]),
-        group("项目源站", [repoRow])
+        group("项目源站", [repoRow]),
+        group("自动打标模型", [
+          row("CL Tagger v2.00", "作者 cella110n", action("模型主页", "model-source",
+            () => openUrl("https://huggingface.co/cella110n/cl_tagger_v2"))),
+          row("模型许可", "CL Tagger v2 Model License v1.0", action("查看许可", "model-license",
+            () => openUrl("https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md"))),
+        ])
       );
       syncDisabled();
       if (focusKey) [...aboutEl.querySelectorAll("[data-host-action]")].find(b => b.dataset.hostAction === focusKey)?.focus({ preventScroll: true });

@@ -6,6 +6,7 @@ use windows_sys::Win32::{
 
 const CALLBACK: u32 = WM_APP + 200;
 const ID: usize = 0x694d;
+pub(super) const APP_ICON_RESOURCE: u16 = 1;
 fn icon(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -51,6 +52,10 @@ pub(super) fn hide(frame: &impl HasWindowHandle) -> bool {
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = CALLBACK;
         data.hIcon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as HICON;
+        if data.hIcon.is_null() {
+            let instance = window.hinstance.map_or(std::ptr::null_mut(), |h| h.get() as HINSTANCE);
+            data.hIcon = LoadIconW(instance, usize::from(APP_ICON_RESOURCE) as _);
+        }
         if data.hIcon.is_null() {
             data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
         }

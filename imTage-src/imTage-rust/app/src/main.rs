@@ -9,6 +9,12 @@ mod tray;
 
 #[cfg(windows)]
 fn main() {
+    // Match the AppUserModelID written to the installed shortcuts.
+    unsafe {
+        let _ = windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            windows_sys::core::w!("imTage.Windows.x64"),
+        );
+    }
     if let Err(error) = desktop_window::run() {
         rfd::MessageDialog::new()
             .set_title("imTage")

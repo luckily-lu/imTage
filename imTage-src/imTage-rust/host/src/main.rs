@@ -28,7 +28,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use store::{Host, Shared};
+use store::{Host, Shared, TagBackend};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, UdpSocket},
@@ -551,7 +551,8 @@ async fn main() -> Result<()> {
     let mut data = bin.join("imTage-rust-data");
     let mut worker = bin.join("imtage-worker.exe");
     let mut model = bin.join("models/cl");
-    let mut runtime = bin.join("runtime");
+    let mut runtime: Option<PathBuf> = None;
+    let mut tag_backend = None;
     let (mut port, mut lan_port, mut discovery_port) = (48760u16, 48761u16, 48762u16);
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -560,13 +561,43 @@ async fn main() -> Result<()> {
             Some("--data") => data = val.into(),
             Some("--worker") => worker = val.into(),
             Some("--model-root") => model = val.into(),
-            Some("--runtime-dir") => runtime = val.into(),
+            Some("--runtime-dir") => runtime = Some(val.into()),
+            Some("--tag-backend") => tag_backend = Some(TagBackend::parse(&val.to_string_lossy())?),
             Some("--port" | "--local-port") => port = val.to_string_lossy().parse()?,
             Some("--lan-port") => lan_port = val.to_string_lossy().parse()?,
             Some("--discovery-port") => discovery_port = val.to_string_lossy().parse()?,
             _ => bail!("未知参数 {}", arg.to_string_lossy()),
         }
     }
+    let tag_backend = tag_backend.unwrap_or_else(|| {
+        let selection = bin.join("tag-backend.txt");
+        if let Ok(value) = std::fs::read_to_string(&selection) {
+            if let Ok(backend) = TagBackend::parse(value.trim_start_matches('\u{feff}')) {
+                return backend;
+            }
+            eprintln!("忽略无效的推理后端配置 {}", selection.display());
+        }
+        let cuda_dir = bin.join(TagBackend::Cuda.runtime_dir());
+        let directml = TagBackend::AutoDirectMl;
+        if runtime.is_none() && !TagBackend::Cuda.runtime_available(&cuda_dir)
+            && (directml.runtime_available(&bin.join(directml.runtime_dir()))
+                || directml.runtime_available(&bin.join("runtime-amd")))
+        {
+            directml
+        } else {
+            TagBackend::Cuda
+        }
+    });
+    let runtime = runtime.unwrap_or_else(|| {
+        let directory = bin.join(tag_backend.runtime_dir());
+        if tag_backend != TagBackend::Cuda && !tag_backend.runtime_available(&directory) {
+            let legacy = bin.join("runtime-amd");
+            if tag_backend.runtime_available(&legacy) {
+                return legacy;
+            }
+        }
+        directory
+    });
     let lock = Host::lock_data_dir(&data)?;
     let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
@@ -581,6 +612,7 @@ async fn main() -> Result<()> {
             worker,
             model,
             runtime,
+            tag_backend,
             lan_port,
             discovery_port,
         );

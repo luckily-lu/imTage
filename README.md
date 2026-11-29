@@ -1,4 +1,4 @@
-# imTage · v1.0.12
+# imTage · v1.1.0
 
 imTage 是一款面向个人的本地静态图片图库与智能标签工作台，采用 Rust 原生后端、Windows WebView2 桌面端与 Android arm64 局域网客户端架构。原图始终保留在来源目录按路径索引，不自动复制。
 
@@ -23,10 +23,12 @@ imTage 是一款面向个人的本地静态图片图库与智能标签工作台�
 
 ## 自动打标模型说明
 
-仓库不包含模型权重与原生推理运行库。启用本地自动打标需自行准备以下文件：
+Windows x64 使用 `imTage-Setup-x64-v1.1.0.exe` 安装。组件附件可公开下载时，安装器会在用户同意模型许可后自动获取、校验并安装模型和 DirectML 运行库。私有仓库的测试用户可将两个组件 ZIP 与安装器放在同一目录，安装器会直接读取并校验。打标时程序会自动选用支持 Direct3D 12 的 AMD 或 NVIDIA 显卡，优先使用独显。模型的使用和分发遵循作者的独立许可。[官方模型页](https://huggingface.co/cella110n/cl_tagger_v2) · [模型许可](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md)
+
+源码和便携目录的打标依赖如下。
 
 - **CL Tagger v2**（`cella110n/cl_tagger_v2` `v2_00`）：`model.onnx`、`model.onnx.data`、`model_vocabulary.json`
-- **ONNX Runtime CUDA 运行库**：`onnxruntime` 及对应 CUDA / cuDNN 动态库
+- **Windows 推理运行库**：AMD 与 NVIDIA 可共用 [DirectML 组件](imTage-src/imTage-rust/windows-amd/README.md)。NVIDIA 也支持 ONNX Runtime CUDA 与对应的 CUDA / cuDNN 动态库。
 
 未配置模型时，图片导入、浏览、收藏、人工标签管理与局域网共享功能均可正常使用。
 
@@ -38,8 +40,16 @@ imTage 是一款面向个人的本地静态图片图库与智能标签工作台�
 # 构建 Windows x64 运行包
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Windows
 
+# 构建 Windows x64 DirectML 组件
+pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
+
+# 构建联网安装器及同一 Release 的组件附件
+pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
+
 # 构建 Android arm64 APK
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
 ```
 
 编译缓存默认写入仓库外层约定路径，完整打包产物输出至 `imTage-dist/`（已由 `.gitignore` 忽略）。
+
+Windows 安装器的编译器、组件路径、Release 附件和本地使用方式见[构建与发布说明](imTage-src/imTage-rust/windows-installer/README.md)。

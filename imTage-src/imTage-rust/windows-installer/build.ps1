@@ -1,0 +1,162 @@
+[CmdletBinding()]
+param(
+    [string]$DesktopDir,
+    [string]$BinaryDir,
+    [string]$ModelDir,
+    [string]$Iscc,
+    [string]$OutputDir,
+    [string]$ReleaseTag
+)
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path "$PSScriptRoot/../../..").Path
+$version = (Select-String -LiteralPath "$PSScriptRoot/../app/Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
+if (!$ReleaseTag) { $ReleaseTag = "v$version" }
+if ($ReleaseTag -notmatch '^[A-Za-z0-9._-]+$') { throw 'Invalid release tag' }
+if (!$DesktopDir) { $DesktopDir = "$root/imTage-dist/rust/windows-amd-x64" }
+if (!$BinaryDir) { $BinaryDir = $DesktopDir }
+if (!$ModelDir) { $ModelDir = "$root/imTage-models/imTage-cl-tagger-v2/v2_00" }
+if (!$Iscc) { $Iscc = "$root/imTage-tools/imTage-inno/compiler/ISCC.exe" }
+if (!$OutputDir) { $OutputDir = "$root/imTage-dist/rust/installer/$ReleaseTag-$(Get-Date -Format yyyyMMdd-HHmmss)" }
+$desktop = (Resolve-Path -LiteralPath $DesktopDir).Path
+$binaries = (Resolve-Path -LiteralPath $BinaryDir).Path
+$model = (Resolve-Path -LiteralPath $ModelDir).Path
+$compiler = (Get-Item -LiteralPath $Iscc).FullName
+$out = [IO.Directory]::CreateDirectory($OutputDir).FullName
+if (Get-ChildItem -LiteralPath $out -Force) { throw "Choose an empty output directory: $out" }
+$scratch = [IO.Directory]::CreateDirectory("$root/imTage-build-cache/installer/$([guid]::NewGuid())").FullName
+$setupBaseName = "imTage-Setup-x64-v$version"
+$defines = [ordered]@{ AppVer=$version; SetupBaseName=$setupBaseName; Binaries=$binaries; Assets="$root/imTage-assets"; BuildDir=$scratch }
+$webview = "$root/imTage-build-cache/installer/MicrosoftEdgeWebview2Setup.exe"
+if (!(Test-Path -LiteralPath $webview -PathType Leaf)) {
+    $download = Join-Path $scratch 'MicrosoftEdgeWebview2Setup.exe'
+    Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $download
+    $webview = $download
+}
+$signature = Get-AuthenticodeSignature -FilePath $webview
+if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Microsoft Corporation') {
+    throw 'WebView2 bootstrapper is missing a valid Microsoft signature.'
+}
+$defines.WebViewSetup = (Get-Item -LiteralPath $webview).FullName
+$checksums = [ordered]@{}
+$invariant = [Globalization.CultureInfo]::InvariantCulture
+
+# Never enumerate the live application's directory for packaging. It can hold a library and pairing data.
+$crt = 'concrt140','msvcp140','msvcp140_1','msvcp140_2','msvcp140_atomic_wait','msvcp140_codecvt_ids','vccorlib140','vcruntime140','vcruntime140_1','vcruntime140_threads'
+$directMlFiles = 'DirectML.dll','onnxruntime.dll','onnxruntime_providers_shared.dll','ONNXRuntime-LICENSE.txt','Privacy.md','ThirdPartyNotices.txt'
+$modelHashes = @{
+    'model.onnx' = '9cff358bebe593f7187969e952f5338b7258506856bdccc9f6afb391384130e6'
+    'model.onnx.data' = '281ba888b39c6c9a4009c241d278f8ea87bfb56fed68241a94c588b93cb54e07'
+    'model_vocabulary.json' = '638f2979e7d711f5403ddb1bbe5054004377239b7a5062b1ea95c4abb1479551'
+}
+function Write-Component([string]$Key, [string]$Name, [string[]]$Files) {
+    $path = Join-Path $out $name
+    Write-Output "Packing $name"
+    $zip = [IO.Compression.ZipFile]::Open($path, 'Create')
+    $unpacked = 0L
+    try {
+        foreach ($file in $Files) {
+            $item = Get-Item -LiteralPath $file -ErrorAction Stop
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $item.FullName, $item.Name, [IO.Compression.CompressionLevel]::Optimal)
+            $unpacked += $item.Length
+        }
+    } finally { $zip.Dispose() }
+    $length = (Get-Item -LiteralPath $path).Length
+    if ($length -ge 2GB) { throw "$name exceeds the GitHub Release per-asset limit" }
+    $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $checksums[$name] = $hash
+    $defines["${Key}Name"] = $name
+    $defines["${Key}Hash"] = $hash
+    $defines["${Key}Size"] = "$unpacked"
+    $defines["${Key}Download"] = if ($length -ge 1GB) {
+        ($length / 1GB).ToString('0.00', $invariant) + ' GiB'
+    } else {
+        ($length / 1MB).ToString('0.00', $invariant) + ' MiB'
+    }
+}
+
+function ConvertTo-RtfText([string]$Text) {
+    [regex]::Replace($Text, '[\\{}]|[^\x20-\x7e]', {
+        param($match)
+        $code = [int]$match.Value[0]
+        if ($code -ge 32 -and $code -le 126) { return '\' + $match.Value }
+        if ($code -gt 32767) { $code -= 65536 }
+        '\u{0}?' -f $code
+    })
+}
+
+function Write-LicensePage([string]$Markdown, [string]$Destination) {
+    $rtf = [Text.StringBuilder]::new('{\rtf1\ansi\uc1\deff0{\fonttbl{\f0\fnil Segoe UI;}}' + [Environment]::NewLine)
+    foreach ($line in ($Markdown -split '\r?\n')) {
+        if ($line -match '^\s*(---)?\s*$') { continue }
+        $text = $line.TrimEnd().TrimEnd('\')
+        $style = '\pard\plain\f0\fs21\sa105'
+        if ($text -match '^(#{1,4}) (.+)$') {
+            $style = if ($Matches[1].Length -eq 1) { '\pard\plain\f0\b\fs30\sb150\sa130' } else { '\pard\plain\f0\b\fs24\sb140\sa100' }
+            $text = $Matches[2]
+        } elseif ($text -match '^(> | *)- (.+)$') {
+            $style += '\li240\fi-160'
+            $text = ([char]0x2022).ToString() + ' ' + $Matches[2]
+        } elseif ($text.StartsWith('> ')) {
+            $style += '\li180'
+            $text = $text.Substring(2)
+        }
+        $text = [regex]::Replace($text, '\[([^\]]+)\]\((https?://[^)\s]+)\)', {
+            param($link)
+            $title = $link.Groups[1].Value
+            $url = $link.Groups[2].Value
+            if ($title -eq $url) { return $url }
+            "$title ($url)"
+        })
+        [void]$rtf.Append($style + ' ')
+        foreach ($fragment in [regex]::Split($text, '(\*\*[^*]+\*\*)')) {
+            if ($fragment.StartsWith('**') -and $fragment.EndsWith('**') -and $fragment.Length -gt 4) {
+                [void]$rtf.Append('{\b ' + (ConvertTo-RtfText ($fragment.Substring(2, $fragment.Length - 4))) + '}')
+            } else {
+                [void]$rtf.Append((ConvertTo-RtfText $fragment))
+            }
+        }
+        [void]$rtf.AppendLine('\par')
+    }
+    [void]$rtf.Append('}')
+    [IO.File]::WriteAllText($Destination, $rtf.ToString(), [Text.Encoding]::ASCII)
+}
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+foreach ($name in $modelHashes.Keys) {
+    if ((Get-FileHash -LiteralPath "$model/$name").Hash -ne $modelHashes[$name]) { throw "Unexpected v2_00 file: $name" }
+}
+$defines.GraphHash = $modelHashes['model.onnx']
+$defines.WeightsHash = $modelHashes['model.onnx.data']
+$defines.VocabHash = $modelHashes['model_vocabulary.json']
+$defines.DictionaryHash = (Get-FileHash -LiteralPath "$root/imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv").Hash
+$license = Get-Item -LiteralPath "$model/../LICENSE.md"
+if ((Get-FileHash -LiteralPath $license.FullName).Hash -ne '8251b26d8ffa77f159465216715f2f43bd06a28b9ef3c996f8c2cfcfca75cd69') { throw 'Model license differs from the reviewed copy; review before building.' }
+Copy-Item -LiteralPath $license.FullName -Destination "$scratch/model-license.txt"
+Write-LicensePage ([IO.File]::ReadAllText($license.FullName)) "$scratch/model-license.rtf"
+$programBytes = $license.Length + (Get-Item -LiteralPath "$root/imTage-assets/imTage-icon.ico").Length
+foreach ($name in 'imtage','imtage-host','imtage-worker') {
+    $programBytes += (Get-Item -LiteralPath "$binaries/$name.exe").Length
+}
+$crtEntries = foreach ($name in $crt) {
+    $dll = Get-Item -LiteralPath "$desktop/$name.dll"
+    $programBytes += $dll.Length
+    'Source: "' + $dll.FullName + '"; DestDir: "{app}"; Flags: ignoreversion'
+}
+$crtEntries | Set-Content -LiteralPath "$scratch/crt.iss" -Encoding utf8BOM
+Write-Component 'Model' "imTage-$ReleaseTag-Model.zip" @("$model/model.onnx","$model/model.onnx.data","$model/model_vocabulary.json","$root/imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv")
+Write-Component 'DirectML' 'imTage-DirectML-v1.zip' @($directMlFiles | ForEach-Object { "$desktop/runtime-amd/$_" })
+$downloadBytes = (Get-ChildItem -LiteralPath $out -File -Filter '*.zip' | Measure-Object -Property Length -Sum).Sum
+$defines.DownloadGiB = ($downloadBytes / 1GB).ToString('0.00', $invariant)
+$installedBytes = $programBytes + [long]$defines.ModelSize + [long]$defines.DirectMLSize
+$defines.InstalledGiB = ($installedBytes / 1GB).ToString('0.00', $invariant)
+[IO.File]::WriteAllText("$scratch/tag-backend.txt", 'directml-auto')
+$defines.GetEnumerator() | ForEach-Object { '#define ' + $_.Key + ' "' + $_.Value + '"' } | Set-Content -LiteralPath "$scratch/components.iss" -Encoding utf8BOM
+$baseUrl = "https://github.com/luckily-lu/imTage/releases/download/$ReleaseTag"
+& $compiler /Qp "/O$out" "/DBuildManifest=$scratch/components.iss" "/DReleaseURL=$baseUrl" "$PSScriptRoot/setup.iss"
+if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE); prepared components: $scratch" }
+$setupName = "$setupBaseName.exe"
+$exe = Join-Path $out $setupName
+$checksums[$setupName] = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
+$checksums.GetEnumerator() | ForEach-Object { "$($_.Value)  $($_.Key)" } | Set-Content -LiteralPath "$out/SHA256SUMS.txt" -Encoding ascii
+Write-Output "Installer: $exe"
+Write-Output "Build manifest: $scratch/components.iss"

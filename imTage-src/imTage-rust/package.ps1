@@ -1,14 +1,24 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Both', 'Windows', 'Android')] [string]$Platform = 'Both',
+    [ValidateSet('Both', 'Windows', 'WindowsAmd', 'WindowsInstaller', 'Android')] [string]$Platform = 'Both',
     [string]$AndroidSdk,
     [string]$ModelDir,
     [string]$NativeLibraries,
+    [string]$DirectMlWheel,
     [string]$MsvcRuntime,
     [string]$SigningKey,
-    [string]$KeyAlias = 'androiddebugkey'
+    [string]$KeyAlias = 'androiddebugkey',
+    [string]$Iscc,
+    [string]$ReleaseTag,
+    [string]$InstallerOutputDir
 )
 $ErrorActionPreference = 'Stop'
+if ($DirectMlWheel) { $DirectMlWheel = (Resolve-Path -LiteralPath $DirectMlWheel).Path }
+if ($Platform -eq 'WindowsInstaller') {
+    if ($ModelDir) { $ModelDir = (Resolve-Path -LiteralPath $ModelDir).Path }
+    if ($Iscc) { $Iscc = (Get-Item -LiteralPath $Iscc).FullName }
+    if ($InstallerOutputDir) { $InstallerOutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallerOutputDir) }
+}
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $dist = Join-Path $root 'imTage-dist/rust'
 $cache = Join-Path $root 'imTage-build-cache'
@@ -37,9 +47,15 @@ function BuildEnv([string]$Name, [string]$Value) {
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    if ($Platform -in 'Both','Windows') {
-        $desktop = Get-BuildDirectory (Join-Path $dist 'windows-x64')
-        $target = Get-BuildDirectory (Join-Path $cache 'imTage-rust-target')
+    if ($Platform -in 'Both','Windows','WindowsAmd','WindowsInstaller') {
+        $buildDirectMl = $Platform -in 'WindowsAmd','WindowsInstaller'
+        $desktopName = if ($buildDirectMl) { 'windows-amd-x64' } else { 'windows-x64' }
+        $desktop = Get-BuildDirectory (Join-Path $dist $desktopName)
+        $target = if ($env:CARGO_TARGET_DIR) {
+            Get-BuildDirectory $env:CARGO_TARGET_DIR
+        } else {
+            Get-BuildDirectory (Join-Path $cache 'imTage-rust-target')
+        }
         BuildEnv CARGO_TARGET_DIR $target
         Run cargo @('build','--locked','--release','--workspace','--bins')
         foreach ($name in 'imtage','imtage-host','imtage-worker') {
@@ -53,27 +69,41 @@ try {
         }
         if (!$MsvcRuntime) { throw 'Pass -MsvcRuntime with the x64 Microsoft.VC*.CRT directory.' }
         foreach ($file in Get-ChildItem $MsvcRuntime -File -Filter '*.dll') { Stage $file $desktop }
-        $runtime = Get-BuildDirectory (Join-Path $desktop 'runtime')
-        $models = Get-BuildDirectory (Join-Path $desktop 'models/cl')
-        Stage (Get-Item (Join-Path $root 'imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv')) $models
-        if (!$ModelDir) { $ModelDir = Join-Path $root 'imTage-models/imTage-cl-tagger-v2/v2_00' }
-        foreach ($name in 'model.onnx','model.onnx.data','model_vocabulary.json') { Stage (Get-Item (Join-Path $ModelDir $name)) $models }
-        if ($NativeLibraries) {
-            foreach ($file in Get-ChildItem $NativeLibraries -File -Filter '*.dll') { Stage $file $runtime }
+        if ($buildDirectMl) {
+            & (Join-Path $PSScriptRoot 'windows-amd/stage-runtime.ps1') `
+                -Destination (Join-Path $desktop 'runtime-amd') `
+                -DownloadDirectory (Join-Path $cache 'directml') `
+                -Wheel $DirectMlWheel
         } else {
-            $packages = Join-Path $root 'imTage-tools/imTage-worker-venv/Lib/site-packages'
-            if (Test-Path -LiteralPath $packages) {
-                foreach ($name in 'onnxruntime','onnxruntime_providers_shared','onnxruntime_providers_cuda') {
-                    Stage (Get-Item (Join-Path $packages "onnxruntime/capi/$name.dll")) $runtime
+            $runtime = Get-BuildDirectory (Join-Path $desktop 'runtime')
+            $models = Get-BuildDirectory (Join-Path $desktop 'models/cl')
+            Stage (Get-Item (Join-Path $root 'imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv')) $models
+            if (!$ModelDir) { $ModelDir = Join-Path $root 'imTage-models/imTage-cl-tagger-v2/v2_00' }
+            foreach ($name in 'model.onnx','model.onnx.data','model_vocabulary.json') { Stage (Get-Item (Join-Path $ModelDir $name)) $models }
+            if ($NativeLibraries) {
+                foreach ($file in Get-ChildItem $NativeLibraries -File -Filter '*.dll') { Stage $file $runtime }
+            } else {
+                $packages = Join-Path $root 'imTage-tools/imTage-worker-venv/Lib/site-packages'
+                if (Test-Path -LiteralPath $packages) {
+                    foreach ($name in 'onnxruntime','onnxruntime_providers_shared','onnxruntime_providers_cuda') {
+                        Stage (Get-Item (Join-Path $packages "onnxruntime/capi/$name.dll")) $runtime
+                    }
+                    foreach ($group in 'cublas','cuda_nvrtc','cuda_runtime','cudnn','cufft','curand','nvjitlink') {
+                        foreach ($file in Get-ChildItem (Join-Path $packages "nvidia/$group/bin/*.dll") -File) { Stage $file $runtime }
+                    }
+                } elseif (!(Test-Path -LiteralPath (Join-Path $runtime 'onnxruntime.dll'))) {
+                    throw 'Pass -NativeLibraries with the ONNX Runtime and CUDA DLL directory.'
                 }
-                foreach ($group in 'cublas','cuda_nvrtc','cuda_runtime','cudnn','cufft','curand','nvjitlink') {
-                    foreach ($file in Get-ChildItem (Join-Path $packages "nvidia/$group/bin/*.dll") -File) { Stage $file $runtime }
-                }
-            } elseif (!(Test-Path -LiteralPath (Join-Path $runtime 'onnxruntime.dll'))) {
-                throw 'Pass -NativeLibraries with the ONNX Runtime and CUDA DLL directory.'
             }
         }
         Write-Output (Join-Path $desktop 'imtage.exe')
+        if ($Platform -eq 'WindowsInstaller') {
+            $installerArgs = @{
+                DesktopDir = $desktop; ModelDir = $ModelDir
+                Iscc = $Iscc; ReleaseTag = $ReleaseTag; OutputDir = $InstallerOutputDir
+            }
+            & (Join-Path $PSScriptRoot 'windows-installer/build.ps1') @installerArgs
+        }
     }
     if ($Platform -in 'Both','Android') {
         if (!$AndroidSdk) { $AndroidSdk = Join-Path $root 'imTage-tools/imTage-android-sdk' }

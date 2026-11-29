@@ -17,6 +17,50 @@ use std::{
 
 pub type Shared = Arc<Host>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagBackend {
+    Cuda,
+    DirectMl,
+    NvidiaDirectMl,
+    AutoDirectMl,
+}
+
+impl TagBackend {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "cuda" => Ok(Self::Cuda),
+            "directml" => Ok(Self::DirectMl),
+            "directml-nvidia" => Ok(Self::NvidiaDirectMl),
+            "directml-auto" => Ok(Self::AutoDirectMl),
+            _ => bail!("未知的推理后端：{value}"),
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::DirectMl => "directml",
+            Self::NvidiaDirectMl => "directml-nvidia",
+            Self::AutoDirectMl => "directml-auto",
+        }
+    }
+
+    pub fn runtime_dir(self) -> &'static str {
+        match self {
+            Self::Cuda => "runtime",
+            Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "runtime-directml",
+        }
+    }
+
+    pub fn runtime_available(self, dir: &Path) -> bool {
+        let provider = match self {
+            Self::Cuda => "onnxruntime_providers_cuda.dll",
+            Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "DirectML.dll",
+        };
+        dir.join("onnxruntime.dll").is_file() && dir.join(provider).is_file()
+    }
+}
+
 pub struct ReadPool {
     state: Mutex<Vec<Connection>>,
     cv: Condvar,
@@ -462,6 +506,7 @@ pub struct Host {
     pub tagger: Arc<crate::tagging::Tagger>,
     pub model: PathBuf,
     pub runtime: PathBuf,
+    pub tag_backend: TagBackend,
     pub token: String,
     pub tls: Arc<ServerConfig>,
     pub fingerprint: String,
@@ -671,6 +716,7 @@ impl Host {
         worker: PathBuf,
         model: PathBuf,
         runtime: PathBuf,
+        tag_backend: TagBackend,
         lan_port: u16,
         discovery_port: u16,
     ) -> Result<Shared> {
@@ -799,6 +845,7 @@ impl Host {
             worker,
             model,
             runtime,
+            tag_backend,
             token,
             tls: Arc::new(tls),
             fingerprint,
@@ -831,7 +878,7 @@ impl Host {
         discovery_port: u16,
     ) -> Result<Shared> {
         let lock = Self::lock_data_dir(&data)?;
-        Self::open_with_lock(lock, data, worker, model, runtime, lan_port, discovery_port)
+        Self::open_with_lock(lock, data, worker, model, runtime, TagBackend::Cuda, lan_port, discovery_port)
     }
 
     pub fn categories_for_tid(
@@ -959,8 +1006,7 @@ impl Host {
         let model = self.model.join("model.onnx").is_file()
             && self.model.join("model.onnx.data").is_file()
             && self.model.join("model_vocabulary.json").is_file();
-        let runtime = self.runtime.join("onnxruntime.dll").is_file()
-            && self.runtime.join("onnxruntime_providers_cuda.dll").is_file();
+        let runtime = self.tag_backend.runtime_available(&self.runtime);
         let worker = self.worker.is_file();
         (model, runtime, worker)
     }

@@ -137,7 +137,7 @@ impl Tagger {
 
     pub fn start(self: &Arc<Self>, host: Shared, scope: TagScope) -> Result<Value> {
         ensure!(!*host.shutdown.borrow(), "主机正在关闭");
-        ensure!(host.cl_ready(), "缺少 CL Tagger v2 模型或 CUDA 运行时");
+        ensure!(host.cl_ready(), "缺少 CL Tagger v2 模型或 GPU 运行时");
         self.launch(host.clone(), scope, true)?;
         self.status(&host)
     }
@@ -179,7 +179,7 @@ impl Tagger {
 
     pub fn retry_failed(self: &Arc<Self>, host: Shared, source_id: Option<i64>) -> Result<Value> {
         ensure!(!*host.shutdown.borrow(), "主机正在关闭");
-        ensure!(host.cl_ready(), "缺少 CL Tagger v2 模型或 CUDA 运行时");
+        ensure!(host.cl_ready(), "缺少 CL Tagger v2 模型或 GPU 运行时");
         {
             let mut db = host.db()?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -216,7 +216,7 @@ impl Tagger {
 
     pub fn retag(self: &Arc<Self>, host: Shared, source_id: Option<i64>) -> Result<Value> {
         ensure!(!*host.shutdown.borrow(), "主机正在关闭");
-        ensure!(host.cl_ready(), "缺少 CL Tagger v2 模型或 CUDA 运行时");
+        ensure!(host.cl_ready(), "缺少 CL Tagger v2 模型或 GPU 运行时");
         {
             let mut db = host.db()?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -403,6 +403,7 @@ impl Tagger {
             "scopeLabel": scope_label,
             "clReady": model_ready && runtime_ready && worker_ready,
             "clDetails": {
+                "backend": host.tag_backend.key(),
                 "model": model_ready,
                 "runtime": runtime_ready,
                 "worker": worker_ready,
@@ -569,7 +570,7 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
     let mut worker: Option<Worker> = None;
     let mut cold_start = true;
     let mut had_fatal = false;
-    let mut batch_cap: usize = MAX_BATCH;
+    let mut batch_cap = MAX_BATCH;
     let mut worker_processed: u64 = 0;
     let mut steady_since_scale: u64 = 0;
     let mut consecutive_crashes: u32 = 0;
@@ -783,7 +784,7 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
                     offset += take;
                 }
                 Ok(val) => {
-                    // Top-level CUDA / runtime error returned in JSON
+                    // Top-level inference error returned in JSON.
                     let msg = val["error"]
                         .as_str()
                         .unwrap_or("CL 推理批次返回异常")
@@ -871,6 +872,9 @@ impl Worker {
             .arg(&host.model)
             .arg("--runtime-dir")
             .arg(&host.runtime);
+        if host.tag_backend != TagBackend::Cuda {
+            cmd.args(["--backend", host.tag_backend.key()]);
+        }
         if skip_data_hash {
             cmd.arg("--skip-data-hash");
         }

@@ -13,22 +13,24 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            DefWindowProcW, EnableMenuItem, GetCursorPos, GetSystemMenu, GetWindowLongW, IsZoomed,
+            DefWindowProcW, EnableMenuItem, GetCursorPos, GetSystemMenu, GetSystemMetrics,
+            GetWindowLongW, IsZoomed,
             PostMessageW, SetWindowPos, TrackPopupMenu, GWL_STYLE, HTCAPTION, HTTOP, HTTOPLEFT,
             HTTOPRIGHT, MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NCCALCSIZE_PARAMS, SC_CLOSE,
             SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, TPM_LEFTALIGN, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SYSCOMMAND,
+            SM_CXSMICON, SM_CYSMICON, TPM_RIGHTBUTTON, WM_NCCALCSIZE, WM_NCDESTROY,
+            WM_NCLBUTTONDOWN, WM_SYSCOMMAND,
             WS_CAPTION,
         },
     },
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize, PhysicalPosition},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    platform::windows::WindowAttributesExtWindows,
+    platform::windows::{IconExtWindows, WindowAttributesExtWindows},
     window::{Fullscreen, Icon, Window, WindowId},
 };
 use wry::{
@@ -259,16 +261,24 @@ impl Desktop {
     }
 
     fn show(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        let rgba =
-            image::load_from_memory(include_bytes!("../../../../imTage-assets/imTage-icon.png"))?
-                .into_rgba8();
-        let (w, h) = rgba.dimensions();
+        let small_size = unsafe {
+            PhysicalSize::new(
+                GetSystemMetrics(SM_CXSMICON) as u32,
+                GetSystemMetrics(SM_CYSMICON) as u32,
+            )
+        };
+        let taskbar_icon = Icon::from_resource(crate::tray::APP_ICON_RESOURCE, None).ok();
+        let window_icon = Icon::from_resource(crate::tray::APP_ICON_RESOURCE, Some(small_size))
+            .ok()
+            .or_else(|| taskbar_icon.clone());
+        let taskbar_icon = taskbar_icon.or_else(|| window_icon.clone());
         let attributes = Window::default_attributes()
             .with_title("imTage")
             .with_drag_and_drop(false)
             .with_inner_size(LogicalSize::new(1160, 780))
             .with_min_inner_size(LogicalSize::new(400, 360))
-            .with_window_icon(Some(Icon::from_rgba(rgba.into_raw(), w, h)?));
+            .with_window_icon(window_icon)
+            .with_taskbar_icon(taskbar_icon);
         let window = Arc::new(events.create_window(attributes)?);
         install_frameless(&window);
         let data = if let Some(dir) = std::env::var_os("IMTAGE_DATA_DIR") {

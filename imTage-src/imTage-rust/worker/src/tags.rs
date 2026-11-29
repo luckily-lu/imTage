@@ -61,6 +61,7 @@ struct RawVocabulary {
 
 pub struct Vocabulary {
     tags: Vec<VocabularyTag>,
+    argmax: Vec<bool>,
 }
 
 struct VocabularyTag {
@@ -105,12 +106,12 @@ impl Vocabulary {
                 .unwrap_or_else(|| "General".into());
             tags.push(VocabularyTag { name, category });
         }
-        Ok(Self { tags })
+        let argmax = tags
+            .iter()
+            .map(|tag| argmax_category(&tag.category))
+            .collect();
+        Ok(Self { tags, argmax })
     }
-}
-
-pub fn select<'a>(vocab: &'a Vocabulary, logits: &[f32]) -> Result<Vec<Tag<'a>>> {
-    select_filtered(vocab, logits, false)
 }
 
 pub fn select_filtered<'a>(
@@ -123,11 +124,17 @@ pub fn select_filtered<'a>(
     let mut tags: Vec<Tag<'_>> = Vec::with_capacity(256);
     let mut winners: HashMap<&str, (usize, f64)> = HashMap::new();
 
-    for (index, (&logit, tag)) in logits.iter().zip(&vocab.tags).enumerate() {
+    // Sigmoid(0) = 0.5 and sigmoid(-3) < 0.10. Most ordinary tags can be
+    // skipped without a sigmoid or touching their strings; argmax still sees every score.
+    let skip_below = if selected_only { 0.0 } else { -3.0 };
+    for (index, (&logit, &forced)) in logits.iter().zip(&vocab.argmax).enumerate() {
         ensure!(logit.is_finite(), "invalid_model_output");
+        if !forced && logit <= skip_below {
+            continue;
+        }
+        let tag = &vocab.tags[index];
         let category = tag.category.as_str();
         let score = 1.0 / (1.0 + (-f64::from(logit).clamp(-80.0, 80.0)).exp());
-        let forced = argmax_category(category);
         if forced {
             let entry = winners.entry(category).or_insert((index, score));
             if score > entry.1 {

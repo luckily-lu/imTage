@@ -389,11 +389,14 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 fn validate_external_url(raw: &str) -> Result<&str, &'static str> {
+    if matches!(raw, "https://huggingface.co/cella110n/cl_tagger_v2" | "https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md") {
+        return Ok(raw);
+    }
     if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("无效的外部链接");
     }
     if raw != REPO_URL && !raw.starts_with(&format!("{REPO_URL}/")) {
-        return Err("仅允许打开项目 GitHub 源站链接");
+        return Err("仅允许打开项目源站和模型官方页面");
     }
     let parsed = url::Url::parse(raw).map_err(|_| "无效的外部链接")?;
     if parsed.scheme() != "https"
@@ -403,7 +406,7 @@ fn validate_external_url(raw: &str) -> Result<&str, &'static str> {
         || (parsed.path() != "/luckily-lu/imTage"
             && !parsed.path().starts_with("/luckily-lu/imTage/"))
     {
-        return Err("仅允许打开项目 GitHub 源站链接");
+        return Err("仅允许打开项目源站和模型官方页面");
     }
     Ok(raw)
 }
