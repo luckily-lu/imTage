@@ -20,6 +20,8 @@ pub type Shared = Arc<Host>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagBackend {
     Cuda,
+    TensorRtMixed,
+    TensorRtFp32,
     DirectMl,
     NvidiaDirectMl,
     AutoDirectMl,
@@ -29,6 +31,8 @@ impl TagBackend {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim() {
             "cuda" => Ok(Self::Cuda),
+            "tensorrt-mixed" => Ok(Self::TensorRtMixed),
+            "tensorrt-fp32" => Ok(Self::TensorRtFp32),
             "directml" => Ok(Self::DirectMl),
             "directml-nvidia" => Ok(Self::NvidiaDirectMl),
             "directml-auto" => Ok(Self::AutoDirectMl),
@@ -39,6 +43,8 @@ impl TagBackend {
     pub fn key(self) -> &'static str {
         match self {
             Self::Cuda => "cuda",
+            Self::TensorRtMixed => "tensorrt-mixed",
+            Self::TensorRtFp32 => "tensorrt-fp32",
             Self::DirectMl => "directml",
             Self::NvidiaDirectMl => "directml-nvidia",
             Self::AutoDirectMl => "directml-auto",
@@ -48,6 +54,7 @@ impl TagBackend {
     pub fn runtime_dir(self) -> &'static str {
         match self {
             Self::Cuda => "runtime",
+            Self::TensorRtMixed | Self::TensorRtFp32 => "runtime-tensorrt",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "runtime-directml",
         }
     }
@@ -55,6 +62,7 @@ impl TagBackend {
     pub fn runtime_available(self, dir: &Path) -> bool {
         let provider = match self {
             Self::Cuda => "onnxruntime_providers_cuda.dll",
+            Self::TensorRtMixed | Self::TensorRtFp32 => "onnxruntime_providers_tensorrt.dll",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "DirectML.dll",
         };
         dir.join("onnxruntime.dll").is_file() && dir.join(provider).is_file()

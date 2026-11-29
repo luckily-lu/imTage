@@ -590,7 +590,7 @@ async fn main() -> Result<()> {
     });
     let runtime = runtime.unwrap_or_else(|| {
         let directory = bin.join(tag_backend.runtime_dir());
-        if tag_backend != TagBackend::Cuda && !tag_backend.runtime_available(&directory) {
+        if tag_backend.runtime_dir() == "runtime-directml" && !tag_backend.runtime_available(&directory) {
             let legacy = bin.join("runtime-amd");
             if tag_backend.runtime_available(&legacy) {
                 return legacy;

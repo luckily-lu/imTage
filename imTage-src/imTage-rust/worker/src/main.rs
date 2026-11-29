@@ -30,15 +30,25 @@ struct Args {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Backend {
     Cuda,
+    TensorRtMixed,
+    TensorRtFp32,
     DirectMl,
     NvidiaDirectMl,
     AutoDirectMl,
 }
 
 impl Backend {
+    fn uses_directml(self) -> bool {
+        matches!(
+            self,
+            Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl
+        )
+    }
+
     fn provider(self) -> &'static str {
         match self {
             Self::Cuda => "CUDAExecutionProvider",
+            Self::TensorRtMixed | Self::TensorRtFp32 => "TensorrtExecutionProvider",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "DmlExecutionProvider",
         }
     }
@@ -60,11 +70,15 @@ fn arguments() -> Result<Args> {
             Some("--backend") => {
                 backend = match args.next().as_deref().and_then(|arg| arg.to_str()) {
                     Some("cuda") => Backend::Cuda,
+                    Some("tensorrt-mixed") => Backend::TensorRtMixed,
+                    Some("tensorrt-fp32") => Backend::TensorRtFp32,
                     Some("directml") => Backend::DirectMl,
                     Some("directml-nvidia") => Backend::NvidiaDirectMl,
                     Some("directml-auto") => Backend::AutoDirectMl,
                     _ => {
-                        bail!("--backend expects cuda, directml, directml-nvidia or directml-auto")
+                        bail!(
+                            "--backend expects cuda, tensorrt-mixed, tensorrt-fp32, directml, directml-nvidia or directml-auto"
+                        )
                     }
                 };
                 continue;
@@ -146,6 +160,8 @@ struct Output<'a> {
     cuda_kernel_events: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     directml_kernel_events: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tensorrt_kernel_events: Option<usize>,
     tags: Vec<tags::Tag<'a>>,
 }
 
@@ -196,7 +212,7 @@ impl<'a> Inference<'a> {
             .with_name("imtage-worker")
             .with_telemetry(false)
             .build()?;
-        let directml_adapter = if args.backend != Backend::Cuda {
+        let directml_adapter = if args.backend.uses_directml() {
             #[cfg(windows)]
             {
                 Some(directml::select_adapter(args.backend)?)
@@ -260,6 +276,51 @@ impl<'a> Inference<'a> {
             Backend::Cuda => options
                 .with_execution_providers([CUDA::default().build().error_on_failure()])
                 .map_err(ort::Error::<()>::from)?,
+            Backend::TensorRtMixed | Backend::TensorRtFp32 => {
+                let mixed = self.backend == Backend::TensorRtMixed;
+                let mode = if mixed { "mixed" } else { "fp32" };
+                let cache_root = env::var_os("IMTAGE_TRT_CACHE")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        let portable = self.args.runtime.join("engine-cache");
+                        portable.is_dir().then_some(portable)
+                    })
+                    .or_else(|| {
+                        env::var_os("LOCALAPPDATA")
+                            .map(|p| PathBuf::from(p).join("imTage/trt-cache"))
+                    })
+                    .context("set IMTAGE_TRT_CACHE to a writable engine cache directory")?;
+                // A runtime update or a precision change requires a new engine.
+                let mut cache = cache_root.join("cl-v2_00-b1-8-strict").join(mode);
+                for dll in ["onnxruntime.dll", "nvinfer_10.dll"] {
+                    let file = fs::metadata(self.args.runtime.join(dll))?;
+                    let stamp = file
+                        .modified()?
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_nanos();
+                    cache.push(format!("{}-{stamp}", file.len()));
+                }
+                fs::create_dir_all(&cache)?;
+                let cache = cache.to_str().context("invalid TensorRT cache path")?;
+                let trt = ort::ep::TensorRT::default()
+                    .with_fp16(mixed)
+                    .with_layer_norm_fp32_fallback(mixed)
+                    .with_engine_cache(true)
+                    .with_engine_cache_path(cache)
+                    .with_timing_cache(true)
+                    .with_timing_cache_path(cache)
+                    .with_profile_min_shapes("pixel_values:1x3x384x384")
+                    .with_profile_opt_shapes("pixel_values:8x3x384x384")
+                    .with_profile_max_shapes("pixel_values:8x3x384x384")
+                    .build()
+                    .error_on_failure();
+                options
+                    .with_execution_providers([
+                        trt,
+                        CUDA::default().with_tf32(false).build().error_on_failure(),
+                    ])
+                    .map_err(ort::Error::<()>::from)?
+            }
             #[cfg(windows)]
             Backend::DirectMl | Backend::NvidiaDirectMl | Backend::AutoDirectMl => options
                 .with_parallel_execution(false)
@@ -365,6 +426,7 @@ fn infer<'a>(
         provider: inference.backend.provider(),
         cuda_kernel_events: None,
         directml_kernel_events: None,
+        tensorrt_kernel_events: None,
         tags: rows.pop().context("model_shape_mismatch")??,
     })
 }
@@ -448,6 +510,7 @@ fn append_batch<'a>(
                 provider: inference.backend.provider(),
                 cuda_kernel_events: None,
                 directml_kernel_events: None,
+                tensorrt_kernel_events: None,
                 tags,
             }),
             Err(error) => BatchItem::Err {
@@ -494,13 +557,19 @@ fn infer_batch<'a>(
             Ok(())
         })?;
     } else {
-        append_batch(
-            inference,
-            vocab,
-            prepare(paths),
-            selected_only,
-            &mut results,
-        )?;
+        let limit = match inference.backend {
+            Backend::TensorRtMixed | Backend::TensorRtFp32 => 8,
+            _ => paths.len().max(1),
+        };
+        for chunk in paths.chunks(limit) {
+            append_batch(
+                inference,
+                vocab,
+                prepare(chunk),
+                selected_only,
+                &mut results,
+            )?;
+        }
     }
     Ok(BatchOutput { results })
 }
@@ -576,6 +645,11 @@ fn run() -> Result<()> {
         return directml::recommend_backend();
     }
     let args = arguments()?;
+    if matches!(args.backend, Backend::TensorRtMixed | Backend::TensorRtFp32) {
+        // Set before ORT or CUDA initializes. Both modes use full FP32 wherever
+        // TensorRT chooses FP32, including the entire strict FP32 baseline.
+        unsafe { env::set_var("NVIDIA_TF32_OVERRIDE", "0") };
+    }
     let input = if args.check_backend {
         Some(vec![0.0; 3 * preprocess::SIDE * preprocess::SIDE])
     } else {
@@ -598,6 +672,10 @@ fn run() -> Result<()> {
             .filter(|e| e["args"]["provider"] == output.provider)
             .count();
         match args.backend {
+            Backend::TensorRtMixed | Backend::TensorRtFp32 => {
+                ensure!(count > 0, "cl_tensorrt_execution_missing");
+                output.tensorrt_kernel_events = Some(count);
+            }
             Backend::Cuda => {
                 ensure!(count > 0, "cl_cuda_execution_missing");
                 output.cuda_kernel_events = Some(count);
