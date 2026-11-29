@@ -55,7 +55,7 @@ try {
         if ($buildTensorRt -and (!$NativeLibraries -or !(Test-Path -LiteralPath (Join-Path $NativeLibraries 'onnxruntime_providers_tensorrt.dll')))) {
             throw 'Pass -NativeLibraries with the tested TensorRT 10, CUDA and ONNX Runtime DLLs.'
         }
-        $desktopName = if ($buildTensorRt) { 'windows-rtx4070s' } elseif ($buildDirectMl) { 'windows-amd-x64' } else { 'windows-x64' }
+        $desktopName = if ($buildTensorRt) { 'windows-RTX-x64' } elseif ($buildDirectMl) { 'windows-amd-x64' } else { 'windows-x64' }
         $desktop = if ($DesktopOutputDir) { Get-BuildDirectory $DesktopOutputDir } else { Get-BuildDirectory (Join-Path $dist $desktopName) }
         $target = if ($env:CARGO_TARGET_DIR) {
             Get-BuildDirectory $env:CARGO_TARGET_DIR

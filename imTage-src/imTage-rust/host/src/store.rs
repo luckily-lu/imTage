@@ -18,7 +18,7 @@ use std::{
 pub type Shared = Arc<Host>;
 
 const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
-    concat!(env!("CARGO_PKG_VERSION"), "-rtx4070s")
+    concat!(env!("CARGO_PKG_VERSION"), "-RTX")
 } else {
     env!("CARGO_PKG_VERSION")
 };

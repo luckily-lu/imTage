@@ -21,7 +21,7 @@ const INDEX: &str = include_str!("../web/index.html");
 const APP_ICON: &[u8] = include_bytes!("../../../../imTage-assets/imTage-icon.png");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
-    concat!(env!("CARGO_PKG_VERSION"), "-rtx4070s")
+    concat!(env!("CARGO_PKG_VERSION"), "-RTX")
 } else {
     APP_VERSION
 };

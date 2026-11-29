@@ -19,7 +19,7 @@ Windows 客户端默认通过 `127.0.0.1:48760` 连接，用数据目录内的 `
 
 ## RTX 4070 SUPER 本地 TensorRT 版本
 
-个人版打包时会在 `local-port.txt` 写入 `48763`，以便和使用 `48760` 的标准桌面版同时运行。
+个人版输出到 `windows-RTX-x64`，在基础版本号后加上 `-RTX`，例如 `v1.1.0-RTX`。打包时会在 `local-port.txt` 写入 `48763`，以便和使用 `48760` 的标准桌面版同时运行。
 
 用 `package.ps1 -Platform WindowsTensorRT -NativeLibraries <运行库目录> -ModelDir <v2_00 模型目录>` 构建个人版。已验证的组合是 ONNX Runtime GPU 1.29.0、TensorRT 10.16.1.11、CUDA 13 系列运行库和 Windows NVIDIA 驱动 616.92。运行库目录需要包含同一套 ONNX Runtime 的核心和两个 NVIDIA provider、TensorRT 推理库及解析器、CUDA 和 cuDNN DLL。
 
