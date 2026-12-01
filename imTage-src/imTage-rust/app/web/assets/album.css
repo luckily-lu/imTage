@@ -1,7 +1,7 @@
 * { box-sizing: border-box; }
 :root {
   color-scheme: light;
-  --ui-font: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  --ui-font: "Segoe UI Variable Text", "Segoe UI", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
   font-family: var(--ui-font);
   background: white;
   color: #171719;
@@ -17,6 +17,11 @@ button { appearance: none; background: transparent; border: 0; padding: 0; curso
 button:disabled { cursor: default; opacity: .42; }
 :focus-visible { outline: 2px solid #0074e9; outline-offset: 2px; }
 button svg, [data-icon] svg { display: block; stroke-width: 1.8; }
+.album-symbol-small :is(path, rect, circle):not([stroke-width]),
+:is(#win-controls, #sort, .av-win-controls) .album-symbol :is(path, rect, circle) {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 1.4px;
+}
 [data-icon] { display: inline-grid; place-items: center; }
 #app {
   position: fixed; inset: 0; background: #fff;
@@ -75,12 +80,11 @@ body.settings-visible #wall-scrollbar {
   --dock-padding: 8px;
   --dock-bottom: max(20px, env(safe-area-inset-bottom));
   --dock-width: calc(5 * var(--dock-item) + 2 * var(--dock-padding) + var(--dock-gap) + var(--dock-size));
-  --dock-pixel: 1px;
   position: fixed; z-index: 7;
   left: calc((100% - var(--dock-width)) / 2);
   top: calc(100% - var(--dock-bottom) - var(--dock-size));
-  left: round(nearest, calc((100% - var(--dock-width)) / 2), var(--dock-pixel));
-  top: round(nearest, calc(100% - var(--dock-bottom) - var(--dock-size)), var(--dock-pixel));
+  left: round(nearest, calc((100% - var(--dock-width)) / 2), var(--ui-pixel, 1px));
+  top: round(nearest, calc(100% - var(--dock-bottom) - var(--dock-size)), var(--ui-pixel, 1px));
   display: grid; grid-template-areas: 'navigation settings';
   grid-template-columns: 1fr var(--dock-size); gap: var(--dock-gap);
   width: var(--dock-width); height: var(--dock-size);
@@ -136,8 +140,7 @@ body.settings-visible #wall-scrollbar {
 }
 .dock-label {
   display: block; width: 100%; white-space: nowrap; text-align: center;
-  font: 400 12px/16px var(--ui-font);
-  text-shadow: 0 1px 3px rgb(255 255 255 / .45);
+  font: 500 13px/16px var(--ui-font);
 }
 #settings-button { width: var(--dock-size); display: grid; place-items: center; color: #202023; transition: color 160ms var(--motion), background-color 160ms var(--motion), transform 140ms var(--motion); }
 #settings-button svg { width: 24px; height: 24px; stroke-width: 1.75; transition: transform 280ms var(--motion); }
@@ -163,10 +166,6 @@ body.settings-visible #wall-scrollbar {
 #selection-actions button:enabled:hover { background-color: rgb(0 0 0 / .06); }
 #selection-actions button:enabled:active { transform: scale(.95); }
 #selection-actions svg { width: 19px; height: 19px; }
-@media (resolution: 1.25dppx) { #dock { --dock-pixel: .8px; } }
-@media (resolution: 1.5dppx) { #dock { --dock-pixel: calc(1px / 1.5); } }
-@media (resolution: 1.75dppx) { #dock { --dock-pixel: calc(1px / 1.75); } }
-@media (min-resolution: 2dppx) { #dock { --dock-pixel: .5px; } }
 #wall { position: relative; transition: opacity 150ms ease, filter var(--chrome-time) var(--motion); }
 #wall.is-updating { opacity: .52; pointer-events: none; }
 #section-body { transition: filter var(--chrome-time) var(--motion); }
@@ -316,7 +315,7 @@ body.settings-visible .album-section-carousel { scrollbar-color: transparent tra
   #dock { --dock-size: 60px; --dock-item: clamp(46px, 9vw, 58px); --dock-padding: 6px; --dock-gap: 8px; --dock-bottom: max(12px, env(safe-area-inset-bottom)); }
   #navigation button { grid-template-rows: 22px 15px; gap: 2px; }
   #navigation svg { width: 22px; height: 22px; }
-  .dock-label { font-size: 11px; line-height: 15px; }
+  .dock-label { font-size: 12px; line-height: 15px; }
   #batch button { padding: 0 12px; font-size: 13px; }
 }
 @media (max-width: 380px) {

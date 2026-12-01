@@ -310,10 +310,23 @@ impl Client {
 #[cfg(windows)]
 pub fn desktop() -> Result<Client> {
     use std::{
-        fs, os::windows::process::CommandExt, path::PathBuf, process::Command, thread::sleep,
+        fs, io::ErrorKind, num::NonZeroU16, os::windows::process::CommandExt, path::PathBuf,
+        process::Command, thread::sleep,
     };
     let exe = std::env::current_exe()?;
     let bin = exe.parent().context("无法定位程序目录")?;
+    let port_file = bin.join("local-port.txt");
+    let port = match fs::read_to_string(&port_file) {
+        Ok(value) => value
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .parse::<NonZeroU16>()
+            .context("local-port.txt 必须填写 1 到 65535 之间的端口号")?
+            .get(),
+        Err(err) if err.kind() == ErrorKind::NotFound => 48760,
+        Err(err) => return Err(err).context("无法读取 local-port.txt"),
+    };
+    let url = format!("http://127.0.0.1:{port}");
     let data = std::env::var_os("IMTAGE_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| bin.join("imTage-rust-data"));
@@ -329,7 +342,7 @@ pub fn desktop() -> Result<Client> {
     lease.lock_shared()?;
     let connect = || -> Result<Client> {
         let secret = fs::read_to_string(data.join("local-token"))?;
-        let mut client = Client::new("http://127.0.0.1:48760", secret.trim(), "")?;
+        let mut client = Client::new(&url, secret.trim(), "")?;
         client.get("/v1/admin/status")?;
         client.window = Some(lease.clone());
         Ok(client)
@@ -340,6 +353,8 @@ pub fn desktop() -> Result<Client> {
     let mut child = Command::new(bin.join("imtage-host.exe"))
         .arg("--data")
         .arg(&data)
+        .arg("--local-port")
+        .arg(port.to_string())
         .creation_flags(0x08000000)
         .spawn()
         .context("启动图库主机失败")?;

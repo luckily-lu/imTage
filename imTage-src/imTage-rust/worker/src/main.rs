@@ -567,6 +567,22 @@ fn serve(
     Ok(())
 }
 
+#[cfg(feature = "model-consent")]
+fn require_model_consent() -> Result<()> {
+    const LICENSE_SHA256: &str = "8251b26d8ffa77f159465216715f2f43bd06a28b9ef3c996f8c2cfcfca75cd69";
+    let executable = env::current_exe()?;
+    let receipt = executable
+        .parent()
+        .context("无法定位安装目录")?
+        .join("licenses/model-consent.txt");
+    let accepted = fs::read_to_string(receipt).unwrap_or_default();
+    ensure!(
+        accepted.trim() == LICENSE_SHA256,
+        "尚未同意 CL Tagger v2 模型许可。请重新运行 imTage 安装器并明确同意。"
+    );
+    Ok(())
+}
+
 fn run() -> Result<()> {
     #[cfg(windows)]
     if env::args_os()
@@ -576,6 +592,8 @@ fn run() -> Result<()> {
         return directml::recommend_backend();
     }
     let args = arguments()?;
+    #[cfg(feature = "model-consent")]
+    require_model_consent()?;
     let input = if args.check_backend {
         Some(vec![0.0; 3 * preprocess::SIDE * preprocess::SIDE])
     } else {

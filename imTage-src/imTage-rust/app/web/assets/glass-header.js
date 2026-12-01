@@ -22,9 +22,17 @@
     const updateBadge = document.getElementById('pending-library-update');
     if (!head || !scroller || !title || !sort || !context || !commands) return null;
 
-    const materials = ['paper', 'lens', 'tint'].map(name => {
+    const materials = [
+      'gh-material gh-paper',
+      'gh-material gh-titlebar-frost',
+      'gh-material gh-prog-blur gh-blur-1',
+      'gh-material gh-prog-blur gh-blur-2',
+      'gh-material gh-prog-blur gh-blur-3',
+      'gh-material gh-prog-blur gh-blur-4',
+      'gh-material gh-tint'
+    ].map(cls => {
       const layer = document.createElement('span');
-      layer.className = 'gh-material gh-' + name;
+      layer.className = cls;
       layer.setAttribute('aria-hidden', 'true');
       return layer;
     });
@@ -42,6 +50,7 @@
     let active = true;
     let dimensions;
     let needsMeasure = true;
+    let pixelRatio = 0, resolution;
 
     function measure() {
       const headerStyle = getComputedStyle(head);
@@ -57,12 +66,11 @@
       const narrow = window.innerWidth <= 740;
       const titleSize = frameless ? (!narrow ? 44 : 36) : (!narrow ? 46 : 37);
       const titleY = titlebar + (!narrow ? 24 : (frameless ? 16 : 24));
-      const headingX = title.offsetLeft + leading;
       const updateNode = updateBadge || document.getElementById('pending-library-update');
       dimensions = {
-        expanded, compact, titlebar, compactContent, actionSize, titleSize, titleY, headingX, frameless,
+        expanded, compact, titlebar, compactContent, actionSize, titleSize, titleY,
+        contextHeight: context.offsetHeight,
         cmdShift: 0,
-        titleWidth: Math.min(240, title.offsetWidth),
         sortOffset: !sort.hidden ? sort.offsetLeft : (updateNode && !updateNode.hidden ? updateNode.offsetLeft : 0),
         commandsWidth: actions.offsetWidth + leading + 12
       };
@@ -73,6 +81,15 @@
     function paint() {
       frame = 0;
       if (!active) return;
+      const dpr = window.devicePixelRatio || 1;
+      if (pixelRatio !== dpr) {
+        pixelRatio = dpr;
+        document.documentElement.style.setProperty('--ui-pixel', (1 / dpr) + 'px');
+        resolution?.removeEventListener('change', update);
+        resolution = matchMedia(`(resolution: ${dpr}dppx)`);
+        resolution.addEventListener('change', update);
+        needsMeasure = true;
+      }
       if (needsMeasure) measure();
       const d = dimensions;
       const distance = Math.max(1, d.expanded - d.compact);
@@ -82,14 +99,15 @@
       const displaySize = mix(d.titleSize, compactSize, progress);
       const updateNode = updateBadge || document.getElementById('pending-library-update');
       const hasAux = !sort.hidden || (updateNode && !updateNode.hidden);
-      const compactY = d.titlebar + (hasAux ? 8 : (d.compactContent - compactSize * 1.15) / 2);
+      const compactTitleHeight = compactSize * 1.25;
+      const contextGap = 2;
+      const auxHeight = hasAux ? d.contextHeight + contextGap : 0;
+      const compactY = d.titlebar + (d.compactContent - compactTitleHeight - auxHeight) / 2;
       const titleY = mix(d.titleY, compactY, progress);
-      const contextY = mix(d.titleY + d.titleSize * 1.15 + 7, compactY + compactSize * 1.15 + 1, progress);
+      const contextY = mix(d.titleY + d.titleSize * 1.25 + 7, compactY + compactTitleHeight + contextGap, progress);
       const style = head.style;
-      const dpr = window.devicePixelRatio || 1;
       const snap = value => Math.round(value * dpr) / dpr;
-      const snappedSize = (progress === 0 || progress === 1) ? Math.round(displaySize) : displaySize;
-      const haloOpacity = 0.78 * progress;
+      const snappedSize = snap(displaySize);
       const cmdStartY = d.titleY + 8;
       const cmdCompactY = d.titlebar + (d.compactContent - d.actionSize) / 2;
       const cmdShiftX = -smooth(0, 1, progress) * d.cmdShift;
@@ -106,15 +124,12 @@
       style.setProperty('--gh-aux-shift', snap(-4 * progress) + 'px');
       style.setProperty('--gh-sort-shift', snap(-smooth(.12, 1, progress) * d.sortOffset) + 'px');
       style.setProperty('--gh-blur', (20 * progress) + 'px');
-      style.setProperty('--gh-feather', (26 * progress) + 'px');
+      style.setProperty('--gh-feather', (4 * progress) + 'px');
       style.setProperty('--gh-ink', 19);
-      style.setProperty('--gh-secondary', 74);
-      style.setProperty('--gh-halo', 255);
-      style.setProperty('--gh-halo-opacity', haloOpacity);
+      style.setProperty('--gh-secondary', 54);
       style.setProperty('--gh-tint', 255);
-      style.setProperty('--gh-tint-opacity', progress * 0.42);
-      if (progress > 0.05) head.dataset.halo = 'true';
-      else delete head.dataset.halo;
+      style.setProperty('--gh-tint-opacity', progress * 0.52);
+      style.setProperty('--gh-titlebar-tint', progress * 0.60);
       delete head.dataset.dark;
       delete document.documentElement.dataset.headerDark;
     }
@@ -126,6 +141,7 @@
       needsMeasure = true;
       schedule();
     }
+    window.addEventListener('resize', update);
     const resize = new ResizeObserver(update);
     resize.observe(head);
     resize.observe(scroller);
@@ -142,6 +158,8 @@
         active = false;
         cancelAnimationFrame(frame);
         resize.disconnect();
+        resolution?.removeEventListener('change', update);
+        window.removeEventListener('resize', update);
         rootObserver.disconnect();
         scroller.removeEventListener('scroll', schedule);
         head.classList.remove('glass-header');

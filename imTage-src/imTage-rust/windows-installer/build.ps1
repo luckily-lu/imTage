@@ -12,7 +12,7 @@ $root = (Resolve-Path "$PSScriptRoot/../../..").Path
 $version = (Select-String -LiteralPath "$PSScriptRoot/../app/Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
 if (!$ReleaseTag) { $ReleaseTag = "v$version" }
 if ($ReleaseTag -notmatch '^[A-Za-z0-9._-]+$') { throw 'Invalid release tag' }
-if (!$DesktopDir) { $DesktopDir = "$root/imTage-dist/rust/windows-amd-x64" }
+if (!$DesktopDir) { $DesktopDir = "$root/imTage-build-cache/windows-installer-staging" }
 if (!$BinaryDir) { $BinaryDir = $DesktopDir }
 if (!$ModelDir) { $ModelDir = "$root/imTage-models/imTage-cl-tagger-v2/v2_00" }
 if (!$Iscc) { $Iscc = "$root/imTage-tools/imTage-inno/compiler/ISCC.exe" }
@@ -37,7 +37,6 @@ if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('
     throw 'WebView2 bootstrapper is missing a valid Microsoft signature.'
 }
 $defines.WebViewSetup = (Get-Item -LiteralPath $webview).FullName
-$checksums = [ordered]@{}
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 
 # Never enumerate the live application's directory for packaging. It can hold a library and pairing data.
@@ -48,32 +47,6 @@ $modelHashes = @{
     'model.onnx.data' = '281ba888b39c6c9a4009c241d278f8ea87bfb56fed68241a94c588b93cb54e07'
     'model_vocabulary.json' = '638f2979e7d711f5403ddb1bbe5054004377239b7a5062b1ea95c4abb1479551'
 }
-function Write-Component([string]$Key, [string]$Name, [string[]]$Files) {
-    $path = Join-Path $out $name
-    Write-Output "Packing $name"
-    $zip = [IO.Compression.ZipFile]::Open($path, 'Create')
-    $unpacked = 0L
-    try {
-        foreach ($file in $Files) {
-            $item = Get-Item -LiteralPath $file -ErrorAction Stop
-            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $item.FullName, $item.Name, [IO.Compression.CompressionLevel]::Optimal)
-            $unpacked += $item.Length
-        }
-    } finally { $zip.Dispose() }
-    $length = (Get-Item -LiteralPath $path).Length
-    if ($length -ge 2GB) { throw "$name exceeds the GitHub Release per-asset limit" }
-    $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-    $checksums[$name] = $hash
-    $defines["${Key}Name"] = $name
-    $defines["${Key}Hash"] = $hash
-    $defines["${Key}Size"] = "$unpacked"
-    $defines["${Key}Download"] = if ($length -ge 1GB) {
-        ($length / 1GB).ToString('0.00', $invariant) + ' GiB'
-    } else {
-        ($length / 1MB).ToString('0.00', $invariant) + ' MiB'
-    }
-}
-
 function ConvertTo-RtfText([string]$Text) {
     [regex]::Replace($Text, '[\\{}]|[^\x20-\x7e]', {
         param($match)
@@ -121,19 +94,43 @@ function Write-LicensePage([string]$Markdown, [string]$Destination) {
     [IO.File]::WriteAllText($Destination, $rtf.ToString(), [Text.Encoding]::ASCII)
 }
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+$modelBytes = 0L
 foreach ($name in $modelHashes.Keys) {
-    if ((Get-FileHash -LiteralPath "$model/$name").Hash -ne $modelHashes[$name]) { throw "Unexpected v2_00 file: $name" }
+    $file = Get-Item -LiteralPath "$model/$name"
+    if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne $modelHashes[$name]) { throw "Unexpected v2_00 file: $name" }
+    $modelBytes += $file.Length
 }
 $defines.GraphHash = $modelHashes['model.onnx']
 $defines.WeightsHash = $modelHashes['model.onnx.data']
 $defines.VocabHash = $modelHashes['model_vocabulary.json']
-$defines.DictionaryHash = (Get-FileHash -LiteralPath "$root/imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv").Hash
 $license = Get-Item -LiteralPath "$model/../LICENSE.md"
-if ((Get-FileHash -LiteralPath $license.FullName).Hash -ne '8251b26d8ffa77f159465216715f2f43bd06a28b9ef3c996f8c2cfcfca75cd69') { throw 'Model license differs from the reviewed copy; review before building.' }
+$defines.LicenseHash = (Get-FileHash -LiteralPath $license.FullName).Hash.ToLowerInvariant()
+if ($defines.LicenseHash -ne '8251b26d8ffa77f159465216715f2f43bd06a28b9ef3c996f8c2cfcfca75cd69') { throw 'Model license differs from the reviewed copy; review before building.' }
 Copy-Item -LiteralPath $license.FullName -Destination "$scratch/model-license.txt"
-Write-LicensePage ([IO.File]::ReadAllText($license.FullName)) "$scratch/model-license.rtf"
-$programBytes = $license.Length + (Get-Item -LiteralPath "$root/imTage-assets/imTage-icon.ico").Length
+$licensePage = @'
+# CL Tagger v2.00 · cella110n
+
+官方模型仓库 https://huggingface.co/cella110n/cl_tagger_v2
+模型许可 https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md
+imTage 源代码采用 MIT 许可 https://github.com/luckily-lu/imTage/blob/main/LICENSE
+
+'@
+Write-LicensePage ($licensePage + "`n" + [IO.File]::ReadAllText($license.FullName)) "$scratch/model-license.rtf"
+$defines.ModelArchiveSize = $modelBytes.ToString($invariant)
+$defines.ModelDisplay = ($modelBytes / 1GB).ToString('0.00', $invariant) + ' GiB'
+$runtimeBytes = 0L
+$runtimeEntries = foreach ($name in $directMlFiles) {
+    $file = Get-Item -LiteralPath "$desktop/runtime-amd/$name"
+    $runtimeBytes += $file.Length
+    'Source: "' + $file.FullName + '"; DestDir: "{app}\runtime-directml"; Flags: ignoreversion'
+}
+$runtimeEntries | Set-Content -LiteralPath "$scratch/directml.iss" -Encoding utf8BOM
+$defines.DirectMLDisplay = ($runtimeBytes / 1MB).ToString('0.00', $invariant) + ' MiB'
+$dictionary = Get-Item -LiteralPath "$root/imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv"
+$defines.Dictionary = $dictionary.FullName
+$mit = Get-Item -LiteralPath "$root/LICENSE"
+$defines.MitLicense = $mit.FullName
+$programBytes = $license.Length + $dictionary.Length + $mit.Length + (Get-Item -LiteralPath "$root/imTage-assets/imTage-icon.ico").Length
 foreach ($name in 'imtage','imtage-host','imtage-worker') {
     $programBytes += (Get-Item -LiteralPath "$binaries/$name.exe").Length
 }
@@ -143,20 +140,32 @@ $crtEntries = foreach ($name in $crt) {
     'Source: "' + $dll.FullName + '"; DestDir: "{app}"; Flags: ignoreversion'
 }
 $crtEntries | Set-Content -LiteralPath "$scratch/crt.iss" -Encoding utf8BOM
-Write-Component 'Model' "imTage-$ReleaseTag-Model.zip" @("$model/model.onnx","$model/model.onnx.data","$model/model_vocabulary.json","$root/imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv")
-Write-Component 'DirectML' 'imTage-DirectML-v1.zip' @($directMlFiles | ForEach-Object { "$desktop/runtime-amd/$_" })
-$downloadBytes = (Get-ChildItem -LiteralPath $out -File -Filter '*.zip' | Measure-Object -Property Length -Sum).Sum
-$defines.DownloadGiB = ($downloadBytes / 1GB).ToString('0.00', $invariant)
-$installedBytes = $programBytes + [long]$defines.ModelSize + [long]$defines.DirectMLSize
+$payload = Join-Path $scratch 'model-payload.zip'
+$archivePassword = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+$defines.ModelPassword = $archivePassword
+$tar = Join-Path $env:SystemRoot 'System32/tar.exe'
+Write-Output 'Packing the embedded AES-256 model archive'
+& $tar -cf $payload --format zip --options 'zip:encryption=aes256,zip:compression=deflate' --passphrase $archivePassword -C $model model.onnx model.onnx.data model_vocabulary.json
+if ($LASTEXITCODE -ne 0) { throw "Windows tar could not create the encrypted ZIP ($LASTEXITCODE)" }
+$payloadBytes = (Get-Item -LiteralPath $payload).Length
+if ($payloadBytes -ge 2GB) { throw "The encrypted model alone exceeds the GitHub Release limit: $payloadBytes bytes" }
+$defines.ModelPayloadBytes = $payloadBytes.ToString($invariant)
+$installedBytes = $programBytes + $modelBytes + $runtimeBytes
 $defines.InstalledGiB = ($installedBytes / 1GB).ToString('0.00', $invariant)
 [IO.File]::WriteAllText("$scratch/tag-backend.txt", 'directml-auto')
 $defines.GetEnumerator() | ForEach-Object { '#define ' + $_.Key + ' "' + $_.Value + '"' } | Set-Content -LiteralPath "$scratch/components.iss" -Encoding utf8BOM
-$baseUrl = "https://github.com/luckily-lu/imTage/releases/download/$ReleaseTag"
-& $compiler /Qp "/O$out" "/DBuildManifest=$scratch/components.iss" "/DReleaseURL=$baseUrl" "$PSScriptRoot/setup.iss"
+$candidate = [IO.Directory]::CreateDirectory("$scratch/compiled").FullName
+& $compiler /Qp "/O$candidate" "/DBuildManifest=$scratch/components.iss" "$PSScriptRoot/setup.iss"
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE); prepared components: $scratch" }
 $setupName = "$setupBaseName.exe"
+$built = Get-Item -LiteralPath (Join-Path $candidate $setupName)
+if ($built.Length -ge 2GB) {
+    throw "Installer exceeds the GitHub Release per-asset limit ($($built.Length) bytes). Candidate: $($built.FullName)"
+}
 $exe = Join-Path $out $setupName
-$checksums[$setupName] = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
-$checksums.GetEnumerator() | ForEach-Object { "$($_.Value)  $($_.Key)" } | Set-Content -LiteralPath "$out/SHA256SUMS.txt" -Encoding ascii
+Move-Item -LiteralPath $built.FullName -Destination $exe
+$installerHash = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
+"$installerHash  $setupName" | Set-Content -LiteralPath "$out/SHA256SUMS.txt" -Encoding ascii
 Write-Output "Installer: $exe"
+Write-Output "GitHub Release size: $($built.Length) / 2147483648 bytes"
 Write-Output "Build manifest: $scratch/components.iss"

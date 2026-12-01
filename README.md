@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.0" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.2" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-stack.svg" alt="Engine Rust WebView2" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-gpu.svg" alt="DirectML AMD NVIDIA" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-offline.svg" alt="Windows x64 100% Offline" height="26" />&nbsp;
@@ -19,7 +19,7 @@
 
 <p>
   <strong>简体中文</strong> · <a href="README.en.md">English</a> &nbsp;|&nbsp;
-  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>下载 Windows 安装器 (v1.1.0)</strong></a> ·
+  <a href="https://github.com/luckily-lu/imTage/releases/tag/v1.1.2"><strong>下载 Windows 安装器 (v1.1.2)</strong></a> ·
   <a href="#功能演示">功能演示</a> ·
   <a href="#核心优势">核心优势</a> ·
   <a href="#快速开始">快速开始</a> ·
@@ -97,7 +97,7 @@
     </td>
     <td width="50%" valign="top">
       <strong>一键本地 AI 打标 · AMD / NVIDIA DirectML</strong><br />
-      联网安装器集成 CL Tagger v2 与 DirectML 运行库，自动优先选用支持 Direct3D 12 的独显；批量推理支持 <code>8 → 4 → 2 → 1</code> 动态缩批容错。
+      单文件安装器内置 CL Tagger v2 与 DirectML 运行库，自动优先选用支持 Direct3D 12 的独显。打标队列支持 <code>8 → 4 → 2 → 1</code> 动态缩批。
     </td>
   </tr>
   <tr>
@@ -118,14 +118,14 @@
 
 ## 快速开始
 
-Windows 提供开箱即用的一键联网安装器，无需配置 Python 或手动拼接运行库：
+Windows 单文件安装器包含应用、DirectML 和加密模型。
 
-1. **下载安装器**：前往 [GitHub Releases](https://github.com/luckily-lu/imTage/releases/latest) 下载 `imTage-Setup-x64-v1.1.0.exe`。
-2. **自动部署与自检**：同意 **CL Tagger v2** 模型许可并选择安装路径后，安装器会自动拉取并按 SHA-256 校验 `imTage-v1.1.0-Model.zip` 与 `imTage-DirectML-v1.zip`、补齐缺失的 WebView2，并在自动选中的 AMD / NVIDIA 独显上执行一次真实推理自检。
+1. **下载安装器**。从 [v1.1.2 Release](https://github.com/luckily-lu/imTage/releases/tag/v1.1.2) 下载 `imTage-Setup-x64-v1.1.2.exe`（约 1.93 GiB）。同页提供 `SHA256SUMS.txt`。
+2. **自动部署与自检**。同意 **CL Tagger v2** 模型许可并选择安装路径后，安装器会解包并按 SHA-256 校验随附模型，安装随附的 DirectML，再执行一次 GPU 推理自检。
 3. **导入文件夹即看**：打开 `imTage`，点击「导入文件夹」选择你的本地图库目录即可开始使用。
 
 > [!TIP]
-> - **离线安装**：可将同版本 Release 的 `imTage-v1.1.0-Model.zip` 与 `imTage-DirectML-v1.zip` 放在安装器同目录，安装器将直接本地校验读取。
+> - **离线安装**。系统已有 WebView2 时可断网安装。缺少 WebView2 时，安装器会联网获取微软运行库。
 > - **无模型基础模式**：未配置 AI 模型时，图片导入、浏览、收藏、人工标签与回收站均可正常使用。
 
 | 运行环境 | 要求 / 说明 |
@@ -186,7 +186,7 @@ Windows 主机已内置局域网 HTTPS 共享、UDP 发现与一次性配对码�
 ## 路线图与跨端状态
 
 - [x] **Windows x64 原生桌面端**：照片墙、两级中文标签工作区、纯黑看图器、增量重扫与双层回收站
-- [x] **一键联网安装与跨厂商 GPU 推理**：CL Tagger v2 + DirectML（AMD / NVIDIA 独显自适应）+ 安装期自检
+- [x] **单文件安装与跨厂商 GPU 推理**：CL Tagger v2 + DirectML（AMD / NVIDIA 独显自适应）+ 安装期自检
 - [x] **双通道存储架构**：`.pack` 缩略图归档 + 按需中高清封面 300 MB LRU 磁盘缓存
 - [ ] **Android arm64 局域网客户端**：完成真机全流程验收（局域网发现、配对同步、手势交互与视觉对齐）
 - [ ] **超大规模图库专项优化**：面向数十万张级图库的 GPU 批处理驻留、预取吞吐与检索性能优化
@@ -208,7 +208,7 @@ Windows 主机已内置局域网 HTTPS 共享、UDP 发现与一次性配对码�
   - `worker/`：CL Tagger v2 ONNX Runtime（DirectML / CUDA）推理 Worker
   - `client/`：局域网增量同步与离线缓存客户端库
   - `android/`：Android APK 清单配置
-  - `package.ps1`：Windows / DirectML / 联网安装器 / Android 统一构建脚本
+  - `package.ps1`：Windows / DirectML / Windows 安装器 / Android 统一构建脚本
 - `imTage-assets/`：应用图标、v3 标签分类规则、标签别名及 CL Tagger v2 中文词表
 
 ### 构建命令
@@ -222,14 +222,14 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Windows
 # 构建 Windows x64 DirectML 组件（AMD / NVIDIA 共用）
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
 
-# 构建 Windows 联网安装器及同版 Release 组件附件（需 Inno Setup 7.1.1 x64）
+# 构建内置模型和 DirectML 的 Windows 安装器（需 Inno Setup 7.1.1 x64）
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 
 # 构建 Android arm64 APK（实验性）
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
 ```
 
-完整构建产物默认输出至 `imTage-dist/`（已由 `.gitignore` 忽略）。更多细节见 [主机服务文档](imTage-src/imTage-rust/host/README.md) · [DirectML 组件说明](imTage-src/imTage-rust/windows-amd/README.md) · [联网安装器说明](imTage-src/imTage-rust/windows-installer/README.md)。
+完整构建产物默认输出至 `imTage-dist/`（已由 `.gitignore` 忽略）。更多细节见 [主机服务文档](imTage-src/imTage-rust/host/README.md) · [DirectML 组件说明](imTage-src/imTage-rust/windows-amd/README.md) · [Windows 安装器说明](imTage-src/imTage-rust/windows-installer/README.md)。
 
 </details>
 
@@ -238,4 +238,5 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
 ## 开源协议与致谢
 
 - **imTage 源代码** 采用 [MIT License](LICENSE) 开源许可（Copyright © 2026 luckily-lu）。
-- **CL Tagger v2** 模型由 [cella110n](https://huggingface.co/cella110n/cl_tagger_v2) 发布，遵循 [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md)；**ONNX Runtime DirectML** 等上游运行库遵循各自原始许可声明。
+- **CL Tagger v2.00** 模型由 [cella110n](https://huggingface.co/cella110n/cl_tagger_v2) 发布，适用 [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md)，经[作者特别授权](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2)随本项目的 Windows 安装器免费分发。安装器提供许可全文，明确同意后才解包和启用模型。
+- **ONNX Runtime DirectML** 等上游运行库适用各自的许可，随安装包提供声明文件。

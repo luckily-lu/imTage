@@ -71,7 +71,7 @@ impl Media {
                         ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
                     let mut limits = image::Limits::default();
                     limits.max_alloc = Some(if thumb {
-                        8 << 20
+                        16 << 20
                     } else if mobile {
                         160 << 20
                     } else {
@@ -88,7 +88,7 @@ impl Media {
                     decoded.apply_orientation(orientation);
                     let device_limit = ctx.input(|i| i.max_texture_side).max(1) as u32;
                     let limit = (if thumb {
-                        1024
+                        1536
                     } else if mobile {
                         4096
                     } else {

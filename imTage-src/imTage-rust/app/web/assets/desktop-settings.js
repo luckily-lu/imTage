@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   const key = "imtage.browsing";
-  const FALLBACK_VERSION = "1.1.0";
+  const FALLBACK_VERSION = "1.1.2";
   const REPO_URL = "https://github.com/luckily-lu/imTage";
   let pendingDrop, presentDrop;
   window.addEventListener("imtage-folder-drop", event => {
@@ -875,6 +875,66 @@
       });
       const dirRow = row("图库位置", fmtPath(status.dataDir), action("打开目录", "open-datadir", () => submit(() => request("/desktop/open-folder", { target: "dataDir" }), false)));
       dirRow.querySelector(".settings-detail")?.classList.add("host-mono");
+      const tr = status.thumbRebuild || {};
+      const trState = tr.state || "idle";
+      const trPending = Number(tr.pending) || 0;
+      const trUpgraded = Number(tr.upgraded) || 0;
+      const trActive = ["running", "pausing", "cleaning"].includes(trState);
+      let trDetail;
+      if (trState === "cleaning") {
+        trDetail = "正在清理已无引用的旧缩略图数据卷…";
+      } else if (trState === "running" || trState === "pausing") {
+        const parts = [`剩余 ${fmtNum(trPending)} 张`, `本次已完成 ${fmtNum(tr.sessionSucceeded)}`];
+        if (tr.ratePerSec > 0) parts.push(`${tr.ratePerSec} 张/秒`);
+        if (tr.etaSeconds != null) parts.push(`预计 ${fmtDuration(tr.etaSeconds)}`);
+        if (tr.sessionFailed > 0) parts.push(`失败 ${fmtNum(tr.sessionFailed)}`);
+        trDetail = (trState === "pausing" ? "正在暂停 · " : "") + parts.join(" · ");
+      } else if (trState === "error" && tr.error) {
+        trDetail = `上次中断：${tr.error}（剩余 ${fmtNum(trPending)} 张）`;
+      } else if (trPending > 0) {
+        trDetail = `待升级 ${fmtNum(trPending)} 张 · 已为新规格 ${fmtNum(trUpgraded)} 张（480px 宽 · WebP q78，不重跑打标）`;
+      } else {
+        trDetail = `已全部为新规格（${fmtNum(trUpgraded)} 张 · 480px 宽 · WebP q78）`;
+      }
+      let trControl;
+      if (trActive) {
+        trControl = action(
+          trState === "pausing" ? "暂停中…" : "暂停升级",
+          "thumb-rebuild-pause",
+          () => submit(async () => { await request("/v1/admin/thumbs/rebuild/pause", {}); })
+        );
+        if (trState !== "running") trControl.disabled = true;
+      } else if (trPending > 0) {
+        trControl = action(
+          trState === "paused" ? "继续升级" : "后台升级",
+          "thumb-rebuild-start",
+          () => submit(async () => { await request("/v1/admin/thumbs/rebuild/start", {}); }),
+          "is-primary"
+        );
+      } else {
+        trControl = "已完成";
+      }
+      const storageRows = [
+        dirRow,
+        row("缩略图 pack 占用", "WebP 缩略图数据卷", fmtBytes(status.packBytes)),
+        row("缩略图规格升级", trDetail, trControl),
+      ];
+      if ((Number(tr.orphanPacks) || 0) > 0 && !trActive) {
+        storageRows.push(
+          row(
+            "废弃旧缩略图卷",
+            `${fmtNum(tr.orphanPacks)} 个旧数据卷已无照片引用，可释放 ${fmtBytes(tr.orphanBytes)}`,
+            action("立即清理", "thumb-prune", () => submit(async () => {
+              const res = await request("/v1/admin/thumbs/prune", {});
+              say(`已清理 ${fmtNum(res.lastPrunedPacks)} 个旧数据卷，释放 ${fmtBytes(res.lastReclaimedBytes)}`);
+            }))
+          )
+        );
+      }
+      storageRows.push(
+        row("高清封面缓存", "标签与文件夹按需预览缓存（上限 300 MB）", fmtBytes(status.previewBytes || 0)),
+        row("索引数据库占用", "SQLite 索引与标签数据", fmtBytes(status.dbBytes)),
+      );
       const summaryDetail = `${fmtNum(status.sourceCount)} 个来源 · 回收站 ${fmtNum(status.trashCount)} 张`
         + (status.archivedCount ? ` · 归档封存 ${fmtNum(status.archivedCount)} 张` : "");
       host.replaceChildren(
@@ -884,12 +944,7 @@
         ]),
         group("手机共享", sharing),
         group("已授权设备", devices.length ? devices : [row("尚无已配对设备")]),
-        group("本机存储", [
-          dirRow,
-          row("缩略图 pack 占用", "WebP 缩略图数据卷", fmtBytes(status.packBytes)),
-          row("高清封面缓存", "标签与文件夹按需预览缓存（上限 300 MB）", fmtBytes(status.previewBytes || 0)),
-          row("索引数据库占用", "SQLite 索引与标签数据", fmtBytes(status.dbBytes)),
-        ])
+        group("本机存储", storageRows)
       );
       syncDisabled();
       if (focusKey) [...host.querySelectorAll("[data-host-action]")].find(b => b.dataset.hostAction === focusKey)?.focus({ preventScroll: true });
@@ -1029,7 +1084,11 @@
           row("当前版本", "imTage Windows 原生桌面版", "v" + version),
           updateRow,
         ]),
-        group("项目源站", [repoRow]),
+        group("项目源站", [
+          repoRow,
+          row("imTage 源代码许可", "MIT License", action("查看许可", "source-license",
+            () => openUrl(REPO_URL + "/blob/main/LICENSE"))),
+        ]),
         group("自动打标模型", [
           row("CL Tagger v2.00", "作者 cella110n", action("模型主页", "model-source",
             () => openUrl("https://huggingface.co/cella110n/cl_tagger_v2"))),
@@ -1072,7 +1131,8 @@
         fetching = false;
         if (!signal.aborted) {
           const fast = tasks?.items?.some(t => ["queued", "counting", "running"].includes(t.state))
-            || ["loading_model", "running", "stopping"].includes(tagging?.state);
+            || ["loading_model", "running", "stopping"].includes(tagging?.state)
+            || ["running", "pausing", "cleaning"].includes(status?.thumbRebuild?.state);
           timer = setTimeout(reload, fast ? 800 : 4000);
         }
       }

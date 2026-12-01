@@ -49,15 +49,23 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     if ($Platform -in 'Both','Windows','WindowsAmd','WindowsInstaller') {
         $buildDirectMl = $Platform -in 'WindowsAmd','WindowsInstaller'
-        $desktopName = if ($buildDirectMl) { 'windows-amd-x64' } else { 'windows-x64' }
-        $desktop = Get-BuildDirectory (Join-Path $dist $desktopName)
+        $desktopName = if ($buildDirectMl) { 'windows-DML-x64' } else { 'windows-x64' }
+        $desktop = if ($Platform -eq 'WindowsInstaller') {
+            Get-BuildDirectory (Join-Path $cache 'windows-installer-staging')
+        } else {
+            Get-BuildDirectory (Join-Path $dist $desktopName)
+        }
         $target = if ($env:CARGO_TARGET_DIR) {
             Get-BuildDirectory $env:CARGO_TARGET_DIR
         } else {
             Get-BuildDirectory (Join-Path $cache 'imTage-rust-target')
         }
         BuildEnv CARGO_TARGET_DIR $target
-        Run cargo @('build','--locked','--release','--workspace','--bins')
+        $cargoArgs = @('build','--locked','--release','--workspace','--bins')
+        if ($Platform -eq 'WindowsInstaller') {
+            $cargoArgs += @('--features','imtage-worker/model-consent')
+        }
+        Run cargo $cargoArgs
         foreach ($name in 'imtage','imtage-host','imtage-worker') {
             Stage (Get-Item (Join-Path $target "release/$name.exe")) $desktop
         }

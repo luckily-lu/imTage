@@ -138,7 +138,7 @@
               <div class="settings-group">
                 <div class="settings-row">
                   <div><span class="settings-label">当前版本</span><span class="settings-detail">imTage 静态图片图库</span></div>
-                  <span class="settings-value">v1.1.0</span>
+                  <span class="settings-value">v1.1.2</span>
                 </div>
                 <div class="settings-row">
                   <div><span class="settings-label">项目源站</span><span class="settings-detail host-mono">https://github.com/luckily-lu/imTage</span></div>

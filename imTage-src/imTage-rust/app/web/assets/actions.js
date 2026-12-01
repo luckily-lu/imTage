@@ -41,7 +41,7 @@
     sort.addEventListener('click', () => {
       const orders = [['latest', '最新导入']];
       if (!isTrash()) orders.push(['random', '随机排序']);
-      if (state.tag) orders.unshift(['fit', '匹配度']);
+      if (state.include.length || (!window.imTageDesktop && state.tag)) orders.unshift(['fit', '匹配度']);
       showMenu(sort, '排序', [orders.map(([value, label]) => ({
         label,
         checked: state.sort === value,

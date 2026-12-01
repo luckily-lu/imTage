@@ -60,7 +60,7 @@
 .sm-surface, #page-head #commands.search-morph .sm-outline {
   position:absolute; inset:0; display:block; width:100%; height:100%; pointer-events:none;
 }
-.sm-surface {
+.sm-surface, .glass-header #nav-back.liquid-glass::before {
   background:
     radial-gradient(200px circle at var(--gx, 50%) var(--gy, 20%), rgb(255 255 255 / calc(.42 * var(--glint-o, 0))), transparent 65%),
     radial-gradient(ellipse at 24% -25%, rgb(255 255 255 / .26), transparent 56%),
@@ -68,6 +68,8 @@
   -webkit-backdrop-filter:blur(18px) saturate(2.10) brightness(1.06);
   backdrop-filter:blur(18px) saturate(2.10) brightness(1.06);
 }
+.glass-header #nav-back.liquid-glass::before { box-shadow: inset 0 0 0 1px rgb(255 255 255 / .45); }
+.glass-header #nav-back.liquid-glass::after { content: none; }
 #page-head #commands.search-morph .sm-outline { overflow:visible; fill:none; stroke:none; }
 @media(max-width:740px) {
   #page-head #commands.search-morph { --sm-play:70px; --sm-gap:7px; }

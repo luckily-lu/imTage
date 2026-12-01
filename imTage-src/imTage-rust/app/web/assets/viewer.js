@@ -21,10 +21,11 @@
     const events = new AbortController();
     const listen = (target, type, fn, opts = {}) => target.addEventListener(type, fn, {...opts, signal: events.signal});
     const start = options.startState;
-    const items = [...options.items];
+    let items = [...options.items];
     const savedIndex = start && items.findIndex(p => p.id === start.id);
     let index = savedIndex >= 0 && start ? savedIndex : bound(options.index ?? 0, 0, items.length - 1);
     const entryId = start?.entryId ?? items[index].id;
+    let currentPhoto = items[index];
     let seconds = [3, 5, 10].includes(options.seconds) ? options.seconds : 5;
     let playMode = Boolean(options.play), running = playMode && items.length > 1;
     let playOrigin = null, ended = false;
@@ -36,8 +37,9 @@
     let timer, hideTimer, clickTimer, drag = null, selectedTag = null, animation, outgoingFrame = null;
     let pendingTarget = null, navDir = 0, confirmDialogOpen = false, panelConfirmClose = null;
     let sessionZoom = { mode: "fit", scale: 1 };
-    let moreAvailable = Boolean(options.loadMore), moreRequest, busy = false;
-    const details = new Map();
+    let loadMore = options.loadMore, moreRequest, busy = false;
+    let sequence = new AbortController(), refreshing, refreshFailed = false, tagWrite;
+    const details = new WeakMap();
     let originalRequest, displayedUrl, decodingUrl;
     function releaseOriginals(all = false) {
       originalRequest?.abort();
@@ -89,7 +91,7 @@
     const pconfCancel = get("pconf-cancel"), pconfDanger = get("pconf-danger");
     panel.inert = !panelVisible || playMode;
     const meta = get("meta"), metaBrief = get("meta-brief"), error = get("error");
-    const photo = () => items[index];
+    const photo = () => currentPhoto;
     const message = element("p", "av-feedback");
     message.setAttribute("role", "status");
     message.hidden = true;
@@ -117,15 +119,15 @@
 
     function readDetails(item, force = false) {
       if (!options.loadDetails) return Promise.resolve();
-      if (force) details.delete(item.id);
-      if (!details.has(item.id)) {
+      if (force) details.delete(item);
+      if (!details.has(item)) {
         const pending = Promise.resolve().then(() => options.loadDetails(item, force)).catch(err => {
-          details.delete(item.id);
+          if (details.get(item) === pending) details.delete(item);
           throw err;
         });
-        details.set(item.id, pending);
+        details.set(item, pending);
       }
-      return details.get(item.id);
+      return details.get(item);
     }
 
     function syncTagCountBadge() {
@@ -155,17 +157,75 @@
     }
 
     async function morePhotos() {
-      if (!moreAvailable) return;
+      if (!loadMore) return;
+      const {signal} = sequence;
       if (!moreRequest) moreRequest = (async () => {
-        const rows = await options.loadMore(items);
-        if (currentSession !== session) return;
+        const rows = await loadMore(items, signal);
+        if (signal.aborted) return;
         const ids = new Set(items.map(item => item.id));
         items.push(...rows.filter(item => !ids.has(item.id)));
-        if (!rows.length) moreAvailable = false;
+        if (!rows.length) loadMore = undefined;
         renderTitle();
         renderFilm();
-      })().finally(() => {moreRequest = undefined;});
+      })().finally(() => {if (!signal.aborted) moreRequest = undefined;});
       return moreRequest;
+    }
+
+    function refreshSequence() {
+      if (!options.reloadSequence || currentSession !== session) return;
+      sequence.abort();
+      sequence = new AbortController();
+      const {signal} = sequence;
+      const current = photo();
+      // A draft for the displayed photo can still receive its full-resolution original.
+      if (pendingTarget !== null && pendingTarget !== index) {
+        request++;
+        pendingTarget = null;
+        releaseOriginals();
+      }
+      if (pendingTarget !== null) pendingTarget = -1;
+      items = [];
+      index = -1;
+      loadMore = moreRequest = undefined;
+      refreshFailed = false;
+      clearTimeout(timer);
+      refreshing = options.reloadSequence(current, signal).then(result => {
+        if (signal.aborted) return;
+        items = result.items;
+        loadMore = result.loadMore;
+        index = items.findIndex(item => item.id === current.id);
+        if (pendingTarget !== null) pendingTarget = index;
+        if (!items.length) running = false;
+      }).catch(err => {
+        if (signal.aborted) return;
+        refreshFailed = true;
+        running = false;
+        report(err.message);
+      }).finally(() => {
+        if (signal.aborted) return;
+        refreshing = undefined;
+        renderSequence();
+        if (running) schedule();
+      });
+      renderSequence();
+      return refreshing;
+    }
+
+    function renderSequence() {
+      renderTitle();
+      renderFilm();
+      renderDock();
+    }
+
+    function editTag(item, tag, action) {
+      tagWrite = options.onTagEdit(item, tag, action).then(saved => {
+        if (saved !== false && currentSession === session) {
+          details.delete(item);
+          if (activeInclude.length || activeExclude.length || options.hasSearchQuery) refreshSequence();
+        }
+        return saved;
+      }).finally(() => {tagWrite = undefined;});
+      return tagWrite;
     }
 
     function button(label, symbol, action, className = "", showText = false, iconSize = 17) {
@@ -279,8 +339,7 @@
         if (!tag || busy) {if (!tag) addInput.focus(); return;}
         busy = true; addInput.disabled = true;
         try {
-          if (await options.onTagEdit(item, tag, "tag_add") === false) {report("标签添加未能保存"); return;}
-          details.delete(item.id);
+          if (await editTag(item, tag, "tag_add") === false) {report("标签添加未能保存"); return;}
           if (currentSession === session && photo() === item) {
             setAddOpen(false);
             updateDetails(undefined, true);
@@ -325,8 +384,8 @@
       });
     }
 
-    const activeInclude = [...(options.activeFilter?.include || [])];
-    const activeExclude = [...(options.activeFilter?.exclude || [])];
+    let activeInclude = [...(options.activeFilter?.include || [])];
+    let activeExclude = [...(options.activeFilter?.exclude || [])];
     const tagKey = t => t.id || t.name;
 
     function leaveForFilter(applyFn) {
@@ -349,10 +408,14 @@
       });
     }
 
-    function jumpWithFilter(nextInc, nextExc) {
+    function updateFilter(nextInc, nextExc) {
       if (!options.onApplyFilter) return;
-      const st = snapshot(), cur = photo();
-      leaveForFilter(() => options.onApplyFilter(nextInc, nextExc, cur, st));
+      activeInclude = nextInc;
+      activeExclude = nextExc;
+      options.onApplyFilter(nextInc, nextExc);
+      refreshSequence();
+      syncFilterBar();
+      renderTags();
     }
 
     function syncFilterBar() {
@@ -371,7 +434,7 @@
         rem.onclick = () => {
           const nextInc = isExclude ? activeInclude : activeInclude.filter(x => tagKey(x) !== tagKey(t));
           const nextExc = isExclude ? activeExclude.filter(x => tagKey(x) !== tagKey(t)) : activeExclude;
-          jumpWithFilter(nextInc, nextExc);
+          updateFilter(nextInc, nextExc);
         };
         chip.append(label, rem);
         return chip;
@@ -380,7 +443,7 @@
       activeExclude.forEach(t => filterBarChips.append(mkChip(t, true)));
     }
 
-    fbarClear.onclick = () => jumpWithFilter([], []);
+    fbarClear.onclick = () => updateFilter([], []);
 
     function applyImmediateFilterToggle(record, isExclude) {
       const key = tagKey(record);
@@ -396,7 +459,7 @@
         nextInc = has ? activeInclude.filter(t => tagKey(t) !== key) : [...activeInclude, itemObj];
         nextExc = activeExclude.filter(t => tagKey(t) !== key);
       }
-      jumpWithFilter(nextInc, nextExc);
+      updateFilter(nextInc, nextExc);
     }
 
     function snapshot() {
@@ -415,6 +478,7 @@
     function dismiss(notify = true) {
       if (currentSession !== session) return;
       currentSession = undefined;
+      sequence.abort();
       resizeObserver?.disconnect();
       releaseOriginals(true);
       if (window.AlbumPopover.isOpen(dialog)) window.AlbumPopover.close(false);
@@ -565,10 +629,10 @@
 
       if (playMode) {
         const bar = element("div", "av-slide-bar");
-        const playState = items.length === 1 && !moreAvailable ? "仅一张" : ended ? "已播完" : running ? "播放中" : "已暂停";
+        const playState = items.length === 1 && !loadMore ? "仅一张" : ended ? "已播完" : running ? "播放中" : "已暂停";
         bar.append(element("span", "av-play-state" + (running ? " av-running" : ""), playState));
         const toggle = button(ended ? "重播" : running ? "暂停" : "继续", ended ? "replay" : running ? "pause" : "play", togglePlay, "", true, 14);
-        toggle.disabled = (items.length === 1 && !moreAvailable) || failed;
+        toggle.disabled = (items.length <= 1 && !loadMore) || failed;
         bar.append(
           toggle,
           element("span", "av-divider"),
@@ -608,7 +672,9 @@
 
       const zoomBtn = popup(zc.label, "zoom", zoomChoices, getZoomSelected, changeView, false);
       center.append(zoomBtn);
-      center.append(button("播放", "play", beginPlay, "", true, 14));
+      const playButton = button("播放", "play", beginPlay, "", true, 14);
+      playButton.disabled = !items.length;
+      center.append(playButton);
 
       const right = element("div", "av-dock-right");
       const showFilmToggle = items.length > 1;
@@ -657,7 +723,7 @@
       const show = filmOpen && !playMode && items.length > 1;
       filmWrap.hidden = !show;
       dialog.classList.toggle("av-film-open", show);
-      if (!show) return;
+      if (!show) {film.replaceChildren(); return;}
       const first = Math.max(0, Math.min(index - 4, items.length - 9));
       const thumbs = items.slice(first, first + 9).map((item, i) => {
         const position = first + i;
@@ -670,9 +736,14 @@
         img.alt = "";
         img.draggable = false;
         thumb.append(img);
-        thumb.onclick = e => {
+        thumb.onclick = async e => {
           if (e.detail > 0) dialog.focus({preventScroll: true});
-          if (index !== position) {navDir = position > index ? 1 : -1; load(position);}
+          if (tagWrite) await tagWrite.catch(() => {});
+          const {signal} = sequence;
+          if (refreshing) await refreshing;
+          if (signal.aborted || leaving) return;
+          const target = items.findIndex(row => row.id === item.id);
+          if (target >= 0 && index !== target) {navDir = target > index ? 1 : -1; load(target);}
         };
         return thumb;
       });
@@ -684,7 +755,11 @@
     function renderTitle() {
       get("name").textContent = photo().title;
       get("name").title = photo().title;
-      get("count").textContent = (index + 1) + " / " + items.length;
+      const count = get("count");
+      if (refreshing) count.textContent = "正在更新筛选…";
+      else if (refreshFailed) count.textContent = "更新失败，翻页重试";
+      else if (index >= 0) count.textContent = (index + 1) + " / " + items.length;
+      else count.textContent = items.length ? "当前照片不在筛选结果中" : "无匹配照片";
       back.title = playMode ? "退出播放" : "返回相册";
       back.setAttribute("aria-label", back.title);
       fullscreen.hidden = !document.fullscreenEnabled;
@@ -692,8 +767,9 @@
       fullscreen.title = isFull ? "退出全屏" : "全屏";
       fullscreen.setAttribute("aria-label", fullscreen.title);
       fullscreen.innerHTML = icon(isFull ? "shrink" : "screen", 15);
-      prev.disabled = index === 0;
-      next.disabled = index === items.length - 1 && !moreAvailable;
+      const empty = !items.length && !refreshing && !refreshFailed;
+      prev.disabled = empty || index === 0;
+      next.disabled = empty || (index >= 0 && index === items.length - 1 && !loadMore);
     }
 
     function focusTag(name) {
@@ -747,13 +823,13 @@
           const row = element("div", "av-tag-row " + tier + (inInc ? " is-inc" : inExc ? " is-exc" : ""));
           const main = element("button", "av-tag-main", tag);
           main.type = "button";
-          main.title = (options.onApplyFilter && (activeInclude.length || activeExclude.length))
+          main.title = options.onApplyFilter
             ? (inInc ? "点击从筛选移出「" + tag + "」" : "点击叠加筛选「" + tag + "」")
             : ("筛选标签「" + tag + "」");
           main.dataset.tagName = tag;
           main.disabled = !options.onTag && !options.onApplyFilter;
           main.onclick = () => {
-            if (options.onApplyFilter && (activeInclude.length || activeExclude.length)) {
+            if (options.onApplyFilter) {
               applyImmediateFilterToggle(record, false);
               return;
             }
@@ -783,7 +859,8 @@
               const incBtn = element("button", "av-tag-act" + (inInc ? " is-filter-on" : ""));
               incBtn.type = "button";
               incBtn.innerHTML = icon("plus", 12);
-              incBtn.title = inInc ? "取消叠加筛选" : "叠加筛选并查看";
+              incBtn.title = inInc ? "取消叠加筛选" : "叠加筛选";
+              incBtn.setAttribute("aria-pressed", String(inInc));
               incBtn.setAttribute("aria-label", incBtn.title);
               incBtn.onclick = e => {
                 e.stopPropagation();
@@ -793,7 +870,8 @@
               const excBtn = element("button", "av-tag-act" + (inExc ? " is-filter-exc" : ""));
               excBtn.type = "button";
               excBtn.innerHTML = icon("minus", 12);
-              excBtn.title = inExc ? "取消排除并查看" : "排除此标签并查看";
+              excBtn.title = inExc ? "取消排除" : "排除此标签";
+              excBtn.setAttribute("aria-pressed", String(inExc));
               excBtn.setAttribute("aria-label", excBtn.title);
               excBtn.onclick = e => {
                 e.stopPropagation();
@@ -815,7 +893,7 @@
                 busy = true; star.disabled = true;
                 try {
                   if (await options.onTagBookmark(item, record) === false) {report("标签收藏未能保存"); return;}
-                  details.delete(item.id);
+                  details.delete(item);
                   if (currentSession === session && photo() === item) {
                     const msg = record.bookmarked ? "已取消收藏标签" : "已收藏标签";
                     updateDetails(undefined, true);
@@ -841,8 +919,7 @@
                 if (!confirmed || currentSession !== session || photo() !== item) return;
                 busy = true; del.disabled = true;
                 try {
-                  if (await options.onTagEdit(item, record.id || tag, action) === false) {report("标签修改未能保存"); return;}
-                  details.delete(item.id);
+                  if (await editTag(item, record.id || tag, action) === false) {report("标签修改未能保存"); return;}
                   if (currentSession === session && photo() === item) {
                     updateDetails(undefined, true);
                     report(record.source === "manual" ? "已移除人工标签" : "已在该图屏蔽此标签");
@@ -1065,7 +1142,7 @@
       releaseOriginals();
       outgoingFrame?.remove(); outgoingFrame = null;
       const dissolve = playMode && running && !fromTile && !saved;
-      const token = ++request, item = items[target];
+      const token = ++request, item = target < 0 ? saved.photo : items[target];
       pendingTarget = target;
       const img = new Image();
       img.className = "av-frame";
@@ -1087,9 +1164,9 @@
         const preview = new Image();
         preview.className = "av-frame"; preview.alt = item.title; preview.draggable = false;
         preview.onload = () => {
-          if (token !== request || currentSession !== session || pendingTarget !== target) return;
+          if (token !== request || currentSession !== session || pendingTarget === null) return;
           animation?.cancel(); swapFrame(preview, dissolve);
-          draft = preview; index = target; error.hidden = true; ready = true; failed = false;
+          draft = preview; index = pendingTarget; currentPhoto = item; error.hidden = true; ready = true; failed = false;
           imageWidth = item.w || preview.naturalWidth; imageHeight = item.h || preview.naturalHeight;
           if (!saved) applySessionZoom(); else fitFrame();
           resetDetails();
@@ -1102,6 +1179,7 @@
       }
       function commit(success, problem = "原图丢失") {
         if (token !== request || currentSession !== session) return;
+        const positionInResults = pendingTarget;
         pendingTarget = null;
         if (success) {
           if (displayedUrl) URL.revokeObjectURL(displayedUrl);
@@ -1121,7 +1199,8 @@
           return;
         }
         animation?.cancel();
-        index = target;
+        index = positionInResults;
+        currentPhoto = item;
         ready = success;
         failed = !success;
         if (success) swapFrame(img, dissolve);
@@ -1162,22 +1241,10 @@
 
     function schedule() {
       clearTimeout(timer);
-      if (!running || !ready || pendingTarget !== null) {syncProgress(); return;}
       syncProgress();
-      timer = setTimeout(async () => {
-        const previous = index, ticket = request;
-        if (index + 1 === items.length && moreAvailable) {
-          try {await morePhotos();}
-          catch (err) {if (currentSession === session) {pause(); report(err.message);} return;}
-          if (currentSession !== session || !running || index !== previous || request !== ticket) return;
-        }
-        if (index + 1 === items.length) {
-          running = false;
-          ended = true;
-          setControls(true);
-          renderDock();
-        } else load(index + 1);
-      }, seconds * 1000);
+      if (running && ready && pendingTarget === null && !refreshing) {
+        timer = setTimeout(() => step(1, true), seconds * 1000);
+      }
     }
 
     function pause() {
@@ -1191,7 +1258,7 @@
     }
 
     function togglePlay() {
-      if (!playMode || (items.length === 1 && !moreAvailable) || failed) return;
+      if (!playMode || (items.length <= 1 && !loadMore) || failed) return;
       if (running) {pause(); return;}
       running = true;
       if (ended) {ended = false; load(0);}
@@ -1201,30 +1268,56 @@
     }
 
     function beginPlay() {
-      if (playMode || !ready) return;
-      playOrigin = snapshot();
+      if (playMode || !ready || !items.length || tagWrite) return;
+      playOrigin = {...snapshot(), photo:photo()};
       setPanel(false, false, false);
       playMode = true;
-      running = items.length > 1;
+      running = items.length > 1 || Boolean(loadMore);
       ended = false;
       setControls(true);
       renderTitle();
       renderFilm();
       renderDock();
-      schedule();
+      if (index < 0) load(0);
+      else schedule();
       activity();
     }
 
-    async function step(direction) {
-      if (direction > 0 && (pendingTarget ?? index) === items.length - 1 && moreAvailable) {
-        const ticket = request;
-        try {await morePhotos();} catch (err) {report(err.message); return;}
-        if (currentSession !== session || ticket !== request) return;
+    async function step(direction, automatic = false, retryCursor = true) {
+      if (tagWrite) await tagWrite.catch(() => {});
+      if (currentSession !== session || leaving) return;
+      if (refreshFailed) refreshSequence();
+      const {signal} = sequence;
+      const ticket = request;
+      if (refreshing) await refreshing;
+      const outdated = () => signal.aborted || request !== ticket || leaving || (automatic && !running);
+      if (outdated() || !items.length) return;
+      if (direction > 0 && (pendingTarget ?? index) === items.length - 1 && loadMore) {
+        try {await morePhotos();}
+        catch (err) {
+          if (outdated()) return;
+          if (err.code === "reader_changed" && retryCursor) {
+            refreshSequence();
+            return step(direction, automatic, false);
+          }
+          if (automatic) pause();
+          report(err.message);
+          return;
+        }
+        if (outdated()) return;
       }
       const target = bound((pendingTarget ?? index) + direction, 0, items.length - 1);
-      pause();
-      ended = false;
-      if (target !== index) {navDir = direction; load(target);}
+      if (!automatic) pause();
+      if (automatic && target === index) {
+        running = false;
+        ended = true;
+        setControls(true);
+        renderDock();
+      } else if (target !== index) {
+        ended = false;
+        navDir = direction;
+        load(target);
+      }
     }
 
     function confirmViewerTrash(item) {
@@ -1281,11 +1374,7 @@
       catch (err) {report(err.message); return;}
       finally {busy = false;}
       if (currentSession !== session) return;
-      const target = items.indexOf(item), current = photo();
-      items.splice(target, 1);
-      if (!items.length) {dismiss(); return;}
-      if (current === item) load(Math.min(target, items.length - 1));
-      else {index = items.indexOf(current); renderTitle(); renderFilm();}
+      await removeFromSequence(item);
       report("已移至系统回收站");
     }
 
@@ -1302,11 +1391,27 @@
       catch (err) {report(err.message); return;}
       finally {busy = false;}
       if (currentSession !== session) return;
-      const target = items.indexOf(item), current = photo();
-      items.splice(target, 1);
+      await removeFromSequence(item);
+    }
+
+    async function removeFromSequence(item) {
+      while (refreshing) {
+        await refreshing;
+        if (currentSession !== session) return;
+      }
+      const target = items.findIndex(row => row.id === item.id);
+      const pending = pendingTarget === null ? null : items[pendingTarget];
+      if (target >= 0) items.splice(target, 1);
       if (!items.length) {dismiss(); return;}
-      if (current === item) load(Math.min(target, items.length - 1));
-      else {index = items.indexOf(current); renderTitle(); renderFilm();}
+      index = items.indexOf(photo());
+      if (pending) pendingTarget = items.indexOf(pending);
+      if (photo().id === item.id) load(bound(target, 0, items.length - 1));
+      else if (pending?.id === item.id) {
+        request++;
+        pendingTarget = null;
+        releaseOriginals();
+      }
+      renderSequence();
     }
 
     async function toggleScreen() {
@@ -1368,7 +1473,7 @@
         playOrigin = null;
         ended = false;
         const savedIdx = items.findIndex(item => item.id === saved.id);
-        load(savedIdx >= 0 ? savedIdx : index, savedIdx >= 0 ? saved : undefined);
+        load(savedIdx, saved);
       } else returnToWall();
     }
 

@@ -31,10 +31,9 @@
   --gh-feather: 0px;
   --gh-ink: 19;
   --gh-secondary: 91;
-  --gh-halo: 255;
-  --gh-halo-opacity: 0;
   --gh-tint: 255;
   --gh-tint-opacity: 0;
+  --gh-titlebar-tint: 0;
   position: sticky;
   top: calc(var(--gh-compact) - var(--gh-expanded));
   z-index: 4;
@@ -48,7 +47,7 @@
   border: 0;
   box-shadow: none;
   pointer-events: none;
-  transition: height 220ms var(--motion, ease), --gh-chrome var(--chrome-time, 260ms) var(--motion, ease);
+  transition: --gh-chrome var(--chrome-time, 260ms) var(--motion, ease);
 }
 body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
 .glass-header :is(#heading, #context, #batch, .sm-surface, .sm-outline, [data-morph-field]),
@@ -61,23 +60,55 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
 
 .glass-header > .gh-material {
   position: absolute;
-  inset: var(--gh-rise) 0 calc(-1 * var(--gh-feather));
+  inset: var(--gh-rise) 0 0;
   pointer-events: none;
 }
 .glass-header > .gh-paper { background: #fff; opacity: calc(var(--gh-paper) * var(--gh-chrome)); }
-.glass-header > .gh-lens {
+.glass-header > .gh-titlebar-frost {
+  top: var(--gh-rise);
+  bottom: auto;
+  height: var(--win-bar-h, 0px);
   opacity: var(--gh-chrome);
   -webkit-backdrop-filter: blur(var(--gh-blur)) saturate(2.08) brightness(1.06);
   backdrop-filter: blur(var(--gh-blur)) saturate(2.08) brightness(1.06);
-  mask-image: linear-gradient(#000 0%, #000 58%, rgb(0 0 0 / .72) 76%, rgb(0 0 0 / .24) 89%, transparent 100%);
+  background: rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / var(--gh-titlebar-tint));
+}
+.glass-header > .gh-prog-blur,
+.glass-header > .gh-tint {
+  top: calc(var(--gh-rise) + var(--win-bar-h, 0px));
+  bottom: calc(-1 * var(--gh-feather));
+  opacity: var(--gh-chrome);
+}
+.glass-header > .gh-blur-1 {
+  -webkit-backdrop-filter: blur(calc(1.2px * var(--gh-progress, 0))) saturate(calc(1 + .25 * var(--gh-progress, 0))) brightness(calc(1 + .02 * var(--gh-progress, 0)));
+  backdrop-filter: blur(calc(1.2px * var(--gh-progress, 0))) saturate(calc(1 + .25 * var(--gh-progress, 0))) brightness(calc(1 + .02 * var(--gh-progress, 0)));
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%);
+}
+.glass-header > .gh-blur-2 {
+  -webkit-backdrop-filter: blur(calc(2.5px * var(--gh-progress, 0)));
+  backdrop-filter: blur(calc(2.5px * var(--gh-progress, 0)));
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 50%, transparent 84%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 50%, transparent 84%);
+}
+.glass-header > .gh-blur-3 {
+  -webkit-backdrop-filter: blur(calc(4.5px * var(--gh-progress, 0)));
+  backdrop-filter: blur(calc(4.5px * var(--gh-progress, 0)));
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 26%, transparent 64%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 26%, transparent 64%);
+}
+.glass-header > .gh-blur-4 {
+  -webkit-backdrop-filter: blur(calc(7.5px * var(--gh-progress, 0)));
+  backdrop-filter: blur(calc(7.5px * var(--gh-progress, 0)));
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 6%, transparent 42%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 6%, transparent 42%);
 }
 .glass-header > .gh-tint {
-  opacity: var(--gh-chrome);
   background: linear-gradient(
     to bottom,
     rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / var(--gh-tint-opacity)) 0%,
-    rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / calc(var(--gh-tint-opacity) * .78)) 50%,
-    rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / calc(var(--gh-tint-opacity) * .42)) 74%,
+    rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / calc(var(--gh-tint-opacity) * .577)) 48%,
+    rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / calc(var(--gh-tint-opacity) * .154)) 80%,
     transparent 100%
   );
 }
@@ -89,34 +120,34 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   min-width: 0;
   z-index: 1;
 }
-.glass-header .heading-line {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  position: absolute;
-  inset: calc(var(--gh-rise) + var(--gh-title-y)) 0 auto;
-}
-.glass-header .title-block {
-  --gh-halo-color: rgb(var(--gh-halo) var(--gh-halo) var(--gh-halo) / var(--gh-halo-opacity));
-}
-#page-head.glass-header[data-halo="true"] .title-block {
-  text-shadow: 0 1px 10px rgb(255 255 255 / calc(.68 * var(--gh-halo-opacity))), 0 0 2px rgb(255 255 255 / calc(.52 * var(--gh-halo-opacity)));
+.glass-header .title-block:has(#nav-back:not([hidden])) {
+  --gh-text-inset: calc(var(--gh-button-size) + 10px);
 }
 #page-head.glass-header #heading {
+  position: absolute;
+  inset: calc(var(--gh-rise) + var(--gh-title-y)) 0 auto var(--gh-text-inset, 0px);
   margin: 0;
   color: rgb(var(--gh-ink) var(--gh-ink) var(--gh-ink));
   font-size: var(--gh-title-size);
   font-weight: 700;
-  letter-spacing: -.02em;
-  line-height: 1.15;
+  line-height: 1.25;
+  text-shadow: 0 1px 8px rgb(255 255 255 / calc(.55 * var(--gh-progress, 0))), 0 0 2px rgb(255 255 255 / calc(.45 * var(--gh-progress, 0)));
+}
+.glass-header :is(#page-label, #tag-heading) {
+  display: block;
+  max-width: 100%;
+  text-align: start;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.glass-header #tag-heading { letter-spacing: inherit; }
+.glass-header #tag-heading:hover { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .1em; }
+.glass-header #tag-heading:focus-visible { outline-offset: -2px; }
 .glass-header #context {
   position: absolute;
   top: calc(var(--gh-rise) + var(--gh-context-y));
-  inset-inline: 0;
+  inset-inline: var(--gh-text-inset, 0px) 0;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -127,10 +158,7 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   line-height: 20px;
   font-weight: 400;
   color: rgb(var(--gh-secondary) var(--gh-secondary) var(--gh-secondary));
-  transition: inset-inline-start 200ms var(--motion, ease);
-}
-.glass-header .title-block:has(#nav-back:not([hidden])) #context {
-  inset-inline-start: 44px;
+  text-shadow: 0 1px 6px rgb(255 255 255 / calc(.65 * var(--gh-progress, 0))), 0 0 2px rgb(255 255 255 / calc(.50 * var(--gh-progress, 0)));
 }
 .glass-header #context > #count, .glass-header #context > i {
   opacity: var(--gh-aux);
@@ -156,7 +184,7 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 6px;
+  padding: 2px 6px 2px 0;
   border-radius: 6px;
   color: inherit;
   text-shadow: inherit;
@@ -230,8 +258,8 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
 }
 .glass-header #commands #play-btn svg { width: 16px; height: 16px; }
 .glass-header #nav-back {
-  width: 34px;
-  height: 34px;
+  position: absolute;
+  inset: calc(var(--gh-rise) + var(--gh-command-y)) auto auto 0;
 }
 .glass-header #nav-back:not([hidden]) {
   animation: nav-back-in 220ms var(--motion, ease);
@@ -240,7 +268,6 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   from { --nav-a: 0; transform: translateX(-8px) scale(.86); }
   to { --nav-a: 1; transform: none; }
 }
-.glass-header #nav-back svg { width: 16px; height: 16px; stroke-width: 2; }
 .glass-header [hidden] { display: none !important; }
 
 /* Frameless Windows 11 beautified 36px frosted-glass titlebar */
@@ -305,7 +332,6 @@ html.win-frameless #win-titlebar .win-brand {
   display: inline-flex; align-items: center;
   color: inherit;
   cursor: grab;
-  text-shadow: 0 1px 8px rgb(255 255 255 / calc(.55 * var(--gh-progress, 0)));
 }
 html.win-frameless #win-titlebar .win-brand-name { font-size: 13px; font-weight: 600; letter-spacing: .015em; line-height: 1; }
 html.win-frameless #win-titlebar .win-drag-center {

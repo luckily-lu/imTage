@@ -1358,7 +1358,7 @@
         if (inlinePreview) {
           const inc = inlinePreview.include || [];
           const exc = inlinePreview.exclude || [];
-          const label = [...inc.map(t => t.name), ...exc.map(t => `排除 ${t.name}`)].join(' + ') || '筛选照片';
+          const label = tagHeading(inc, exc) || '筛选照片';
           items.push(node('span', 'tag-ws-crumb-sep', '›'));
           items.push(node('span', 'tag-ws-crumb-cur', label));
         } else if (query) {
@@ -1380,6 +1380,12 @@
       crumbEl.replaceChildren(...items);
     }
 
+    const inlineFilterTitle = node('button', 'tag-inline-title-filter');
+    inlineFilterTitle.type = 'button';
+    inlineFilterTitle.setAttribute('aria-haspopup', 'dialog');
+    inlineFilterTitle.setAttribute('aria-expanded', 'false');
+    inlineFilterTitle.addEventListener('click', () => ws.options.inlinePreview?.onFilterAnchor?.(inlineFilterTitle));
+
     function renderInlinePreviewHead(inlinePreview) {
       const inc = inlinePreview.include || [];
       const exc = inlinePreview.exclude || [];
@@ -1398,31 +1404,14 @@
           ? `${counts.format(inlinePreview.count)} 张`
           : `已载入 ${counts.format(inlinePreview.count)} 张`;
 
-      if (inc.length === 1 && !exc.length) {
-        const title = node('h3', 'tag-inline-title', inc[0].name);
-        title.append(node('span', 'tag-sec-num', countText));
-        left.append(title);
-      } else {
-        const chipsWrap = node('div', 'tag-inline-chips');
-        const addChip = (t, isExclude) => {
-          const chip = node('span', 'tag-inline-chip' + (isExclude ? ' is-exclude' : ''));
-          chip.append(node('span', '', (isExclude ? '排除 ' : '') + t.name));
-          const rem = node('button', 'tag-inline-chip-x');
-          rem.type = 'button';
-          rem.title = (isExclude ? '取消排除' : '移除标签') + `「${t.name}」`;
-          rem.setAttribute('aria-label', rem.title);
-          rem.innerHTML = window.albumIcon('x', 11) || '×';
-          rem.addEventListener('click', () => ws.options.inlinePreview?.onRemoveTag?.(t, isExclude));
-          chip.append(rem);
-          chipsWrap.append(chip);
-        };
-        inc.forEach(t => addChip(t, false));
-        exc.forEach(t => addChip(t, true));
-        left.append(chipsWrap, node('span', 'tag-sec-num', countText));
-      }
+      const title = node('h3', 'tag-inline-title');
+      inlineFilterTitle.textContent = tagHeading(inc, exc);
+      inlineFilterTitle.title = '打开标签浏览 · ' + tagHeading(inc, exc, true);
+      title.append(inlineFilterTitle);
+      left.append(title, node('span', 'tag-sec-num', countText));
 
       const tools = node('div', 'tag-inline-tools');
-      const sortLabel = { fit: '匹配度', latest: '最新导入', random: '随机排序' }[inlinePreview.sort] || '匹配度';
+      const sortLabel = { fit: '匹配度', latest: '最新导入', random: '随机排序' }[inlinePreview.sort] || '随机排序';
       const sortBtn = node('button', 'tag-inline-btn');
       sortBtn.type = 'button';
       sortBtn.setAttribute('aria-haspopup', 'menu');
@@ -1502,7 +1491,9 @@
         if (inlinePreview) {
           lastGridKey = '';
           gridSlot.classList.remove('is-loading');
+          const restoreTitleFocus = document.activeElement === inlineFilterTitle;
           gridSlot.replaceChildren(renderInlinePreviewHead(inlinePreview));
+          if (restoreTitleFocus) inlineFilterTitle.focus({ preventScroll: true });
           multiPill.classList.remove('is-on');
           wrap.classList.remove('has-multi-pill');
           return;
@@ -1663,7 +1654,12 @@
 
   let activeDrawer = null;
 
-  function openQuickFilter({ anchor, include = [], exclude = [], countText = '', loadTags, onChange, onClose }) {
+  function tagHeading(include, exclude, full = false) {
+    const names = [...include.map(t => t.name), ...exclude.map(t => '排除 ' + t.name)];
+    return full || names.length <= 3 ? names.join('、') : names.slice(0, 3).join('、') + '...';
+  }
+
+  function openQuickFilter({ anchor, align = 'end', include = [], exclude = [], countText = '', loadTags, onChange, onClose }) {
     activeDrawer?.close?.(true);
 
     const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
@@ -1745,24 +1741,36 @@
       const dockEl = document.getElementById('dock');
       const dockTop = dockEl ? dockEl.getBoundingClientRect().top : innerHeight - 96;
       const minTop = winBarH + 8;
-      const maxBottom = Math.max(minTop + 260, dockTop - 14);
+      const maxBottom = Math.min(innerHeight - 14, dockTop - 14);
       const popW = Math.min(620, innerWidth - 28);
 
       let left = innerWidth - popW - 14;
       let top = minTop;
       let originX = popW - 36;
+      let popH = Math.min(432, maxBottom - minTop);
+      let originY = 'top';
       if (anchorEl) {
-        const rect = anchorEl.getBoundingClientRect();
-        left = clamp(rect.right - popW, 14, innerWidth - popW - 14);
-        top = clamp(rect.bottom + 6, minTop, Math.max(minTop, maxBottom - 260));
+        const rect = (anchorEl.hidden && align === 'start' ? document.getElementById('heading') : anchorEl).getBoundingClientRect();
+        left = clamp(align === 'start' ? rect.left : rect.right - popW, 14, innerWidth - popW - 14);
+        const belowStart = clamp(rect.bottom + 6, minTop, maxBottom);
+        const aboveEnd = clamp(rect.top - 6, minTop, maxBottom);
+        const below = maxBottom - belowStart;
+        const above = aboveEnd - minTop;
+        if (below < 260 && above > below) {
+          popH = Math.min(popH, above);
+          top = aboveEnd - popH;
+          originY = 'bottom';
+        } else {
+          popH = Math.min(popH, below);
+          top = belowStart;
+        }
         originX = clamp(rect.left + rect.width / 2 - left, 24, popW - 24);
       }
-      const popH = Math.min(432, Math.max(240, maxBottom - top));
       pop.style.left = snap(left) + 'px';
       pop.style.top = snap(top) + 'px';
       pop.style.width = snap(popW) + 'px';
       pop.style.height = snap(popH) + 'px';
-      pop.style.transformOrigin = `${snap(originX)}px top`;
+      pop.style.transformOrigin = `${snap(originX)}px ${originY}`;
     }
 
     function schedulePosition() {
@@ -2122,7 +2130,7 @@
     document.addEventListener('pointerdown', e => {
       if (closed) return;
       const t = e.target;
-      if (pop.contains(t) || t.closest?.('#active-filters, .album-menu-layer, dialog[open]')) return;
+      if (pop.contains(t) || (align === 'start' && anchor.contains(t)) || t.closest?.('#active-filters, .album-menu-layer, dialog[open]')) return;
       close(false, false);
     }, { capture: true, signal: events.signal });
 
@@ -2139,7 +2147,7 @@
       events.abort();
       onClose?.();
       const anchorEl = getAnchor();
-      if (restoreFocus && anchorEl?.isConnected) anchorEl.focus({ preventScroll: true });
+      if (restoreFocus) (anchorEl?.offsetWidth ? anchorEl : document.getElementById('more'))?.focus({ preventScroll: true });
       if (immediate || isReduced() || !pop.animate) {
         openAnim?.cancel();
         pop.remove();
@@ -2172,6 +2180,7 @@
         }
         syncChips();
         syncCardsState();
+        schedulePosition();
       },
       close,
       isOpen: () => !closed && pop.isConnected,
@@ -2196,5 +2205,5 @@
     return handle;
   }
 
-  window.AlbumSections = { render, renderHost, updateHostDraft, choose, openQuickFilter };
+  window.AlbumSections = { render, renderHost, updateHostDraft, choose, openQuickFilter, tagHeading };
 })();

@@ -18,7 +18,7 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
 
 ## 接入 Windows 安装器
 
-输出目录为 `imTage-dist/rust/windows-amd-x64/`。
+输出目录为 `imTage-dist/rust/windows-DML-x64/`。
 
 - **Windows 共用文件**在输出根目录。将同一次构建的 `imtage.exe`、`imtage-host.exe`、`imtage-worker.exe` 和根目录的 MSVC DLL 放在程序根目录。
 - **DirectML 运行库**从构建目录的 `runtime-amd/` 打包，安装器将其安装到程序旁的 `runtime-directml/`，保留三份 DLL 和上游许可及声明。

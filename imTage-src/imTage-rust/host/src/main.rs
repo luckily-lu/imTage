@@ -5,6 +5,7 @@ mod preview;
 mod stats;
 mod store;
 mod tagging;
+mod thumb_rebuild;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -455,6 +456,13 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
             ("GET", "/v1/admin/status") => status(host)?,
             ("GET", "/v1/admin/tasks") => import::tasks(host)?,
             ("GET", "/v1/admin/tagging") => host.tagger.status(host)?,
+            ("GET", "/v1/admin/thumbs/rebuild") => host.thumb_rebuilder.status(host)?,
+            ("POST", "/v1/admin/thumbs/rebuild/start") => {
+                let workers = data["workers"].as_u64().map(|n| n as usize);
+                host.thumb_rebuilder.start(host.clone(), workers)?
+            }
+            ("POST", "/v1/admin/thumbs/rebuild/pause") => host.thumb_rebuilder.pause(host)?,
+            ("POST", "/v1/admin/thumbs/prune") => host.thumb_rebuilder.prune(host)?,
             ("POST", "/v1/admin/import" | "/v1/admin/rescan") => {
                 import::queue(host.clone(), &data)?
             }

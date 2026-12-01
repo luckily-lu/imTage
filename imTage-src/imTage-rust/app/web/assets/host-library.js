@@ -49,9 +49,10 @@
     return {type:'tags', params};
   }
 
-  function create(onChange) {
+  function create(onChange, visibleWallRows = () => 0) {
     const scopes = new Map();
     let active;
+    let refreshTail = Promise.resolve(), queuedRefresh;
     let lastCategoryOrder = null;
     function photo(row, existing) {
       if (existing && existing.version > row.version) return existing;
@@ -64,34 +65,99 @@
         originalSrc: photoPath(row.id) + '/original?v=' + row.thumbnailVersion
       });
     }
+    async function photoPage(scope, signal) {
+      const params = {...scope.params, limit:96};
+      if (scope.cursor) params.cursor = scope.cursor;
+      if (scope.seed) params.seed = scope.seed;
+      let result, restarted = false;
+      try {
+        result = await json(endpoint('/v1/photos', params), {signal});
+      } catch (error) {
+        if (error.status !== 409 || !params.cursor) throw error;
+        delete params.cursor;
+        result = await json(endpoint('/v1/photos', params), {signal});
+        restarted = true;
+      }
+      scope.cursor = result.nextCursor;
+      scope.seed = result.seed || '';
+      scope.done = !scope.cursor;
+      return {result, restarted};
+    }
+    function readerPages(scope) {
+      if (scope.done) return;
+      // The reader keeps its opening query even if the wall changes or evicts it.
+      const page = {params:scope.params, cursor:scope.cursor, seed:scope.seed, revision:scope.revision};
+      return async (known, signal) => {
+        const ids = new Set(known.map(item => item.id));
+        while (!page.done) {
+          const nextPage = {...page};
+          const {result, restarted} = await photoPage(nextPage, signal);
+          signal?.throwIfAborted();
+          if (restarted || (page.revision !== undefined && result.revision !== page.revision)) {
+            throw Object.assign(new Error('图库结果已变更'), {code:'reader_changed'});
+          }
+          Object.assign(page, nextPage, {revision:result.revision});
+          const unseen = result.items.filter(row => !ids.has(row.id));
+          if (unseen.length) return unseen.map(row => photo(row));
+        }
+        return [];
+      };
+    }
+    async function readerSequence(state, current, signal) {
+      const filter = scopeOf(state, true);
+      const seed = filter.shuffle || (active?.id === JSON.stringify(filter) ? active.seed : '');
+      const page = {params:filter.params, seed};
+      const tagIds = value => (value || '').split(',').map(id => id.trim()).filter(Boolean);
+      const include = tagIds(page.params.include), exclude = tagIds(page.params.exclude);
+      const items = [];
+      let revision;
+      while (!page.done) {
+        signal?.throwIfAborted();
+        const {result, restarted} = await photoPage(page, signal);
+        signal?.throwIfAborted();
+        if (restarted) items.length = 0;
+        else if (revision !== undefined && result.revision !== revision) {
+          // Random cursors can survive a revision, but the result set may have changed.
+          items.length = 0;
+          revision = undefined;
+          page.cursor = null;
+          page.done = false;
+          continue;
+        }
+        revision = result.revision;
+        const firstPage = !items.length;
+        items.push(...result.items.map(row => photo(row, row.id === current?.id ? current : undefined)));
+        if (!current || page.done || result.items.some(row => row.id === current.id)) break;
+        if (firstPage && (include.length || exclude.length)) {
+          try {
+            await detail(current, false, signal);
+          } catch (error) {
+            if (error.name === 'AbortError') throw error;
+            if (error.status === 404) break;
+          }
+          signal?.throwIfAborted();
+          if (Array.isArray(current.tagRecords) && current.detailsVersion === current.version) {
+            const ids = new Set(current.tagRecords.map(tag => tag.id));
+            if (include.some(id => !ids.has(id)) || exclude.some(id => ids.has(id))) break;
+          }
+        }
+      }
+      return {items, loadMore:readerPages({...page, revision})};
+    }
     function next(scope = active) {
       if (!scope || scope.done) return Promise.resolve([]);
       if (scope.loading) return scope.loading;
-      const params = {...scope.params};
       async function read() {
-        let result;
         if (scope.type === 'photos') {
-          params.limit = 96;
-          if (scope.cursor) params.cursor = scope.cursor;
-          if (scope.seed) params.seed = scope.seed;
-          try {
-            result = await json(endpoint('/v1/photos', params), {signal:scope.abort.signal});
-          } catch (error) {
-            if (error.status !== 409 || !params.cursor) throw error;
-            delete params.cursor;
-            result = await json(endpoint('/v1/photos', params), {signal:scope.abort.signal});
-            scope.rows.length = 0;
-          }
-          scope.cursor = result.nextCursor;
-          scope.seed = result.seed || '';
-          scope.done = !scope.cursor;
+          const {result, restarted} = await photoPage(scope, scope.abort.signal);
+          if (restarted) scope.rows.length = 0;
           const added = result.items.map(row => photo(row, scope.records.get(row.id)));
           added.forEach(row => scope.records.set(row.id, row));
           scope.rows.push(...added);
           scope.revision = result.revision;
           return added;
         }
-        result = await json(endpoint('/v1/' + scope.type, params), {signal:scope.abort.signal});
+        const result = await json(endpoint('/v1/' + scope.type, scope.params), {signal:scope.abort.signal});
         scope.catalog = result;
         scope.done = true;
         scope.revision = result.revision;
@@ -112,7 +178,7 @@
       if (active?.id === id) return active;
       active = scopes.get(id);
       if (!active) {
-        active = {...filter, id, rows:[], records:new Map(), abort:new AbortController(), done:false};
+        active = {...filter, id, seed:filter.shuffle, rows:[], records:new Map(), abort:new AbortController(), done:false};
         if (scopes.size >= 8) {
           const oldest = scopes.keys().next().value;
           scopes.get(oldest).abort.abort();
@@ -126,25 +192,47 @@
       }
       return active;
     }
-    async function refresh() {
+    function refresh() {
+      // A write during a reload needs a subsequent read at its new revision.
+      if (!queuedRefresh) {
+        queuedRefresh = refreshTail.then(() => {
+          queuedRefresh = undefined;
+          return reloadActive();
+        });
+        refreshTail = queuedRefresh.catch(() => {});
+      }
+      return queuedRefresh;
+    }
+    async function reloadActive() {
       const previous = active;
       scopes.forEach(scope => scope.abort.abort());
       scopes.clear();
       if (!previous) return Promise.resolve();
-      const scope = {...previous, loading:null, abort:new AbortController(), cursor:null, done:false, error:'',restoring:true};
-      scope.records = new Map(previous.records);
-      scope.rows = [];
+      const scope = {...previous, abort:new AbortController(), loadingMore:null, restoring:true};
       active = scope;
       scopes.set(scope.id,scope);
-      const pages = Math.min(Math.max(1, Math.ceil(previous.rows.length / 96)), 4);
-      for(let page=0;page<pages && active===scope && !scope.done && !scope.error;page++) await next(scope);
-      scope.restoring=false;
-      if(scope.error && !scope.rows.length)scope.rows=previous.rows;
-      if(active===scope)onChange();
+      // Keep the visible rows and scroll extent intact until the replacement is ready.
+      const fresh = {...scope, rows:[], records:new Map(previous.records), loading:null, cursor:null, done:false, error:''};
+      scope.loading = (async () => {
+        do {
+          await next(fresh);
+        } while (active === scope && !fresh.done && !fresh.error &&
+          fresh.rows.length < Math.min(previous.rows.length, visibleWallRows()));
+        if (!scope.abort.signal.aborted && !fresh.error) {
+          Object.assign(scope, {rows:fresh.rows, records:fresh.records, cursor:fresh.cursor,
+            seed:fresh.seed, done:fresh.done, catalog:fresh.catalog, revision:fresh.revision});
+        }
+        scope.error=fresh.error;
+        scope.restoring=false;
+        scope.loading=null;
+        if(active===scope)onChange();
+      })();
+      await scope.loading;
     }
-    async function detail(item, force = false) {
+    async function detail(item, force = false, signal) {
       if (!force && item.detailsVersion === item.version) return item;
-      const data = await json(photoPath(item.id));
+      const data = await json(photoPath(item.id), {signal});
+      signal?.throwIfAborted();
       if (data.version < item.version) return item;
       const records = data.tags || [];
       if (Array.isArray(data.categoryOrder) && data.categoryOrder.length) {
@@ -221,7 +309,7 @@
       return json(endpoint('/v1/photos/count', clean), {signal});
     }
 
-    return { ensure, refresh, next, detail, apply, loadMoreTags, countPhotos, current:() => active };
+    return { ensure, refresh, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current:() => active };
   }
 
   window.HostLibrary = {create, json, thumbnail, preview, key, endpoint};

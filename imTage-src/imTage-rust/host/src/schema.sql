@@ -36,6 +36,7 @@ create table if not exists photos(
  pack integer,
  off integer,
  len integer,
+ thumb_spec integer not null default 1,
  thumb_version integer not null default 0,
  cl_done integer not null default 0,
  cl_error text not null default '',
@@ -51,6 +52,7 @@ create index if not exists by_active_folder_cover on photos(folder,imported desc
 create index if not exists by_cl_queue on photos(id) where archived=0 and missing=0 and recycled=0 and cl_done=0;
 create index if not exists by_cl_failed on photos(id desc) where archived=0 and missing=0 and recycled=0 and cl_done=-1;
 create index if not exists by_pack_off on photos(pack,off,len) where pack is not null;
+create index if not exists by_thumb_upgrade on photos(id) where archived=0 and missing=0 and thumb_spec < 2;
 create index if not exists by_archived_sha256 on photos(sha256) where archived=1 and sha256!='';
 create index if not exists by_folder_epoch on photos(folder,scan_epoch,id) where archived=0 and missing=0;
 

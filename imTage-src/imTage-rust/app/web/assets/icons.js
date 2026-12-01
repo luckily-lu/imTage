@@ -60,7 +60,8 @@
     const glyph = lines[name] || lines.photo;
     const shapes = solid[name] ? '<g class="album-icon-line">' + glyph + '</g>'
       + '<g class="album-icon-solid" display="none" fill="currentColor" stroke="none"><path fill-rule="evenodd" d="' + solid[name] + '"/></g>' : glyph;
-    return '<svg class="album-symbol" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="' + pixels
+    const className = pixels <= 16 ? 'album-symbol album-symbol-small' : 'album-symbol';
+    return '<svg class="' + className + '" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="' + pixels
       + '" height="' + pixels + '" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + shapes + '</svg>';
   };
 })();

@@ -17,9 +17,17 @@ use std::{
 
 pub type Shared = Arc<Host>;
 
+const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
+    concat!(env!("CARGO_PKG_VERSION"), "-RTX")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagBackend {
     Cuda,
+    TensorRtMixed,
+    TensorRtFp32,
     DirectMl,
     NvidiaDirectMl,
     AutoDirectMl,
@@ -29,6 +37,8 @@ impl TagBackend {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim() {
             "cuda" => Ok(Self::Cuda),
+            "tensorrt-mixed" => Ok(Self::TensorRtMixed),
+            "tensorrt-fp32" => Ok(Self::TensorRtFp32),
             "directml" => Ok(Self::DirectMl),
             "directml-nvidia" => Ok(Self::NvidiaDirectMl),
             "directml-auto" => Ok(Self::AutoDirectMl),
@@ -39,6 +49,8 @@ impl TagBackend {
     pub fn key(self) -> &'static str {
         match self {
             Self::Cuda => "cuda",
+            Self::TensorRtMixed => "tensorrt-mixed",
+            Self::TensorRtFp32 => "tensorrt-fp32",
             Self::DirectMl => "directml",
             Self::NvidiaDirectMl => "directml-nvidia",
             Self::AutoDirectMl => "directml-auto",
@@ -48,6 +60,7 @@ impl TagBackend {
     pub fn runtime_dir(self) -> &'static str {
         match self {
             Self::Cuda => "runtime",
+            Self::TensorRtMixed | Self::TensorRtFp32 => "runtime-tensorrt",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "runtime-directml",
         }
     }
@@ -55,6 +68,7 @@ impl TagBackend {
     pub fn runtime_available(self, dir: &Path) -> bool {
         let provider = match self {
             Self::Cuda => "onnxruntime_providers_cuda.dll",
+            Self::TensorRtMixed | Self::TensorRtFp32 => "onnxruntime_providers_tensorrt.dll",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "DirectML.dll",
         };
         dir.join("onnxruntime.dll").is_file() && dir.join(provider).is_file()
@@ -504,6 +518,7 @@ pub struct Host {
     pub worker: PathBuf,
     pub scan_cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     pub tagger: Arc<crate::tagging::Tagger>,
+    pub thumb_rebuilder: Arc<crate::thumb_rebuild::ThumbRebuilder>,
     pub model: PathBuf,
     pub runtime: PathBuf,
     pub tag_backend: TagBackend,
@@ -599,7 +614,7 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
     )?;
     if !has_photos {
         db.execute_batch(include_str!("schema.sql"))?;
-        db.execute_batch("pragma user_version=2;")?;
+        db.execute_batch("pragma user_version=3;")?;
         return Ok(());
     }
     if user_version < 2 {
@@ -609,6 +624,7 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
         ensure_column(db, "photos", "sha256", "text not null default ''")?;
         ensure_column(db, "photos", "cl_error", "text not null default ''")?;
         ensure_column(db, "photos", "scan_epoch", "integer not null default 0")?;
+        ensure_column(db, "photos", "thumb_spec", "integer not null default 1")?;
         ensure_column(db, "tasks", "total", "integer not null default 0")?;
         ensure_column(db, "tasks", "restored", "integer not null default 0")?;
         ensure_column(db, "tasks", "phase", "text not null default 'done'")?;
@@ -668,12 +684,16 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
                 [],
             )?;
             crate::stats::rebuild_all_stats(&tx)?;
-            tx.execute_batch("pragma user_version=2;")?;
+            tx.execute_batch("pragma user_version=3;")?;
             tx.commit()?;
         }
         db.execute_batch("pragma foreign_keys=ON;")?;
         let _ = db.execute_batch("vacuum;");
         configure_write_db(db)?;
+    } else if user_version < 3 {
+        ensure_column(db, "photos", "thumb_spec", "integer not null default 1")?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch("pragma user_version=3;")?;
     } else {
         db.execute_batch(include_str!("schema.sql"))?;
     }
@@ -841,6 +861,7 @@ impl Host {
             reads,
             scan_cancels: Mutex::new(HashMap::new()),
             tagger: Arc::new(crate::tagging::Tagger::new()),
+            thumb_rebuilder: Arc::new(crate::thumb_rebuild::ThumbRebuilder::new()),
             data,
             worker,
             model,
@@ -1057,8 +1078,9 @@ impl Host {
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum::<u64>();
         let tagging = self.tagger.brief(&db)?;
+        let thumb_rebuild = self.thumb_rebuilder.brief(&db, &self.data)?;
         Ok(json!({
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": DISPLAY_VERSION,
             "photoCount": counts.0,
             "sourceCount": counts.1,
             "trashCount": counts.2,
@@ -1073,6 +1095,7 @@ impl Host {
             "clReady": self.cl_ready(),
             "vectorReady": false,
             "tagging": tagging,
+            "thumbRebuild": thumb_rebuild,
             "devices": devices,
             "port": self.lan_port,
             "fingerprint": self.fingerprint,

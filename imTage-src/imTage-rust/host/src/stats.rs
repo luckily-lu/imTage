@@ -855,7 +855,11 @@ mod tests {
         migrate_if_needed(&mut db).unwrap();
 
         let ver: i64 = db.query_row("pragma user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
+        let spec: i64 = db
+            .query_row("select thumb_spec from photos where id=101", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(spec, 1);
 
         // folder_stats check: 1 active visible (101), 1 recycled (102)
         let (active, trash, tagged): (i64, i64, i64) = db

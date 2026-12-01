@@ -1397,7 +1397,7 @@
   background: rgb(255 255 255 / .18);
   border: 1px solid rgb(255 255 255 / .14);
   color: rgb(255 255 255 / .94);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 500;
   flex: none;
 }
@@ -1413,7 +1413,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 700;
   line-height: 1.25;
   color: #fff;
@@ -1622,13 +1622,14 @@
 }
 .tag-inline-left {
   display: flex;
-  flex-wrap: wrap;
+  flex: 1 1 210px;
   align-items: center;
   gap: 10px;
   min-width: 0;
 }
 .tag-inline-back {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 4px;
   height: 29px;
@@ -1646,51 +1647,27 @@
 .tag-inline-back:active { transform: scale(.96); }
 .tag-inline-title {
   margin: 0;
-  display: inline-flex;
-  align-items: baseline;
-  gap: 8px;
+  min-width: 0;
   font-size: 17px;
   font-weight: 700;
   color: #18181b;
 }
-.tag-inline-chips {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+.tag-inline-title-filter {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: start;
 }
-.tag-inline-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 27px;
-  padding: 0 7px 0 11px;
-  border-radius: 999px;
-  background: #18181b;
-  color: #fff;
-  font-size: 12.5px;
-  font-weight: 600;
+.tag-inline-title-filter:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: .1em;
 }
-.tag-inline-chip.is-exclude {
-  background: #fef2f2;
-  color: #b42318;
-  border: 1px solid rgb(180 35 24 / .20);
-}
-.tag-inline-chip-x {
-  width: 17px;
-  height: 17px;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: inherit;
-  opacity: .72;
-  display: inline-grid;
-  place-items: center;
-  cursor: pointer;
-}
-.tag-inline-chip-x:hover { opacity: 1; background: rgb(255 255 255 / .18); }
-.tag-inline-chip.is-exclude .tag-inline-chip-x:hover { background: rgb(180 35 24 / .12); }
+.tag-inline-title-filter:focus-visible { outline-offset: -2px; }
 .tag-inline-tools {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1849,7 +1826,7 @@ html[data-reduce="true"] .tag-slot-grid.is-switching {
 .tag-qf-picked {
   flex: none;
   padding: 7px 13px;
-  max-height: 70px;
+  max-height: min(70px, 40%);
   overflow-y: auto;
   border-bottom: 1px solid rgb(15 23 42 / .06);
   background: rgb(255 255 255 / .38);
@@ -2086,7 +2063,7 @@ html[data-reduce="true"] .tag-slot-grid.is-switching {
 }
 .tag-qf-num {
   flex: none;
-  font-size: 10px;
+  font-size: 12px;
   opacity: .86;
   font-variant-numeric: tabular-nums;
 }
