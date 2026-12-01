@@ -102,12 +102,12 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Native Rust Engine · Dual-Channel Storage</strong><br />
-      Desktop shell, library host, and worker are all built in Rust. The wall streams WebP thumbnails from consolidated <code>.pack</code> archives, while covers render on-demand high-res previews backed by a 300 MB disk LRU cache.
+      <strong>106,536 Distinct Tags with CL Tagger</strong><br />
+      CL Tagger v2.00 covers image content, characters, source works, and more. Browse generated tags by category in the Chinese tag workspace, or search for them in Chinese or English.
     </td>
     <td width="50%" valign="top">
-      <strong>Browse First, Tag Quietly · Works Without Models</strong><br />
-      Browse immediately once thumbnails are packed while AI tagging runs silently in the background. Even without an AI model or discrete GPU, importing, browsing, favorites, manual tagging, and recycle bin workflows work out of the box.
+      <strong>Tag Browsing in Million-Image Libraries</strong><br />
+      Browsing stayed responsive in a test library of one million images after tags were injected. Browse by tag category or combine multiple include and exclude filters to narrow down the results.
     </td>
   </tr>
 </table>
@@ -189,7 +189,6 @@ The Windows host includes LAN HTTPS sharing, UDP discovery, and one-time pairing
 - [x] **Single-File Installer & Multi-Vendor GPU Tagging**: CL Tagger v2 + DirectML (AMD / NVIDIA auto-selection) + post-install self-check
 - [x] **Dual-Channel Storage Pipeline**: `.pack` thumbnail archives + on-demand 300 MB LRU preview cache
 - [ ] **Android arm64 LAN Companion App**: Complete real-device QA (LAN discovery, pairing/sync, touch gestures, and UI polish)
-- [ ] **Large-Scale Performance Initiative**: Dedicated GPU batch residency, prefetching, and search optimization for libraries of hundreds of thousands of images
 
 ---
 
