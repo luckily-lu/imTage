@@ -49,8 +49,10 @@ local.properties
 
 # Local personal development docs, AI rules, and unused dev assets
 /AGENTS.md
+/.qoder-credits/
 /imTage-项目.md
 /imTage-docs/
+/imTage-src/imTage-rust/client/examples/album_smoke.rs
 /imTage-assets/imTage-icon-master.png
 /imTage-assets/imTage-图标清单.md
 /imTage-assets/imTage-tagging-policy.json

@@ -1,8 +1,6 @@
 (() => {
   'use strict';
 
-  window.imTageDesktop = true;
-
   async function json(path, options) {
     const response = await fetch(path, { cache: 'no-store', ...options });
     const result = await response.json().catch(() => ({}));

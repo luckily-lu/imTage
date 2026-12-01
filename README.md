@@ -229,7 +229,7 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
 ```
 
-完整构建产物默认输出至 `imTage-dist/`（已由 `.gitignore` 忽略）。更多细节见 [主机服务文档](imTage-src/imTage-rust/host/README.md) · [DirectML 组件说明](imTage-src/imTage-rust/windows-amd/README.md) · [Windows 安装器说明](imTage-src/imTage-rust/windows-installer/README.md)。
+完整构建产物默认输出至 `imTage-dist/`（已由 `.gitignore` 忽略）。更多细节见 [主机服务文档](imTage-src/imTage-rust/host/README.md) · [Windows 安装器与 DirectML 说明](imTage-src/imTage-rust/windows-installer/README.md)。
 
 </details>
 

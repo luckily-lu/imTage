@@ -5,12 +5,10 @@
     const $ = id => document.getElementById(id);
     const {state} = api;
     const find = $('find');
-    const filePicker = $('import-files');
     const viewer = $('viewer');
     const sort = $('sort');
     const more = $('more');
     let composing = false;
-    let nextImportId = 0;
 
     api.menuOpen = () => window.AlbumPopover.isOpen();
     api.closeMenu = (restoreFocus = false) => window.AlbumPopover.close(restoreFocus);
@@ -41,7 +39,7 @@
     sort.addEventListener('click', () => {
       const orders = [['latest', '最新导入']];
       if (!isTrash()) orders.push(['random', '随机排序']);
-      if (state.include.length || (!window.imTageDesktop && state.tag)) orders.unshift(['fit', '匹配度']);
+      if (state.include.length) orders.unshift(['fit', '匹配度']);
       showMenu(sort, '排序', [orders.map(([value, label]) => ({
         label,
         checked: state.sort === value,
@@ -76,10 +74,9 @@
       }
       if (density.length) browsing.push({label: customCols != null ? `网格密度 · ${customCols} 列` : '网格密度', icon:'grid', submenu:true,
         run:()=>showMenu(more,'网格密度',[density])});
-      const refresh = {label: window.imTageDesktop ? '刷新并扫描' : '刷新当前页', icon:'refresh', key:'Ctrl+R', run:()=>{
+      const refresh = {label:'刷新并扫描', icon:'refresh', key:'Ctrl+R', run:()=>{
         if (state.sort === 'random') api.reshuffle();
-        if (window.imTageDesktop) api.refreshAndRescan();
-        else {api.render();api.notice('已刷新当前页');}
+        api.refreshAndRescan();
       }};
       showMenu(more, '浏览选项', [browsing, management, [refresh]]);
     });
@@ -94,7 +91,7 @@
         api.clearSelection();
         api.render({keepScroll: false});
       };
-      if (immediate || !find.value || !window.imTageDesktop) run();
+      if (immediate || !find.value) run();
       else findTimer = setTimeout(run, 160);
     }
 
@@ -229,37 +226,6 @@
       showMenu(anchor, '照片操作', [rows, actions], point);
     };
 
-    function readPhoto(file) {
-      return new Promise(resolve => {
-        const src = URL.createObjectURL(file);
-        const image = new Image();
-        image.onload = () => resolve({
-          id: `preview-import-${++nextImportId}`, title: file.name, folder: '本机导入', tags: [],
-          w: image.naturalWidth, h: image.naturalHeight, src,
-        });
-        image.onerror = () => {
-          URL.revokeObjectURL(src);
-          resolve(null);
-        };
-        image.src = src;
-      });
-    }
-
-    filePicker.addEventListener('change', async () => {
-      const files = Array.from(filePicker.files);
-      filePicker.value = '';
-      if (!files.length) return;
-      const photos = (await Promise.all(files.map(readPhoto))).filter(Boolean);
-      if (photos.length) {
-        state.photos.unshift(...photos);
-        api.render();
-      }
-      const failed = files.length - photos.length;
-      if (!photos.length) api.notice('所选图片无法读取');
-      else if (failed) api.notice(`已导入 ${photos.length} 张照片，${failed} 张无法读取`);
-      else api.notice(`已导入 ${photos.length} 张照片`);
-    });
-
     document.addEventListener('keydown', event => {
       if (document.querySelector('dialog[open]') || api.menuOpen() || event.defaultPrevented || event.isComposing || event.altKey) return;
       const key = event.key.toLowerCase();
@@ -284,8 +250,7 @@
         if (event.repeat) return;
         api.closeMenu(true);
         if (api.isGrid() && state.sort === 'random' && !isTrash()) changeSort('random', true);
-        else if (window.imTageDesktop) api.refreshAndRescan();
-        else api.refresh();
+        else api.refreshAndRescan();
         return;
       }
       if (!api.isGrid() || api.menuOpen()) return;

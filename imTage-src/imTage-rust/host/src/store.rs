@@ -17,17 +17,9 @@ use std::{
 
 pub type Shared = Arc<Host>;
 
-const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
-    concat!(env!("CARGO_PKG_VERSION"), "-RTX")
-} else {
-    env!("CARGO_PKG_VERSION")
-};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagBackend {
     Cuda,
-    TensorRtMixed,
-    TensorRtFp32,
     DirectMl,
     NvidiaDirectMl,
     AutoDirectMl,
@@ -37,8 +29,6 @@ impl TagBackend {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim() {
             "cuda" => Ok(Self::Cuda),
-            "tensorrt-mixed" => Ok(Self::TensorRtMixed),
-            "tensorrt-fp32" => Ok(Self::TensorRtFp32),
             "directml" => Ok(Self::DirectMl),
             "directml-nvidia" => Ok(Self::NvidiaDirectMl),
             "directml-auto" => Ok(Self::AutoDirectMl),
@@ -49,8 +39,6 @@ impl TagBackend {
     pub fn key(self) -> &'static str {
         match self {
             Self::Cuda => "cuda",
-            Self::TensorRtMixed => "tensorrt-mixed",
-            Self::TensorRtFp32 => "tensorrt-fp32",
             Self::DirectMl => "directml",
             Self::NvidiaDirectMl => "directml-nvidia",
             Self::AutoDirectMl => "directml-auto",
@@ -60,7 +48,6 @@ impl TagBackend {
     pub fn runtime_dir(self) -> &'static str {
         match self {
             Self::Cuda => "runtime",
-            Self::TensorRtMixed | Self::TensorRtFp32 => "runtime-tensorrt",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "runtime-directml",
         }
     }
@@ -68,7 +55,6 @@ impl TagBackend {
     pub fn runtime_available(self, dir: &Path) -> bool {
         let provider = match self {
             Self::Cuda => "onnxruntime_providers_cuda.dll",
-            Self::TensorRtMixed | Self::TensorRtFp32 => "onnxruntime_providers_tensorrt.dll",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "DirectML.dll",
         };
         dir.join("onnxruntime.dll").is_file() && dir.join(provider).is_file()
@@ -889,19 +875,6 @@ impl Host {
         }))
     }
 
-    #[allow(dead_code)]
-    pub fn open(
-        data: PathBuf,
-        worker: PathBuf,
-        model: PathBuf,
-        runtime: PathBuf,
-        lan_port: u16,
-        discovery_port: u16,
-    ) -> Result<Shared> {
-        let lock = Self::lock_data_dir(&data)?;
-        Self::open_with_lock(lock, data, worker, model, runtime, TagBackend::Cuda, lan_port, discovery_port)
-    }
-
     pub fn categories_for_tid(
         &self,
         db: &Connection,
@@ -1080,7 +1053,7 @@ impl Host {
         let tagging = self.tagger.brief(&db)?;
         let thumb_rebuild = self.thumb_rebuilder.brief(&db, &self.data)?;
         Ok(json!({
-            "version": DISPLAY_VERSION,
+            "version": env!("CARGO_PKG_VERSION"),
             "photoCount": counts.0,
             "sourceCount": counts.1,
             "trashCount": counts.2,

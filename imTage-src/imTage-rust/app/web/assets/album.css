@@ -260,7 +260,7 @@ body.settings-visible #wall-scrollbar {
 #empty { height: min(40vh, 340px); display: grid; place-content: center; text-align: center; padding: 24px; }
 #empty strong { font-size: 21px; font-weight: 700; letter-spacing: -.02em; }
 #empty p { font-size: 14px; color: #69696f; }
-#section-body :is(.album-section-card-details,.album-section-path,.album-section-star,.album-section-header,.album-section-breadcrumb,.album-section-empty,.album-section-cover > .album-section-icon) {
+#section-body :is(.album-section-card-details,.album-section-path,.album-section-empty,.album-section-cover > .album-section-icon) {
   transition: opacity var(--chrome-time) var(--motion);
 }
 #dock, #flash, #empty { transition: opacity var(--chrome-time) var(--motion); }
@@ -306,8 +306,7 @@ body.settings-visible #wall-scrollbar {
 body.settings-visible :is(#dock,#empty,#flash,#active-filters,#density-hud,.tag-qf-pop,.tag-multi-pill) { opacity: 0; pointer-events: none; }
 body.settings-visible :is(#wall,#section-body) { filter: blur(14px) saturate(1.1); }
 body.settings-visible .tile::after, body.settings-visible #app[data-selecting=true] .tile-mark,
-body.settings-visible #section-body :is(.album-section-card-details,.album-section-path,.album-section-star,.album-section-header,.album-section-breadcrumb,.album-section-empty,.album-section-cover > .album-section-icon) { opacity: 0; }
-body.settings-visible .album-section-carousel { scrollbar-color: transparent transparent; }
+body.settings-visible #section-body :is(.album-section-card-details,.album-section-path,.album-section-empty,.album-section-cover > .album-section-icon) { opacity: 0; }
 @media (max-width: 740px) {
   #app { --wall-inset: 7px; --pad: 17px; }
   .wall-sb-thumb { width: 4px; }

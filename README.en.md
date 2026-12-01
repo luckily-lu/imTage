@@ -229,7 +229,7 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
 ```
 
-Build outputs are written to `imTage-dist/` (git-ignored). See also: [Host API Reference](imTage-src/imTage-rust/host/README.md) · [DirectML Component Guide](imTage-src/imTage-rust/windows-amd/README.md) · [Windows Installer Guide](imTage-src/imTage-rust/windows-installer/README.md).
+Build outputs are written to `imTage-dist/` (git-ignored). See the [Host API Reference](imTage-src/imTage-rust/host/README.md) and the [Windows Installer and DirectML Guide](imTage-src/imTage-rust/windows-installer/README.md).
 
 </details>
 

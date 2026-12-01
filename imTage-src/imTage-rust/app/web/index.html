@@ -4,7 +4,6 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>imTage · Windows 相册</title>
   <link rel="stylesheet" href="./assets/album.css">
   <link rel="stylesheet" href="./assets/sections.css">
@@ -16,11 +15,12 @@
   <link rel="stylesheet" href="./assets/search-morph.css">
   <script defer src="./assets/glass-material.js"></script>
   <script defer src="./assets/icons.js"></script>
-  <script defer src="./assets/media.js"></script>
+  <script defer src="./assets/host-library.js"></script>
   <script defer src="./assets/popover.js"></script>
   <script defer src="./assets/sections.js"></script>
   <script defer src="./assets/viewer.js"></script>
   <script defer src="./assets/actions.js"></script>
+  <script defer src="./assets/desktop-settings.js"></script>
   <script defer src="./assets/settings.js"></script>
   <script defer src="./assets/glass-header.js"></script>
   <script defer src="./assets/search-morph.js"></script>
@@ -81,6 +81,6 @@
     <div id="flash" role="status" hidden><span></span><button id="undo" hidden>撤销</button></div>
   </div>
   <dialog id="settings-modal"></dialog>
-  <dialog id="viewer"></dialog><input id="import-files" type="file" accept="image/*" multiple hidden>
+  <dialog id="viewer"></dialog>
 </body>
 </html>

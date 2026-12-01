@@ -26,3 +26,21 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 构建脚本检查单文件 EXE 小于 2 GiB，再移入最终产物目录。加密载荷和带构建密码的清单只留在忽略的本机编译缓存。
 
 使用无人值守安装时，先阅读模型许可，明确同意后传 `/VERYSILENT /ACCEPTMODELLICENSE=1`。返回码 0 表示安装及模型推理检查成功。返回码 10 表示程序已安装，显卡检查失败。`/LOG="路径"` 可保存诊断信息。
+
+## DirectML 便携构建与诊断
+
+如需单独构建应用和 DirectML 运行库，在仓库根目录运行以下命令。
+
+```powershell
+pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
+```
+
+产物位于 `imTage-dist/rust/windows-DML-x64/`。打包脚本校验固定版本的 ONNX Runtime DirectML 1.24.4 Windows x64 wheel，并将 DLL 和上游声明提取到 `runtime-amd/`。可用 `-DirectMlWheel` 指定已有的同版本 wheel。便携运行时将从官方仓库取得的 `model.onnx`、`model.onnx.data` 和 `model_vocabulary.json` 放在程序旁的 `models/cl/`。
+
+在程序目录运行以下命令，把示例路径改成实际的 JPG 或 PNG 路径。便携构建请将 `runtime-directml` 改为 `runtime-amd`。`directml-auto` 自动选卡，调试时也可指定 `directml`（AMD）或 `directml-nvidia`（NVIDIA）。
+
+```powershell
+.\imtage-worker.exe --backend directml-auto --runtime-dir .\runtime-directml --model-root .\models\cl --image 'C:\path\sample.jpg' --profile-prefix "$env:TEMP\imtage-directml"
+```
+
+标准错误会显示选中的显卡。退出码为 0，且 JSON 中的 `provider` 为 `DmlExecutionProvider`、`directmlKernelEvents` 大于 0 时，表示 DirectML 已完成样图推理。

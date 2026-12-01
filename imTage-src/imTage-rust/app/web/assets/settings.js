@@ -1,18 +1,10 @@
 (() => {
   'use strict';
 
-  const number = new Intl.NumberFormat('zh-CN');
   const intervals = [3, 5, 10];
   const densities = [['large', '大缩略图'], ['standard', '标准缩略图'], ['small', '小缩略图']];
   const densityLabels = Object.fromEntries(densities);
   let session;
-
-  function refresh(photos) {
-    if (!session || window.imTageDesktop) return;
-    const count = new Set(photos.map(photo => photo.id)).size;
-    const folders = new Set(photos.map(photo => photo.folder).filter(Boolean)).size;
-    session.summary.textContent = number.format(count) + ' 张照片 · ' + number.format(folders) + ' 个文件夹';
-  }
 
   function close(restoreFocus = false) {
     if (!session || session.closing) return;
@@ -44,7 +36,7 @@
     else close(true);
   }
 
-  function open({ photos, settings, onImport, onSetting, onClosed, trigger = document.activeElement }) {
+  function open({ settings, onSetting, onClosed, trigger = document.activeElement }) {
     if (session) return;
     const dialog = document.getElementById('settings-modal');
     const events = new AbortController();
@@ -75,7 +67,7 @@
           </div>
           <div class="settings-library-tools">
             <button class="settings-import liquid-glass" type="button">
-              <span data-tab-icon="plus" aria-hidden="true"></span>选取图片
+              <span data-tab-icon="plus" aria-hidden="true"></span>导入文件夹
             </button>
           </div>
         </div>
@@ -107,45 +99,10 @@
                 </button>
               </div>
             </section>
-            <section role="tabpanel" id="settings-library" aria-labelledby="settings-library-tab" hidden>
-              <div class="settings-group">
-                <div class="settings-row">
-                  <div><span class="settings-label">预览中的照片</span><span class="settings-detail" data-summary></span></div>
-                </div>
-                <div class="settings-row">
-                  <div><span class="settings-label">文件夹导入与管理</span><span class="settings-detail">文件夹索引与缩略图由 Windows 主机管理</span></div>
-                  <span class="settings-value">离线预览</span>
-                </div>
-              </div>
-            </section>
-            <section role="tabpanel" id="settings-tagging" aria-labelledby="settings-tagging-tab" hidden>
-              <div class="settings-group">
-                <div class="settings-row">
-                  <div><span class="settings-label">自动标签标注</span><span class="settings-detail">CL Tagger v2 推理与进度管理仅在 Windows 应用可用</span></div>
-                  <span class="settings-value">离线预览</span>
-                </div>
-              </div>
-            </section>
-            <section role="tabpanel" id="settings-host" aria-labelledby="settings-host-tab" hidden>
-              <div class="settings-group">
-                <div class="settings-row">
-                  <div><span class="settings-label">主机连接</span><span class="settings-detail">在 Windows 应用中管理局域网共享与配对</span></div>
-                  <span class="settings-value">离线</span>
-                </div>
-              </div>
-            </section>
-            <section role="tabpanel" id="settings-about" aria-labelledby="settings-about-tab" hidden>
-              <div class="settings-group">
-                <div class="settings-row">
-                  <div><span class="settings-label">当前版本</span><span class="settings-detail">imTage 静态图片图库</span></div>
-                  <span class="settings-value">v1.1.2</span>
-                </div>
-                <div class="settings-row">
-                  <div><span class="settings-label">项目源站</span><span class="settings-detail host-mono">https://github.com/luckily-lu/imTage</span></div>
-                  <span class="settings-value">GitHub</span>
-                </div>
-              </div>
-            </section>
+            <section role="tabpanel" id="settings-library" aria-labelledby="settings-library-tab" hidden></section>
+            <section role="tabpanel" id="settings-tagging" aria-labelledby="settings-tagging-tab" hidden></section>
+            <section role="tabpanel" id="settings-host" aria-labelledby="settings-host-tab" hidden></section>
+            <section role="tabpanel" id="settings-about" aria-labelledby="settings-about-tab" hidden></section>
           </div>
         </div>
         <button class="settings-back liquid-glass" type="button" aria-label="关闭设置" title="关闭设置（Esc）">
@@ -232,10 +189,8 @@
       dialog, events, trigger, onClosed, closing: false,
       reduced: settings.reduceMotion, seconds: settings.seconds,
       density: densityLabels[settings.density] ? settings.density : 'standard',
-      summary: dialog.querySelector('[data-summary]'),
     };
     session = current;
-    refresh(photos);
     durationText.textContent = current.seconds + ' 秒';
     densityText.textContent = densityLabels[current.density];
     motion.setAttribute('aria-checked', String(current.reduced));
@@ -278,7 +233,7 @@
       onSetting('reduceMotion', current.reduced);
     }, listener);
     dialog.querySelector('.settings-back').addEventListener('click', e => close(e.detail === 0), listener);
-    const importFolder = window.imTageDesktop ? window.DesktopSettings.mount(dialog, events.signal) : onImport;
+    const importFolder = window.DesktopSettings.mount(dialog, events.signal);
     dialog.querySelector('.settings-import').addEventListener('click', e => {
       if (e.detail > 0) e.currentTarget.blur();
       activateTab(dialog.querySelector('#settings-library-tab'));
@@ -304,5 +259,5 @@
     dialog.classList.add('settings-entered');
   }
 
-  window.AlbumSettings = { open, close, refresh, isOpen: () => Boolean(session) };
+  window.AlbumSettings = { open, close, isOpen: () => Boolean(session) };
 })();

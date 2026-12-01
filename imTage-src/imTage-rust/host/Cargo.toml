@@ -3,9 +3,6 @@ name = "imtage-host"
 version = "1.1.2"
 edition = "2024"
 
-[features]
-rtx4070s = []
-
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
