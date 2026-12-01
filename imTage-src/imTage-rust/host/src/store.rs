@@ -504,7 +504,6 @@ pub struct Host {
     pub worker: PathBuf,
     pub scan_cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     pub tagger: Arc<crate::tagging::Tagger>,
-    pub thumb_rebuilder: Arc<crate::thumb_rebuild::ThumbRebuilder>,
     pub model: PathBuf,
     pub runtime: PathBuf,
     pub tag_backend: TagBackend,
@@ -847,7 +846,6 @@ impl Host {
             reads,
             scan_cancels: Mutex::new(HashMap::new()),
             tagger: Arc::new(crate::tagging::Tagger::new()),
-            thumb_rebuilder: Arc::new(crate::thumb_rebuild::ThumbRebuilder::new()),
             data,
             worker,
             model,
@@ -1051,7 +1049,6 @@ impl Host {
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum::<u64>();
         let tagging = self.tagger.brief(&db)?;
-        let thumb_rebuild = self.thumb_rebuilder.brief(&db, &self.data)?;
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "photoCount": counts.0,
@@ -1068,7 +1065,6 @@ impl Host {
             "clReady": self.cl_ready(),
             "vectorReady": false,
             "tagging": tagging,
-            "thumbRebuild": thumb_rebuild,
             "devices": devices,
             "port": self.lan_port,
             "fingerprint": self.fingerprint,

@@ -74,9 +74,9 @@
       }
       if (density.length) browsing.push({label: customCols != null ? `网格密度 · ${customCols} 列` : '网格密度', icon:'grid', submenu:true,
         run:()=>showMenu(more,'网格密度',[density])});
-      const refresh = {label:'刷新并扫描', icon:'refresh', key:'Ctrl+R', run:()=>{
+      const refresh = {label:'刷新', icon:'refresh', key:'Ctrl+R', run:()=>{
         if (state.sort === 'random') api.reshuffle();
-        api.refreshAndRescan();
+        api.refresh();
       }};
       showMenu(more, '浏览选项', [browsing, management, [refresh]]);
     });
@@ -250,7 +250,7 @@
         if (event.repeat) return;
         api.closeMenu(true);
         if (api.isGrid() && state.sort === 'random' && !isTrash()) changeSort('random', true);
-        else api.refreshAndRescan();
+        else api.refresh();
         return;
       }
       if (!api.isGrid() || api.menuOpen()) return;

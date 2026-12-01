@@ -66,6 +66,11 @@ impl PackWriter {
         }
     }
 
+    pub fn reset(&mut self, next_pack: i64) {
+        self.active = None;
+        self.next_pack = self.next_pack.max(next_pack);
+    }
+
     pub fn append_batch(
         &mut self,
         tx: &Connection,
@@ -951,11 +956,6 @@ pub fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn decode_and_thumb_only(path: &Path) -> Result<Vec<u8>> {
-    let bytes = read_image_bytes(path)?;
-    decode_and_thumb_from_bytes(&bytes).map(|x| x.3)
-}
-
 fn decode_and_thumb(path: &Path) -> Result<(u32, u32, &'static str, Vec<u8>)> {
     let bytes = read_image_bytes(path)?;
     decode_and_thumb_from_bytes(&bytes)
@@ -1324,6 +1324,91 @@ pub fn repair_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
     }
     tx.commit()?;
     Ok(webp)
+}
+
+pub fn clear_finished_tasks(host: &Host) -> Result<Value> {
+    let mut db = host.db()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let cleared = tx.execute(
+        "delete from tasks where state not in ('queued','counting','running')",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(json!({ "ok": true, "cleared": cleared }))
+}
+
+fn parse_pack_index(file_name: &str) -> Option<i64> {
+    let rest = file_name.strip_prefix("thumb-")?.strip_suffix(".pack")?;
+    rest.parse::<i64>().ok().filter(|&n| n >= 0)
+}
+
+pub fn clear_thumbs(host: &Host) -> Result<Value> {
+    let mut db = host.db()?;
+    let active: i64 = db.query_row(
+        "select count(*) from tasks where state in ('queued','counting','running')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(active == 0, "扫描任务进行中，请等待完成或取消后再清理缩略图");
+
+    let mut pw = host.pack_writer.lock().unwrap();
+    let stored_next = setting(&db, "next_pack")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut next_pack = stored_next;
+    // Close active pack file handle before removing .pack files on Windows.
+    pw.reset(next_pack);
+
+    let mut removed_packs = 0u64;
+    let mut reclaimed_pack_bytes = 0u64;
+    let packs_dir = host.data.join("packs");
+    if let Ok(entries) = std::fs::read_dir(&packs_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(idx) = parse_pack_index(name_str) else {
+                continue;
+            };
+            if idx >= next_pack {
+                next_pack = idx + 1;
+            }
+            let path = entry.path();
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                removed_packs += 1;
+                reclaimed_pack_bytes = reclaimed_pack_bytes.saturating_add(len);
+            }
+        }
+    }
+    pw.reset(next_pack);
+
+    let reclaimed_preview_bytes = host.preview_cache.clear();
+
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let reset_photos = tx.execute(
+        "update photos set pack=null, off=null, len=null, thumb_version=0 where pack is not null or thumb_version>0",
+        [],
+    )?;
+    tx.execute("delete from pack_meta", [])?;
+    tx.execute("update folder_stats set cover_thumb=0", [])?;
+    set(&tx, "next_pack", &next_pack.to_string())?;
+    bump(&tx)?;
+    tx.commit()?;
+    drop(pw);
+    drop(db);
+    host.checkpoint_passive();
+
+    Ok(json!({
+        "ok": true,
+        "resetPhotos": reset_photos,
+        "removedPacks": removed_packs,
+        "reclaimedPackBytes": reclaimed_pack_bytes,
+        "reclaimedPreviewBytes": reclaimed_preview_bytes,
+        "reclaimedBytes": reclaimed_pack_bytes.saturating_add(reclaimed_preview_bytes),
+    }))
 }
 
 enum WalkMsg {
@@ -2639,5 +2724,17 @@ mod tests {
         std::fs::write(pack_path(&dir, 0), b"short").unwrap();
         assert_eq!(audit_packs(&mut db, &dir).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waterfall_thumb_dims_match_plan_a() {
+        assert_eq!(calc_waterfall_thumb_dims(1000, 1000), (480, 480));
+        assert_eq!(calc_waterfall_thumb_dims(1200, 1600), (480, 640));
+        assert_eq!(calc_waterfall_thumb_dims(1080, 1920), (480, 853));
+        assert_eq!(calc_waterfall_thumb_dims(2560, 1440), (480, 270));
+        assert_eq!(calc_waterfall_thumb_dims(3440, 1440), (645, 270));
+        assert_eq!(calc_waterfall_thumb_dims(5120, 1440), (960, 270));
+        assert_eq!(calc_waterfall_thumb_dims(1000, 4000), (360, 1440));
+        assert_eq!(calc_waterfall_thumb_dims(300, 400), (300, 400));
     }
 }

@@ -263,6 +263,14 @@
     };
     rescanWatchTimer=setTimeout(tick,1500);
   }
+  async function refreshOnly(){
+    try{
+      await refreshLibrary();
+      notice("已刷新当前页");
+    }catch(err){
+      notice(err?.message||"已刷新当前页");
+    }
+  }
   async function refreshAndRescan(){
     const startRev=Number(live.current()?.revision??0);
     const refreshTask=refreshLibrary();
@@ -1329,7 +1337,7 @@
     if(event.key!=="Escape"||event.defaultPrevented||document.querySelector("dialog[open]")||AlbumSettings.isOpen()||AlbumPopover.isOpen()||event.target.matches("input,textarea"))return;
     if(quickFilter?.isOpen())closeQuickFilter();else if(state.selectMode)clearSelection(true);else if(searchMorph.isOpen())setSearch(false,true);else if(isInlineTagPhotos())exitInlineTagPhotos(true);else if(!isGrid()&&state.page==="tags"&&(state.tagDraft.include.length||state.tagDraft.exclude.length)){state.tagDraft={include:[],exclude:[]};if(!AlbumSections.updateHostDraft?.($("section-body"),state.tagDraft))render();}else if(path.length)back();
   });
-  const api={state,render,items,isGrid,isFavorite,reshuffle,notice,undo,scrollWall,clearSelection,selectAll,favorite,recycle,refreshAndRescan,restore:rows=>recycle(rows,false),
+  const api={state,render,items,isGrid,isFavorite,reshuffle,notice,undo,scrollWall,clearSelection,selectAll,favorite,recycle,refresh:refreshOnly,refreshAndRescan,restore:rows=>recycle(rows,false),
     selectFilters:kind=>chooseFilter(kind),
     systemRecycle:p=>hostChange("system_recycle",[p],{confirmed:true},"已移至系统回收站"),
     customColumns:()=>sessionColumns,

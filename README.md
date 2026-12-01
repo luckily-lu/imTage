@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.2" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.3" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-stack.svg" alt="Engine Rust WebView2" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-gpu.svg" alt="DirectML AMD NVIDIA" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-offline.svg" alt="Windows x64 100% Offline" height="26" />&nbsp;
@@ -19,7 +19,7 @@
 
 <p>
   <strong>简体中文</strong> · <a href="README.en.md">English</a> &nbsp;|&nbsp;
-  <a href="https://github.com/luckily-lu/imTage/releases/tag/v1.1.2"><strong>下载 Windows 安装器 (v1.1.2)</strong></a> ·
+  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>下载 Windows 安装器 (v1.1.3)</strong></a> ·
   <a href="#功能演示">功能演示</a> ·
   <a href="#核心优势">核心优势</a> ·
   <a href="#快速开始">快速开始</a> ·
@@ -56,7 +56,7 @@
   </tr>
 </table>
 
-- **高频顺手交互**：支持最新导入 / 匹配度 / 随机排序、方向键 `↑` / `↓` 顺滑翻页、双击多选 + `Shift` 连选批量收藏/回收，以及 `Ctrl+R` 增量重扫。
+- **高频顺手交互**：支持最新导入 / 匹配度 / 随机排序、方向键 `↑` / `↓` 顺滑翻页、双击多选 + `Shift` 连选批量收藏/回收，以及 `Ctrl+R` 刷新当前页。
 - **双层删除保护**：`Delete` 移入应用内回收站并支持 `Ctrl+Z` 一键撤回（不碰原图），确认清理磁盘时再按需移至 Windows 系统回收站。
 
 ### 液态玻璃筛选 × 两级中文标签工作区
@@ -120,7 +120,7 @@
 
 Windows 单文件安装器包含应用、DirectML 和加密模型。
 
-1. **下载安装器**。从 [v1.1.2 Release](https://github.com/luckily-lu/imTage/releases/tag/v1.1.2) 下载 `imTage-Setup-x64-v1.1.2.exe`（约 1.93 GiB）。同页提供 `SHA256SUMS.txt`。
+1. **下载安装器**。从 [最新 Release](https://github.com/luckily-lu/imTage/releases/latest) 下载 `imTage-Setup-x64-v1.1.3.exe`（约 1.93 GiB）。同页提供 `SHA256SUMS.txt`。
 2. **自动部署与自检**。同意 **CL Tagger v2** 模型许可并选择安装路径后，安装器会解包并按 SHA-256 校验随附模型，安装随附的 DirectML，再执行一次 GPU 推理自检。
 3. **导入文件夹即看**：打开 `imTage`，点击「导入文件夹」选择你的本地图库目录即可开始使用。
 
@@ -161,7 +161,7 @@ Windows 单文件安装器包含应用、DirectML 和加密模型。
 <details>
 <summary><strong>导入后原图在资源管理器中被移动、替换或删除怎么办？</strong></summary>
 
-imTage 不复制原图。在磁盘上增删改文件后，在应用内按 `Ctrl+R`（或点击右上角 `••• → 刷新并扫描`）即可完成增量重扫并同步索引状态。
+在磁盘上增删改文件后，打开「设置 → 图库与文件夹」，对相应文件夹选择「重新扫描」即可同步索引。导入了多个文件夹时，可以选择「全部重扫」。
 
 </details>
 

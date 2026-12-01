@@ -163,7 +163,6 @@ fn get(client: &Client, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
             | "/v1/admin/status"
             | "/v1/admin/tasks"
             | "/v1/admin/tagging"
-            | "/v1/admin/thumbs/rebuild"
     );
     if !allowed_query {
         let Some(rest) = path.strip_prefix("/v1/photos/") else {
@@ -339,12 +338,11 @@ fn post(client: &Client, request: &Request<Vec<u8>>, owner: &Window) -> Response
         | "/v1/admin/tagging/retry-failed"
         | "/v1/admin/tagging/retag"
         | "/v1/admin/tasks/cancel"
+        | "/v1/admin/tasks/clear"
         | "/v1/admin/sources/update"
         | "/v1/admin/sources/remove"
         | "/v1/admin/archived/purge"
-        | "/v1/admin/thumbs/rebuild/start"
-        | "/v1/admin/thumbs/rebuild/pause"
-        | "/v1/admin/thumbs/prune" => {
+        | "/v1/admin/thumbs/clear" => {
             client.post(path, value)
         }
         "/desktop/open-url" => {
