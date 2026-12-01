@@ -5,8 +5,9 @@
 <h1>imTage</h1>
 
 <p>
-  <strong>离线本地静态图片图库与 AI 智能标签工作台</strong><br />
-  Rust 原生零复制索引 · 本地 CL Tagger v2 自动打标 · 通透毛玻璃相册与纯黑看图器
+  <strong>成人向（NSFW）图片的本地离线图库与 AI 标签工作台</strong><br />
+  Rust 原生零复制索引 · 本地 CL Tagger v2 自动打标 · 通透毛玻璃相册与纯黑看图器<br />
+  imTage 主要用于在本机浏览和整理成人向图片，自动打标与标签检索也围绕这一用途设计。
 </p>
 
 <p align="center">
@@ -103,7 +104,7 @@
   <tr>
     <td width="50%" valign="top">
       <strong>借助 CL Tagger 模型拥有 106,536 个不同标签</strong><br />
-      CL Tagger v2.00 的词表涵盖画面内容、角色和作品等类别。自动生成的标签可在中文标签工作区按分类浏览，也能用中英文关键词搜索。
+      CL Tagger v2.00 的词表涵盖画面内容、角色和作品等类别。整理 NSFW 图库时，可以用自动生成的标签分类浏览，用中英文关键词搜索，也可以组合包含与排除条件缩小范围。
     </td>
     <td width="50%" valign="top">
       <strong>百万张图库的标签注入浏览</strong><br />
