@@ -235,7 +235,15 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
 
 ---
 
-## 开源协议与致谢
+## 特别致谢
+
+本项目利用了 [cella110n](https://huggingface.co/cella110n) 训练的优秀标注模型 [CL Tagger v2](https://huggingface.co/cella110n/cl_tagger_v2)。如果没有此模型，这个应用是不可能实现的。在此我衷心感谢。
+
+本项目最初受到 **[illuTag](https://github.com/YazawaSunrise/illuTag)** 的灵感启发构建，它提供很重要的想法与思路，在此非常的感谢。
+
+---
+
+## 开源协议
 
 - **imTage 源代码** 采用 [MIT License](LICENSE) 开源许可（Copyright © 2026 luckily-lu）。
 - **CL Tagger v2.00** 模型由 [cella110n](https://huggingface.co/cella110n/cl_tagger_v2) 发布，适用 [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md)，经[作者特别授权](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2)随本项目的 Windows 安装器免费分发。安装器提供许可全文，明确同意后才解包和启用模型。
