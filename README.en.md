@@ -5,8 +5,9 @@
 <h1>imTage</h1>
 
 <p>
-  <strong>Offline Local Photo Library &amp; AI Auto-Tagging Workspace</strong><br />
-  Zero-Copy Native Rust Indexing · Local CL Tagger v2 Auto-Tagging · Frosted-Glass Gallery &amp; Pure-Black Viewer
+  <strong>Offline Library &amp; AI Tagging Workspace for Adult (NSFW) Images</strong><br />
+  Zero-Copy Native Rust Indexing · Local CL Tagger v2 Auto-Tagging · Frosted-Glass Gallery &amp; Pure-Black Viewer<br />
+  imTage is built for browsing and organizing adult image collections on your own computer. Automatic tagging and tag search are designed for these collections.
 </p>
 
 <p align="center">
@@ -103,7 +104,7 @@
   <tr>
     <td width="50%" valign="top">
       <strong>106,536 Distinct Tags with CL Tagger</strong><br />
-      CL Tagger v2.00 covers image content, characters, source works, and more. Browse generated tags by category in the Chinese tag workspace, or search for them in Chinese or English.
+      CL Tagger v2.00 covers image content, characters, source works, and more. In an NSFW library, you can browse generated tags by category, search in Chinese or English, and combine include and exclude filters to narrow down the results.
     </td>
     <td width="50%" valign="top">
       <strong>Tag Browsing in Million-Image Libraries</strong><br />
@@ -234,7 +235,15 @@ Build outputs are written to `imTage-dist/` (git-ignored). See the [Host API Ref
 
 ---
 
-## License & Acknowledgments
+## Special Thanks
+
+This app was made possible by [CL Tagger v2](https://huggingface.co/cella110n/cl_tagger_v2), the excellent tagging model trained by [cella110n](https://huggingface.co/cella110n). My sincere thanks to cella110n.
+
+**[illuTag](https://github.com/YazawaSunrise/illuTag)** inspired the original design of imTage and gave me several important ideas for the project. Many thanks to its creator.
+
+---
+
+## License
 
 - **imTage source code** is released under the [MIT License](LICENSE) (Copyright © 2026 luckily-lu).
 - **CL Tagger v2.00** by [cella110n](https://huggingface.co/cella110n/cl_tagger_v2) is subject to the [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md). The free Windows installer includes it under the [author's specific permission](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2). Setup displays the full license and requires acceptance before extracting or enabling the model.
