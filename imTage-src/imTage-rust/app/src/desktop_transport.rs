@@ -330,7 +330,8 @@ fn post(client: &Client, request: &Request<Vec<u8>>, owner: &Window) -> Response
                 client.post(path, value)
             }
         }
-        "/v1/admin/settings"
+        "/v1/query/cancel"
+        | "/v1/admin/settings"
         | "/v1/admin/pair-code"
         | "/v1/admin/revoke"
         | "/v1/admin/tagging/start"

@@ -156,6 +156,7 @@
       }
       header.querySelector('[data-panel-title]').textContent = active.textContent.trim();
       scroll.scrollTop = 0;
+      dialog.dispatchEvent(new Event('settings-tab-changed'));
     }
     for (const tab of tabs) tab.addEventListener('click', event => {
       activateTab(tab);

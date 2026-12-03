@@ -226,8 +226,8 @@
     }
 
     function updateTabDots() {
-      const scanning = Boolean(tasks?.items?.some(t => ["queued", "counting", "running"].includes(t.state)));
-      const taggingActive = Boolean(tagging && ["loading_model", "running", "stopping"].includes(tagging.state));
+      const scanning = Boolean(status?.activeScans);
+      const taggingActive = ["loading_model", "running", "stopping"].includes(status?.tagging?.state);
       if (libDot) libDot.hidden = !scanning;
       if (tagDot) tagDot.hidden = !taggingActive;
     }
@@ -1180,10 +1180,10 @@
 
     function draw() {
       updateTabDots();
-      drawLibrary();
-      drawTagging();
-      drawHost();
-      drawAbout();
+      if (!library.hidden) drawLibrary();
+      if (!taggingEl.hidden) drawTagging();
+      if (!host.hidden) drawHost();
+      if (!aboutEl.hidden) drawAbout();
     }
 
     async function reload() {
@@ -1193,24 +1193,25 @@
       try {
         const [next, jobs, tagInfo] = await Promise.all([
           request("/v1/admin/status", undefined, signal),
-          request("/v1/admin/tasks", undefined, signal),
-          request("/v1/admin/tagging", undefined, signal),
+          library.hidden ? undefined : request("/v1/admin/tasks", undefined, signal),
+          taggingEl.hidden ? undefined : request("/v1/admin/tagging", undefined, signal),
         ]);
         if (signal.aborted || busy) return;
         if (revision !== undefined && revision !== next.revision) refreshWall();
         revision = next.revision;
         status = next;
-        tasks = jobs;
-        tagging = tagInfo;
+        if (jobs) tasks = jobs;
+        if (tagInfo) tagging = tagInfo;
         draw();
       } catch (error) {
         if (!signal.aborted) say(error.message);
       } finally {
         fetching = false;
         if (!signal.aborted) {
-          const fast = tasks?.items?.some(t => ["queued", "counting", "running"].includes(t.state))
-            || ["loading_model", "running", "stopping"].includes(tagging?.state);
-          timer = setTimeout(reload, fast ? 800 : 4000);
+          const fast = (!library.hidden && status?.activeScans)
+            || (!taggingEl.hidden && ["loading_model", "running", "stopping"].includes(status?.tagging?.state));
+          timer = setTimeout(reload, tabChanged ? 0 : fast ? 800 : 4000);
+          tabChanged = false;
         }
       }
     }
@@ -1242,6 +1243,11 @@
       presentDrop = undefined;
       tagRefs = null;
     }, { once: true });
+    let tabChanged = false;
+    dialog.addEventListener("settings-tab-changed", () => {
+      if (fetching) tabChanged = true;
+      else reload();
+    }, {signal});
     reload();
     return importFolder;
   }

@@ -161,3 +161,73 @@ create table if not exists requests(client text not null,key text not null,hash 
 create table if not exists tombstones(photo integer primary key,revision integer not null);
 create table if not exists task_errors(id integer primary key autoincrement,task integer not null references tasks(id) on delete cascade,path text not null,message text not null,created_at integer not null);
 create index if not exists task_errors_by_task on task_errors(task,id);
+
+create table if not exists folder_tag_summaries(
+ folder integer primary key references folders(id) on delete cascade,
+ token text not null, payload blob
+);
+create table if not exists folder_tag_parts(
+ folder integer not null references folders(id) on delete cascade,block integer not null,payload blob not null,
+ primary key(folder,block)
+) without rowid;
+create trigger if not exists tag_part_photo_au after update of id,folder,archived,missing,recycled,imported,thumb_version on photos
+when (old.id,old.folder,old.archived,old.missing,old.recycled,old.imported,old.thumb_version)
+  is not (new.id,new.folder,new.archived,new.missing,new.recycled,new.imported,new.thumb_version) begin
+ delete from folder_tag_parts where (folder,block) in ((old.folder,old.id >> 13),(new.folder,new.id >> 13));
+ delete from folder_tag_summaries where old.id!=new.id and folder in (old.folder,new.folder);
+end;
+create trigger if not exists tag_part_photo_bd before delete on photos begin
+ delete from folder_tag_parts where folder=old.folder and block=(old.id >> 13);
+end;
+create trigger if not exists tag_part_assignment_ai after insert on assignments when new.weight_q is not null begin
+ delete from folder_tag_parts where folder=(select folder from photos where id=new.photo) and block=(new.photo >> 13);
+end;
+create trigger if not exists tag_part_assignment_ad after delete on assignments when old.weight_q is not null begin
+ delete from folder_tag_parts where folder=(select folder from photos where id=old.photo) and block=(old.photo >> 13);
+end;
+create trigger if not exists tag_part_assignment_au after update of tid,photo,weight_q on assignments
+when (old.tid,old.photo,old.weight_q) is not (new.tid,new.photo,new.weight_q) begin
+ delete from folder_tag_parts where (folder,block) in (select folder,id >> 13 from photos where id in (old.photo,new.photo));
+end;
+create trigger if not exists tag_part_category_ai after insert on categories
+when exists(select 1 from assignments where tid=new.tid and weight_q is not null) begin delete from folder_tag_parts; end;
+create trigger if not exists tag_part_category_ad after delete on categories begin delete from folder_tag_parts; end;
+create trigger if not exists tag_part_category_au after update on categories begin delete from folder_tag_parts; end;
+create trigger if not exists tag_part_visibility_au after update of hidden on tags when old.hidden!=new.hidden begin
+ delete from folder_tag_parts;
+end;
+create trigger if not exists summary_photo_au after update of folder,archived,missing,recycled,imported,thumb_version on photos
+when (old.folder,old.archived,old.missing,old.recycled,old.imported,old.thumb_version)
+  is not (new.folder,new.archived,new.missing,new.recycled,new.imported,new.thumb_version) begin
+ delete from folder_tag_summaries where folder in (old.folder,new.folder);
+end;
+create trigger if not exists summary_photo_bd before delete on photos begin
+ delete from folder_tag_summaries where folder=old.folder;
+end;
+create trigger if not exists summary_assignment_ai after insert on assignments when new.weight_q is not null begin
+ delete from folder_tag_summaries where folder=(select folder from photos where id=new.photo);
+end;
+create trigger if not exists summary_assignment_ad after delete on assignments when old.weight_q is not null begin
+ delete from folder_tag_summaries where folder=(select folder from photos where id=old.photo);
+end;
+create trigger if not exists summary_assignment_au after update of tid,photo,weight_q on assignments
+when (old.tid,old.photo,old.weight_q) is not (new.tid,new.photo,new.weight_q) begin
+ delete from folder_tag_summaries where folder in (select folder from photos where id in (old.photo,new.photo));
+end;
+create trigger if not exists summary_category_ai after insert on categories
+when exists(select 1 from assignments where tid=new.tid and weight_q is not null) begin
+ delete from folder_tag_summaries;
+end;
+create trigger if not exists summary_category_ad after delete on categories begin delete from folder_tag_summaries; end;
+create trigger if not exists summary_category_au after update on categories begin delete from folder_tag_summaries; end;
+create trigger if not exists summary_visibility_au after update of hidden on tags when old.hidden!=new.hidden begin
+ delete from folder_tag_summaries;
+end;
+
+create table if not exists short_name_blocks(block integer primary key,token text not null,bits blob);
+create trigger if not exists short_name_ai after insert on photos begin
+ delete from short_name_blocks where block=(new.id-1)/4096;
+end;
+create trigger if not exists short_name_au after update of name,id on photos when old.name!=new.name or old.id!=new.id begin
+ delete from short_name_blocks where block=(new.id-1)/4096;
+end;

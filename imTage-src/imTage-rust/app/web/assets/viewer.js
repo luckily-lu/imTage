@@ -38,6 +38,7 @@
     let pendingTarget = null, navDir = 0, confirmDialogOpen = false, panelConfirmClose = null;
     let sessionZoom = { mode: "fit", scale: 1 };
     let loadMore = options.loadMore, moreRequest, busy = false;
+    let loadPrevious, previousRequest;
     let sequence = new AbortController(), refreshing, refreshFailed = false, tagWrite;
     const details = new WeakMap();
     let originalRequest, displayedUrl, decodingUrl;
@@ -187,12 +188,14 @@
       items = [];
       index = -1;
       loadMore = moreRequest = undefined;
+      loadPrevious = previousRequest = undefined;
       refreshFailed = false;
       clearTimeout(timer);
       refreshing = options.reloadSequence(current, signal).then(result => {
         if (signal.aborted) return;
         items = result.items;
         loadMore = result.loadMore;
+        loadPrevious = result.loadPrevious;
         index = items.findIndex(item => item.id === current.id);
         if (pendingTarget !== null) pendingTarget = index;
         if (!items.length) running = false;
@@ -730,7 +733,7 @@
         const thumb = element("button"), img = element("img");
         thumb.type = "button";
         thumb.title = item.title;
-        thumb.setAttribute("aria-label", "第 " + (position + 1) + " 张，" + item.title);
+        thumb.setAttribute("aria-label", loadPrevious ? item.title : "第 " + (position + 1) + " 张，" + item.title);
         if (index === position) thumb.setAttribute("aria-current", "true");
         img.src = item.thumb || item.src;
         img.alt = "";
@@ -758,7 +761,7 @@
       const count = get("count");
       if (refreshing) count.textContent = "正在更新筛选…";
       else if (refreshFailed) count.textContent = "更新失败，翻页重试";
-      else if (index >= 0) count.textContent = (index + 1) + " / " + items.length;
+      else if (index >= 0) count.textContent = loadPrevious ? "附近已载入 " + items.length + " 张" : (index + 1) + " / " + items.length;
       else count.textContent = items.length ? "当前照片不在筛选结果中" : "无匹配照片";
       back.title = playMode ? "退出播放" : "返回相册";
       back.setAttribute("aria-label", back.title);
@@ -768,7 +771,7 @@
       fullscreen.setAttribute("aria-label", fullscreen.title);
       fullscreen.innerHTML = icon(isFull ? "shrink" : "screen", 15);
       const empty = !items.length && !refreshing && !refreshFailed;
-      prev.disabled = empty || index === 0;
+      prev.disabled = empty || (index === 0 && !loadPrevious);
       next.disabled = empty || (index >= 0 && index === items.length - 1 && !loadMore);
     }
 
@@ -1230,7 +1233,7 @@
       img.onerror = () => commit(false, item.originalSrc ? "无法解码原图" : "原图丢失");
       if (item.originalSrc) {
         originalRequest = new AbortController();
-        fetch(item.originalSrc, {signal: originalRequest.signal}).then(async response => {
+        fetch(item.originalSrc, {signal: originalRequest.signal, priority:"high"}).then(async response => {
           if (!response.ok) {commit(false, response.status === 404 ? "原图丢失" : "暂时无法读取原图"); return;}
           const bytes = await response.blob();
           if (token !== request || currentSession !== session) return;
@@ -1292,8 +1295,23 @@
       if (refreshing) await refreshing;
       const outdated = () => signal.aborted || request !== ticket || leaving || (automatic && !running);
       if (outdated() || !items.length) return;
-      if (direction > 0 && (pendingTarget ?? index) === items.length - 1 && loadMore) {
-        try {await morePhotos();}
+      const needPrevious = direction < 0 && (pendingTarget ?? index) === 0 && loadPrevious;
+      if (needPrevious || (direction > 0 && (pendingTarget ?? index) === items.length - 1 && loadMore)) {
+        try {
+          if (!needPrevious) await morePhotos();
+          else {
+            if (!previousRequest) previousRequest = loadPrevious(items[0], signal).then(page => {
+              if (signal.aborted) return;
+              const current = photo(), pending = items[pendingTarget];
+              items.unshift(...page.rows);
+              index = items.indexOf(current);
+              if (pending) pendingTarget = items.indexOf(pending);
+              if (!page.hasPrevious) loadPrevious = undefined;
+              renderSequence();
+            }).finally(() => {if (!signal.aborted) previousRequest = undefined;});
+            await previousRequest;
+          }
+        }
         catch (err) {
           if (outdated()) return;
           if (err.code === "reader_changed" && retryCursor) {

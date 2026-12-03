@@ -174,6 +174,7 @@ fn show_system_menu(window: &Window) {
 }
 
 enum DesktopEvent {
+    HostStarted,
     Close { keep_running: bool },
     Fullscreen(bool),
     Dropped(PathBuf),
@@ -187,6 +188,23 @@ enum DesktopEvent {
     RequestClose,
 }
 
+#[derive(Clone)]
+struct StartupTrace {
+    start: std::time::Instant,
+    path: Option<PathBuf>,
+}
+
+impl StartupTrace {
+    fn mark(&self, stage: &str) {
+        use std::io::Write;
+        if let Some(path) = &self.path {
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(file, "{}\t{}\t{}", std::process::id(), stage, self.start.elapsed().as_millis());
+            }
+        }
+    }
+}
+
 fn app_document(url: &str) -> bool {
     matches!(
         url,
@@ -198,10 +216,10 @@ type Job = (Request<Vec<u8>>, RequestAsyncResponder);
 
 // Multiple thumbnails may decode concurrently. Disk, host and native picker waits
 // must never run on the WebView's message pump.
-fn resources(client: &Client, window: &Arc<Window>) -> Result<mpsc::Sender<Job>> {
+fn resources(client: &Client, window: &Arc<Window>, workers: usize) -> Result<mpsc::Sender<Job>> {
     let (tx, rx) = mpsc::channel::<Job>();
     let rx = Arc::new(Mutex::new(rx));
-    for index in 0..6 {
+    for index in 0..workers {
         let rx = rx.clone();
         let client = client.clone();
         let window = Arc::downgrade(window);
@@ -220,7 +238,9 @@ fn resources(client: &Client, window: &Arc<Window>) -> Result<mpsc::Sender<Job>>
 }
 
 struct Desktop {
-    client: Client,
+    trace: StartupTrace,
+    client: Option<Client>,
+    startup: Option<std::thread::JoinHandle<Result<Client>>>,
     events: EventLoopProxy<DesktopEvent>,
     // Destroy the child controller before destroying the parent HWND.
     view: Option<WebView>,
@@ -250,7 +270,7 @@ impl Desktop {
             return;
         }
         self.closing = true;
-        let client = self.client.clone();
+        let Some(client) = self.client.clone() else { return };
         let proxy = self.events.clone();
         std::thread::spawn(move || {
             let keep_running = client
@@ -281,6 +301,23 @@ impl Desktop {
             .with_taskbar_icon(taskbar_icon);
         let window = Arc::new(events.create_window(attributes)?);
         install_frameless(&window);
+        self.trace.mark("window-created");
+        self.window = Some(window);
+        let proxy = self.events.clone();
+        self.startup = Some(std::thread::Builder::new().name("gallery-startup".into()).spawn(move || {
+            let result = imtage_client::desktop();
+            let _ = proxy.send_event(DesktopEvent::HostStarted);
+            result
+        })?);
+        Ok(())
+    }
+
+    fn finish_startup(&mut self) -> Result<()> {
+        let client = self.startup.take().context("图库启动任务不存在")?.join()
+            .map_err(|_| anyhow::anyhow!("图库启动任务中断"))??;
+        self.client = Some(client);
+        self.trace.mark("host-ready");
+        let window = self.window.as_ref().context("图库窗口不存在")?.clone();
         let data = if let Some(dir) = std::env::var_os("IMTAGE_DATA_DIR") {
             PathBuf::from(dir)
         } else {
@@ -290,10 +327,18 @@ impl Desktop {
                 .join("imTage-rust-data")
         };
         let mut context = WebContext::new(Some(data.join("webview")));
-        let dispatch = resources(&self.client, &window)?;
+        let client = self.client.as_ref().unwrap();
+        let dispatch = resources(client, &window, 6)?;
+        // A cancellation must still get to the host when all six readers are busy.
+        let cancellations = resources(client, &window, 1)?;
         let proxy = self.events.clone();
         let drop_events = self.events.clone();
+        let trace = self.trace.clone();
+        let trace_script = if trace.path.is_some() {
+            include_str!("../web/assets/startup-trace.js")
+        } else { "" };
         let view = WebViewBuilder::new_with_web_context(&mut context)
+            .with_initialization_script(trace_script)
             .with_url(START)
             .with_bounds(wry::Rect { position: PhysicalPosition::new(0, 0).into(), size: window.inner_size().into() })
             .with_devtools(false)
@@ -315,6 +360,9 @@ impl Desktop {
             .with_ipc_handler(move |req| {
                 if !app_document(&req.uri().to_string()) { return; }
                 match req.body().as_str() {
+                    "perf:first-list" => trace.mark("first-list"),
+                    "perf:first-thumbnail" => trace.mark("first-thumbnail"),
+                    "perf:first-screen" => trace.mark("first-screen"),
                     "fullscreen:on" => { let _ = proxy.send_event(DesktopEvent::Fullscreen(true)); }
                     "fullscreen:off" => { let _ = proxy.send_event(DesktopEvent::Fullscreen(false)); }
                     "win:drag" => { let _ = proxy.send_event(DesktopEvent::DragWindow); }
@@ -337,7 +385,8 @@ impl Desktop {
                     reply.respond(Response::builder().status(StatusCode::FORBIDDEN).body(Vec::new()).unwrap());
                     return;
                 }
-                if let Err(err) = dispatch.send((req, reply)) {
+                let queue = if req.uri().path() == "/v1/query/cancel" { &cancellations } else { &dispatch };
+                if let Err(err) = queue.send((req, reply)) {
                     err.0.1.respond(Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(Vec::new()).unwrap());
                 }
             })
@@ -345,7 +394,10 @@ impl Desktop {
             .context("无法启动系统 WebView2，请检查 Microsoft Edge WebView2 Runtime")?;
         view.focus()?;
         self.view = Some(view);
-        self.window = Some(window);
+        if self.closing {
+            self.closing = false;
+            self.begin_close();
+        }
         Ok(())
     }
 }
@@ -383,6 +435,12 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
 
     fn user_event(&mut self, events: &ActiveEventLoop, message: DesktopEvent) {
         match message {
+            DesktopEvent::HostStarted => {
+                if let Err(err) = self.finish_startup() {
+                    self.startup_error = Some(err);
+                    events.exit();
+                }
+            }
             DesktopEvent::Dropped(path) => {
                 if let Some(view) = &self.view {
                     self.drop_id += 1;
@@ -447,11 +505,13 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
 }
 
 pub fn run() -> Result<()> {
+    let trace = StartupTrace { start: std::time::Instant::now(), path: std::env::var_os("IMTAGE_STARTUP_TRACE").map(PathBuf::from) };
     let events = EventLoop::<DesktopEvent>::with_user_event().build()?;
-    let client = imtage_client::desktop()?;
     let mut desktop = Desktop {
+        trace,
         events: events.create_proxy(),
-        client,
+        client: None,
+        startup: None,
         view: None,
         window: None,
         closing: false,
@@ -460,7 +520,12 @@ pub fn run() -> Result<()> {
         startup_error: None,
     };
     let result = events.run_app(&mut desktop);
-    imtage_client::shutdown_desktop(&desktop.client);
+    if let Some(startup) = desktop.startup.take() {
+        desktop.client = startup.join().ok().and_then(Result::ok);
+    }
+    if let Some(client) = &desktop.client {
+        imtage_client::shutdown_desktop(client);
+    }
     if let Some(err) = desktop.startup_error {
         return Err(err);
     }

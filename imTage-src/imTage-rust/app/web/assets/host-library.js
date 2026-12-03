@@ -2,6 +2,22 @@
   'use strict';
 
   async function json(path, options) {
+    const signal = options?.signal;
+    if (signal && window.ipc && /^\/v1\/(photos(?:\/count)?|tags)\?/.test(path)) {
+      signal.throwIfAborted();
+      const id = key();
+      const cancel = () => {
+        fetch('/v1/query/cancel', {method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({requestId:id})}).catch(() => {});
+      };
+      signal.addEventListener('abort', cancel, {once:true});
+      try {return await readJson(path + '&requestId=' + id, options);}
+      finally {signal.removeEventListener('abort', cancel);}
+    }
+    return readJson(path, options);
+  }
+
+  async function readJson(path, options) {
     const response = await fetch(path, { cache: 'no-store', ...options });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -109,6 +125,26 @@
       const include = tagIds(page.params.include), exclude = tagIds(page.params.exclude);
       const items = [];
       let revision;
+      if (current && filter.params.sort !== 'random') {
+        const near = await json(endpoint('/v1/photos', {...page.params, anchor:current.id, limit:96}), {signal});
+        signal?.throwIfAborted();
+        if (near.anchored) {
+          const previous = async (first, signal) => {
+            try {
+              const before = await json(endpoint('/v1/photos', {...page.params, previous:first.id,
+                atRevision:near.revision, limit:96}), {signal});
+              return {rows:before.items.map(row => photo(row)), hasPrevious:before.hasPrevious};
+            } catch (error) {
+              if (error.status === 409) error.code = 'reader_changed';
+              throw error;
+            }
+          };
+          return {items:near.items.map(row => photo(row, row.id === current.id ? current : undefined)),
+            loadMore:readerPages({...page, cursor:near.nextCursor, done:!near.nextCursor, revision:near.revision}),
+            loadPrevious:near.hasPrevious ? previous : undefined};
+        }
+        if (near.anchored === false) current = undefined;
+      }
       while (!page.done) {
         signal?.throwIfAborted();
         const {result, restarted} = await photoPage(page, signal);
@@ -174,6 +210,10 @@
     function ensure(state, grid) {
       const filter = scopeOf(state, grid), id = JSON.stringify(filter);
       if (active?.id === id) return active;
+      if (active?.loading || active?.loadingMore) {
+        active.abort.abort();
+        scopes.delete(active.id);
+      }
       active = scopes.get(id);
       if (!active) {
         active = {...filter, id, seed:filter.shuffle, rows:[], records:new Map(), abort:new AbortController(), done:false};
@@ -246,6 +286,7 @@
     // Keep successes from earlier chunks if a later request fails. Undo can act on exactly those revisions.
     async function apply(action, records, options = {}) {
       const succeeded = [], failed = [];
+      let firstRevision, revision, contiguous = true;
       for (let offset = 0; offset < records.length; offset += 500) {
         const chunk = records.slice(offset, offset + 500);
         const versions = Object.fromEntries(chunk.map(row => [row.id, row.version]));
@@ -262,6 +303,9 @@
             result=await json('/v1/actions',request);
           }
           const outcomes = new Map(result.items.map(row => [row.id, row]));
+          if (offset === 0) firstRevision = result.previousRevision;
+          else if (result.previousRevision !== revision) contiguous = false;
+          revision = result.revision;
           for (const row of chunk) {
             const response = outcomes.get(row.id);
             if (response?.ok) succeeded.push({...row, version:response.version});
@@ -272,7 +316,43 @@
           break;
         }
       }
-      return {succeeded, failed};
+      return {succeeded, failed, firstRevision, revision, contiguous, action, options};
+    }
+
+    async function refreshAfter(change) {
+      const scope = active;
+      if (!change || !scope || scope.type !== 'photos' || scope.loading || scope.restoring ||
+          scope.revision !== change.firstRevision || !Number.isInteger(change.firstRevision) ||
+          !change.contiguous || change.failed.length || scope.params.sort === 'random') return refresh();
+      const {action, options} = change;
+      const sameOrder = action === 'bookmark' || (action === 'favorite' && !scope.params.favorites) ||
+        (action.startsWith('tag_') && !scope.params.include && !scope.params.exclude && !scope.params.q);
+      if (!sameOrder || !scope.rows.length) return refresh();
+      // Only our own revision changed and this action preserves membership and ordering.
+      // Resume from the last loaded photo without downloading the entire prefix again.
+      const tail = scope.rows[scope.rows.length-1];
+      const page = await json(endpoint('/v1/photos', {...scope.params, anchor:tail.id, limit:1}),
+        {signal:scope.abort.signal}).catch(() => null);
+      if (active !== scope) return refresh();
+      if (!page?.anchored || page.revision !== change.revision || scope.loading ||
+          scope.rows[scope.rows.length-1] !== tail) return refresh();
+      for (const [id, other] of scopes) {
+        if (other !== scope) {other.abort.abort(); scopes.delete(id);}
+      }
+      if (action !== 'bookmark') {
+        for (const row of change.succeeded) {
+          const known = scope.records.get(row.id);
+          if (!known) continue;
+          known.version = row.version;
+          known.detailsVersion = undefined;
+          if (action === 'favorite') known.favorite = options.value;
+        }
+      } else {
+        // A tag bookmark affects tag details on any loaded photo.
+        for (const known of scope.records.values()) known.detailsVersion = undefined;
+      }
+      Object.assign(scope,{revision:page.revision,cursor:page.nextCursor,done:!page.nextCursor});
+      onChange();
     }
     async function loadMoreTags(scope = active) {
       if (!scope || scope.type !== 'tags' || !scope.catalog?.hasMore || scope.loadingMore) return false;
@@ -307,7 +387,7 @@
       return json(endpoint('/v1/photos/count', clean), {signal});
     }
 
-    return { ensure, refresh, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current:() => active };
+    return { ensure, refresh, refreshAfter, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current:() => active };
   }
 
   window.HostLibrary = {create, json, thumbnail, preview, key, endpoint};

@@ -325,7 +325,7 @@ impl Tagger {
         let db_errors = db
             .prepare(
                 "select p.id, p.name, p.path, p.cl_error
-                 from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
+                 from photos p indexed by by_cl_failed join folders f on f.id=p.folder join sources s on s.id=f.source
                  where p.archived=0 and p.missing=0 and p.recycled=0 and p.cl_done=-1 and s.removed=0
                  order by p.id desc limit 30",
             )?

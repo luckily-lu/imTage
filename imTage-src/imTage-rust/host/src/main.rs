@@ -1,7 +1,10 @@
 mod actions;
 mod browse;
+mod folder_summary;
 mod import;
 mod preview;
+mod query_cancel;
+mod short_search;
 mod stats;
 mod store;
 mod tagging;
@@ -435,7 +438,7 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
             .configure(opt("sharing")?, opt("keepRunning")?)
             .await?;
     }
-    let query = url::form_urlencoded::parse(head.uri.query().unwrap_or("").as_bytes())
+    let mut query: browse::Query = url::form_urlencoded::parse(head.uri.query().unwrap_or("").as_bytes())
         .into_owned()
         .collect();
     let host = host.clone();
@@ -519,13 +522,18 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
                 let db = host.read_db()?;
                 json!({"revision":store::revision(&db)?})
             }
-            ("GET", "/v1/photos/count") => {
-                browse::photo_count(host, &browse::photo_query(query)?)?
+            ("GET", "/v1/photos/count" | "/v1/photos" | "/api/v1/assets" | "/v1/tags" | "/api/v1/tag-browser") => {
+                let id = query.remove("requestId");
+                host.queries.read(host, &client, id.as_deref(), |db| match path {
+                    "/v1/photos/count" => browse::photo_count(db, &browse::photo_query(query)?),
+                    "/v1/tags" | "/api/v1/tag-browser" => browse::tags(host, db, &query),
+                    _ => browse::photos(host, db, &browse::photo_query(query)?),
+                })?
             }
-            ("GET", "/v1/photos" | "/api/v1/assets") => {
-                browse::photos(host, &browse::photo_query(query)?)?
+            ("POST", "/v1/query/cancel") => {
+                host.queries.cancel(&client, data["requestId"].as_str().context("缺少请求编号")?)?;
+                json!({"ok":true})
             }
-            ("GET", "/v1/tags" | "/api/v1/tag-browser") => browse::tags(host, &query)?,
             ("GET", "/v1/folders") => browse::folders(host)?,
             ("POST", "/v1/actions") => actions::apply(host, &client, local, &key, &data)?,
             ("GET", _) if path.starts_with("/v1/photos/") => {
@@ -666,6 +674,8 @@ async fn main() -> Result<()> {
     };
 
     let mut stop = service.host.shutdown.subscribe();
+    folder_summary::warm(service.host.clone());
+    short_search::warm(service.host.clone());
     if *service.host.sharing.borrow() {
         if let Err(e) = service.configure(Some(true), None).await {
             eprintln!("共享启动失败：{e:#}");
