@@ -49,6 +49,7 @@ local.properties
 
 # Local personal development docs, AI rules, and unused dev assets
 /AGENTS.md
+/.qoder/
 /.qoder-credits/
 /imTage-项目.md
 /imTage-docs/

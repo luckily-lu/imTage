@@ -129,12 +129,63 @@ impl ReadPool {
     }
 }
 
-struct PatternRule {
-    category: String,
-    subcategory: String,
-    phrases: Vec<String>,
-    suffixes: Vec<String>,
-    exclude: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagDictEntry {
+    pub zh: String,
+    pub model_category: String,
+    pub category: String,
+    pub subcategory: String,
+}
+
+pub fn load_tag_dict_from_path(path: &Path) -> Result<(HashMap<String, TagDictEntry>, String)> {
+    let bytes = std::fs::read(path)?;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let short_hash = digest[..12].to_owned();
+    let mut dict = HashMap::new();
+    let mut csv = csv::Reader::from_reader(bytes.as_slice());
+    for record in csv.records() {
+        let r = record?;
+        if r.len() >= 6 {
+            dict.insert(
+                r[1].to_owned(),
+                TagDictEntry {
+                    zh: r[3].to_owned(),
+                    model_category: r[2].to_owned(),
+                    category: r[4].to_owned(),
+                    subcategory: r[5].to_owned(),
+                },
+            );
+        } else if r.len() >= 5 {
+            dict.insert(
+                r[1].to_owned(),
+                TagDictEntry {
+                    zh: r[4].to_owned(),
+                    model_category: r[3].to_owned(),
+                    category: String::new(),
+                    subcategory: String::new(),
+                },
+            );
+        }
+    }
+    Ok((dict, short_hash))
+}
+
+fn normalize_tag_key(raw: &str) -> String {
+    raw.trim().to_lowercase().replace('_', " ")
+}
+
+pub fn lookup_dict<'a>(
+    dict: &'a HashMap<String, TagDictEntry>,
+    tag_id: &str,
+) -> Option<&'a TagDictEntry> {
+    if let Some(entry) = dict.get(tag_id) {
+        return Some(entry);
+    }
+    let norm = normalize_tag_key(tag_id);
+    if norm != tag_id {
+        return dict.get(&norm);
+    }
+    None
 }
 
 pub struct Taxonomy {
@@ -142,89 +193,6 @@ pub struct Taxonomy {
     pub category_order: Vec<String>,
     pub subcategory_order: HashMap<String, Vec<String>>,
     model_categories: HashMap<String, (String, String)>,
-    exact: HashMap<String, Vec<(String, String)>>,
-    paren_rules: Vec<(String, String, String)>,
-    patterns: Vec<PatternRule>,
-    fallback_parens: Vec<(String, String, String)>,
-}
-
-fn normalize_tag_key(raw: &str) -> String {
-    raw.trim().to_lowercase().replace('_', " ")
-}
-
-fn strip_parens(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut depth = 0usize;
-    let mut last_space = false;
-    for ch in text.chars() {
-        if ch == '(' {
-            depth += 1;
-            continue;
-        }
-        if ch == ')' {
-            if depth > 0 {
-                depth -= 1;
-            }
-            if !last_space && !out.is_empty() {
-                out.push(' ');
-                last_space = true;
-            }
-            continue;
-        }
-        if depth == 0 {
-            if ch.is_whitespace() {
-                if !last_space && !out.is_empty() {
-                    out.push(' ');
-                    last_space = true;
-                }
-            } else {
-                out.push(ch);
-                last_space = false;
-            }
-        }
-    }
-    out.trim().to_owned()
-}
-
-fn is_left_boundary(b: u8) -> bool {
-    matches!(b, b' ' | b'-' | b'/')
-}
-
-fn is_right_boundary(b: u8) -> bool {
-    matches!(b, b' ' | b'-' | b'/' | b'\'')
-}
-
-fn contains_phrase(text: &str, phrase: &str) -> bool {
-    if phrase.is_empty() || phrase.len() > text.len() {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let plen = phrase.len();
-    let mut start = 0usize;
-    while let Some(rel) = text[start..].find(phrase) {
-        let idx = start + rel;
-        let left_ok = idx == 0 || is_left_boundary(bytes[idx - 1]);
-        let right = idx + plen;
-        let right_ok = right == bytes.len() || is_right_boundary(bytes[right]);
-        if left_ok && right_ok {
-            return true;
-        }
-        start = idx + 1;
-    }
-    false
-}
-
-fn ends_with_word(text: &str, suffix: &str) -> bool {
-    if suffix.is_empty() || !text.ends_with(suffix) {
-        return false;
-    }
-    if text.len() == suffix.len() {
-        return true;
-    }
-    matches!(
-        text.as_bytes()[text.len() - suffix.len() - 1],
-        b' ' | b'-' | b'/'
-    )
 }
 
 impl Taxonomy {
@@ -233,84 +201,8 @@ impl Taxonomy {
         let version = doc["version"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .unwrap_or("imtage-tag-categories-v1")
+            .unwrap_or("imtage-tag-categories-v4-nsfw")
             .to_owned();
-
-        let mut exact: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        if let Some(rules) = doc["rules"].as_array() {
-            for rule in rules {
-                let cat = rule["category"].as_str().unwrap_or_default().to_owned();
-                let sub = rule["subcategory"].as_str().unwrap_or_default().to_owned();
-                if cat.is_empty() || sub.is_empty() {
-                    continue;
-                }
-                if let Some(names) = rule["names"].as_array() {
-                    for tag in names.iter().filter_map(|v| v.as_str()) {
-                        let key = normalize_tag_key(tag);
-                        let list = exact.entry(key).or_default();
-                        let pair = (cat.clone(), sub.clone());
-                        if !list.contains(&pair) {
-                            list.push(pair);
-                        }
-                    }
-                }
-            }
-        }
-
-        let parse_parens = |arr: Option<&Vec<Value>>| -> Vec<(String, String, String)> {
-            let mut out = Vec::new();
-            if let Some(list) = arr {
-                for row in list {
-                    if let Some(triple) = row.as_array() {
-                        if triple.len() >= 3 {
-                            if let (Some(needle), Some(cat), Some(sub)) = (
-                                triple[0].as_str(),
-                                triple[1].as_str(),
-                                triple[2].as_str(),
-                            ) {
-                                out.push((
-                                    normalize_tag_key(needle),
-                                    cat.to_owned(),
-                                    sub.to_owned(),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            out
-        };
-
-        let paren_rules = parse_parens(doc["paren_rules"].as_array());
-        let fallback_parens = parse_parens(doc["fallback_parens"].as_array());
-
-        let mut patterns = Vec::new();
-        if let Some(list) = doc["patterns"].as_array() {
-            for item in list {
-                let category = item["category"].as_str().unwrap_or_default().to_owned();
-                let subcategory = item["subcategory"].as_str().unwrap_or_default().to_owned();
-                if category.is_empty() || subcategory.is_empty() {
-                    continue;
-                }
-                let collect = |key: &str| -> Vec<String> {
-                    item[key]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str())
-                        .map(normalize_tag_key)
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                };
-                patterns.push(PatternRule {
-                    category,
-                    subcategory,
-                    phrases: collect("phrases"),
-                    suffixes: collect("suffixes"),
-                    exclude: collect("exclude"),
-                });
-            }
-        }
 
         let category_order: Vec<String> = doc["category_order"]
             .as_array()
@@ -339,8 +231,9 @@ impl Taxonomy {
         let mut model_categories: HashMap<String, (String, String)> = HashMap::from([
             ("Character".into(), ("角色与作品".into(), "角色".into())),
             ("Copyright".into(), ("角色与作品".into(), "作品".into())),
-            ("Quality".into(), ("画面与画风".into(), "元信息与审查".into())),
-            ("Meta".into(), ("画面与画风".into(), "元信息与审查".into())),
+            ("Rating".into(), ("元信息".into(), "分级".into())),
+            ("Quality".into(), ("元信息".into(), "画质".into())),
+            ("Meta".into(), ("元信息".into(), "来源与修订".into())),
         ]);
         if let Some(obj) = doc["model_categories"].as_object() {
             for (k, v) in obj {
@@ -359,10 +252,6 @@ impl Taxonomy {
             category_order,
             subcategory_order,
             model_categories,
-            exact,
-            paren_rules,
-            patterns,
-            fallback_parens,
         })
     }
 
@@ -394,37 +283,19 @@ impl Taxonomy {
             .unwrap_or("其他")
     }
 
-    pub fn classify(&self, tag_id: &str, model_category: &str) -> Vec<(String, String)> {
+    pub fn classify(
+        &self,
+        tag_id: &str,
+        model_category: &str,
+        dict: &HashMap<String, TagDictEntry>,
+    ) -> Vec<(String, String)> {
+        if let Some(entry) = lookup_dict(dict, tag_id) {
+            if !entry.category.is_empty() && !entry.subcategory.is_empty() {
+                return vec![(entry.category.clone(), entry.subcategory.clone())];
+            }
+        }
         if let Some((a, b)) = self.model_categories.get(model_category) {
             return vec![(a.clone(), b.clone())];
-        }
-
-        let norm = normalize_tag_key(tag_id);
-        if let Some(exact) = self.exact.get(&norm) {
-            return exact.clone();
-        }
-        for (needle, cat, sub) in &self.paren_rules {
-            if norm.contains(needle.as_str()) {
-                return vec![(cat.clone(), sub.clone())];
-            }
-        }
-        let base = strip_parens(&norm);
-        if !base.is_empty() {
-            for rule in &self.patterns {
-                if rule.exclude.iter().any(|ex| contains_phrase(&base, ex)) {
-                    continue;
-                }
-                if rule.phrases.iter().any(|p| contains_phrase(&base, p))
-                    || rule.suffixes.iter().any(|s| ends_with_word(&base, s))
-                {
-                    return vec![(rule.category.clone(), rule.subcategory.clone())];
-                }
-            }
-        }
-        for (needle, cat, sub) in &self.fallback_parens {
-            if norm.contains(needle.as_str()) {
-                return vec![(cat.clone(), sub.clone())];
-            }
         }
         vec![("其他".into(), "未分类".into())]
     }
@@ -432,11 +303,17 @@ impl Taxonomy {
 
 pub fn sync_tag_categories_if_needed(
     db: &mut Connection,
-    dict: &HashMap<String, (String, String)>,
+    dict: &HashMap<String, TagDictEntry>,
     taxonomy: &Taxonomy,
+    dict_hash: &str,
 ) -> Result<bool> {
+    let sync_version = if dict_hash.is_empty() {
+        taxonomy.version.clone()
+    } else {
+        format!("{}:{}", taxonomy.version, dict_hash)
+    };
     let current = setting(db, "category_rules_version").ok();
-    if current.as_deref() == Some(taxonomy.version.as_str()) {
+    if current.as_deref() == Some(sync_version.as_str()) {
         return Ok(false);
     }
 
@@ -452,38 +329,60 @@ pub fn sync_tag_categories_if_needed(
             let mapped = match (cat.as_str(), sub.as_str()) {
                 ("角色与作品", "角色") => Some("Character"),
                 ("角色与作品", "作品") => Some("Copyright"),
-                ("构图与画面属性", "质量") => Some("Quality"),
-                ("构图与画面属性", "元信息") | ("画面与画风", "元信息与审查") => Some("Meta"),
+                ("构图与画面属性", "质量") | ("元信息", "画质") => Some("Quality"),
+                ("构图与画面属性", "元信息")
+                | ("画面与画风", "元信息与审查")
+                | ("元信息", "来源与修订") => Some("Meta"),
                 _ => None,
             };
             if let Some(mc) = mapped {
-                out.insert(tid, taxonomy.classify("", mc));
+                out.insert(tid, taxonomy.classify("", mc, dict));
             }
         }
         out
     };
 
-    let all_tags: Vec<(i64, String)> = {
-        let mut stmt = tx.prepare("select tid, id from tags")?;
+    let all_tags: Vec<(i64, String, String)> = {
+        let mut stmt = tx.prepare("select tid, id, name from tags")?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
+
+    {
+        let mut upd_name =
+            tx.prepare_cached("update tags set name=?, version=version+1 where tid=?")?;
+        for (tid, id, old_name) in &all_tags {
+            if let Some(entry) = lookup_dict(dict, id) {
+                if !entry.zh.is_empty() && entry.zh != *old_name {
+                    upd_name.execute(params![entry.zh, tid])?;
+                }
+            }
+        }
+    }
 
     tx.execute("delete from categories", [])?;
     {
         let mut ins =
             tx.prepare_cached("insert or ignore into categories(tid,cat,sub) values(?,?,?)")?;
-        for (tid, id) in all_tags {
-            let model_cat = dict.get(&id).map(|x| x.1.as_str()).unwrap_or("");
+        for (tid, id, _) in all_tags {
+            let model_cat = lookup_dict(dict, &id)
+                .map(|x| x.model_category.as_str())
+                .unwrap_or("");
             let cs = if model_cat.is_empty() && dict.is_empty() {
                 existing_model_cats
                     .get(&tid)
                     .cloned()
-                    .unwrap_or_else(|| taxonomy.classify(&id, model_cat))
+                    .unwrap_or_else(|| taxonomy.classify(&id, model_cat, dict))
             } else {
-                taxonomy.classify(&id, model_cat)
+                taxonomy.classify(&id, model_cat, dict)
             };
             for (a, b) in cs {
                 ins.execute(params![tid, a, b])?;
@@ -491,7 +390,7 @@ pub fn sync_tag_categories_if_needed(
         }
     }
     crate::stats::rebuild_category_stats(&tx)?;
-    set(&tx, "category_rules_version", &taxonomy.version)?;
+    set(&tx, "category_rules_version", &sync_version)?;
     bump(&tx)?;
     tx.commit()?;
     Ok(true)
@@ -516,7 +415,7 @@ pub struct Host {
     pub pair: Mutex<Option<(String, i64, u8)>>,
     pub sharing: tokio::sync::watch::Sender<bool>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
-    pub dict: HashMap<String, (String, String)>,
+    pub dict: HashMap<String, TagDictEntry>,
     pub taxonomy: Taxonomy,
     pub aliases: HashMap<String, Vec<String>>,
     pub tag_cache: RwLock<HashMap<String, (i64, bool)>>,
@@ -772,7 +671,6 @@ impl Host {
         tx.commit()?;
         crate::import::audit_packs(&mut db, &data)?;
 
-        let mut dict = HashMap::new();
         let dict_path = std::env::var_os("IMTAGE_TAG_DICTIONARY")
             .map(PathBuf::from)
             .or_else(|| {
@@ -783,18 +681,14 @@ impl Host {
             });
         let fallback = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv");
-        if let Some(path) = dict_path
+        let (dict, dict_hash) = if let Some(path) = dict_path
             .filter(|p| p.is_file())
             .or_else(|| fallback.is_file().then_some(fallback))
         {
-            let mut csv = csv::Reader::from_path(path)?;
-            for record in csv.records() {
-                let r = record?;
-                if r.len() >= 5 {
-                    dict.insert(r[1].to_owned(), (r[4].to_owned(), r[3].to_owned()));
-                }
-            }
-        }
+            load_tag_dict_from_path(&path)?
+        } else {
+            (HashMap::new(), String::new())
+        };
         let taxonomy = Taxonomy::from_json_str(include_str!(
             "../../../../imTage-assets/imTage-tag-categories.json"
         ))?;
@@ -803,7 +697,7 @@ impl Host {
         ))?;
         let aliases = serde_json::from_value(aliasfile["aliases"].clone())?;
 
-        sync_tag_categories_if_needed(&mut db, &dict, &taxonomy)?;
+        sync_tag_categories_if_needed(&mut db, &dict, &taxonomy, &dict_hash)?;
 
         let mut tag_cache_map = HashMap::new();
         {
@@ -913,16 +807,13 @@ impl Host {
             }
             return Ok(tid);
         }
-        let zh = self
-            .dict
-            .get(name)
-            .map(|x| x.0.as_str())
+        let entry = lookup_dict(&self.dict, name);
+        let zh = entry
+            .map(|x| x.zh.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(name);
-        let cat = self
-            .dict
-            .get(name)
-            .map(|x| x.1.as_str())
+        let cat = entry
+            .map(|x| x.model_category.as_str())
             .unwrap_or(category);
         let aliases = self
             .aliases
@@ -935,7 +826,7 @@ impl Host {
             params![name, zh, aliases, hidden],
         )?;
         let tid: i64 = db.query_row("select tid from tags where id=?", [name], |r| r.get(0))?;
-        let cs = self.taxonomy.classify(name, cat);
+        let cs = self.taxonomy.classify(name, cat, &self.dict);
         for (a, b) in &cs {
             db.execute(
                 "insert or ignore into categories(tid,cat,sub) values(?,?,?)",
@@ -1090,96 +981,71 @@ mod tests {
         .expect("taxonomy json valid")
     }
 
+    fn load_dict() -> (HashMap<String, TagDictEntry>, String) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv");
+        load_tag_dict_from_path(&path).expect("tag dict csv valid")
+    }
+
     #[test]
     fn taxonomy_handles_normalization_nsfw_and_guards() {
         let tax = load_taxonomy();
+        let (dict, _) = load_dict();
         assert_eq!(
-            tax.classify("long_hair", "General"),
-            vec![("人物外貌".into(), "发型".into())]
+            tax.classify("long_hair", "General", &dict),
+            vec![("外貌与神态".into(), "发型".into())]
         );
         assert_eq!(
-            tax.classify("long hair", "General"),
-            vec![("人物外貌".into(), "发型".into())]
+            tax.classify("long hair", "General", &dict),
+            vec![("外貌与神态".into(), "发型".into())]
         );
         assert_eq!(
-            tax.classify("cum", "General"),
-            vec![("性爱行为".into(), "体液".into())]
+            tax.classify("cum", "General", &dict),
+            vec![("性行为".into(), "精液".into())]
         );
         assert_eq!(
-            tax.classify("fellatio", "General"),
-            vec![("性爱行为".into(), "口交与手足乳交".into())]
+            tax.classify("fellatio", "General", &dict),
+            vec![("性行为".into(), "口交".into())]
         );
         assert_eq!(
-            tax.classify("bondage", "General"),
-            vec![("调教束缚".into(), "捆绑与拘束".into())]
+            tax.classify("bondage", "General", &dict),
+            vec![("调教与束缚".into(), "绳缚与拘束".into())]
         );
         assert_eq!(
-            tax.classify("bar censor", "General"),
-            vec![("画面与画风".into(), "元信息与审查".into())]
+            tax.classify("bar censor", "General", &dict),
+            vec![("构图与画面".into(), "打码与审查".into())]
         );
         assert_eq!(
-            tax.classify("ahegao", "General"),
-            vec![("性爱行为".into(), "情欲神态".into())]
+            tax.classify("nude", "General", &dict),
+            vec![("裸露".into(), "全裸".into())]
         );
         assert_eq!(
-            tax.classify("nipples", "General"),
-            vec![("身体部位".into(), "胸部".into())]
+            tax.classify("bikini", "General", &dict),
+            vec![("贴身与制服".into(), "泳装与比基尼".into())]
         );
         assert_eq!(
-            tax.classify("pussy", "General"),
-            vec![("身体部位".into(), "私密部位".into())]
+            tax.classify("thighhighs", "General", &dict),
+            vec![("贴身与制服".into(), "过膝与吊带袜".into())]
         );
         assert_eq!(
-            tax.classify("nude", "General"),
-            vec![("内衣与裸露".into(), "全裸与半裸".into())]
-        );
-        assert_eq!(
-            tax.classify("bikini", "General"),
-            vec![("内衣与裸露".into(), "泳装".into())]
-        );
-        assert_eq!(
-            tax.classify("thighhighs", "General"),
-            vec![("内衣与裸露".into(), "袜与腿饰".into())]
-        );
-        assert_eq!(
-            tax.classify("feet", "General"),
+            tax.classify("feet", "General", &dict),
             vec![("身体部位".into(), "足部".into())]
         );
         assert_eq!(
-            tax.classify("armpits", "General"),
-            vec![("身体部位".into(), "腋下与腰腹".into())]
+            tax.classify("0109 (artist)", "General", &dict),
+            vec![("角色与作品".into(), "画师".into())]
         );
         assert_eq!(
-            tax.classify("0109 (artist)", "General"),
-            vec![("角色与作品".into(), "画师与创作者".into())]
+            tax.classify("masterpiece", "Quality", &dict),
+            vec![("元信息".into(), "画质".into())]
         );
         assert_eq!(
-            tax.classify("analog clock", "General"),
-            vec![("物品".into(), "日用家具".into())]
+            tax.classify("highres", "Meta", &dict),
+            vec![("元信息".into(), "画质".into())]
         );
         assert_eq!(
-            tax.classify("peacock", "General"),
-            vec![("物品".into(), "动物".into())]
-        );
-        assert_eq!(
-            tax.classify("chicken breast", "General"),
-            vec![("物品".into(), "食物饮品".into())]
-        );
-        assert_eq!(
-            tax.classify("cumberland", "General"),
+            tax.classify("custom_user_tag_not_in_vocab", "General", &dict),
             vec![("其他".into(), "未分类".into())]
-        );
-        assert_eq!(
-            tax.classify("assassin", "General"),
-            vec![("服装配饰".into(), "制服与扮装".into())]
-        );
-        assert_eq!(
-            tax.classify("masterpiece", "Quality"),
-            vec![("画面与画风".into(), "元信息与审查".into())]
-        );
-        assert_eq!(
-            tax.classify("highres", "Meta"),
-            vec![("画面与画风".into(), "元信息与审查".into())]
         );
     }
 
@@ -1199,7 +1065,7 @@ mod tests {
             [],
         )?;
         db.execute(
-            "insert into tags(tid,id,name) values(1,'cum','精液'),(2,'miku','初音未来'),(3,'highres','高分辨率')",
+            "insert into tags(tid,id,name) values(1,'cum','旧译精液'),(2,'miku','初音未来'),(3,'highres','高分辨率')",
             [],
         )?;
         db.execute(
@@ -1213,19 +1079,46 @@ mod tests {
 
         let tax = load_taxonomy();
         let mut dict = HashMap::new();
-        dict.insert("cum".into(), ("精液".into(), "General".into()));
-        dict.insert("miku".into(), ("初音未来".into(), "Character".into()));
-        dict.insert("highres".into(), ("高分辨率".into(), "Meta".into()));
+        dict.insert(
+            "cum".into(),
+            TagDictEntry {
+                zh: "精液".into(),
+                model_category: "General".into(),
+                category: "性行为".into(),
+                subcategory: "精液".into(),
+            },
+        );
+        dict.insert(
+            "miku".into(),
+            TagDictEntry {
+                zh: "初音未来".into(),
+                model_category: "Character".into(),
+                category: "角色与作品".into(),
+                subcategory: "角色".into(),
+            },
+        );
+        dict.insert(
+            "highres".into(),
+            TagDictEntry {
+                zh: "高分辨率".into(),
+                model_category: "Meta".into(),
+                category: "元信息".into(),
+                subcategory: "画质".into(),
+            },
+        );
 
-        assert!(sync_tag_categories_if_needed(&mut db, &dict, &tax)?);
-        assert!(!sync_tag_categories_if_needed(&mut db, &dict, &tax)?);
+        assert!(sync_tag_categories_if_needed(&mut db, &dict, &tax, "testhash123")?);
+        assert!(!sync_tag_categories_if_needed(&mut db, &dict, &tax, "testhash123")?);
+
+        let cum_name: String = db.query_row("select name from tags where tid=1", [], |r| r.get(0))?;
+        assert_eq!(cum_name, "精液");
 
         let cum_cat: (String, String) = db.query_row(
             "select cat, sub from categories where tid=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        assert_eq!(cum_cat, ("性爱行为".into(), "体液".into()));
+        assert_eq!(cum_cat, ("性行为".into(), "精液".into()));
 
         let miku_cat: (String, String) = db.query_row(
             "select cat, sub from categories where tid=2",
@@ -1239,15 +1132,18 @@ mod tests {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        assert_eq!(meta_cat, ("画面与画风".into(), "元信息与审查".into()));
+        assert_eq!(meta_cat, ("元信息".into(), "画质".into()));
 
         let stat_cnt: i64 = db.query_row(
-            "select photo_count from category_stats where cat='性爱行为' and sub='体液'",
+            "select photo_count from category_stats where cat='性行为' and sub='精液'",
             [],
             |r| r.get(0),
         )?;
         assert_eq!(stat_cnt, 1);
-        assert_eq!(setting(&db, "category_rules_version")?, tax.version);
+        assert_eq!(
+            setting(&db, "category_rules_version")?,
+            format!("{}:testhash123", tax.version)
+        );
         Ok(())
     }
 }

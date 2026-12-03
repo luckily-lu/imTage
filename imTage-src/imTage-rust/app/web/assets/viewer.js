@@ -787,8 +787,9 @@
       groups.replaceChildren();
 
       const fallbackOrder = [
-        "人物外貌", "身体部位", "服装配饰", "内衣与裸露", "性爱行为", "调教束缚",
-        "动作表情", "场景环境", "物品", "画面与画风", "角色与作品", "其他"
+        "裸露", "性行为", "性交体位", "调教与束缚", "配对与关系", "性癖与题材",
+        "贴身与制服", "日常服装", "身体部位", "人物属性", "外貌与神态", "姿态与动作",
+        "构图与画面", "场景与物品", "元信息", "角色与作品", "其他"
       ];
       const baseOrder = Array.isArray(item.categoryOrder) && item.categoryOrder.length
         ? item.categoryOrder

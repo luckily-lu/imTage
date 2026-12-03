@@ -1239,17 +1239,22 @@ fn category_rank<'a>(cat: &'a str, taxonomy: Option<&Taxonomy>) -> (usize, &'a s
             return tax.category_rank(cat);
         }
     }
-    const FALLBACK_ORDER: [&str; 12] = [
-        "人物外貌",
+    const FALLBACK_ORDER: [&str; 17] = [
+        "裸露",
+        "性行为",
+        "性交体位",
+        "调教与束缚",
+        "配对与关系",
+        "性癖与题材",
+        "贴身与制服",
+        "日常服装",
         "身体部位",
-        "服装配饰",
-        "内衣与裸露",
-        "性爱行为",
-        "调教束缚",
-        "动作表情",
-        "场景环境",
-        "物品",
-        "画面与画风",
+        "人物属性",
+        "外貌与神态",
+        "姿态与动作",
+        "构图与画面",
+        "场景与物品",
+        "元信息",
         "角色与作品",
         "其他",
     ];
@@ -1875,10 +1880,10 @@ mod tests {
         )?;
         tx.execute(
             "insert into categories(tid,cat,sub) values
-             (1,'人物外貌','人数与性别'),
-             (2,'人物外貌','发型'),
-             (3,'动作表情','表情与情绪'),
-             (4,'场景环境','室内与家居')",
+             (1,'人物属性','人数'),
+             (2,'外貌与神态','发型'),
+             (3,'外貌与神态','情绪表情'),
+             (4,'场景与物品','私室与床铺')",
             [],
         )?;
         tx.execute(
@@ -1906,28 +1911,28 @@ mod tests {
         assert_eq!(page1["items"].as_array().unwrap().len(), 2);
         let tree = page1["tree"].as_array().unwrap();
         assert_eq!(tree.len(), 3);
-        assert_eq!(tree[0]["id"], "人物外貌");
-        assert_eq!(tree[1]["id"], "动作表情");
-        assert_eq!(tree[2]["id"], "场景环境");
-        assert_eq!(tree[0]["tagCount"], 2);
+        assert_eq!(tree[0]["id"], "人物属性");
+        assert_eq!(tree[1]["id"], "外貌与神态");
+        assert_eq!(tree[2]["id"], "场景与物品");
+        assert_eq!(tree[0]["tagCount"], 1);
         assert!(tree[0]["coverId"].as_str().is_some());
         assert_eq!(tree[0]["thumbnailVersion"], 1);
-        assert_eq!(tree[0]["subcategories"].as_array().unwrap().len(), 2);
-        assert!(tree[0]["subcategories"][0]["coverId"].as_str().is_some());
-        assert_eq!(tree[0]["subcategories"][0]["thumbnailVersion"], 1);
+        assert_eq!(tree[1]["subcategories"].as_array().unwrap().len(), 2);
+        assert!(tree[1]["subcategories"][0]["coverId"].as_str().is_some());
+        assert_eq!(tree[1]["subcategories"][0]["thumbnailVersion"], 1);
 
         let mut q_cat = Query::new();
-        q_cat.insert("category".into(), "人物外貌".into());
+        q_cat.insert("category".into(), "外貌与神态".into());
         q_cat.insert("subcategory".into(), "发型".into());
         let hair = tags_from_db(&db, &q_cat, None)?;
         assert_eq!(hair["total"], 1);
         assert_eq!(hair["items"][0]["id"], "long_hair");
-        assert_eq!(hair["items"][0]["category"], "人物外貌");
+        assert_eq!(hair["items"][0]["category"], "外貌与神态");
         assert_eq!(hair["items"][0]["subcategory"], "发型");
 
         let mut q_multi = Query::new();
-        q_multi.insert("category".into(), "人物外貌".into());
-        q_multi.insert("subcategory".into(), "人数与性别,发型".into());
+        q_multi.insert("category".into(), "外貌与神态".into());
+        q_multi.insert("subcategory".into(), "发型,情绪表情".into());
         let multi = tags_from_db(&db, &q_multi, None)?;
         assert_eq!(multi["total"], 2);
         let multi_ids: Vec<&str> = multi["items"]
@@ -1936,8 +1941,8 @@ mod tests {
             .iter()
             .map(|v| v["id"].as_str().unwrap())
             .collect();
-        assert!(multi_ids.contains(&"1girl"));
         assert!(multi_ids.contains(&"long_hair"));
+        assert!(multi_ids.contains(&"smile"));
 
         let mut q_book = Query::new();
         q_book.insert("bookmarked".into(), "true".into());
