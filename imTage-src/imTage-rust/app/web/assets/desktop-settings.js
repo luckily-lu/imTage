@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   const key = "imtage.browsing";
-  const FALLBACK_VERSION = "1.1.3";
+  const FALLBACK_VERSION = "1.1.4";
   const REPO_URL = "https://github.com/luckily-lu/imTage";
   let pendingDrop, presentDrop;
   window.addEventListener("imtage-folder-drop", event => {

@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.3" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.4" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-stack.svg" alt="Engine Rust WebView2" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-gpu.svg" alt="DirectML AMD NVIDIA" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-offline.svg" alt="Windows x64 100% Offline" height="26" />&nbsp;
@@ -20,7 +20,7 @@
 
 <p>
   <a href="README.md">简体中文</a> · <strong>English</strong> &nbsp;|&nbsp;
-  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>Download Windows Installer (v1.1.3)</strong></a> ·
+  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>Download Windows Installer (v1.1.4)</strong></a> ·
   <a href="#visual-tour">Visual Tour</a> ·
   <a href="#why-imtage">Why imTage</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -121,7 +121,7 @@
 
 The single-file Windows installer includes the app, DirectML, and an encrypted copy of the model.
 
-1. **Download the installer.** Get `imTage-Setup-x64-v1.1.3.exe` (about 1.93 GiB) from the [latest release](https://github.com/luckily-lu/imTage/releases/latest). The same page provides `SHA256SUMS.txt`.
+1. **Download the installer.** Get `imTage-Setup-x64-v1.1.4.exe` (about 1.93 GiB) from the [latest release](https://github.com/luckily-lu/imTage/releases/latest). The same page provides `SHA256SUMS.txt`.
 2. **Install and run the GPU check.** Accept the **CL Tagger v2** model license and choose an install folder. Setup extracts and verifies the bundled model, installs the included DirectML runtime, and runs a GPU inference check.
 3. **Import Folders**: Launch `imTage`, click **Import Folder**, and choose your local image directories to browse immediately.
 
