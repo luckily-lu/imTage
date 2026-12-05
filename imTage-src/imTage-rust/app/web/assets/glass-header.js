@@ -74,8 +74,17 @@
         sortOffset: !sort.hidden ? sort.offsetLeft : (updateNode && !updateNode.hidden ? updateNode.offsetLeft : 0),
         commandsWidth: actions.offsetWidth + leading + 12
       };
-      head.style.setProperty('--gh-command-space', dimensions.commandsWidth + 'px');
+      setVar(head, '--gh-command-space', dimensions.commandsWidth + 'px');
       needsMeasure = false;
+    }
+
+    const written = new WeakMap();
+    function setVar(node, name, value) {
+      let cache = written.get(node);
+      if (!cache) { cache = new Map(); written.set(node, cache); }
+      if (cache.get(name) === value) return;
+      cache.set(name, value);
+      node.style.setProperty(name, value);
     }
 
     function paint() {
@@ -105,33 +114,30 @@
       const compactY = d.titlebar + (d.compactContent - compactTitleHeight - auxHeight) / 2;
       const titleY = mix(d.titleY, compactY, progress);
       const contextY = mix(d.titleY + d.titleSize * 1.25 + 7, compactY + compactTitleHeight + contextGap, progress);
-      const style = head.style;
       const snap = value => Math.round(value * dpr) / dpr;
       const snappedSize = snap(displaySize);
       const cmdStartY = d.titleY + 8;
       const cmdCompactY = d.titlebar + (d.compactContent - d.actionSize) / 2;
       const cmdShiftX = -smooth(0, 1, progress) * d.cmdShift;
-      style.setProperty('--gh-rise', snap(rise) + 'px');
-      document.documentElement.style.setProperty('--gh-progress', String(progress));
-      style.setProperty('--gh-title-y', snap(titleY) + 'px');
-      style.setProperty('--gh-title-size', snappedSize + 'px');
-      style.setProperty('--gh-context-y', snap(contextY) + 'px');
-      style.setProperty('--gh-command-y', snap(mix(cmdStartY, cmdCompactY, progress)) + 'px');
-      style.setProperty('--gh-cmd-shift', snap(cmdShiftX) + 'px');
-      style.setProperty('--gh-command-space', snap(d.commandsWidth - cmdShiftX) + 'px');
-      style.setProperty('--gh-paper', 1 - progress);
-      style.setProperty('--gh-aux', 1 - smooth(.04, .88, progress));
-      style.setProperty('--gh-aux-shift', snap(-4 * progress) + 'px');
-      style.setProperty('--gh-sort-shift', snap(-smooth(.12, 1, progress) * d.sortOffset) + 'px');
-      style.setProperty('--gh-blur', (20 * progress) + 'px');
-      style.setProperty('--gh-feather', (4 * progress) + 'px');
-      style.setProperty('--gh-ink', 19);
-      style.setProperty('--gh-secondary', 54);
-      style.setProperty('--gh-tint', 255);
-      style.setProperty('--gh-tint-opacity', progress * 0.52);
-      style.setProperty('--gh-titlebar-tint', progress * 0.60);
-      delete head.dataset.dark;
-      delete document.documentElement.dataset.headerDark;
+      setVar(head, '--gh-rise', snap(rise) + 'px');
+      setVar(document.documentElement, '--gh-progress', String(progress));
+      setVar(head, '--gh-title-y', snap(titleY) + 'px');
+      setVar(head, '--gh-title-size', snappedSize + 'px');
+      setVar(head, '--gh-context-y', snap(contextY) + 'px');
+      setVar(head, '--gh-command-y', snap(mix(cmdStartY, cmdCompactY, progress)) + 'px');
+      setVar(head, '--gh-cmd-shift', snap(cmdShiftX) + 'px');
+      setVar(head, '--gh-command-space', snap(d.commandsWidth - cmdShiftX) + 'px');
+      setVar(head, '--gh-paper', 1 - progress);
+      setVar(head, '--gh-aux', 1 - smooth(.04, .88, progress));
+      setVar(head, '--gh-aux-shift', snap(-4 * progress) + 'px');
+      setVar(head, '--gh-sort-shift', snap(-smooth(.12, 1, progress) * d.sortOffset) + 'px');
+      setVar(head, '--gh-blur', (20 * progress) + 'px');
+      setVar(head, '--gh-feather', (4 * progress) + 'px');
+      setVar(head, '--gh-ink', 19);
+      setVar(head, '--gh-secondary', 54);
+      setVar(head, '--gh-tint', 255);
+      setVar(head, '--gh-tint-opacity', progress * 0.52);
+      setVar(head, '--gh-titlebar-tint', progress * 0.60);
     }
 
     function schedule() {

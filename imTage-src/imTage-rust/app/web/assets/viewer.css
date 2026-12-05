@@ -25,6 +25,8 @@
   --av-accent: #5b9bff;
   --av-hud-dur: 520ms;
   --av-hud-ease: cubic-bezier(.22, 1, .36, 1);
+  --av-page-ms: 240;
+  --av-page-shift: 28;
 }
 #viewer::backdrop { background: #08080a; }
 #viewer.av-opening { background: transparent; }
@@ -1352,11 +1354,4 @@ html.win-frameless #viewer .av-win-controls .av-win-close:hover {
 }
 #viewer .av-confirm-btn.av-confirm-danger:hover { background: #dc4545; }
 
-@media (prefers-reduced-motion: reduce) {
-  #viewer *, #viewer *::before { transition: none !important; animation: none !important; }
-}
-html[data-reduce="true"] #viewer *,
-html[data-reduce="true"] #viewer *::before {
-  transition: none !important;
-  animation: none !important;
-}
+

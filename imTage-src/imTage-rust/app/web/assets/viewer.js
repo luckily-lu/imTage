@@ -3,7 +3,7 @@
 
   const icon = (name, size = 18) => window.albumIcon(name, size);
   const bound = (value, min, max) => Math.max(min, Math.min(max, value));
-  const reducedMotion = () => document.documentElement.dataset.reduce === "true" || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const reducedMotion = () => window.albumReducedMotion();
   let currentSession;
   let rememberedPanelOpen = true;
 
@@ -1121,7 +1121,7 @@
         dialog.classList.remove("av-opening");
         const old = outgoingFrame;
         outgoingFrame = null;
-        old.animate([{opacity: 1}, {opacity: 0}], {duration: 300, easing: "ease-out", fill: "forwards"})
+        old.animate([{opacity: 1}, {opacity: 0}], {duration: 320, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "forwards"})
           .finished.finally(() => old.remove());
         const zoomStart = Math.abs(scale - 1) < .001 ? " scale(1.015)" : "";
         animation = frame.animate(
@@ -1131,10 +1131,13 @@
       } else {
         dialog.classList.remove("av-opening");
         outgoingFrame?.remove(); outgoingFrame = null;
-        const slide = dir ? " translateX(" + (dir * 28) + "px) scale(.985)" : "";
+        const cs = getComputedStyle(dialog);
+        const num = (name, fallback) => { const v = parseFloat(cs.getPropertyValue(name)); return Number.isFinite(v) && v > 0 ? v : fallback; };
+        const pageMs = num('--av-page-ms', 240), pageShift = num('--av-page-shift', 28);
+        const slide = dir ? " translateX(" + (dir * pageShift) + "px) scale(.985)" : "";
         animation = frame.animate(
           [{opacity: .45, transform: frame.style.transform + slide}, {opacity: 1, transform: frame.style.transform}],
-          {duration: 240, easing: "cubic-bezier(.22, 1, .36, 1)"}
+          {duration: pageMs, easing: "cubic-bezier(.22, 1, .36, 1)"}
         );
       }
     }
@@ -1197,8 +1200,19 @@
           }
         }
         if (success && draft && frame === draft) {
-          draft.onload = null;
-          draft.src = img.src;
+          const old = draft;
+          old.onload = null;
+          const dissolveIn = () => {
+            if (token !== request || currentSession !== session) { old.src = img.src; return; }
+            img.style.cssText = old.style.cssText;
+            swapFrame(img, true);
+            old.animate([{opacity: 1}, {opacity: 0}], {duration: 320, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "forwards"})
+              .finished.finally(() => { if (outgoingFrame === old) outgoingFrame = null; old.remove(); });
+            frame.animate([{opacity: 0}, {opacity: 1}], {duration: 320, easing: "cubic-bezier(.22, 1, .36, 1)"});
+          };
+          if (reducedMotion() || !old.animate) old.src = img.src;
+          else if (animation && animation.playState === "running") animation.finished.catch(() => {}).then(dissolveIn);
+          else dissolveIn();
           if (running) schedule();
           return;
         }

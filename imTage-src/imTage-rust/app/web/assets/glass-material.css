@@ -4,6 +4,10 @@
   inherits: true;
   initial-value: 0;
 }
+:root {
+  --sh-glass: 0 2px 6px rgb(15 23 42 / .07), 0 10px 26px -8px rgb(15 23 42 / .16);
+  --sh-dock: 0 2px 8px rgb(15 23 42 / .08), 0 14px 34px -10px rgb(15 23 42 / .20);
+}
 :where(.liquid-glass) { position: relative; }
 .liquid-glass {
   isolation: isolate;
@@ -16,7 +20,7 @@
   --gy: 18%;
   --glint-o: 0;
   transition: --glint-o 260ms var(--motion, ease);
-  box-shadow: 0 2px 6px rgb(15 23 42 / .07), 0 10px 26px -8px rgb(15 23 42 / .16);
+  box-shadow: var(--sh-glass);
 }
 .liquid-glass::before, .liquid-glass::after {
   content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
@@ -50,7 +54,7 @@
   --glass-blur: 20px;
   --glass-sat: 2.15;
   --glass-milk: .48;
-  box-shadow: 0 2px 8px rgb(15 23 42 / .08), 0 14px 34px -10px rgb(15 23 42 / .20);
+  box-shadow: var(--sh-dock);
 }
 .album-menu-list.liquid-glass {
   --glass-blur: 22px;

@@ -168,6 +168,10 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* 与容器顶边对齐，避免 flex 居中带来的 1px 偏移在非整数缩放下落在半设备像素 */
+  align-self: stretch;
+  display: flex;
+  align-items: center;
 }
 .glass-header #context > i {
   display: block;
@@ -177,6 +181,11 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   background: currentColor;
   border-radius: 100%;
 }
+.glass-header #sort > #sort-name {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+}
 .glass-header :is(#sort, #pending-library-update) {
   translate: var(--gh-sort-shift) 0;
 }
@@ -184,7 +193,7 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 6px 2px 0;
+  padding: round(nearest, 2px, var(--ui-pixel, 1px)) 6px round(nearest, 2px, var(--ui-pixel, 1px)) 0;
   border-radius: 6px;
   color: inherit;
   text-shadow: inherit;
@@ -330,10 +339,14 @@ html.win-frameless #win-titlebar {
 html.win-frameless #win-titlebar .win-brand {
   flex: none;
   display: inline-flex; align-items: center;
+  align-self: stretch;
   color: inherit;
   cursor: grab;
 }
-html.win-frameless #win-titlebar .win-brand-name { font-size: 13px; font-weight: 600; letter-spacing: .015em; line-height: 1; }
+html.win-frameless #win-titlebar .win-brand-name {
+  font-size: 13px; font-weight: 600; letter-spacing: .015em; line-height: 12px;
+  align-self: stretch; display: flex; align-items: center;
+}
 html.win-frameless #win-titlebar .win-drag-center {
   flex: 1; height: 100%; min-width: 40px;
   display: grid; place-items: center;

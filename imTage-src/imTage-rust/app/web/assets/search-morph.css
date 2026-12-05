@@ -2,6 +2,8 @@
   --sm-diameter:var(--gh-button-size,44px);
   --sm-play:84px;
   --sm-gap:9px;
+  --sm-open-ms:320;
+  --sm-merge-ms:380;
   position:absolute;
   height:var(--sm-diameter);
   width:calc(var(--sm-diameter) * 2 + var(--sm-play) + var(--sm-gap) * 2);

@@ -251,8 +251,7 @@
           }else if(!state.selectMode&&!AlbumPopover.isOpen()){
             await refreshLibrary();
           }else{
-            const ub=$("pending-library-update");
-            if(ub){ub.textContent="图库有更新";ub.hidden=false;header?.update();}
+            showLibraryUpdate("图库有更新");header?.update();
           }
         }
         if(!hasActive){stopRescanWatch();return;}
@@ -802,7 +801,8 @@
     img.addEventListener("error",()=>{img.hidden=true;img.classList.remove("is-loaded");broken.hidden=false;});
     img.addEventListener("load",()=>{img.hidden=false;img.classList.add("is-loaded");rememberLoadedSrc(img.getAttribute("src"));broken.hidden=true;});
     img.src=photo.src;
-    if((img.complete&&img.naturalWidth>0)||loadedSrcs.has(photo.src))img.classList.add("is-loaded");
+    if((img.complete&&img.naturalWidth>0)||loadedSrcs.has(photo.src)){img.classList.add("is-loaded");b.classList.add("tile-known");}
+    else if(tiles.size>500)b.classList.add("tile-known");
     const mark=document.createElement("span");mark.className="tile-mark";mark.setAttribute("aria-hidden","true");mark.innerHTML=albumIcon("check",14);b.append(img,broken,mark);
     b.addEventListener("click",e=>{
       photo=b.photo;
@@ -860,7 +860,7 @@
     return Math.max(min,Math.min(Math.min(7,max),Math.floor((scroller.clientWidth-2*stylePx("--wall-inset")+6)/target)));
   }
   function stylePx(name){return parseFloat(getComputedStyle(app).getPropertyValue(name));}
-  function reduce(){return settings.reduceMotion||matchMedia("(prefers-reduced-motion: reduce)").matches;}
+  function reduce(){return settings.reduceMotion||window.albumReducedMotion();}
 
   function resetVirtualWall(){
     wall.replaceChildren();
@@ -925,19 +925,73 @@
   }
 
   function applyTileBox(b,box){
-    b.style.cssText='left:'+box.x+'px;top:'+box.y+'px;width:'+box.w+'px;height:'+box.h+'px';
+    b.style.cssText='left:'+box.x+'px;top:'+box.y+'px;width:'+box.w+'px;height:'+box.h+'px;--tile-delay:'+Math.min(160,Math.round((box.y%420)/420*120))+'ms';
+  }
+
+  // 图库刷新时按差异过渡：幸存瓦片 FLIP 归位，被移除的瓦片缩小淡出，新增瓦片走 tile-reveal。
+  function snapshotWall(){
+    const snap=new Map();
+    for(const [id,b] of tiles){
+      const r=b.getBoundingClientRect();
+      snap.set(id,{el:b,x:r.left,y:r.top});
+    }
+    return snap;
+  }
+  function animateWallDiff(snap){
+    if(!snap||reduce())return;
+    const remaining=new Map(snap);
+    for(const [id,b] of tiles){
+      const old=remaining.get(id);
+      if(!old)continue;
+      remaining.delete(id);
+      const now=b.getBoundingClientRect();
+      const dx=old.x-now.left,dy=old.y-now.top;
+      if(Math.abs(dx)<.5&&Math.abs(dy)<.5)continue;
+      b.getAnimations().forEach(a=>a.cancel());
+      b.animate([{transform:'translate('+dx+'px,'+dy+'px)'},{transform:'none'}],{duration:280,easing:'cubic-bezier(.22, 1, .36, 1)'});
+    }
+    for(const [,old] of remaining){
+      const b=old.el;
+      if(!b||b.isConnected)continue;
+      b.style.pointerEvents='none';
+      wall.append(b);
+      const exit=b.animate([{opacity:1,transform:'none'},{opacity:0,transform:'scale(.94)'}],{duration:180,easing:'cubic-bezier(.4, 0, 1, 1)',fill:'forwards'});
+      exit.finished.catch(()=>{}).finally(()=>b.remove());
+    }
   }
 
   function syncTileState(b,p){
     b.photo=p;
     b.dataset.title=p.title;
     const im=b.firstElementChild;
-    if(im.getAttribute("src")!==p.src){
+    const current=b._swapSrc||im.getAttribute("src");
+    if(current!==p.src){
       im.hidden=false;
       b.querySelector(".tile-broken").hidden=true;
-      if(!loadedSrcs.has(p.src))im.classList.remove("is-loaded");
-      im.src=p.src;
-      if(im.complete&&im.naturalWidth>0)im.classList.add("is-loaded");
+      const known=loadedSrcs.has(p.src);
+      if(known||reduce()||!im.animate){
+        b._swapSrc=null;
+        if(!known)im.classList.remove("is-loaded");
+        im.src=p.src;
+        if(im.complete&&im.naturalWidth>0)im.classList.add("is-loaded");
+        b.classList.toggle("tile-known",known||im.classList.contains("is-loaded")||tiles.size>500);
+      }else{
+        // 内容换新：旧图淡出、新图淡入，结束后新图成为主图
+        b._swapSrc=p.src;
+        const next=im.cloneNode(false);
+        next.removeAttribute("src");
+        next.className="tile-img-swap is-loaded";
+        next.src=p.src;
+        b.append(next);
+        im.animate([{opacity:1},{opacity:0}],{duration:240,easing:"cubic-bezier(.22, 1, .36, 1)",fill:"forwards"});
+        const fade=next.animate([{opacity:0},{opacity:1}],{duration:240,easing:"cubic-bezier(.22, 1, .36, 1)"});
+        b.classList.add("tile-known");
+        fade.finished.catch(()=>{}).finally(()=>{
+          if(b._swapSrc===p.src)b._swapSrc=null;
+          if(next.isConnected&&b.firstElementChild===im){b.replaceChild(next,im);next.className=im.className;}
+          else next.remove();
+        });
+      }
     }
     if(state.selectMode)b.setAttribute("aria-pressed",String(state.selected.has(p.id)));
     else b.removeAttribute("aria-pressed");
@@ -1193,8 +1247,10 @@
         wall.classList.remove("is-updating");
         const scopeSwap=Boolean(scope.id!==renderedWallScopeId);
         if(visible.length){
+          const refreshSnap=scopeSwap||reduce()?null:snapshotWall();
           computeLayout(visible,!keepScroll||scopeSwap);
           syncVisibleTiles();
+          animateWallDiff(refreshSnap);
           syncWallScrollbar();
           if(scopeSwap){
             renderedWallScopeId=scope.id;
@@ -1311,7 +1367,21 @@
   const updateButton=document.createElement("button");
   updateButton.id="pending-library-update";updateButton.textContent="图库有更新";updateButton.hidden=true;
   $("context").append(updateButton);
-  updateButton.onclick=()=>{updateButton.hidden=true;header?.update();clearSelection();refreshLibrary();};
+  let updateHideTimer=0;
+  function showLibraryUpdate(text){
+    clearTimeout(updateHideTimer);
+    updateButton.classList.remove("is-leaving");
+    if(text)updateButton.textContent=text;
+    updateButton.hidden=false;
+  }
+  function hideLibraryUpdate(){
+    if(updateButton.hidden)return;
+    clearTimeout(updateHideTimer);
+    if(reduce()){updateButton.hidden=true;return;}
+    updateButton.classList.add("is-leaving");
+    updateHideTimer=setTimeout(()=>{updateButton.classList.remove("is-leaving");updateButton.hidden=true;},170);
+  }
+  updateButton.onclick=()=>{hideLibraryUpdate();header?.update();clearSelection();refreshLibrary();};
   let polling=false;
   setInterval(async()=>{
     const scope=live.current();
@@ -1325,9 +1395,9 @@
       if(revision>scope.revision){
         if(scroller.scrollTop<5 && !state.selectMode && !AlbumPopover.isOpen())await refreshLibrary();
         else {updateButton.hidden=false;header?.update();}
-      }else if(!updateButton.hidden){updateButton.hidden=true;header?.update();}
+      }else if(!updateButton.hidden){hideLibraryUpdate();header?.update();}
     }catch{
-      updateButton.textContent="主机已断开 · 重新连接";updateButton.hidden=false;header?.update();
+      showLibraryUpdate("主机已断开 · 重新连接");header?.update();
     }
     finally{polling=false;}
   },6000);

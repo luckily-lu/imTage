@@ -48,4 +48,6 @@
   document.addEventListener("pointerleave", () => {
     if (current) { current.style.setProperty("--glint-o", "0"); current = null; }
   });
+
+  window.albumReducedMotion = reduced;
 })();

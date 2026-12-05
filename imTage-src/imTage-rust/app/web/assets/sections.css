@@ -147,8 +147,10 @@
   border-radius: inherit;
   background-color: #f0f0f3;
   object-fit: cover;
-  transition: transform 280ms var(--motion, ease);
+  opacity: 0;
+  transition: transform 280ms var(--motion, ease), opacity 200ms ease;
 }
+.album-section-cover img.is-loaded { opacity: 1; }
 .album-section-card-button:hover .album-section-cover img {
   transform: scale(1.035);
 }
@@ -292,17 +294,8 @@
 }
 .album-filter-list::-webkit-scrollbar { width: 8px; height: 8px; }
 .album-filter-list::-webkit-scrollbar-track { background: transparent; margin: 4px 0; }
-.album-filter-list::-webkit-scrollbar-thumb {
-  background: rgb(28 32 44 / .20);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  border-radius: 999px;
-}
-.album-filter-list::-webkit-scrollbar-thumb:hover {
-  background: rgb(28 32 44 / .38);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
+.album-filter-list::-webkit-scrollbar-thumb { background: rgb(28 32 44 / .20); }
+.album-filter-list::-webkit-scrollbar-thumb:hover { background: rgb(28 32 44 / .38); }
 .album-filter-list p { margin: 12px; color: #646469; }
 .album-filter-option { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; min-height: 40px; text-align: left; transition: background-color 120ms ease; }
 .album-filter-option:hover { background: rgb(15 23 42 / .05); }
@@ -457,7 +450,6 @@
   max-height: calc(100vh - var(--gh-compact, 70px) - 164px);
   overflow-y: auto;
   padding-right: 4px;
-  scrollbar-width: thin;
 }
 .tag-tree-col::-webkit-scrollbar { width: 4px; }
 .tag-tree-col::-webkit-scrollbar-thumb { background: rgb(15 23 42 / .14); border-radius: 999px; }
@@ -1576,10 +1568,6 @@
 html[data-reduce="true"] .tag-slot-grid.is-switching {
   animation: none !important;
 }
-@media (prefers-reduced-motion: reduce) {
-  .tag-slot-grid.is-switching { animation: none !important; }
-}
-
 /* Anchored Liquid-Glass Tag Filter Popover (Variant A2: Vertical Tree + 3-Col 16:10 Full-Bleed Cards) */
 .tag-qf-pop {
   position: fixed;
@@ -1975,9 +1963,6 @@ html[data-reduce="true"] .tag-qf-card,
 html[data-reduce="true"] .tag-qf-grid,
 html[data-reduce="true"] .tag-qf-chip {
   animation: none !important;
-}
-@media (prefers-reduced-motion: reduce) {
-  .tag-qf-card, .tag-qf-grid, .tag-qf-chip { animation: none !important; }
 }
 @media (max-width: 540px) {
   .tag-qf-body { grid-template-columns: 122px minmax(0, 1fr); }

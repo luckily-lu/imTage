@@ -118,7 +118,7 @@
       const closeConfirm = () => {
         if (!dialog.open || dialog.classList.contains('dialog-closing')) return;
         dialog.inert = true;
-        if (document.documentElement.dataset.reduce === 'true' || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        if (window.albumReducedMotion()) {
           dialog.close();
           return;
         }
@@ -205,7 +205,7 @@
           const closeConfirm=()=>{
             if(!dialog.open||dialog.classList.contains('dialog-closing'))return;
             dialog.inert=true;
-            if(document.documentElement.dataset.reduce==='true'||matchMedia('(prefers-reduced-motion: reduce)').matches){dialog.close();return;}
+            if(window.albumReducedMotion()){dialog.close();return;}
             dialog.classList.add('dialog-closing');setTimeout(()=>{if(dialog.open)dialog.close();},155);
           };
           const panel=document.createElement('div');panel.className='album-filter-panel';

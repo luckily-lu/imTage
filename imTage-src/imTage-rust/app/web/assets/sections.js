@@ -97,7 +97,9 @@
       image.decoding = 'async';
       image.draggable = false;
       image.addEventListener('error', () => { image.hidden = true; }, { once: true });
+      image.addEventListener('load', () => image.classList.add('is-loaded'), { once: true });
       image.src = photo.src;
+      if (image.complete && image.naturalWidth > 0) image.classList.add('is-loaded');
       cover.append(image);
     }
 
@@ -486,8 +488,7 @@
     function animateBy(deltaPx) {
       const maxScroll = Math.max(0, railEl.scrollWidth - railEl.clientWidth);
       if (maxScroll <= 2) return;
-      const reduced = document.documentElement.dataset.reduce === 'true'
-        || matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const reduced = window.albumReducedMotion();
       if (!raf) {
         current = railEl.scrollLeft;
         lastTs = 0;
@@ -559,8 +560,7 @@
 
   function mountHostTagWorkspace(element, initialOptions) {
     const wrap = node('div', 'album-sections tag-ws-root');
-    const isReduced = () => document.documentElement.dataset.reduce === 'true'
-      || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const isReduced = () => window.albumReducedMotion();
 
     const wsBar = node('div', 'tag-ws-bar');
     const crumbEl = node('nav', 'tag-ws-crumb');
@@ -1310,7 +1310,7 @@
   function closeDialog(dialog) {
     if (!dialog.open || dialog.classList.contains('dialog-closing')) return;
     dialog.inert = true;
-    const reduced = document.documentElement.dataset.reduce === 'true' || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduced = window.albumReducedMotion();
     if (reduced) { dialog.close(); return; }
     dialog.classList.add('dialog-closing');
     setTimeout(() => { if (dialog.open) dialog.close(); }, 155);
@@ -1374,8 +1374,7 @@
 
     const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
     const snap = v => Math.round(v * devicePixelRatio) / devicePixelRatio;
-    const isReduced = () => document.documentElement.dataset.reduce === 'true'
-      || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const isReduced = () => window.albumReducedMotion();
     const getAnchor = () => (anchor?.isConnected ? anchor : document.getElementById('more'));
 
     const pop = node('aside', 'tag-qf-pop liquid-glass');
