@@ -800,8 +800,20 @@ fn query_random_photos(
     }
 
     // Decide Feistel vs Narrow Hash strictly from scope on page 1, and honor cursor["mode"] afterwards.
-    let use_feistel = if has_cursor {
+    // For dense multi-tag intersections (rarest tag >= 10% of library), run a 1-batch (256-ID) Feistel probe first:
+    // if hit rate >= ~4% (or domain exhausted), stay in fast Feistel mode; otherwise fall back to exact narrow hash.
+    let probe_multi_feistel = !has_cursor
+        && spec.include.len() > 1
+        && spec.search.is_empty()
+        && !spec.favorites
+        && !spec.trash
+        && spec.folder_ids.is_none()
+        && spec.include[0].1 >= (max_id / 10).max(200);
+
+    let mut use_feistel = if has_cursor {
         cursor["mode"].as_str() == Some("feistel")
+    } else if probe_multi_feistel {
+        true
     } else if !spec.search.is_empty() || spec.favorites || spec.trash || spec.include.len() > 1 {
         false
     } else if spec.include.len() == 1 {
@@ -839,6 +851,7 @@ fn query_random_photos(
         let mut last = Value::Null;
         let max_probes = domain.min(4_000_000);
         let start_pos = pos;
+        let mut probed = !probe_multi_feistel;
 
         while selected.len() <= limit && pos < domain && pos.saturating_sub(start_pos) < max_probes {
             let mut batch_ids = Vec::with_capacity(256);
@@ -855,6 +868,13 @@ fn query_random_photos(
                 continue;
             }
             let mut found = fetch_photos_by_ids(db, spec, &batch_ids, !spec.include.is_empty())?;
+            if !probed {
+                probed = true;
+                if pos < domain && found.len() < 10 {
+                    use_feistel = false;
+                    break;
+                }
+            }
             for (cid, cpos) in batch_ids.into_iter().zip(batch_pos.into_iter()) {
                 if let Some(item) = found.remove(&cid) {
                     selected.push(item);
@@ -873,7 +893,9 @@ fn query_random_photos(
                 }
             }
         }
-        return Ok((selected, last));
+        if use_feistel {
+            return Ok((selected, last));
+        }
     }
 
     // Narrow Deterministic Hash Mode: fetch all matching IDs (guaranteed small scope, NO SQLite write!)
@@ -2035,6 +2057,87 @@ mod tests {
         let (band, _) = ordered_page_at_floor(&db, &spec, true, 1, &Value::Null, false, "scope", 1, 8600)?;
         assert_eq!(band.len(), 1);
         assert_eq!(band[0]["id"], "2");
+        Ok(())
+    }
+
+    #[test]
+    fn multi_tag_random_adaptive_feistel_and_sparse_fallback() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "imtage_multi_feistel_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let lock = Host::lock_data_dir(&dir)?;
+        let host = Host::open_with_lock(
+            lock,
+            dir.clone(),
+            dir.join("worker.exe"),
+            dir.join("model"),
+            dir.join("runtime"),
+            crate::store::TagBackend::DirectMl,
+            0,
+            0,
+        )?;
+        let db = host.db()?;
+        db.execute("insert into sources(id,path,label,auto_tag,auto_vector) values(1,'/lib','Lib',1,0)", [])?;
+        db.execute("insert into folders(id,source,rel) values(1,1,'')", [])?;
+        db.execute("insert into tags(tid,id,name) values(1,'tag_a','A'),(2,'tag_b','B'),(3,'tag_c','C')", [])?;
+        // 600 photos: 350 have both tag_a & tag_b (dense); only 4 have both tag_a & tag_c (sparse despite 250+ each)
+        for id in 1..=600_i64 {
+            db.execute(
+                "insert into photos(id,folder,path,name,width,height,bytes,format,mtime,imported,thumb_version)
+                 values(?,1,?,?,100,100,1000,'jpeg',1,?,1)",
+                rusqlite::params![id, format!("/lib/p{id}.jpg"), format!("p{id}.jpg"), id],
+            )?;
+            if id <= 400 {
+                db.execute("insert into assignments(photo,tid,score_q,manual,weight_q) values(?,1,9000,0,9000)", [id])?;
+            }
+            if id <= 350 {
+                db.execute("insert into assignments(photo,tid,score_q,manual,weight_q) values(?,2,9000,0,9000)", [id])?;
+            }
+            if id <= 4 || id > 400 {
+                db.execute("insert into assignments(photo,tid,score_q,manual,weight_q) values(?,3,9000,0,9000)", [id])?;
+            }
+        }
+        db.execute("insert into tag_stats(tid,photo_count) values(1,400),(2,350),(3,204)", [])?;
+
+        // Dense intersection (tag_a + tag_b = 350/600): takes Feistel mode and paginates uniquely across all 350 items
+        let q_dense = Query::from([("include".into(), "tag_a,tag_b".into())]);
+        let spec_dense = ScopeSpec::from_query(&db, &q_dense)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = Value::Null;
+        let mut has_cursor = false;
+        let mut first_mode = String::new();
+        loop {
+            let (rows, next_cur) = query_random_photos(&db, &host, 1, &spec_dense, 64, &cursor, has_cursor, "dense", "seed123")?;
+            if !has_cursor && !next_cur.is_null() {
+                first_mode = next_cur["mode"].as_str().unwrap_or("").to_owned();
+            }
+            let take = rows.len().min(64);
+            for item in &rows[..take] {
+                let id: i64 = item["id"].as_str().unwrap().parse()?;
+                assert!(id <= 350, "dense item {id} must match both tag_a & tag_b");
+                assert!(seen.insert(id), "duplicate id {id}");
+            }
+            if rows.len() <= 64 { break; }
+            cursor = next_cur;
+            has_cursor = true;
+        }
+        assert_eq!(first_mode, "feistel");
+        assert_eq!(seen.len(), 350);
+
+        // Sparse intersection (tag_a + tag_c = 4/600): probe falls back to exact narrow hash and returns all 4 items
+        let q_sparse = Query::from([("include".into(), "tag_a,tag_c".into())]);
+        let spec_sparse = ScopeSpec::from_query(&db, &q_sparse)?;
+        let (sparse_rows, sparse_cur) = query_random_photos(&db, &host, 1, &spec_sparse, 64, &Value::Null, false, "sparse", "seed123")?;
+        assert!(sparse_cur.is_null());
+        let sparse_ids: std::collections::HashSet<i64> = sparse_rows.iter().map(|r| r["id"].as_str().unwrap().parse().unwrap()).collect();
+        assert_eq!(sparse_ids, std::collections::HashSet::from([1, 2, 3, 4]));
+
+        drop(db);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

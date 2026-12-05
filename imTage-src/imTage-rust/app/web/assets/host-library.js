@@ -411,7 +411,13 @@
       return json(endpoint('/v1/photos/count', clean), {signal});
     }
 
-    return { ensure, refresh, refreshAfter, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current:() => active };
+    function hasCached(state, grid) {
+      const id = JSON.stringify(scopeOf(state, grid));
+      const scope = scopes.get(id);
+      return Boolean(scope && (grid ? scope.rows.length > 0 || scope.done : Boolean(scope.catalog)));
+    }
+
+    return { ensure, hasCached, refresh, refreshAfter, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current:() => active };
   }
 
   window.HostLibrary = {create, json, thumbnail, preview, key, endpoint};
