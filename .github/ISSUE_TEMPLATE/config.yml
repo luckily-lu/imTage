@@ -2,7 +2,7 @@ blank_issues_enabled: true
 contact_links:
   - name: 下载最新版本 / Latest Releases
     url: https://github.com/luckily-lu/imTage/releases/latest
-    about: 获取最新的 Windows 联网安装器与组件校验文件
+    about: 获取最新的 Windows 单文件安装器和 SHA-256 校验文件
   - name: 使用边界与常见问题 / Scope & FAQ
     url: https://github.com/luckily-lu/imTage#常见问题
     about: 查看支持格式、离线安装、升级数据保留与硬件说明

@@ -55,19 +55,26 @@ try {
         if ($buildTensorRt -and (!$NativeLibraries -or !(Test-Path -LiteralPath (Join-Path $NativeLibraries 'onnxruntime_providers_tensorrt.dll')))) {
             throw 'Pass -NativeLibraries with the tested TensorRT 10, CUDA and ONNX Runtime DLLs.'
         }
-        $desktopName = if ($buildTensorRt) { 'windows-RTX-x64' } elseif ($buildDirectMl) { 'windows-amd-x64' } else { 'windows-x64' }
-        $desktop = if ($DesktopOutputDir) { Get-BuildDirectory $DesktopOutputDir } else { Get-BuildDirectory (Join-Path $dist $desktopName) }
+        $desktopName = if ($buildTensorRt) { 'windows-RTX-x64' } elseif ($buildDirectMl) { 'windows-DML-x64' } else { 'windows-x64' }
+        $desktop = if ($DesktopOutputDir) { Get-BuildDirectory $DesktopOutputDir } elseif ($Platform -eq 'WindowsInstaller') {
+            Get-BuildDirectory (Join-Path $cache 'windows-installer-staging')
+        } else {
+            Get-BuildDirectory (Join-Path $dist $desktopName)
+        }
         $target = if ($env:CARGO_TARGET_DIR) {
             Get-BuildDirectory $env:CARGO_TARGET_DIR
         } else {
             Get-BuildDirectory (Join-Path $cache 'imTage-rust-target')
         }
         BuildEnv CARGO_TARGET_DIR $target
-        $buildArgs = @('build','--locked','--release','--workspace','--bins')
+        $cargoArgs = @('build','--locked','--release','--workspace','--bins')
         if ($buildTensorRt) {
-            $buildArgs += @('--features','imtage-app/rtx4070s,imtage-host/rtx4070s')
+            $cargoArgs += @('--features','imtage-app/rtx4070s,imtage-host/rtx4070s')
         }
-        Run cargo $buildArgs
+        if ($Platform -eq 'WindowsInstaller') {
+            $cargoArgs += @('--features','imtage-worker/model-consent')
+        }
+        Run cargo $cargoArgs
         foreach ($name in 'imtage','imtage-host','imtage-worker') {
             Stage (Get-Item (Join-Path $target "release/$name.exe")) $desktop
         }

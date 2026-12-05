@@ -84,8 +84,16 @@
     commands.classList.add('search-morph');
     for (const node of [field,toggle,close,play,more]) node.classList.remove('liquid-glass');
     const glass=material(commands);
-    const reduced=matchMedia('(prefers-reduced-motion: reduce)');
     let geometry, open=false, p=0, frame=0, start=null, mode='merge';
+    let openMs=320, mergeMs=380;
+    const written=new WeakMap();
+    function put(node,prop,value){
+      let cache=written.get(node);
+      if(!cache){cache=new Map();written.set(node,cache);}
+      if(cache.get(prop)===value)return;
+      cache.set(prop,value);
+      node.style.setProperty(prop,value);
+    }
     function draw() {
       if (!geometry) return;
       const {diameter,width,full,parts,seams}=geometry, first=full-width, r=diameter/2;
@@ -115,17 +123,24 @@
       const fade=1-ease(0,.32,p);
       glass.layer.style.maskImage=!merge && p>0 && p<.32
         ? `linear-gradient(to right,black ${n(first+diameter)}px,rgb(0 0 0 / ${n(fade)}) ${n(first+diameter+3)}px)` : '';
-      field.style.left=n(origin-first)+'px';
-      field.style.width=n(right-origin)+'px';
-      commands.parentElement.style.setProperty('--sm-title-space',n(full-origin+geometry.trailing+12)+'px');
-      const ink=1-ease(merge ? .22 : 0,merge ? .60 : .32,p);
-      play.style.opacity=more.style.opacity=ink;
-      input.style.opacity=close.style.opacity=ease(merge ? .52 : .44,.88,p);
-      commands.dataset.morphProgress=n(p);
+      put(field,'left',n(origin-first)+'px');
+      put(field,'width',n(right-origin)+'px');
+      put(commands.parentElement,'--sm-title-space',n(full-origin+geometry.trailing+12)+'px');
+      const ink=String(1-ease(merge ? .22 : 0,merge ? .60 : .32,p));
+      put(play,'opacity',ink);
+      put(more,'opacity',ink);
+      const reveal=String(ease(merge ? .52 : .44,.88,p));
+      put(input,'opacity',reveal);
+      put(close,'opacity',reveal);
+      const stamp=n(p);
+      if(commands.dataset.morphProgress!==stamp)commands.dataset.morphProgress=stamp;
     }
     function measure() {
       if (!commands.offsetHeight || !commands.offsetWidth) return;
       const style=getComputedStyle(commands);
+      const ms=value=>{const n=parseFloat(value);return Number.isFinite(n)&&n>0?n:0;};
+      openMs=ms(style.getPropertyValue('--sm-open-ms'))||320;
+      mergeMs=ms(style.getPropertyValue('--sm-merge-ms'))||380;
       const diameter=commands.offsetHeight;
       const gap=parseFloat(style.getPropertyValue('--sm-gap'))||8;
       const playWidth=parseFloat(style.getPropertyValue('--sm-play'))||80;
@@ -153,7 +168,7 @@
     }
     function tick(time) {
       frame=0;
-      if (start!==null) p=clamp(p+(time-start)/(mode==='merge'?410:320)*(open?1:-1));
+      if (start!==null) p=clamp(p+(time-start)/(mode==='merge'?mergeMs:openMs)*(open?1:-1));
       start=time;
       draw();
       if (p!==Number(open)) frame=requestAnimationFrame(tick);
@@ -168,7 +183,7 @@
       toggle.title=open?'收起搜索':'搜索当前范围（Ctrl+F）';
       input.inert=close.inert=!open;
       more.inert=play.inert=open;
-      if (!animate || reduced.matches || document.documentElement.dataset.reduce==='true') {
+      if (!animate || window.albumReducedMotion()) {
         cancelAnimationFrame(frame);frame=0;start=null;p=Number(open);draw();options.onSettled?.(open);
       } else if (!frame) frame=requestAnimationFrame(tick);
     }

@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   const key = "imtage.browsing";
-  const FALLBACK_VERSION = document.documentElement.dataset.appVersion || "1.1.0";
+  const FALLBACK_VERSION = document.documentElement.dataset.appVersion || "1.1.4";
   const REPO_URL = "https://github.com/luckily-lu/imTage";
   let pendingDrop, presentDrop;
   window.addEventListener("imtage-folder-drop", event => {
@@ -159,7 +159,8 @@
     let status, tasks, tagging, pair, revision;
     let busy = false, fetching = false, autoTag = true, checkingUpdate = false;
     let timer, expiry, copyTimer;
-    let confirmRevoke, confirmRemove, confirmPurge = false;
+    let confirmRevoke, confirmRemove, confirmPurge = false, confirmClearHistory = false, confirmClearThumbs = false;
+    let sourcesExpanded = false, historyExpanded = false, tagSourcesExpanded = false;
     let confirmRetag = null; // null | "all" | sourceId
     let renaming = null; // null | { id, value }
     let updateState = null; // null | { checking: true } | { checking: false, data } | { checking: false, error }
@@ -225,8 +226,8 @@
     }
 
     function updateTabDots() {
-      const scanning = Boolean(tasks?.items?.some(t => ["queued", "counting", "running"].includes(t.state)));
-      const taggingActive = Boolean(tagging && ["loading_model", "running", "stopping"].includes(tagging.state));
+      const scanning = Boolean(status?.activeScans);
+      const taggingActive = ["loading_model", "running", "stopping"].includes(status?.tagging?.state);
       if (libDot) libDot.hidden = !scanning;
       if (tagDot) tagDot.hidden = !taggingActive;
     }
@@ -237,7 +238,7 @@
       if (renaming && library.contains(document.activeElement) && document.activeElement.classList.contains("source-rename-input")) {
         return;
       }
-      const stamp = JSON.stringify([tasks, pendingDrop, autoTag, confirmRemove, confirmPurge, renaming?.id]);
+      const stamp = JSON.stringify([tasks, pendingDrop, autoTag, confirmRemove, confirmPurge, confirmClearHistory, sourcesExpanded, historyExpanded, renaming?.id]);
       if (stamp === drawnLib) {
         syncDisabled();
         return;
@@ -486,13 +487,46 @@
 
         return card;
       }) : [row("尚未导入文件夹", "导入后可在此重新扫描、重命名、更换路径或移出图库")];
-      groups.push(group(`已导入文件夹 (${fmtNum(sources.length)})`, sourceRows, rescanAllBtn));
+      const SOURCE_COLLAPSE_LIMIT = 5;
+      let displaySourceRows = sourceRows;
+      if (sources.length > SOURCE_COLLAPSE_LIMIT + 1 && !sourcesExpanded) {
+        const keepIndices = new Set();
+        for (let i = 0; i < SOURCE_COLLAPSE_LIMIT; i++) keepIndices.add(i);
+        sources.forEach((s, idx) => {
+          if (renaming?.id === s.id || confirmRemove === s.id || s.scanning) keepIndices.add(idx);
+        });
+        displaySourceRows = [...keepIndices].sort((a, b) => a - b).map(i => sourceRows[i]);
+        const hiddenCount = sources.length - displaySourceRows.length;
+        if (hiddenCount > 0) {
+          displaySourceRows.push(row(
+            `还有 ${fmtNum(hiddenCount)} 个文件夹已折叠`,
+            "",
+            action(`展开全部 (${fmtNum(sources.length)})`, "expand-sources", () => {
+              sourcesExpanded = true;
+              drawLibrary();
+            })
+          ));
+        }
+      } else if (sources.length > SOURCE_COLLAPSE_LIMIT + 1 && sourcesExpanded) {
+        displaySourceRows = [
+          ...sourceRows,
+          row(
+            `已展开全部 ${fmtNum(sources.length)} 个文件夹`,
+            "",
+            action("收起列表", "collapse-sources", () => {
+              sourcesExpanded = false;
+              drawLibrary();
+            })
+          ),
+        ];
+      }
+      groups.push(group(`已导入文件夹 (${fmtNum(sources.length)})`, displaySourceRows, rescanAllBtn));
 
       // 4. Recent finished scans
-      const historyTasks = tasks.items
-        .filter(t => !["queued", "counting", "running"].includes(t.state))
-        .slice(0, 12);
-      const jobRows = historyTasks.length ? historyTasks.map(task => {
+      const historyTasks = tasks.items.filter(t => !["queued", "counting", "running"].includes(t.state));
+      const HISTORY_COLLAPSE_LIMIT = 3;
+      const visibleHistory = historyExpanded ? historyTasks : historyTasks.slice(0, HISTORY_COLLAPSE_LIMIT);
+      const jobRows = visibleHistory.length ? visibleHistory.map(task => {
         const container = make("div", "settings-row history-row");
         const top = make("div", "history-row-top");
         const summary = [
@@ -517,7 +551,41 @@
         }
         return container;
       }) : [row("尚无扫描历史")];
-      groups.push(group("最近扫描记录", jobRows));
+      if (historyTasks.length > HISTORY_COLLAPSE_LIMIT) {
+        jobRows.push(row(
+          historyExpanded
+            ? `已展开全部 ${fmtNum(historyTasks.length)} 条扫描记录`
+            : `还有 ${fmtNum(historyTasks.length - HISTORY_COLLAPSE_LIMIT)} 条历史记录已折叠`,
+          "",
+          action(
+            historyExpanded ? "收起记录" : `展开全部 (${fmtNum(historyTasks.length)})`,
+            "toggle-history",
+            () => { historyExpanded = !historyExpanded; drawLibrary(); }
+          )
+        ));
+      }
+      let historyHeaderAction;
+      if (historyTasks.length > 0) {
+        if (confirmClearHistory) {
+          const box = make("div", "host-choices");
+          box.append(
+            action("取消", "cancel-clear-history", () => { confirmClearHistory = false; drawLibrary(); }),
+            action("确认清空", "confirm-clear-history", () => submit(async () => {
+              const res = await request("/v1/admin/tasks/clear", {});
+              confirmClearHistory = false;
+              historyExpanded = false;
+              say(`已清空 ${fmtNum(res.cleared)} 条扫描记录`);
+            }), "is-danger")
+          );
+          historyHeaderAction = box;
+        } else {
+          historyHeaderAction = action("清空记录…", "clear-history", () => {
+            confirmClearHistory = true;
+            drawLibrary();
+          });
+        }
+      }
+      groups.push(group(`最近扫描记录 (${fmtNum(historyTasks.length)})`, jobRows, historyHeaderAction));
 
       // 5. Archived cache notice & manual purge (no one-click restore per user choice)
       const archived = tasks.archived;
@@ -622,6 +690,7 @@
         t.sources.map(s => [s.id, s.label, s.autoTag, s.total > 0, s.pending > 0, s.failed > 0]),
         t.recentErrors.length,
         confirmRetag,
+        tagSourcesExpanded,
       ]);
 
       if (structKey === drawnTagStruct && tagRefs) {
@@ -782,7 +851,40 @@
         srcRefs.set(s.id, { fill: sFill, fillFail: sFail, counts: sCounts });
         return card;
       }) : [row("尚无已导入文件夹")];
-      groups.push(group("按文件夹进度", srcRows));
+      const TAG_SRC_COLLAPSE_LIMIT = 5;
+      let displayTagSrcRows = srcRows;
+      if (t.sources.length > TAG_SRC_COLLAPSE_LIMIT + 1 && !tagSourcesExpanded) {
+        const keep = new Set();
+        t.sources.forEach((s, idx) => {
+          if (s.pending > 0 || s.failed > 0 || confirmRetag === s.id) keep.add(idx);
+        });
+        for (let i = 0; i < t.sources.length && keep.size < TAG_SRC_COLLAPSE_LIMIT; i++) keep.add(i);
+        displayTagSrcRows = [...keep].sort((a, b) => a - b).map(i => srcRows[i]);
+        const hiddenCount = t.sources.length - displayTagSrcRows.length;
+        if (hiddenCount > 0) {
+          displayTagSrcRows.push(row(
+            `还有 ${fmtNum(hiddenCount)} 个文件夹已折叠`,
+            "",
+            action(`展开全部 (${fmtNum(t.sources.length)})`, "expand-tag-sources", () => {
+              tagSourcesExpanded = true;
+              drawTagging();
+            })
+          ));
+        }
+      } else if (t.sources.length > TAG_SRC_COLLAPSE_LIMIT + 1 && tagSourcesExpanded) {
+        displayTagSrcRows = [
+          ...srcRows,
+          row(
+            `已展开全部 ${fmtNum(t.sources.length)} 个文件夹`,
+            "",
+            action("收起列表", "collapse-tag-sources", () => {
+              tagSourcesExpanded = false;
+              drawTagging();
+            })
+          ),
+        ];
+      }
+      groups.push(group(`按文件夹进度 (${fmtNum(t.sources.length)})`, displayTagSrcRows));
 
       // 3. Recent errors
       if (t.recentErrors?.length) {
@@ -826,7 +928,7 @@
 
     function drawHost() {
       if (!status || signal.aborted) return;
-      const stamp = JSON.stringify([status, pair, confirmRevoke]);
+      const stamp = JSON.stringify([status, pair, confirmRevoke, confirmClearThumbs]);
       if (stamp === drawnHost) {
         syncDisabled();
         return;
@@ -875,6 +977,42 @@
       });
       const dirRow = row("图库位置", fmtPath(status.dataDir), action("打开目录", "open-datadir", () => submit(() => request("/desktop/open-folder", { target: "dataDir" }), false)));
       dirRow.querySelector(".settings-detail")?.classList.add("host-mono");
+      const thumbTotalBytes = (Number(status.packBytes) || 0) + (Number(status.previewBytes) || 0);
+      const clearThumbsCtrl = confirmClearThumbs
+        ? (() => {
+            const box = make("div", "host-choices");
+            box.append(
+              action("保留", "keep-thumbs", () => { confirmClearThumbs = false; drawHost(); }),
+              action("确认清理", "confirm-clear-thumbs", () => submit(async () => {
+                const res = await request("/v1/admin/thumbs/clear", { confirmed: true });
+                confirmClearThumbs = false;
+                say(`已清理 ${fmtNum(res.removedPacks)} 个缩略图卷与封面缓存，释放 ${fmtBytes(res.reclaimedBytes)}（原图与标签均保留）`);
+                refreshWall();
+              }), "is-danger")
+            );
+            return box;
+          })()
+        : (() => {
+            const btn = action("清理缩略图…", "clear-thumbs", () => { confirmClearThumbs = true; drawHost(); });
+            if (thumbTotalBytes <= 0 || (status.activeScans || 0) > 0) {
+              btn.disabled = true;
+              btn.dataset.keepDisabled = "true";
+            }
+            return btn;
+          })();
+      const storageRows = [
+        dirRow,
+        row("缩略图 pack 占用", "WebP 缩略图数据卷", fmtBytes(status.packBytes)),
+        row("高清封面缓存", "标签与文件夹按需预览缓存（上限 300 MB）", fmtBytes(status.previewBytes || 0)),
+        row(
+          "清理缩略图缓存",
+          confirmClearThumbs
+            ? "确认后将删除全部 .pack 缩略图卷与封面缓存；绝不删除硬盘原图、AI 标签与收藏，后续浏览时按需自动重建或重新扫描批量生成。"
+            : "删除全部缩略图卷与封面缓存以释放磁盘空间（保留原图、标签与收藏）",
+          clearThumbsCtrl
+        ),
+        row("索引数据库占用", "SQLite 索引与标签数据", fmtBytes(status.dbBytes)),
+      ];
       const summaryDetail = `${fmtNum(status.sourceCount)} 个来源 · 回收站 ${fmtNum(status.trashCount)} 张`
         + (status.archivedCount ? ` · 归档封存 ${fmtNum(status.archivedCount)} 张` : "");
       host.replaceChildren(
@@ -884,12 +1022,7 @@
         ]),
         group("手机共享", sharing),
         group("已授权设备", devices.length ? devices : [row("尚无已配对设备")]),
-        group("本机存储", [
-          dirRow,
-          row("缩略图 pack 占用", "WebP 缩略图数据卷", fmtBytes(status.packBytes)),
-          row("高清封面缓存", "标签与文件夹按需预览缓存（上限 300 MB）", fmtBytes(status.previewBytes || 0)),
-          row("索引数据库占用", "SQLite 索引与标签数据", fmtBytes(status.dbBytes)),
-        ])
+        group("本机存储", storageRows)
       );
       syncDisabled();
       if (focusKey) [...host.querySelectorAll("[data-host-action]")].find(b => b.dataset.hostAction === focusKey)?.focus({ preventScroll: true });
@@ -1029,7 +1162,11 @@
           row("当前版本", "imTage Windows 原生桌面版", "v" + version),
           updateRow,
         ]),
-        group("项目源站", [repoRow]),
+        group("项目源站", [
+          repoRow,
+          row("imTage 源代码许可", "MIT License", action("查看许可", "source-license",
+            () => openUrl(REPO_URL + "/blob/main/LICENSE"))),
+        ]),
         group("自动打标模型", [
           row("CL Tagger v2.00", "作者 cella110n", action("模型主页", "model-source",
             () => openUrl("https://huggingface.co/cella110n/cl_tagger_v2"))),
@@ -1043,10 +1180,10 @@
 
     function draw() {
       updateTabDots();
-      drawLibrary();
-      drawTagging();
-      drawHost();
-      drawAbout();
+      if (!library.hidden) drawLibrary();
+      if (!taggingEl.hidden) drawTagging();
+      if (!host.hidden) drawHost();
+      if (!aboutEl.hidden) drawAbout();
     }
 
     async function reload() {
@@ -1056,24 +1193,25 @@
       try {
         const [next, jobs, tagInfo] = await Promise.all([
           request("/v1/admin/status", undefined, signal),
-          request("/v1/admin/tasks", undefined, signal),
-          request("/v1/admin/tagging", undefined, signal),
+          library.hidden ? undefined : request("/v1/admin/tasks", undefined, signal),
+          taggingEl.hidden ? undefined : request("/v1/admin/tagging", undefined, signal),
         ]);
         if (signal.aborted || busy) return;
         if (revision !== undefined && revision !== next.revision) refreshWall();
         revision = next.revision;
         status = next;
-        tasks = jobs;
-        tagging = tagInfo;
+        if (jobs) tasks = jobs;
+        if (tagInfo) tagging = tagInfo;
         draw();
       } catch (error) {
         if (!signal.aborted) say(error.message);
       } finally {
         fetching = false;
         if (!signal.aborted) {
-          const fast = tasks?.items?.some(t => ["queued", "counting", "running"].includes(t.state))
-            || ["loading_model", "running", "stopping"].includes(tagging?.state);
-          timer = setTimeout(reload, fast ? 800 : 4000);
+          const fast = (!library.hidden && status?.activeScans)
+            || (!taggingEl.hidden && ["loading_model", "running", "stopping"].includes(status?.tagging?.state));
+          timer = setTimeout(reload, tabChanged ? 0 : fast ? 800 : 4000);
+          tabChanged = false;
         }
       }
     }
@@ -1105,6 +1243,11 @@
       presentDrop = undefined;
       tagRefs = null;
     }, { once: true });
+    let tabChanged = false;
+    dialog.addEventListener("settings-tab-changed", () => {
+      if (fetching) tabChanged = true;
+      else reload();
+    }, {signal});
     reload();
     return importFolder;
   }

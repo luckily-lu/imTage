@@ -1,38 +1,5 @@
 (() => {
-  const categories = [
-    ['场景环境', [
-      ['自然地貌', '海洋/海边/海/ocean/sea/beach 山/山景/山脉/mountain 森林/树林/forest 河流/river 湖泊/lake 原野/草地/grassland 沙漠/desert 风景/风光/landscape 自然/nature'],
-      ['城市与室内', '城市/city/cityscape 街道/街景/street 巷弄/alley 建筑/architecture 室内/indoors 窗边/窗户/window'],
-      ['天空与天气', '天空/sky 云/云朵/cloud 雨/rain 雪/snow 雾/fog'],
-      ['时间与季节', '夜晚/夜景/night 日落/黄昏/sunset/dusk 日出/sunrise 白天/day 春天/spring 夏天/summer 秋天/autumn 冬天/winter'],
-    ]],
-    ['人物特征', [
-      ['人数与主体', '人物/人像/人物肖像/portrait 单人/solo 女孩/1girl 男孩/1boy 人群/crowd'],
-      ['发型', '长发/long_hair 短发/short_hair 马尾/ponytail 双马尾/twintails'],
-      ['发色', '黑发/black_hair 棕发/brown_hair 金发/blonde_hair 白发/white_hair 银发/silver_hair'],
-      ['体貌', '雀斑/freckles 翅膀/wings 动物耳/animal_ears'],
-    ]],
-    ['服饰配件', [
-      ['上装', '衬衫/shirt 夹克/jacket 连帽衫/hoodie'],
-      ['连身与套装', '裙装/dress 和服/kimono 校服/school_uniform'],
-      ['饰品', '眼镜/glasses 墨镜/sunglasses 耳环/earrings 项链/necklace'],
-    ]],
-    ['物体', [
-      ['动植物', '动物/animal 猫/cat 狗/dog 鸟/bird 树/tree 花/花卉/flower 植物/plant 蝴蝶/butterfly'],
-      ['交通工具', '船/boat/ship 汽车/car 自行车/bicycle 火车/train 飞机/airplane'],
-      ['日常用品', '书/book 伞/umbrella 桌子/table 杯子/cup 食物/food 静物/still_life'],
-    ]],
-    ['构图与画面属性', [
-      ['视角与景别', '人像/portrait 特写/close-up 全身/full_body 远景/wide_shot'],
-      ['色彩与背景', '黑白/monochrome/greyscale 冷色/cool_colors 暖色/warm_colors 极简/minimalism'],
-      ['光影', '夜景/night 日落/黄昏/sunset/dusk 日出/sunrise 剪影/silhouette 逆光/backlighting 光影/lighting'],
-      ['图像风格', '插画/illustration 摄影/photography 动漫/anime 水彩/watercolor 抽象/abstract'],
-    ]],
-  ];
-  const aliases = new Map();
-  const collator = new Intl.Collator('zh-Hans', { numeric: true });
   const counts = new Intl.NumberFormat('zh-Hans');
-  const viewStates = new WeakMap();
   const loadedThumbSrcs = new Set();
 
   function rememberThumbSrc(src) {
@@ -95,17 +62,6 @@
   }
 
   const normalize = (text) => text.normalize('NFKC').toLocaleLowerCase().trim();
-  for (const [, groups] of categories) {
-    for (const [, terms] of groups) {
-      for (const term of terms.split(' ')) {
-        const variants = term.split('/').map(normalize);
-        for (const variant of variants) {
-          aliases.set(variant, new Set([...(aliases.get(variant) || []), ...variants]));
-        }
-      }
-    }
-  }
-
   function node(name, className, text) {
     const result = document.createElement(name);
     if (className) result.className = className;
@@ -127,69 +83,13 @@
     return result;
   }
 
-  function index(entries, keyFor, labelFor = (key) => key) {
-    const result = new Map();
-    for (const photo of entries) {
-      for (const key of keyFor(photo)) {
-        if (!key) continue;
-        if (!result.has(key)) result.set(key, { key, name: labelFor(key), photos: new Map() });
-        result.get(key).photos.set(photo.id, photo);
-      }
-    }
-    return result;
-  }
-
-  function group(name, children) {
-    const photos = new Map();
-    for (const child of children) {
-      for (const photo of child.photos.values()) photos.set(photo.id, photo);
-    }
-    return { key: name, name, photos, children };
-  }
-
-  function byCount(a, b) {
-    return b.photos.size - a.photos.size || collator.compare(a.name, b.name);
-  }
-
-  function classify(tags) {
-    const assigned = new Set();
-    const groups = categories.map(([category, entries]) => {
-      const children = entries.map(([subcategory, terms]) => {
-        const variants = new Set(terms.split(/[ /]/).map(normalize));
-        const matches = tags.filter((tag) => variants.has(normalize(tag.key)));
-        for (const tag of matches) assigned.add(tag.key);
-        return group(subcategory, matches);
-      });
-      return group(category, children.filter((child) => child.children.length));
-    }).filter((item) => item.children.length);
-
-    const others = tags.filter((tag) => !assigned.has(tag.key));
-    if (others.length) groups.push(group('其他标签', [group('未分类', others)]));
-    return groups;
-  }
-
-  function representative(photos, targetRatio) {
-    let best = null;
-    let bestFit = -1;
-    for (const photo of photos.values()) {
-      if (!photo.src) continue;
-      const ratio = photo.w / photo.h;
-      const fit = ratio > 0 ? Math.min(ratio / targetRatio, targetRatio / ratio) : 0;
-      if (fit > bestFit) {
-        best = photo;
-        bestFit = fit;
-      }
-    }
-    return best;
-  }
-
   function card(item, options) {
-    const { open, wide = false, coverIcon = 'photo', bookmark } = options;
+    const { open, wide = false, coverIcon = 'photo' } = options;
     const wrapper = node('article', 'album-section-card');
     const openButton = button(undefined, () => open(item.key), 'album-section-card-button');
     const cover = node('span', `album-section-cover${wide ? ' is-wide' : ''}`);
     cover.append(icon(coverIcon, 28));
-    const photo = item.cover || (item.photos && representative(item.photos, wide ? 16 / 10 : 4 / 3));
+    const photo = item.cover;
     if (photo) {
       const image = node('img');
       image.alt = '';
@@ -197,32 +97,20 @@
       image.decoding = 'async';
       image.draggable = false;
       image.addEventListener('error', () => { image.hidden = true; }, { once: true });
+      image.addEventListener('load', () => image.classList.add('is-loaded'), { once: true });
       image.src = photo.src;
+      if (image.complete && image.naturalWidth > 0) image.classList.add('is-loaded');
       cover.append(image);
     }
 
     const details = node('span', 'album-section-card-details');
     const name = node('span', 'album-section-card-name', item.name);
     name.title = item.name;
-    details.append(name, node('span', 'album-section-count', `${counts.format(item.count ?? item.photos.size)} 张`));
+    details.append(name, node('span', 'album-section-count', `${counts.format(item.count)} 张`));
     openButton.append(cover, details);
     if (item.path) openButton.append(node('span', 'album-section-path', item.path));
     wrapper.append(openButton);
 
-    if (bookmark) {
-      const isSaved = bookmark.values.has(item.key);
-      const pin = button(undefined, e => {
-        e.stopPropagation();
-        if (e.detail > 0) pin.blur();
-        bookmark.toggle(item.key, e.detail === 0);
-      }, 'album-section-star');
-      pin.setAttribute('aria-label', `收藏标签「${item.name}」`);
-      pin.setAttribute('aria-pressed', String(isSaved));
-      pin.title = isSaved ? '取消收藏' : '收藏标签';
-      pin.dataset.sectionBookmark = item.key;
-      pin.append(icon('star', 17));
-      wrapper.append(pin);
-    }
     return wrapper;
   }
 
@@ -272,44 +160,6 @@
     return result;
   }
 
-  function savedCarousel(items, open) {
-    const strip = grid(items, { open, wide: true }, 'album-section-carousel');
-    let remainder = 0;
-    strip.addEventListener('wheel', event => {
-      const mode = event.deltaMode;
-      const vertical = event.deltaY;
-      if (event.ctrlKey || event.metaKey || event.shiftKey || !event.cancelable ||
-          !vertical || Math.abs(event.deltaX) >= Math.abs(vertical)) {
-        remainder = 0;
-        return;
-      }
-      const left = strip.scrollLeft;
-      const end = strip.scrollWidth - strip.clientWidth;
-      if (end <= 0 || (vertical > 0 && left >= end - 0.5) || (vertical < 0 && left <= 0.5)) {
-        remainder = 0;
-        return;
-      }
-      let delta = vertical;
-      if (mode === WheelEvent.DOM_DELTA_LINE) delta *= parseFloat(getComputedStyle(strip).lineHeight) || 16;
-      if (mode === WheelEvent.DOM_DELTA_PAGE) delta *= strip.clientWidth;
-      event.preventDefault();
-      const target = Math.max(0, Math.min(end, left + delta + remainder));
-      strip.scrollLeft = target;
-      // Some renderers quantize the offset. Carry small high-resolution wheel steps forward.
-      remainder = target - strip.scrollLeft;
-    }, { passive: false });
-    strip.addEventListener('keydown', event => {
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      const card = event.target.closest('.album-section-card');
-      const neighbor = event.key === 'ArrowRight' ? card?.nextElementSibling
-        : event.key === 'ArrowLeft' ? card?.previousElementSibling : null;
-      if (!neighbor) return;
-      event.preventDefault();
-      neighbor.querySelector('.album-section-card-button').focus();
-    });
-    return strip;
-  }
-
   function heading(name) {
     const result = node('h2', 'album-section-heading', name);
     result.tabIndex = -1;
@@ -324,21 +174,6 @@
       node('p', 'album-section-empty-description', description),
     );
     if (action) result.append(action);
-    return result;
-  }
-
-  function breadcrumb(parts) {
-    const result = node('nav', 'album-section-breadcrumb');
-    result.setAttribute('aria-label', '标签分组路径');
-    for (const [index, [label, action]] of parts.entries()) {
-      if (index) result.append(icon('right', 14));
-      if (action) result.append(button(label, action));
-      else {
-        const current = node('span', 'album-section-current', label);
-        current.setAttribute('aria-current', 'page');
-        result.append(current);
-      }
-    }
     return result;
   }
 
@@ -601,129 +436,6 @@
     return state.exact === false ? `匹配 ${num}+ 张照片` : `匹配 ${num} 张照片`;
   }
 
-  function renderTags(target, options, state) {
-    const tags = index(options.photos, (photo) => photo.tags);
-    const orderedTags = [...tags.values()].sort(byCount);
-    const groups = classify(orderedTags);
-    const catMap = new Map();
-    for (const photo of options.photos) {
-      for (const name of photo.tags || []) {
-        if (!catMap.has(name)) catMap.set(name, null);
-      }
-    }
-    const tree = groups.map(g => ({
-      id: g.key,
-      name: g.name,
-      count: g.photos.size,
-      tagCount: g.children.reduce((n, s) => n + s.children.length, 0),
-      subcategories: g.children.map(s => ({ id: s.key, name: s.name, count: s.photos.size, tagCount: s.children.length })),
-    }));
-    const savedList = [...options.bookmarks]
-      .map((tag) => tags.get(tag) || { key: tag, name: tag, photos: new Map() })
-      .reverse()
-      .map(t => ({ id: t.key, name: t.name, count: t.photos.size, bookmarked: true }));
-
-    const hub = node('div', 'tag-hub');
-    const savedOnly = state.path[0] === '已收藏';
-    const treePath = savedOnly ? [] : state.path;
-    const aside = renderTreeSidebar({
-      tree,
-      totalTags: orderedTags.length,
-      bookmarkCount: savedList.length,
-      path: treePath,
-      saved: savedOnly,
-      query: state.query,
-      onSelect(nextPath, isSaved) {
-        state.path = isSaved ? ['已收藏'] : nextPath;
-        render(options);
-      },
-    });
-    const main = node('div', 'tag-main-col');
-    const q = normalize(state.query);
-    let source = orderedTags;
-    if (savedOnly && !q) {
-      source = savedList.map(s => ({ key: s.id, name: s.name, photos: tags.get(s.id)?.photos || new Map() }));
-    } else if (!q && state.path[0]) {
-      const cg = groups.find(g => g.key === state.path[0]);
-      const cs = state.path[1] ? cg?.children.find(c => c.key === state.path[1]) : null;
-      if (cs) source = cs.children;
-      else if (cg) source = cg.children.flatMap(c => c.children);
-    }
-    const items = (q
-      ? orderedTags.filter(tag => {
-          const name = normalize(tag.name);
-          const variants = [name, ...(aliases.get(name) || [])];
-          return q.split(/\s+/).every(w => variants.some(v => v.includes(w)));
-        })
-      : source
-    ).map(t => ({ id: t.key, name: t.name, count: t.photos.size, bookmarked: options.bookmarks.has(t.key) }));
-
-    const head = node('div', 'tag-ws-head');
-    const titleText = q ? '搜索结果' : savedOnly ? '已收藏' : state.path.length ? state.path.join(' · ') : '全部标签';
-    const titleWrap = node('div', 'tag-ws-title');
-    titleWrap.append(heading(titleText), node('span', 'tag-ws-num', counts.format(items.length)));
-    head.append(titleWrap);
-    main.append(head);
-
-    if (items.length) {
-      const matrix = node('div', 'tag-matrix');
-      for (const tag of items.slice(0, 240)) {
-        matrix.append(renderTagCell(tag, {
-          onClick: t => options.onTag(t.id),
-          onBookmark: t => options.onBookmark(t.id),
-        }));
-      }
-      main.append(matrix);
-    } else {
-      main.append(empty(q ? '没有匹配的标签' : '还没有可浏览的标签', q ? '试试其他关键词。' : '带标签的照片会出现在这里。', 'tags'));
-    }
-    hub.append(aside, main);
-    target.append(hub);
-  }
-
-  function renderFolders(target, options) {
-    const folders = index(options.photos, (photo) => [photo.folder]);
-    for (const [key, item] of folders) {
-      const parts = key.split(/[\\/]/).filter(Boolean);
-      item.name = parts.at(-1) || key;
-      if (parts.length > 1) item.path = parts.slice(0, -1).join(' / ');
-    }
-    const query = normalize(options.query || '');
-    const ordered = [...folders.values()]
-      .filter(item => !query || normalize(item.key).includes(query))
-      .sort((a, b) => collator.compare(a.key, b.key));
-    if (ordered.length) {
-      target.append(grid(ordered, {
-        open: options.onFolder, wide: true, coverIcon: 'folder',
-      }, 'album-section-folders'));
-    } else if (query) {
-      target.append(empty('没有匹配的文件夹', '试试文件夹名称或路径中的其他文字。', 'folder',
-        button('清除搜索', options.onClearSearch)));
-    } else {
-      target.append(empty('没有可浏览的文件夹', '选取本机图片，在预览中按文件夹浏览。', 'folder',
-        button('选取图片', options.onImport, 'album-section-action')));
-    }
-  }
-
-  function render(options) {
-    const { element, page, query } = options;
-    let state = viewStates.get(element);
-    if (!state || state.page !== page) {
-      state = { page, path: [], query: '', externalQuery: undefined };
-      viewStates.set(element, state);
-    }
-    if (query !== state.externalQuery) {
-      state.query = query || '';
-      state.externalQuery = query;
-    }
-    const focusId = element.contains(document.activeElement) ? document.activeElement.id : '';
-    const content = node('div', 'album-sections');
-    element.replaceChildren(content);
-    if (page === 'tags') renderTags(content, options, state);
-    if (page === 'folders') renderFolders(content, options);
-    if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
-  }
-
   function attachMomentumRail(wrapEl, railEl) {
     const leftBtn = node('button', 'tag-rail-arrow is-left');
     leftBtn.type = 'button';
@@ -776,8 +488,7 @@
     function animateBy(deltaPx) {
       const maxScroll = Math.max(0, railEl.scrollWidth - railEl.clientWidth);
       if (maxScroll <= 2) return;
-      const reduced = document.documentElement.dataset.reduce === 'true'
-        || matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const reduced = window.albumReducedMotion();
       if (!raf) {
         current = railEl.scrollLeft;
         lastTs = 0;
@@ -849,8 +560,7 @@
 
   function mountHostTagWorkspace(element, initialOptions) {
     const wrap = node('div', 'album-sections tag-ws-root');
-    const isReduced = () => document.documentElement.dataset.reduce === 'true'
-      || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const isReduced = () => window.albumReducedMotion();
 
     const wsBar = node('div', 'tag-ws-bar');
     const crumbEl = node('nav', 'tag-ws-crumb');
@@ -1358,7 +1068,7 @@
         if (inlinePreview) {
           const inc = inlinePreview.include || [];
           const exc = inlinePreview.exclude || [];
-          const label = [...inc.map(t => t.name), ...exc.map(t => `排除 ${t.name}`)].join(' + ') || '筛选照片';
+          const label = tagHeading(inc, exc) || '筛选照片';
           items.push(node('span', 'tag-ws-crumb-sep', '›'));
           items.push(node('span', 'tag-ws-crumb-cur', label));
         } else if (query) {
@@ -1380,6 +1090,12 @@
       crumbEl.replaceChildren(...items);
     }
 
+    const inlineFilterTitle = node('button', 'tag-inline-title-filter');
+    inlineFilterTitle.type = 'button';
+    inlineFilterTitle.setAttribute('aria-haspopup', 'dialog');
+    inlineFilterTitle.setAttribute('aria-expanded', 'false');
+    inlineFilterTitle.addEventListener('click', () => ws.options.inlinePreview?.onFilterAnchor?.(inlineFilterTitle));
+
     function renderInlinePreviewHead(inlinePreview) {
       const inc = inlinePreview.include || [];
       const exc = inlinePreview.exclude || [];
@@ -1398,31 +1114,14 @@
           ? `${counts.format(inlinePreview.count)} 张`
           : `已载入 ${counts.format(inlinePreview.count)} 张`;
 
-      if (inc.length === 1 && !exc.length) {
-        const title = node('h3', 'tag-inline-title', inc[0].name);
-        title.append(node('span', 'tag-sec-num', countText));
-        left.append(title);
-      } else {
-        const chipsWrap = node('div', 'tag-inline-chips');
-        const addChip = (t, isExclude) => {
-          const chip = node('span', 'tag-inline-chip' + (isExclude ? ' is-exclude' : ''));
-          chip.append(node('span', '', (isExclude ? '排除 ' : '') + t.name));
-          const rem = node('button', 'tag-inline-chip-x');
-          rem.type = 'button';
-          rem.title = (isExclude ? '取消排除' : '移除标签') + `「${t.name}」`;
-          rem.setAttribute('aria-label', rem.title);
-          rem.innerHTML = window.albumIcon('x', 11) || '×';
-          rem.addEventListener('click', () => ws.options.inlinePreview?.onRemoveTag?.(t, isExclude));
-          chip.append(rem);
-          chipsWrap.append(chip);
-        };
-        inc.forEach(t => addChip(t, false));
-        exc.forEach(t => addChip(t, true));
-        left.append(chipsWrap, node('span', 'tag-sec-num', countText));
-      }
+      const title = node('h3', 'tag-inline-title');
+      inlineFilterTitle.textContent = tagHeading(inc, exc);
+      inlineFilterTitle.title = '打开标签浏览 · ' + tagHeading(inc, exc, true);
+      title.append(inlineFilterTitle);
+      left.append(title, node('span', 'tag-sec-num', countText));
 
       const tools = node('div', 'tag-inline-tools');
-      const sortLabel = { fit: '匹配度', latest: '最新导入', random: '随机排序' }[inlinePreview.sort] || '匹配度';
+      const sortLabel = { fit: '匹配度', latest: '最新导入', random: '随机排序' }[inlinePreview.sort] || '随机排序';
       const sortBtn = node('button', 'tag-inline-btn');
       sortBtn.type = 'button';
       sortBtn.setAttribute('aria-haspopup', 'menu');
@@ -1502,7 +1201,9 @@
         if (inlinePreview) {
           lastGridKey = '';
           gridSlot.classList.remove('is-loading');
+          const restoreTitleFocus = document.activeElement === inlineFilterTitle;
           gridSlot.replaceChildren(renderInlinePreviewHead(inlinePreview));
+          if (restoreTitleFocus) inlineFilterTitle.focus({ preventScroll: true });
           multiPill.classList.remove('is-on');
           wrap.classList.remove('has-multi-pill');
           return;
@@ -1609,7 +1310,7 @@
   function closeDialog(dialog) {
     if (!dialog.open || dialog.classList.contains('dialog-closing')) return;
     dialog.inert = true;
-    const reduced = document.documentElement.dataset.reduce === 'true' || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduced = window.albumReducedMotion();
     if (reduced) { dialog.close(); return; }
     dialog.classList.add('dialog-closing');
     setTimeout(() => { if (dialog.open) dialog.close(); }, 155);
@@ -1663,13 +1364,17 @@
 
   let activeDrawer = null;
 
-  function openQuickFilter({ anchor, include = [], exclude = [], countText = '', loadTags, onChange, onClose }) {
+  function tagHeading(include, exclude, full = false) {
+    const names = [...include.map(t => t.name), ...exclude.map(t => '排除 ' + t.name)];
+    return full || names.length <= 3 ? names.join('、') : names.slice(0, 3).join('、') + '...';
+  }
+
+  function openQuickFilter({ anchor, align = 'end', include = [], exclude = [], countText = '', loadTags, onChange, onClose }) {
     activeDrawer?.close?.(true);
 
     const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
     const snap = v => Math.round(v * devicePixelRatio) / devicePixelRatio;
-    const isReduced = () => document.documentElement.dataset.reduce === 'true'
-      || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const isReduced = () => window.albumReducedMotion();
     const getAnchor = () => (anchor?.isConnected ? anchor : document.getElementById('more'));
 
     const pop = node('aside', 'tag-qf-pop liquid-glass');
@@ -1745,24 +1450,36 @@
       const dockEl = document.getElementById('dock');
       const dockTop = dockEl ? dockEl.getBoundingClientRect().top : innerHeight - 96;
       const minTop = winBarH + 8;
-      const maxBottom = Math.max(minTop + 260, dockTop - 14);
+      const maxBottom = Math.min(innerHeight - 14, dockTop - 14);
       const popW = Math.min(620, innerWidth - 28);
 
       let left = innerWidth - popW - 14;
       let top = minTop;
       let originX = popW - 36;
+      let popH = Math.min(432, maxBottom - minTop);
+      let originY = 'top';
       if (anchorEl) {
-        const rect = anchorEl.getBoundingClientRect();
-        left = clamp(rect.right - popW, 14, innerWidth - popW - 14);
-        top = clamp(rect.bottom + 6, minTop, Math.max(minTop, maxBottom - 260));
+        const rect = (anchorEl.hidden && align === 'start' ? document.getElementById('heading') : anchorEl).getBoundingClientRect();
+        left = clamp(align === 'start' ? rect.left : rect.right - popW, 14, innerWidth - popW - 14);
+        const belowStart = clamp(rect.bottom + 6, minTop, maxBottom);
+        const aboveEnd = clamp(rect.top - 6, minTop, maxBottom);
+        const below = maxBottom - belowStart;
+        const above = aboveEnd - minTop;
+        if (below < 260 && above > below) {
+          popH = Math.min(popH, above);
+          top = aboveEnd - popH;
+          originY = 'bottom';
+        } else {
+          popH = Math.min(popH, below);
+          top = belowStart;
+        }
         originX = clamp(rect.left + rect.width / 2 - left, 24, popW - 24);
       }
-      const popH = Math.min(432, Math.max(240, maxBottom - top));
       pop.style.left = snap(left) + 'px';
       pop.style.top = snap(top) + 'px';
       pop.style.width = snap(popW) + 'px';
       pop.style.height = snap(popH) + 'px';
-      pop.style.transformOrigin = `${snap(originX)}px top`;
+      pop.style.transformOrigin = `${snap(originX)}px ${originY}`;
     }
 
     function schedulePosition() {
@@ -2122,7 +1839,7 @@
     document.addEventListener('pointerdown', e => {
       if (closed) return;
       const t = e.target;
-      if (pop.contains(t) || t.closest?.('#active-filters, .album-menu-layer, dialog[open]')) return;
+      if (pop.contains(t) || (align === 'start' && anchor.contains(t)) || t.closest?.('#active-filters, .album-menu-layer, dialog[open]')) return;
       close(false, false);
     }, { capture: true, signal: events.signal });
 
@@ -2139,7 +1856,7 @@
       events.abort();
       onClose?.();
       const anchorEl = getAnchor();
-      if (restoreFocus && anchorEl?.isConnected) anchorEl.focus({ preventScroll: true });
+      if (restoreFocus) (anchorEl?.offsetWidth ? anchorEl : document.getElementById('more'))?.focus({ preventScroll: true });
       if (immediate || isReduced() || !pop.animate) {
         openAnim?.cancel();
         pop.remove();
@@ -2172,6 +1889,7 @@
         }
         syncChips();
         syncCardsState();
+        schedulePosition();
       },
       close,
       isOpen: () => !closed && pop.isConnected,
@@ -2196,5 +1914,5 @@
     return handle;
   }
 
-  window.AlbumSections = { render, renderHost, updateHostDraft, choose, openQuickFilter };
+  window.AlbumSections = { renderHost, updateHostDraft, choose, openQuickFilter, tagHeading };
 })();

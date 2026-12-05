@@ -5,12 +5,13 @@
 <h1>imTage</h1>
 
 <p>
-  <strong>Offline Local Photo Library &amp; AI Auto-Tagging Workspace</strong><br />
-  Zero-Copy Native Rust Indexing · Local CL Tagger v2 Auto-Tagging · Frosted-Glass Gallery &amp; Pure-Black Viewer
+  <strong>Offline Library &amp; AI Tagging Workspace for Adult (NSFW) Images</strong><br />
+  Zero-Copy Native Rust Indexing · Local CL Tagger v2 Auto-Tagging · Frosted-Glass Gallery &amp; Pure-Black Viewer<br />
+  imTage is built for browsing and organizing adult image collections on your own computer. Automatic tagging and tag search are designed for these collections.
 </p>
 
 <p align="center">
-  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.0" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.4" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-stack.svg" alt="Engine Rust WebView2" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-gpu.svg" alt="DirectML AMD NVIDIA" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-offline.svg" alt="Windows x64 100% Offline" height="26" />&nbsp;
@@ -19,7 +20,7 @@
 
 <p>
   <a href="README.md">简体中文</a> · <strong>English</strong> &nbsp;|&nbsp;
-  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>Download Windows Installer (v1.1.0)</strong></a> ·
+  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>Download Windows Installer (v1.1.4)</strong></a> ·
   <a href="#visual-tour">Visual Tour</a> ·
   <a href="#why-imtage">Why imTage</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -56,7 +57,7 @@
   </tr>
 </table>
 
-- **Keyboard & Batch Ergonomics**: Sort by Latest / Relevance / Random, scroll smoothly with `↑` / `↓`, double-click + `Shift` for batch favorites/recycle, and press `Ctrl+R` for an incremental full-library rescan.
+- **Keyboard & Batch Ergonomics**: Sort by Latest / Relevance / Random, navigate with `↑` / `↓`, double-click and use `Shift` for batch favorites or recycling, and press `Ctrl+R` to refresh the current view.
 - **Two-Layer Delete Protection**: Move items to the in-app recycle bin (`Delete`, undo with `Ctrl+Z`, originals untouched), or explicitly send files to the Windows Recycle Bin when ready.
 
 ### Liquid-Glass Filter × Two-Level Tag Workspace
@@ -97,17 +98,17 @@
     </td>
     <td width="50%" valign="top">
       <strong>One-Click Local AI Tagging · AMD &amp; NVIDIA DirectML</strong><br />
-      The online installer bundles CL Tagger v2 and a shared DirectML runtime that auto-selects your Direct3D 12 discrete GPU, with adaptive <code>8 → 4 → 2 → 1</code> batch backoff under VRAM pressure.
+      The single-file installer bundles CL Tagger v2 and a shared DirectML runtime that auto-selects your Direct3D 12 discrete GPU. The tagging queue supports adaptive <code>8 → 4 → 2 → 1</code> batch backoff.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Native Rust Engine · Dual-Channel Storage</strong><br />
-      Desktop shell, library host, and worker are all built in Rust. The wall streams WebP thumbnails from consolidated <code>.pack</code> archives, while covers render on-demand high-res previews backed by a 300 MB disk LRU cache.
+      <strong>106,536 Distinct Tags with CL Tagger</strong><br />
+      CL Tagger v2.00 covers image content, characters, source works, and more. In an NSFW library, you can browse generated tags by category, search in Chinese or English, and combine include and exclude filters to narrow down the results.
     </td>
     <td width="50%" valign="top">
-      <strong>Browse First, Tag Quietly · Works Without Models</strong><br />
-      Browse immediately once thumbnails are packed while AI tagging runs silently in the background. Even without an AI model or discrete GPU, importing, browsing, favorites, manual tagging, and recycle bin workflows work out of the box.
+      <strong>Tag Browsing in Million-Image Libraries</strong><br />
+      Browsing stayed responsive in a test library of one million images after tags were injected. Browse by tag category or combine multiple include and exclude filters to narrow down the results.
     </td>
   </tr>
 </table>
@@ -118,14 +119,14 @@
 
 ## Quick Start
 
-imTage provides a self-contained Windows online installer — no Python setup or manual DLL hunting required:
+The single-file Windows installer includes the app, DirectML, and an encrypted copy of the model.
 
-1. **Download the Installer**: Grab `imTage-Setup-x64-v1.1.0.exe` from [GitHub Releases](https://github.com/luckily-lu/imTage/releases/latest).
-2. **Auto-Provision & Self-Check**: Accept the **CL Tagger v2** model license and pick an install folder. The installer downloads and SHA-256 verifies `imTage-v1.1.0-Model.zip` and `imTage-DirectML-v1.zip`, bootstraps WebView2 if missing, and runs a real inference check on your auto-selected AMD / NVIDIA discrete GPU.
+1. **Download the installer.** Get `imTage-Setup-x64-v1.1.4.exe` (about 1.93 GiB) from the [latest release](https://github.com/luckily-lu/imTage/releases/latest). The same page provides `SHA256SUMS.txt`.
+2. **Install and run the GPU check.** Accept the **CL Tagger v2** model license and choose an install folder. Setup extracts and verifies the bundled model, installs the included DirectML runtime, and runs a GPU inference check.
 3. **Import Folders**: Launch `imTage`, click **Import Folder**, and choose your local image directories to browse immediately.
 
 > [!TIP]
-> - **Offline Setup**: Place `imTage-v1.1.0-Model.zip` and `imTage-DirectML-v1.zip` from the matching Release beside the installer EXE for local verification and installation.
+> - **Offline setup.** Setup can run offline if WebView2 is already installed. It downloads the Microsoft runtime when needed.
 > - **No-Model Mode**: Importing, masonry browsing, favorites, manual tagging, and recycle bin workflows all work without AI models configured.
 
 | Requirement | Details |
@@ -161,7 +162,7 @@ imTage focuses exclusively on local static images (`PNG` and `JPEG`). Video play
 <details>
 <summary><strong>What happens if I move, replace, or delete original files on disk?</strong></summary>
 
-imTage never copies your originals. After adding, replacing, or removing files in Windows Explorer, press `Ctrl+R` (or click `••• → Refresh & Scan`) to run an incremental rescan and sync library state.
+After adding, replacing, or removing files in Windows Explorer, open Settings → Library & Folders and rescan the affected folder to sync the index. If you have several folders, you can rescan them all from there.
 
 </details>
 
@@ -186,10 +187,9 @@ The Windows host includes LAN HTTPS sharing, UDP discovery, and one-time pairing
 ## Roadmap
 
 - [x] **Windows x64 Native Desktop App**: Masonry wall, two-level tag workspace, pure-black viewer, incremental rescan, and two-layer recycle bin
-- [x] **One-Click Online Installer & Multi-Vendor GPU Tagging**: CL Tagger v2 + DirectML (AMD / NVIDIA auto-selection) + post-install self-check
+- [x] **Single-File Installer & Multi-Vendor GPU Tagging**: CL Tagger v2 + DirectML (AMD / NVIDIA auto-selection) + post-install self-check
 - [x] **Dual-Channel Storage Pipeline**: `.pack` thumbnail archives + on-demand 300 MB LRU preview cache
 - [ ] **Android arm64 LAN Companion App**: Complete real-device QA (LAN discovery, pairing/sync, touch gestures, and UI polish)
-- [ ] **Large-Scale Performance Initiative**: Dedicated GPU batch residency, prefetching, and search optimization for libraries of hundreds of thousands of images
 
 ---
 
@@ -208,7 +208,7 @@ The Windows host includes LAN HTTPS sharing, UDP discovery, and one-time pairing
   - `worker/`: CL Tagger v2 ONNX Runtime (DirectML / CUDA) inference worker
   - `client/`: LAN incremental sync and offline cache client library
   - `android/`: Android APK manifest configuration
-  - `package.ps1`: Unified build script for Windows, DirectML, Online Installer, and Android
+  - `package.ps1`: Unified build script for Windows, DirectML, the Windows installer, and Android
 - `imTage-assets/`: App icons, v3 tag categories, tag aliases, and CL Tagger v2 Chinese vocabulary
 
 ### Build Commands
@@ -222,20 +222,29 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Windows
 # Build Windows x64 DirectML runtime component (shared by AMD & NVIDIA)
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
 
-# Build Windows online installer & Release component archives (requires Inno Setup 7.1.1 x64)
+# Build the Windows installer with the model and DirectML (requires Inno Setup 7.1.1 x64)
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 
 # Build Android arm64 APK (experimental)
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
 ```
 
-Build outputs are written to `imTage-dist/` (git-ignored). See also: [Host API Reference](imTage-src/imTage-rust/host/README.md) · [DirectML Component Guide](imTage-src/imTage-rust/windows-amd/README.md) · [Windows Installer Guide](imTage-src/imTage-rust/windows-installer/README.md).
+Build outputs are written to `imTage-dist/` (git-ignored). See the [Host API Reference](imTage-src/imTage-rust/host/README.md) and the [Windows Installer and DirectML Guide](imTage-src/imTage-rust/windows-installer/README.md).
 
 </details>
 
 ---
 
-## License & Acknowledgments
+## Special Thanks
+
+This app was made possible by [CL Tagger v2](https://huggingface.co/cella110n/cl_tagger_v2), the excellent tagging model trained by [cella110n](https://huggingface.co/cella110n). My sincere thanks to cella110n.
+
+**[illuTag](https://github.com/YazawaSunrise/illuTag)** inspired the original design of imTage and gave me several important ideas for the project. Many thanks to its creator.
+
+---
+
+## License
 
 - **imTage source code** is released under the [MIT License](LICENSE) (Copyright © 2026 luckily-lu).
-- **CL Tagger v2** by [cella110n](https://huggingface.co/cella110n/cl_tagger_v2) is licensed under [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md); **ONNX Runtime DirectML** and upstream Rust crates remain subject to their respective licenses.
+- **CL Tagger v2.00** by [cella110n](https://huggingface.co/cella110n/cl_tagger_v2) is subject to the [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md). The free Windows installer includes it under the [author's specific permission](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2). Setup displays the full license and requires acceptance before extracting or enabling the model.
+- **ONNX Runtime DirectML** and other dependencies have their own licenses. The installer includes the applicable notices.

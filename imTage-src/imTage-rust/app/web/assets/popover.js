@@ -4,11 +4,14 @@
   let active;
   let departing;
   let sequence = 0;
-  const reduce = () => document.documentElement.dataset.reduce === 'true'
-    || matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const reduce = () => window.albumReducedMotion();
   const stop = event => { event.preventDefault(); event.stopPropagation(); };
   const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
   const snap = value => Math.round(value * devicePixelRatio) / devicePixelRatio;
+  const motionMs = (node, name, fallback) => {
+    const value = parseFloat(getComputedStyle(node).getPropertyValue(name));
+    return Number.isFinite(value) && value > 0 ? value : fallback;
+  };
 
   function focusRow(row) {
     if (!row) return;
@@ -38,6 +41,7 @@
     menu.onClose?.();
     if (reduce() || !menu.layer.isConnected) { dispose(menu); return; }
     const cs = getComputedStyle(menu.panel);
+    const closeMs = motionMs(menu.panel, '--ap-close-ms', 135);
     const rawAlpha = parseFloat(cs.getPropertyValue('--ap-a'));
     const fromAlpha = Number.isFinite(rawAlpha) ? rawAlpha : 1;
     const fromTransform = cs.transform;
@@ -45,7 +49,7 @@
     const animation = menu.panel.animate([
       {'--ap-a': fromAlpha, transform: fromTransform},
       {'--ap-a': 0, transform: 'translateY(var(--ap-lift)) scale(.94)'}
-    ], {duration: 135, easing: 'cubic-bezier(.4, 0, 1, 1)', fill: 'forwards'});
+    ], {duration: closeMs, easing: 'cubic-bezier(.4, 0, 1, 1)', fill: 'forwards'});
     menu.anim = animation;
     animation.finished.then(() => dispose(menu), () => dispose(menu));
   }
@@ -190,7 +194,7 @@
     if (!reduce()) menu.anim = panel.animate([
       {'--ap-a': 0, transform: 'translateY(var(--ap-lift)) scale(.92)'},
       {'--ap-a': 1, transform: 'none'}
-    ], {duration: 210, easing: 'cubic-bezier(.2, .92, .24, 1)'});
+    ], {duration: motionMs(panel, '--ap-open-ms', 210), easing: 'cubic-bezier(.2, .92, .24, 1)'});
 
     function outside(event) {
       if (panel.contains(event.target)) return;

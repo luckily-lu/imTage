@@ -121,22 +121,12 @@ fn host_error(failure: anyhow::Error) -> Response<Vec<u8>> {
 }
 
 fn index() -> Response<Vec<u8>> {
-    // The preview markup is shared. Its standalone file policy and synthetic data are replaced
-    // with our HTTP response policy and live host source. No path is resolved against disk.
-    let html = INDEX.lines()
-        .filter(|line| !line.contains("http-equiv=\"Content-Security-Policy\""))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let html = INDEX
         .replace(
             "<html lang=\"zh-CN\">",
             &format!("<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\" data-app-version=\"{DISPLAY_VERSION}\">"),
         )
-        .replace("./assets/", "/assets/")
-        .replace("/assets/media.js", "/assets/host-library.js")
-        .replace(
-            "<script defer src=\"/assets/settings.js\"></script>",
-            "<script defer src=\"/assets/desktop-settings.js\"></script>\n  <script defer src=\"/assets/settings.js\"></script>",
-        );
+        .replace("./assets/", "/assets/");
     reply(
         StatusCode::OK,
         "text/html; charset=utf-8",
@@ -171,6 +161,7 @@ fn get(client: &Client, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     let allowed_query = matches!(
         path,
         "/v1/photos"
+            | "/v1/photos/count"
             | "/v1/tags"
             | "/v1/folders"
             | "/v1/revision"
@@ -344,7 +335,8 @@ fn post(client: &Client, request: &Request<Vec<u8>>, owner: &Window) -> Response
                 client.post(path, value)
             }
         }
-        "/v1/admin/settings"
+        "/v1/query/cancel"
+        | "/v1/admin/settings"
         | "/v1/admin/pair-code"
         | "/v1/admin/revoke"
         | "/v1/admin/tagging/start"
@@ -352,9 +344,11 @@ fn post(client: &Client, request: &Request<Vec<u8>>, owner: &Window) -> Response
         | "/v1/admin/tagging/retry-failed"
         | "/v1/admin/tagging/retag"
         | "/v1/admin/tasks/cancel"
+        | "/v1/admin/tasks/clear"
         | "/v1/admin/sources/update"
         | "/v1/admin/sources/remove"
-        | "/v1/admin/archived/purge" => {
+        | "/v1/admin/archived/purge"
+        | "/v1/admin/thumbs/clear" => {
             client.post(path, value)
         }
         "/desktop/open-url" => {

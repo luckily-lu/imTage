@@ -1,3 +1,4 @@
+:root { --ap-open-ms: 210; --ap-close-ms: 135; }
 @property --ap-a {
   syntax: '<number>';
   inherits: true;
@@ -62,27 +63,10 @@
 }
 .album-menu-options::-webkit-scrollbar { width: 7px; height: 7px; }
 .album-menu-options::-webkit-scrollbar-track { background: transparent; margin: 4px 0; }
-.album-menu-options::-webkit-scrollbar-thumb {
-  background: rgb(28 32 44 / .22);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  border-radius: 999px;
-}
-.album-menu-options::-webkit-scrollbar-thumb:hover {
-  background: rgb(28 32 44 / .40);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-#viewer .album-menu-options::-webkit-scrollbar-thumb {
-  background: rgb(255 255 255 / .24);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-#viewer .album-menu-options::-webkit-scrollbar-thumb:hover {
-  background: rgb(255 255 255 / .44);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
+.album-menu-options::-webkit-scrollbar-thumb { background: rgb(28 32 44 / .22); }
+.album-menu-options::-webkit-scrollbar-thumb:hover { background: rgb(28 32 44 / .40); }
+#viewer .album-menu-options::-webkit-scrollbar-thumb { background: rgb(255 255 255 / .24); }
+#viewer .album-menu-options::-webkit-scrollbar-thumb:hover { background: rgb(255 255 255 / .44); }
 .album-menu-hover {
   position: absolute;
   left: 0; right: 0; top: 0;
@@ -126,12 +110,6 @@
 @keyframes menu-row-in {
   from { opacity: 0; transform: scale(.985); }
   to { opacity: 1; transform: none; }
-}
-html[data-reduce="true"] :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option {
-  animation: none;
-}
-@media (prefers-reduced-motion: reduce) {
-  :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option { animation: none; }
 }
 :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:is(:hover,:focus-visible) {
   background: transparent;

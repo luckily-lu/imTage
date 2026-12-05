@@ -37,11 +37,11 @@
   block-size: min(312px, calc(100dvh - 54px));
   overflow: clip;
   border-radius: 23px;
-  border: 1px solid rgb(255 255 255 / .78);
   background: var(--settings-bg);
   -webkit-backdrop-filter: blur(26px) saturate(1.92);
   backdrop-filter: blur(26px) saturate(1.92);
-  box-shadow: 0 24px 72px -18px rgb(15 23 42 / .26), 0 4px 16px rgb(15 23 42 / .08), inset 0 1px 0 rgb(255 255 255 / .92);
+  /* 用 inset 阴影环代替 1px 边框：边框会占布局，1px 在 125%/150% 下是 1.25/1.5 设备像素，把内部内容整体推半个像素 */
+  box-shadow: 0 24px 72px -18px rgb(15 23 42 / .26), 0 4px 16px rgb(15 23 42 / .08), inset 0 1px 0 rgb(255 255 255 / .92), inset 0 0 0 1px rgb(255 255 255 / .78);
   transform: scale(.955) translateY(8px);
   opacity: 0;
   transition: transform 260ms var(--motion, ease), opacity 220ms var(--motion, ease);
@@ -59,43 +59,30 @@
   overflow-y: auto;
   border-inline-end: 1px solid rgb(15 23 42 / .07);
   background: var(--settings-sidebar);
-  padding: 22px 12px 18px;
+  padding: round(nearest, 22px, var(--ui-pixel, 1px)) 12px round(nearest, 18px, var(--ui-pixel, 1px));
 }
 .settings-sidebar::-webkit-scrollbar,
 .settings-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
 .settings-sidebar::-webkit-scrollbar-track { background: transparent; margin: 12px 0; }
 .settings-scroll::-webkit-scrollbar-track { background: transparent; margin: 72px 0 10px; }
 .settings-sidebar::-webkit-scrollbar-thumb,
-.settings-scroll::-webkit-scrollbar-thumb {
-  background: rgb(28 32 44 / .18);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  border-radius: 999px;
-}
+.settings-scroll::-webkit-scrollbar-thumb { background: rgb(28 32 44 / .18); }
 .settings-sidebar::-webkit-scrollbar-thumb:hover,
-.settings-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgb(28 32 44 / .36);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
+.settings-scroll::-webkit-scrollbar-thumb:hover { background: rgb(28 32 44 / .36); }
 .settings-sidebar::-webkit-scrollbar-thumb:active,
-.settings-scroll::-webkit-scrollbar-thumb:active {
-  background: rgb(28 32 44 / .50);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
+.settings-scroll::-webkit-scrollbar-thumb:active { background: rgb(28 32 44 / .50); }
 .settings-sidebar::-webkit-scrollbar-corner,
 .settings-scroll::-webkit-scrollbar-corner { background: transparent; }
 
 #settings-title {
-  margin: 0 11px 23px;
+  margin: 0 11px round(nearest, 23px, var(--ui-pixel, 1px));
   font-size: 20px;
   font-weight: 700;
-  line-height: 1.25;
+  line-height: round(nearest, 25px, var(--ui-pixel, 1px));
   letter-spacing: -.02em;
 }
 
-.settings-tabs { position: relative; display: grid; gap: 3px; }
+.settings-tabs { position: relative; display: grid; gap: round(nearest, 3px, var(--ui-pixel, 1px)); }
 .settings-tab-pill {
   position: absolute;
   left: 0; top: 0;
@@ -112,11 +99,11 @@
   display: flex;
   align-items: center;
   gap: 11px;
-  min-block-size: 38px;
+  min-block-size: round(nearest, 38px, var(--ui-pixel, 1px));
   border: 0;
   border-radius: 10px;
   background: transparent;
-  padding: 7px 12px;
+  padding: round(nearest, 7px, var(--ui-pixel, 1px)) 12px;
   font-size: 13px;
   font-weight: 400;
   text-align: start;
@@ -155,8 +142,8 @@
   z-index: 1;
   display: flex;
   align-items: center;
-  min-height: 73px;
-  padding: 18px 70px 13px 25px;
+  min-height: round(nearest, 73px, var(--ui-pixel, 1px));
+  padding: round(nearest, 18px, var(--ui-pixel, 1px)) 70px round(nearest, 13px, var(--ui-pixel, 1px)) 25px;
   isolation: isolate;
 }
 
@@ -624,7 +611,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #settings-modal *, #settings-modal *::after { transition-duration: 0s; animation-duration: 0s; }
   .progress-fill.is-indeterminate { animation: none; width: 100%; opacity: .55; }
 }
 html[data-reduce=true] .progress-fill.is-indeterminate { animation: none; width: 100%; opacity: .55; }

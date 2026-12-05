@@ -206,6 +206,24 @@ impl PreviewCache {
         }
     }
 
+    pub fn clear(&self) -> u64 {
+        let mut guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reclaimed = 0u64;
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&path).is_ok() {
+                        reclaimed = reclaimed.saturating_add(len);
+                    }
+                }
+            }
+        }
+        *guard = Some(CacheIndex::default());
+        reclaimed
+    }
+
     fn scan_dir(dir: &Path) -> CacheIndex {
         let mut idx = CacheIndex::default();
         let Ok(entries) = fs::read_dir(dir) else {

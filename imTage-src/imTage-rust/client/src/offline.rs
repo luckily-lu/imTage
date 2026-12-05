@@ -125,10 +125,27 @@ impl OfflineCache {
             return;
         }
         let Ok(_lock) = self.lock() else { return };
-        if !self.available() || self.make_room(bytes.len() as u64).is_err() {
+        if !self.available() {
             return;
         }
         let target = self.file(key);
+        // Repeated responses are common when paging back through an album. Keep
+        // their LRU timestamp without listing the cache or syncing identical bytes.
+        if let Ok(mut cached) = File::open(&target) {
+            if cached.metadata().is_ok_and(|m| m.len() == bytes.len() as u64) {
+                let mut buffer = [0u8; 8192];
+                if bytes.chunks(8192).all(|chunk| {
+                    let part = &mut buffer[..chunk.len()];
+                    cached.read_exact(part).is_ok() && part == chunk
+                }) {
+                    let _ = cached.set_times(FileTimes::new().set_modified(SystemTime::now()));
+                    return;
+                }
+            }
+        }
+        if self.make_room(bytes.len() as u64).is_err() {
+            return;
+        }
         let scratch =
             self.directory
                 .join(format!("{}.{}.tmp", self.partition, uuid::Uuid::new_v4()));
@@ -211,5 +228,31 @@ impl OfflineCache {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_reads_and_same_size_replacements_respect_revocation() -> Result<()> {
+        let private = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let cache = OfflineCache::new(&private,"https://test","pin","credential")?;
+        let peer = OfflineCache::new(&private,"https://test","pin","credential")?;
+        let key = "/v1/photos/1/thumb?v=1";
+        let first = vec![2;8193];
+        let mut changed = first.clone();
+        changed[8192]=3;
+        cache.write(key,&first);
+        peer.write(key,&first);
+        assert_eq!(peer.read(key).unwrap(),first);
+        peer.write(key,&changed);
+        assert_eq!(cache.read(key).unwrap(),changed);
+        cache.revoke();
+        peer.write(key,&first);
+        assert!(peer.read(key).is_none());
+        fs::remove_dir_all(private)?;
+        Ok(())
     }
 }

@@ -23,6 +23,36 @@ const BYTE_LIMIT: u64 = 32 * 1024 * 1024;
 const PIXEL_LIMIT: u64 = 40_000_000;
 const BATCH_SIZE: usize = 128;
 
+pub const CURRENT_THUMB_SPEC: i64 = 2;
+const THUMB_TARGET_W: f64 = 480.0;
+const THUMB_MIN_H: f64 = 270.0;
+const THUMB_MAX_W: f64 = 960.0;
+const THUMB_MAX_H: f64 = 1440.0;
+const THUMB_QUALITY: f32 = 78.0;
+const THUMB_WEBP_METHOD: i32 = 2;
+
+pub fn thumb_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .saturating_sub(2)
+        .clamp(2, 16)
+}
+
+pub fn calc_waterfall_thumb_dims(w: u32, h: u32) -> (u32, u32) {
+    let wf = f64::from(w.max(1));
+    let hf = f64::from(h.max(1));
+    let cover_scale = (THUMB_TARGET_W / wf).max(THUMB_MIN_H / hf);
+    let scale = 1.0f64
+        .min(cover_scale)
+        .min(THUMB_MAX_W / wf)
+        .min(THUMB_MAX_H / hf);
+    (
+        ((wf * scale).round() as u32).max(1),
+        ((hf * scale).round() as u32).max(1),
+    )
+}
+
 pub struct PackWriter {
     next_pack: i64,
     active: Option<(i64, File, u64)>,
@@ -34,6 +64,11 @@ impl PackWriter {
             next_pack,
             active: None,
         }
+    }
+
+    pub fn reset(&mut self, next_pack: i64) {
+        self.active = None;
+        self.next_pack = self.next_pack.max(next_pack);
     }
 
     pub fn append_batch(
@@ -823,12 +858,43 @@ fn ensure_folder(
     Ok(*cache.get(folder).unwrap())
 }
 
-fn decode_and_encode_webp(
-    bytes: &[u8],
-    short_cap: f64,
-    long_cap: f64,
-    quality: f32,
-) -> Result<(u32, u32, &'static str, Vec<u8>)> {
+fn resize_fast_catmull_rom(image: DynamicImage, dst_w: u32, dst_h: u32) -> DynamicImage {
+    let (src_w, src_h) = image.dimensions();
+    if src_w == dst_w && src_h == dst_h {
+        return image;
+    }
+    if src_w >= dst_w.saturating_mul(3) && src_h >= dst_h.saturating_mul(3) {
+        let mid_w = dst_w.saturating_mul(2).min(src_w);
+        let mid_h = dst_h.saturating_mul(2).min(src_h);
+        let pre = image.thumbnail_exact(mid_w, mid_h);
+        pre.resize_exact(dst_w, dst_h, image::imageops::FilterType::CatmullRom)
+    } else {
+        image.resize_exact(dst_w, dst_h, image::imageops::FilterType::CatmullRom)
+    }
+}
+
+fn encode_webp_fast(image: DynamicImage, quality: f32, method: i32) -> Result<Vec<u8>> {
+    let mut config = webp::WebPConfig::new().map_err(|_| anyhow::anyhow!("WebP 配置初始化失败"))?;
+    config.lossless = 0;
+    config.alpha_compression = 1;
+    config.quality = quality;
+    config.method = method;
+    let has_alpha = image.color().has_alpha();
+    let encoded = if has_alpha {
+        let rgba = image.into_rgba8();
+        webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
+            .encode_advanced(&config)
+            .map_err(|e| anyhow::anyhow!("WebP 编码失败: {e:?}"))?
+    } else {
+        let rgb = image.into_rgb8();
+        webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height())
+            .encode_advanced(&config)
+            .map_err(|e| anyhow::anyhow!("WebP 编码失败: {e:?}"))?
+    };
+    Ok(encoded.to_vec())
+}
+
+fn decode_static_image(bytes: &[u8]) -> Result<(u32, u32, &'static str, DynamicImage)> {
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let fmt = reader.format().context("未知图片格式")?;
     ensure!(
@@ -854,31 +920,44 @@ fn decode_and_encode_webp(
     } else {
         "jpeg"
     };
-    let scale = 1.0f64
-        .min(short_cap / f64::from(w.min(h)))
-        .min(long_cap / f64::from(w.max(h)));
-    let thumb = image
-        .thumbnail_exact(
-            ((w as f64 * scale).round() as u32).max(1),
-            ((h as f64 * scale).round() as u32).max(1),
-        )
-        .into_rgba8();
-    let data = webp::Encoder::from_rgba(thumb.as_raw(), thumb.width(), thumb.height())
-        .encode(quality)
-        .to_vec();
+    Ok((w, h, format, image))
+}
+
+pub fn decode_and_thumb_from_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static str, Vec<u8>)> {
+    let (w, h, format, image) = decode_static_image(bytes)?;
+    let (tw, th) = calc_waterfall_thumb_dims(w, h);
+    let thumb = resize_fast_catmull_rom(image, tw, th);
+    let data = encode_webp_fast(thumb, THUMB_QUALITY, THUMB_WEBP_METHOD)?;
     Ok((w, h, format, data))
 }
 
-fn decode_and_thumb_from_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static str, Vec<u8>)> {
-    decode_and_encode_webp(bytes, 256.0, 1024.0, 68.0)
+pub fn decode_and_preview_from_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let (w, h, _, image) = decode_static_image(bytes)?;
+    let scale = 1.0f64
+        .min(512.0 / f64::from(w.min(h)))
+        .min(1536.0 / f64::from(w.max(h)));
+    let pw = ((w as f64 * scale).round() as u32).max(1);
+    let ph = ((h as f64 * scale).round() as u32).max(1);
+    let preview = resize_fast_catmull_rom(image, pw, ph);
+    encode_webp_fast(preview, 82.0, THUMB_WEBP_METHOD)
 }
 
-pub fn decode_and_preview_from_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
-    decode_and_encode_webp(bytes, 512.0, 1536.0, 82.0).map(|x| x.3)
+pub fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
+    let meta = path.metadata()?;
+    ensure!(meta.len() > 0 && meta.len() <= BYTE_LIMIT, "图片体积超过 32 MiB 上限");
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    File::open(path)?
+        .take(BYTE_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= BYTE_LIMIT,
+        "图片体积超过 32 MiB 上限"
+    );
+    Ok(bytes)
 }
 
 fn decode_and_thumb(path: &Path) -> Result<(u32, u32, &'static str, Vec<u8>)> {
-    let (bytes, _) = read_and_hash(path)?;
+    let bytes = read_image_bytes(path)?;
     decode_and_thumb_from_bytes(&bytes)
 }
 
@@ -1234,8 +1313,8 @@ pub fn repair_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
         .append_batch(&tx, &host.data, &[&webp])?;
     let (new_pack, new_off, new_len) = ptrs[0];
     tx.execute(
-        "update photos set pack=?, off=?, len=?, thumb_version=case when thumb_version>0 then thumb_version else 1 end where id=? and mtime=?",
-        params![new_pack, new_off, new_len, id, mtime],
+        "update photos set pack=?, off=?, len=?, thumb_spec=?, thumb_version=case when thumb_version>0 then thumb_version else 1 end where id=? and mtime=?",
+        params![new_pack, new_off, new_len, CURRENT_THUMB_SPEC, id, mtime],
     )?;
     if let (Some(old), Some(new_s)) = (old_state, stats::load_photo_state(&tx, id)?) {
         stats::apply_folder_delta(&tx, Some(&old), Some(&new_s))?;
@@ -1245,6 +1324,91 @@ pub fn repair_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
     }
     tx.commit()?;
     Ok(webp)
+}
+
+pub fn clear_finished_tasks(host: &Host) -> Result<Value> {
+    let mut db = host.db()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let cleared = tx.execute(
+        "delete from tasks where state not in ('queued','counting','running')",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(json!({ "ok": true, "cleared": cleared }))
+}
+
+fn parse_pack_index(file_name: &str) -> Option<i64> {
+    let rest = file_name.strip_prefix("thumb-")?.strip_suffix(".pack")?;
+    rest.parse::<i64>().ok().filter(|&n| n >= 0)
+}
+
+pub fn clear_thumbs(host: &Host) -> Result<Value> {
+    let mut db = host.db()?;
+    let active: i64 = db.query_row(
+        "select count(*) from tasks where state in ('queued','counting','running')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(active == 0, "扫描任务进行中，请等待完成或取消后再清理缩略图");
+
+    let mut pw = host.pack_writer.lock().unwrap();
+    let stored_next = setting(&db, "next_pack")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut next_pack = stored_next;
+    // Close active pack file handle before removing .pack files on Windows.
+    pw.reset(next_pack);
+
+    let mut removed_packs = 0u64;
+    let mut reclaimed_pack_bytes = 0u64;
+    let packs_dir = host.data.join("packs");
+    if let Ok(entries) = std::fs::read_dir(&packs_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(idx) = parse_pack_index(name_str) else {
+                continue;
+            };
+            if idx >= next_pack {
+                next_pack = idx + 1;
+            }
+            let path = entry.path();
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                removed_packs += 1;
+                reclaimed_pack_bytes = reclaimed_pack_bytes.saturating_add(len);
+            }
+        }
+    }
+    pw.reset(next_pack);
+
+    let reclaimed_preview_bytes = host.preview_cache.clear();
+
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let reset_photos = tx.execute(
+        "update photos set pack=null, off=null, len=null, thumb_version=0 where pack is not null or thumb_version>0",
+        [],
+    )?;
+    tx.execute("delete from pack_meta", [])?;
+    tx.execute("update folder_stats set cover_thumb=0", [])?;
+    set(&tx, "next_pack", &next_pack.to_string())?;
+    bump(&tx)?;
+    tx.commit()?;
+    drop(pw);
+    drop(db);
+    host.checkpoint_passive();
+
+    Ok(json!({
+        "ok": true,
+        "resetPhotos": reset_photos,
+        "removedPacks": removed_packs,
+        "reclaimedPackBytes": reclaimed_pack_bytes,
+        "reclaimedPreviewBytes": reclaimed_preview_bytes,
+        "reclaimedBytes": reclaimed_pack_bytes.saturating_add(reclaimed_preview_bytes),
+    }))
 }
 
 enum WalkMsg {
@@ -1357,10 +1521,7 @@ fn scan(
     let (commit_tx, commit_rx) = mpsc::sync_channel::<CommitItem>(512);
     let decode_rx = Arc::new(Mutex::new(decode_rx));
 
-    let num_workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 6);
+    let num_workers = thumb_worker_count();
 
     let mut aborted = false;
 
@@ -1991,13 +2152,13 @@ fn scan(
                         let folder_id = ensure_folder(&tx, folder_cache, source, &folder_rel)?;
                         if let Some(s) = sha {
                             tx.execute(
-                                "update photos set folder=?, name=?, archived=0, missing=0, scan_epoch=?, sha256=?, pack=?, off=?, len=?, thumb_version=thumb_version+1, version=version+1 where id=?",
-                                params![folder_id, file_name, job, s, new_pack, new_off, new_len, id],
+                                "update photos set folder=?, name=?, archived=0, missing=0, scan_epoch=?, sha256=?, pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1, version=version+1 where id=?",
+                                params![folder_id, file_name, job, s, new_pack, new_off, new_len, CURRENT_THUMB_SPEC, id],
                             )?;
                         } else {
                             tx.execute(
-                                "update photos set folder=?, name=?, archived=0, missing=0, scan_epoch=?, pack=?, off=?, len=?, thumb_version=thumb_version+1, version=version+1 where id=?",
-                                params![folder_id, file_name, job, new_pack, new_off, new_len, id],
+                                "update photos set folder=?, name=?, archived=0, missing=0, scan_epoch=?, pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1, version=version+1 where id=?",
+                                params![folder_id, file_name, job, new_pack, new_off, new_len, CURRENT_THUMB_SPEC, id],
                             )?;
                         }
                         if let (Some(old_s), Some(new_s)) =
@@ -2046,8 +2207,8 @@ fn scan(
                         };
                         let folder_id = ensure_folder(&tx, folder_cache, source, &folder_rel)?;
                         tx.execute(
-                            "update photos set folder=?, name=?, width=?, height=?, bytes=?, format=?, mtime=?, archived=0, missing=0, scan_epoch=?, version=version+1, cl_done=0, cl_error='', vector=null, sha256=?, pack=?, off=?, len=?, thumb_version=thumb_version+1 where id=?",
-                            params![folder_id, file_name, width, height, bytes, format, mtime, job, sha, pack, offset, len, id],
+                            "update photos set folder=?, name=?, width=?, height=?, bytes=?, format=?, mtime=?, archived=0, missing=0, scan_epoch=?, version=version+1, cl_done=0, cl_error='', vector=null, sha256=?, pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1 where id=?",
+                            params![folder_id, file_name, width, height, bytes, format, mtime, job, sha, pack, offset, len, CURRENT_THUMB_SPEC, id],
                         )?;
                         tx.execute(
                             "update assignments set score_q=null, weight_q=case when manual=1 then 10001 else null end where photo=?",
@@ -2100,11 +2261,12 @@ fn scan(
                             Option<i64>,
                             Option<i64>,
                             i64,
+                            i64,
                             String,
                             bool,
                         )> = tx
                             .query_row(
-                                "select archived, width, height, format, pack, off, len, cl_done, cl_error, favorite from photos where id=?",
+                                "select archived, width, height, format, pack, off, len, thumb_spec, cl_done, cl_error, favorite from photos where id=?",
                                 [cand_id],
                                 |r| {
                                     Ok((
@@ -2118,11 +2280,12 @@ fn scan(
                                         r.get(7)?,
                                         r.get(8)?,
                                         r.get(9)?,
+                                        r.get(10)?,
                                     ))
                                 },
                             )
                             .optional()?;
-                        let Some((cand_arch, w, h, fmt, cp, co, cl, cl_done, cl_error, fav)) =
+                        let Some((cand_arch, w, h, fmt, cp, co, cl, cand_spec, cl_done, cl_error, fav)) =
                             cand_row
                         else {
                             continue;
@@ -2133,8 +2296,8 @@ fn scan(
                             let old_s = stats::load_photo_state(&tx, cand_id)?;
                             if let Some((np, no, nl)) = rebuilt_ptr {
                                 tx.execute(
-                                    "update photos set folder=?, path=?, name=?, bytes=?, mtime=?, archived=0, missing=0, scan_epoch=?, pack=?, off=?, len=?, thumb_version=thumb_version+1, version=version+1 where id=?",
-                                    params![folder_id, path_text, file_name, bytes, mtime, job, np, no, nl, cand_id],
+                                    "update photos set folder=?, path=?, name=?, bytes=?, mtime=?, archived=0, missing=0, scan_epoch=?, pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1, version=version+1 where id=?",
+                                    params![folder_id, path_text, file_name, bytes, mtime, job, np, no, nl, CURRENT_THUMB_SPEC, cand_id],
                                 )?;
                                 d_thumbs += 1;
                             } else {
@@ -2159,16 +2322,16 @@ fn scan(
                                 any_needs_tag = true;
                             }
                         } else {
-                            let (fp, fo, fl) = match rebuilt_ptr {
-                                Some(p) => {
+                            let (fp, fo, fl, fspec) = match rebuilt_ptr {
+                                Some((p, o, l)) => {
                                     d_thumbs += 1;
-                                    p
+                                    (p, o, l, CURRENT_THUMB_SPEC)
                                 }
-                                None => (cp.unwrap(), co.unwrap(), cl.unwrap()),
+                                None => (cp.unwrap(), co.unwrap(), cl.unwrap(), cand_spec),
                             };
                             tx.execute(
-                                "insert into photos(folder, path, name, width, height, bytes, format, mtime, imported, favorite, archived, scan_epoch, pack, off, len, thumb_version, cl_done, cl_error, sha256)
-                                 values(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,1,?,?,?)",
+                                "insert into photos(folder, path, name, width, height, bytes, format, mtime, imported, favorite, archived, scan_epoch, pack, off, len, thumb_spec, thumb_version, cl_done, cl_error, sha256)
+                                 values(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,1,?,?,?)",
                                 params![
                                     folder_id,
                                     path_text,
@@ -2184,6 +2347,7 @@ fn scan(
                                     fp,
                                     fo,
                                     fl,
+                                    fspec,
                                     cl_done,
                                     cl_error,
                                     sha,
@@ -2224,8 +2388,8 @@ fn scan(
                         ptr_idx += 1;
                         let folder_id = ensure_folder(&tx, folder_cache, source, &folder_rel)?;
                         tx.execute(
-                            "insert into photos(folder,path,name,width,height,bytes,format,mtime,imported,archived,scan_epoch,sha256,pack,off,len,thumb_version)
-                             values(?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,1)",
+                            "insert into photos(folder,path,name,width,height,bytes,format,mtime,imported,archived,scan_epoch,sha256,pack,off,len,thumb_spec,thumb_version)
+                             values(?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,1)",
                             params![
                                 folder_id,
                                 path_text,
@@ -2241,6 +2405,7 @@ fn scan(
                                 pack,
                                 offset,
                                 len,
+                                CURRENT_THUMB_SPEC,
                             ],
                         )?;
                         let new_id = tx.last_insert_rowid();
@@ -2559,5 +2724,17 @@ mod tests {
         std::fs::write(pack_path(&dir, 0), b"short").unwrap();
         assert_eq!(audit_packs(&mut db, &dir).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waterfall_thumb_dims_match_plan_a() {
+        assert_eq!(calc_waterfall_thumb_dims(1000, 1000), (480, 480));
+        assert_eq!(calc_waterfall_thumb_dims(1200, 1600), (480, 640));
+        assert_eq!(calc_waterfall_thumb_dims(1080, 1920), (480, 853));
+        assert_eq!(calc_waterfall_thumb_dims(2560, 1440), (480, 270));
+        assert_eq!(calc_waterfall_thumb_dims(3440, 1440), (645, 270));
+        assert_eq!(calc_waterfall_thumb_dims(5120, 1440), (960, 270));
+        assert_eq!(calc_waterfall_thumb_dims(1000, 4000), (360, 1440));
+        assert_eq!(calc_waterfall_thumb_dims(300, 400), (300, 400));
     }
 }

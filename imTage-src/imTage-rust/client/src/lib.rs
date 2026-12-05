@@ -340,24 +340,32 @@ pub fn desktop() -> Result<Client> {
             .open(data.join("windows.lock"))?,
     );
     lease.lock_shared()?;
+    // Serialize simultaneous desktop launches until the first host accepts requests.
+    let startup = fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(data.join("host-start.lock"))?;
+    startup.lock()?;
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let connect = || -> Result<Client> {
+        // A refused loopback connection can otherwise take two seconds on Windows.
+        std::net::TcpStream::connect_timeout(&address, Duration::from_millis(40))?;
         let secret = fs::read_to_string(data.join("local-token"))?;
         let mut client = Client::new(&url, secret.trim(), "")?;
-        client.get("/v1/admin/status")?;
+        client.get("/v1/revision")?;
         client.window = Some(lease.clone());
         Ok(client)
     };
-    if let Ok(client) = connect() {
-        return Ok(client);
-    }
-    let mut child = Command::new(bin.join("imtage-host.exe"))
+    let initializing = match connect() {
+        Ok(client) => return Ok(client),
+        Err(err) => err.to_string().contains("HOST_INITIALIZING"),
+    };
+    let mut child = if initializing { None } else { Some(Command::new(bin.join("imtage-host.exe"))
         .arg("--data")
         .arg(&data)
         .arg("--local-port")
         .arg(port.to_string())
         .creation_flags(0x08000000)
         .spawn()
-        .context("启动图库主机失败")?;
+        .context("启动图库主机失败")?) };
     let start = Instant::now();
     loop {
         match connect() {
@@ -371,16 +379,18 @@ pub fn desktop() -> Result<Client> {
                     Duration::from_secs(20)
                 };
                 if start.elapsed() > limit {
-                    if let Some(status) = child.try_wait()? {
-                        bail!("图库主机已退出 ({status})");
+                    if let Some(child) = child.as_mut() {
+                        if let Some(status) = child.try_wait()? {
+                            bail!("图库主机已退出 ({status})");
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
                     }
-                    let _ = child.kill();
-                    let _ = child.wait();
                     bail!("图库主机启动超时");
                 }
             }
         }
-        sleep(Duration::from_millis(150));
+        sleep(Duration::from_millis(40));
     }
 }
 

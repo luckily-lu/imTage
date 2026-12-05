@@ -38,6 +38,7 @@ AllowNoIcons=yes
 LicenseFile={#BuildDir}\model-license.rtf
 ArchiveExtraction=full
 Compression=lzma2/fast
+ExtraDiskSpaceRequired={#ModelPayloadBytes}
 RestartApplications=no
 SetupLogging=yes
 #ifdef IsolatedSmoke
@@ -57,11 +58,10 @@ zh.WizardSelectDir=安装位置
 zh.SelectDirDesc=选择保存应用和打标组件的文件夹。
 zh.ButtonWizardBrowse=浏览(&R)…
 zh.WizardReady=确认安装
-zh.ReadyLabel1=请确认安装位置和下载内容。
+zh.ReadyLabel1=请确认安装位置和随附组件。
 zh.ButtonInstall=开始安装(&I)
 zh.WizardInstalling=正在安装 imTage
 zh.InstallingLabel=安装器正在准备应用、模型和运行库。
-zh.StatusDownloadFiles=正在下载打标组件…
 zh.StatusExtractFiles=正在解压并写入文件…
 zh.FinishedHeadingLabel=安装完成
 zh.ExitSetupTitle=退出安装
@@ -75,12 +75,15 @@ Source: "{#Binaries}\imtage.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Binaries}\imtage-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Assets}\imTage-icon.ico"; DestDir: "{app}"; DestName: "imTage.ico"; Flags: ignoreversion
 Source: "{#BuildDir}\model-license.txt"; DestDir: "{app}\licenses"; DestName: "CL-Tagger-v2.txt"; Flags: ignoreversion
-Source: "{#BuildDir}\tag-backend.txt"; DestDir: "{app}"; Flags: ignoreversion
-; The downloaded and adjacent archives must both match the hash embedded in this Setup.
-Source: "{#ReleaseURL}/{#ModelName}"; DestName: "{#ModelName}"; DestDir: "{app}\models\cl"; Hash: "{#ModelHash}"; ExternalSize: {#ModelSize}; Flags: external download extractarchive ignoreversion; Check: NeedsModel and not HasLocal('{#ModelName}')
-Source: "{src}\{#ModelName}"; DestDir: "{app}\models\cl"; Hash: "{#ModelHash}"; ExternalSize: {#ModelSize}; Flags: external extractarchive ignoreversion; Check: NeedsModel and HasLocal('{#ModelName}')
-Source: "{#ReleaseURL}/{#DirectMLName}"; DestName: "{#DirectMLName}"; DestDir: "{app}\runtime-directml"; Hash: "{#DirectMLHash}"; ExternalSize: {#DirectMLSize}; Flags: external download extractarchive ignoreversion; Check: not HasLocal('{#DirectMLName}')
-Source: "{src}\{#DirectMLName}"; DestDir: "{app}\runtime-directml"; Hash: "{#DirectMLHash}"; ExternalSize: {#DirectMLSize}; Flags: external extractarchive ignoreversion; Check: HasLocal('{#DirectMLName}')
+Source: "{#MitLicense}"; DestDir: "{app}\licenses"; DestName: "imTage-MIT.txt"; Flags: ignoreversion
+Source: "{#Dictionary}"; DestDir: "{app}\models\cl"; Flags: ignoreversion
+#include BuildDir + "\directml.iss"
+Source: "{#BuildDir}\model-payload.zip"; DestDir: "{tmp}"; Flags: nocompression deleteafterinstall; Check: NeedsModel
+Source: "{tmp}\model-payload.zip"; DestDir: "{app}\models\cl"; ExtractArchivePassword: "{code:ModelPassword}"; ExternalSize: {#ModelArchiveSize}; Flags: external extractarchive ignoreversion; Check: NeedsModel
+Source: "{#BuildDir}\tag-backend.txt"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: RecordModelConsent
+
+[UninstallDelete]
+Type: files; Name: "{app}\licenses\model-consent.txt"
 
 [Icons]
 Name: "{#DesktopShortcut}"; Filename: "{app}\imtage.exe"; WorkingDir: "{app}"; IconFilename: "{app}\imTage.ico"; AppUserModelID: "{#WindowsAppId}"
@@ -103,14 +106,31 @@ begin
     Log('Silent install requires explicit /ACCEPTMODELLICENSE=1.');
 end;
 
-function HasLocal(Name: String): Boolean;
+function ModelLicenseAccepted: Boolean;
 begin
-  Result := FileExists(ExpandConstant('{src}\') + Name);
+  if WizardSilent then
+    Result := ExpandConstant('{param:ACCEPTMODELLICENSE|0}') = '1'
+  else
+    Result := WizardForm.LicenseAcceptedRadio.Checked;
+end;
+
+function ModelPassword(Param: String): String;
+begin
+  if not ModelLicenseAccepted then
+    RaiseException('必须先明确同意 CL Tagger v2 模型许可。');
+  Result := '{#ModelPassword}';
 end;
 
 function MatchesFile(Path, Expected: String): Boolean;
 begin
   Result := FileExists(Path) and (CompareText(GetSHA256OfFile(Path), Expected) = 0);
+end;
+
+function ModelMatches(Dir: String): Boolean;
+begin
+  Result := MatchesFile(Dir + 'model.onnx', '{#GraphHash}') and
+    MatchesFile(Dir + 'model_vocabulary.json', '{#VocabHash}') and
+    MatchesFile(Dir + 'model.onnx.data', '{#WeightsHash}');
 end;
 
 function NeedsModel: Boolean;
@@ -121,10 +141,7 @@ begin
   if Dir <> CheckedModelDir then begin
     CheckedModelDir := Dir;
     try
-      FetchModel := not (MatchesFile(Dir + 'model.onnx', '{#GraphHash}') and
-        MatchesFile(Dir + 'model_vocabulary.json', '{#VocabHash}') and
-        MatchesFile(Dir + 'imTage-cl-tagger-v2-zh.csv', '{#DictionaryHash}') and
-        MatchesFile(Dir + 'model.onnx.data', '{#WeightsHash}'));
+      FetchModel := not ModelMatches(Dir);
     except
       FetchModel := True;
       Log('Model reuse check: ' + GetExceptionMessage);
@@ -132,6 +149,16 @@ begin
     if not FetchModel then Log('Reusing SHA-256 verified installed model.');
   end;
   Result := FetchModel;
+end;
+
+procedure RecordModelConsent;
+begin
+  if not ModelLicenseAccepted then
+    RaiseException('必须先明确同意 CL Tagger v2 模型许可。');
+  if FetchModel and not ModelMatches(ExpandConstant('{app}\models\cl\')) then
+    RaiseException('随附的 CL Tagger v2 模型 SHA-256 校验失败。');
+  if not SaveStringToFile(ExpandConstant('{app}\licenses\model-consent.txt'), '{#LicenseHash}', False) then
+    RaiseException('无法记录 CL Tagger v2 模型许可同意。');
 end;
 
 procedure LayoutIntro(Image: TBitmapImage; Heading, Body: TNewStaticText);
@@ -256,11 +283,11 @@ begin
   PageDivider(Page, 79);
   PageText(Page, 93, 23, 11, '应用和组件', True);
   AddComponentRow(Page, 119, 'imTage Windows 应用', '浏览、整理图库与管理图片标签。', '已包含');
-  AddComponentRow(Page, 165, 'CL Tagger v2 模型', '由 cella110n 提供，用于在本机生成图片标签。', '{#ModelDownload}');
-  AddComponentRow(Page, 211, 'DirectML 运行库', '适用于支持 Direct3D 12 的 AMD 和 NVIDIA 显卡，运行时自动选卡。', '{#DirectMLDownload}');
+  AddComponentRow(Page, 165, 'CL Tagger v2 模型', '由 cella110n 提供，同意模型许可后在本机解包。', '{#ModelDisplay}');
+  AddComponentRow(Page, 211, 'DirectML 运行库', '适用于支持 Direct3D 12 的 AMD 和 NVIDIA 显卡，运行时自动选卡。', '{#DirectMLDisplay}');
   PageDivider(Page, 263);
-  PageText(Page, 277, 22, 11, '首次下载约 {#DownloadGiB} GiB', True);
-  PageText(Page, 303, 34, 9, '安装器会核对下载文件的完整性。升级时会复用校验通过的模型。', False);
+  PageText(Page, 277, 22, 11, '安装后约占用 {#InstalledGiB} GiB', True);
+  PageText(Page, 303, 34, 9, '模型和 DirectML 均已随附。升级时会复用校验通过的模型。', False);
 end;
 
 procedure InitializeWizard;
@@ -269,7 +296,7 @@ begin
   WizardForm.WelcomeLabel2.Caption :=
     '浏览和整理图库，在本机为图片生成标签。' + #13#10 + #13#10 +
     '同意模型许可后，选择安装位置。' + #13#10 +
-    '安装器会自动下载并校验模型和 DirectML 运行库。';
+    '安装器将解包并校验随附的模型和 DirectML 运行库。';
   LayoutIntro(WizardForm.WizardBitmapImage2, WizardForm.FinishedHeadingLabel, WizardForm.FinishedLabel);
   WizardForm.RunList.Left := WizardForm.FinishedLabel.Left;
   WizardForm.RunList.Top := ScaleY(260);
@@ -297,6 +324,10 @@ var
   Status: Integer;
 begin
   Result := '';
+  if not ModelLicenseAccepted then begin
+    Result := '必须先明确同意 CL Tagger v2 模型许可。';
+    Exit;
+  end;
   if WebViewInstalled(HKLM32) or WebViewInstalled(HKCU) then Exit;
   ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
   if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install', '',

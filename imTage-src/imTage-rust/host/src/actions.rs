@@ -61,6 +61,7 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
         return Ok(serde_json::from_str(&out)?);
     }
 
+    let previous_revision = revision(&tx)?;
     let tid = if op.starts_with("tag_") || op == "bookmark" {
         Some(host.register_tag(&tx, tag, "")?)
     } else {
@@ -114,7 +115,7 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
             bump(&tx)?;
         }
     }
-    let out = json!({"items":items,"revision":revision(&tx)?});
+    let out = json!({"items":items,"previousRevision":previous_revision,"revision":revision(&tx)?});
     tx.execute(
         "insert into requests values(?,?,?,?)",
         params![client, key, hash, serde_json::to_string(&out)?],
