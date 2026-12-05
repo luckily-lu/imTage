@@ -33,7 +33,8 @@
       if (state.sort === value && !reshuffle) return;
       state.sort = value;
       if (value === 'random') api.reshuffle();
-      api.render();
+      api.requestWallRefresh?.('wave');
+      api.render({keepScroll: true});
     }
 
     sort.addEventListener('click', () => {
@@ -75,8 +76,8 @@
       if (density.length) browsing.push({label: customCols != null ? `网格密度 · ${customCols} 列` : '网格密度', icon:'grid', submenu:true,
         run:()=>showMenu(more,'网格密度',[density])});
       const refresh = {label:'刷新', icon:'refresh', key:'Ctrl+R', run:()=>{
-        if (state.sort === 'random') api.reshuffle();
-        api.refresh();
+        if (api.isGrid() && state.sort === 'random' && !isTrash()) changeSort('random', true);
+        else api.refresh();
       }};
       showMenu(more, '浏览选项', [browsing, management, [refresh]]);
     });
@@ -89,7 +90,7 @@
         if (!api.searchOpen() || state.query === find.value) return;
         state.query = find.value;
         api.clearSelection();
-        api.render({keepScroll: false});
+        api.onQueryChanged?.();
       };
       if (immediate || !find.value) run();
       else findTimer = setTimeout(run, 160);

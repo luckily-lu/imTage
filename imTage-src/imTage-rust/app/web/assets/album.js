@@ -158,7 +158,9 @@
   let sessionColumns=null;
   let quickFilter=null;
   let lastTagsCatalog=null, tagsCatalogFetchKey="", tagsCatalogRequest;
-  let renderedWallScopeId="", pendingWallAnim="", wallLoadingTimer=0;
+  let renderedWallScopeId="", pendingWallAnim="", pendingWallWave=false, pendingSectionAnim="", wallLoadingTimer=0, emptyDelayTimer=0, emptyDelayToken=0;
+  let filterReturnScroll=null, pendingScrollPlan=null;
+  let tagGridReturnScroll=0, pendingInlineAlign=false;
   let wallScrollTarget=0, wallScrollRaf=0, wallScrollLastTs=0;
   let header;
   let searchMorph;
@@ -220,10 +222,14 @@
       if(tagsCatalogRequest===request)tagsCatalogRequest=undefined;
     });
   }
-  function refreshLibrary(change){
+  function refreshLibrary(change, {animate=false}={}){
     tagsCatalogFetchKey="";
     if(!isInlineTagPhotos())lastTagsCatalog=null;
     else ensureTagsCatalog(true);
+    if(animate){
+      pendingWallWave=true;
+      pendingSectionAnim="view-cards-in";
+    }
     return live.refreshAfter(change);
   }
   let rescanWatchTimer=0, rescanWatchGeneration=0;
@@ -249,7 +255,7 @@
             pendingLibraryRefresh=true;
             deferredRefresh=true;
           }else if(!state.selectMode&&!AlbumPopover.isOpen()){
-            await refreshLibrary();
+            await refreshLibrary(undefined,{animate:true});
           }else{
             showLibraryUpdate("图库有更新");header?.update();
           }
@@ -265,7 +271,7 @@
   }
   async function refreshOnly(){
     try{
-      await refreshLibrary();
+      await refreshLibrary(undefined,{animate:true});
       notice("已刷新当前页");
     }catch(err){
       notice(err?.message||"已刷新当前页");
@@ -273,7 +279,7 @@
   }
   async function refreshAndRescan(){
     const startRev=Number(live.current()?.revision??0);
-    const refreshTask=refreshLibrary();
+    const refreshTask=refreshLibrary(undefined,{animate:true});
     try{
       const res=await HostLibrary.json("/v1/admin/rescan",{
         method:"POST",
@@ -306,54 +312,147 @@
       trash:state.page==="trash"?"true":"",
     },signal);
   }
-  function syncTagHeading(){
-    const wasFiltered=Boolean(state.tag);
-    state.tag=AlbumSections.tagHeading(state.include,state.exclude,true);
-    if(!state.tag)state.sort="latest";
-    else if(!wasFiltered||(state.sort==="fit"&&!state.include.length)){
-      state.sort="random";
-      reshuffle();
+  function hasMainWallFilter(){
+    return !isInlineTagPhotos()&&(state.include.length>0||state.exclude.length>0||Boolean(state.scopeFolder&&state.page!=="folders"));
+  }
+  function captureViewportAnchors(){
+    if(!isGrid()||wall.hidden||!tiles.size)return [];
+    const headerEdge=$("page-head").getBoundingClientRect().bottom;
+    const scrollerTop=scroller.getBoundingClientRect().top;
+    const list=[];
+    for(const [id,b] of tiles){
+      const r=b.getBoundingClientRect();
+      if(r.bottom<=headerEdge+4||r.top>=app.clientHeight-4)continue;
+      list.push({id,top:r.top-scrollerTop});
+    }
+    list.sort((a,b)=>a.top-b.top);
+    return list.slice(0,12);
+  }
+  function prepareMainFilterScroll(hadFilter, hasFilterAfter){
+    if(!hadFilter&&hasFilterAfter&&filterReturnScroll===null){
+      filterReturnScroll=scroller.scrollTop;
+    }
+    if(hadFilter&&!hasFilterAfter){
+      const top=filterReturnScroll??0;
+      filterReturnScroll=null;
+      pendingScrollPlan={type:"restore",top};
+      return;
+    }
+    if(hasFilterAfter){
+      if(state.sort!=="random"){
+        pendingScrollPlan={type:"anchor-or-top",anchors:captureViewportAnchors()};
+      }else{
+        pendingScrollPlan={type:"top"};
+      }
     }
   }
-  function applyTagFilter(inc,exc,keepScroll=false){
+  function applyPendingScrollPlan(scope){
+    const plan=pendingScrollPlan;
+    if(!plan)return false;
+    if(plan.type==="restore"){
+      const neededTop=Math.max(0,plan.top);
+      const maxScroll=Math.max(0,scroller.scrollHeight-scroller.clientHeight);
+      if(neededTop>maxScroll+8&&scope&&!scope.done&&!scope.error&&scope.rows.length<1200){
+        live.next(scope);
+        return false;
+      }
+      pendingScrollPlan=null;
+      scroller.scrollTop=Math.min(neededTop,maxScroll);
+      return true;
+    }
+    pendingScrollPlan=null;
+    if(plan.type==="anchor-or-top"&&plan.anchors?.length){
+      for(const anchor of plan.anchors){
+        const box=layoutById.get(anchor.id);
+        if(box){
+          const targetTop=Math.max(0,wall.offsetTop+box.y-anchor.top);
+          scroller.scrollTop=targetTop;
+          return true;
+        }
+      }
+    }
+    if(scroller.scrollTop>0){
+      if(!reduce()&&scroller.scrollTop<=scroller.clientHeight*1.25){
+        scroller.scrollTo({top:0,behavior:"smooth"});
+      }else{
+        scroller.scrollTop=0;
+      }
+      return true;
+    }
+    return false;
+  }
+  function syncTagHeading(){
+    state.tag=AlbumSections.tagHeading(state.include,state.exclude,true);
+    if(state.sort==="fit"&&!state.include.length)state.sort="latest";
+  }
+  function applyTagFilter(inc,exc,inline=false){
+    if(inline){
+      if(!inc.length&&!exc.length){
+        exitInlineTagPhotos(true);
+        return;
+      }
+      state.include=[...inc];
+      state.exclude=[...exc];
+      syncTagHeading();
+      clearSelection();
+      pendingInlineAlign=true;
+      pendingWallWave=true;
+      render({keepScroll:true});
+      return;
+    }
+    const hadFilter=hasMainWallFilter();
     state.include=[...inc];
     state.exclude=[...exc];
     syncTagHeading();
     clearSelection();
-    pendingWallAnim="view-fade-in";
-    render({keepScroll});
+    prepareMainFilterScroll(hadFilter,hasMainWallFilter());
+    pendingWallWave=true;
+    render({keepScroll:true});
   }
   function openInlineTagFilter(inc,exc){
     cancelPendingPreview();
     closeQuickFilter();
     api.closeMenu?.();
+    const wasInline=isInlineTagPhotos();
+    if(!wasInline)tagGridReturnScroll=scroller.scrollTop;
     state.include=[...inc];
     state.exclude=[...exc];
     state.tagDraft={include:[],exclude:[]};
     syncTagHeading();
     clearSelection();
-    pendingWallAnim="view-fade-in";
+    pendingInlineAlign=true;
+    pendingWallWave=true;
     render({keepScroll:true});
-    scrollToInlineResults();
   }
-  function scrollToInlineResults(){
+  function alignInlineResults(smooth=true){
     requestAnimationFrame(()=>{
       const headEl=$("section-body")?.querySelector(".tag-inline-head");
-      if(!headEl)return;
+      if(!headEl||!isInlineTagPhotos())return;
       const compactH=parseFloat(getComputedStyle($("page-head")).getPropertyValue("--gh-compact"))||102;
       const rect=headEl.getBoundingClientRect();
-      if(rect.top>app.clientHeight-160||rect.top<compactH){
-        scroller.scrollTo({top:Math.max(0,scroller.scrollTop+rect.top-compactH-12),behavior:reduce()?"auto":"smooth"});
-      }
+      const desiredTop=compactH+12;
+      if(Math.abs(rect.top-desiredTop)<18)return;
+      const target=Math.max(0,scroller.scrollTop+rect.top-desiredTop);
+      scroller.scrollTo({top:target,behavior:(smooth&&!reduce())?"smooth":"auto"});
     });
+  }
+  function scrollToInlineResults(){
+    alignInlineResults(true);
   }
   function exitInlineTagPhotos(keepScroll=true){
     if(!isInlineTagPhotos())return;
     cancelPendingPreview();
+    pendingInlineAlign=false;
+    wall.style.minHeight="";
     state.include=[];state.exclude=[];state.tag="";
     if(state.sort==="fit")state.sort="latest";
     clearSelection();
-    render({keepScroll});
+    pendingSectionAnim="view-fade-in";
+    render({keepScroll:true});
+    if(keepScroll){
+      scroller.scrollTop=tagGridReturnScroll;
+      syncWallScrollbar();
+    }
   }
   function quickFilterCountText(){
     if(!isGrid())return "";
@@ -380,8 +479,16 @@
         }
       });
       if(value===undefined)return;
-      state.scopeFolder=value.id;state.folder=value.id?value.name:"";lastTagsCatalog=null;
-      clearSelection();render({keepScroll:false});
+      const hadFilter=hasMainWallFilter();
+      state.scopeFolder=value.id;state.folder=value.id?value.name:"";lastTagsCatalog=null;tagsCatalogFetchKey="";
+      clearSelection();
+      if(isGrid()&&!isInlineTagPhotos()){
+        prepareMainFilterScroll(hadFilter,hasMainWallFilter());
+        pendingWallWave=true;
+      }else{
+        pendingSectionAnim="view-cards-in";
+      }
+      render({keepScroll:true});
       return;
     }
     if(quickFilter?.isOpen()){
@@ -467,38 +574,91 @@
     return live.ensure(state,isGrid()).rows;
   }
   function filters(){const {scopeFolder,include,exclude,categoryPath,savedTags,tagSort,tagDraft,randomSeed}=state;return {scopeFolder,include,exclude,categoryPath,savedTags,tagSort,tagDraft,randomSeed};}
-  function navSnapshot(){return {...filters(),page:state.page,folder:state.folder,tag:state.tag,query:state.query,sort:state.sort,focused:state.focused,loaded:live.current()?.rows.length||0,scroll:scroller.scrollTop,search:searchMorph.isOpen(),searchReturnScroll};}
+  function navSnapshot(){return {...filters(),page:state.page,folder:state.folder,tag:state.tag,query:state.query,sort:state.sort,focused:state.focused,loaded:live.current()?.rows.length||0,scroll:scroller.scrollTop,search:searchMorph.isOpen(),searchReturnScroll,filterReturnScroll,tagGridReturnScroll};}
   async function restore(s){
     Object.assign(state,{scopeFolder:s.scopeFolder,include:s.include,exclude:s.exclude,categoryPath:s.categoryPath,savedTags:s.savedTags,tagSort:s.tagSort||"count",tagDraft:s.tagDraft||{include:[],exclude:[]},randomSeed:s.randomSeed,page:s.page,folder:s.folder,tag:s.tag,query:s.query,sort:s.sort,focused:s.focused});
     $("find").value=s.query;searchReturnScroll=s.searchReturnScroll;
-    state.selected.clear();state.selectMode=false;render();
+    filterReturnScroll=s.filterReturnScroll??null;
+    tagGridReturnScroll=s.tagGridReturnScroll||0;
+    pendingScrollPlan=isGrid()?{type:"restore",top:s.scroll}:null;
+    pendingInlineAlign=false;wall.style.minHeight="";
+    state.selected.clear();state.selectMode=false;render({keepScroll:true});
     searchMorph.setOpen(s.search,{animate:false});
     const scope=live.current();
     if(scope){
       while(scope===live.current() && !scope.done && !scope.error && scope.rows.length<Math.max(1,s.loaded))await live.next(scope);
       if(scope!==live.current())return false;
     }
-    scroller.scrollTop=s.scroll;return true;
+    pendingScrollPlan=null;
+    if(Math.abs(scroller.scrollTop-s.scroll)>1){
+      scroller.scrollTop=s.scroll;
+      if(isGrid())syncVisibleTiles();
+    }
+    syncWallScrollbar();
+    return true;
   }
   function newScreen(){
     cancelPendingPreview();closeQuickFilter();api.closeMenu?.();state.focused="";state.selected.clear();state.selectMode=false;selectingFrom="";
-    state.query="";$("find").value="";searchReturnScroll=0;
+    state.query="";$("find").value="";searchReturnScroll=0;filterReturnScroll=null;pendingScrollPlan=null;pendingInlineAlign=false;wall.style.minHeight="";
     searchMorph.setOpen(false,{animate:false});
   }
-  let dockDropAnim=null, viewPulseTimer=0;
+  let dockDropAnim=null;
+  const viewPulseTimers=new WeakMap(), viewPulseHandlers=new WeakMap();
+  const VIEW_PULSE_CLASSES=["view-fade-in","view-slide-left","view-slide-right","view-drill-in","view-drill-out","view-cards-in"];
   function clearViewPulse(el){
     if(!el)return;
-    el.classList.remove("view-slide-left","view-slide-right","view-drill-in","view-drill-out","view-cards-in");
+    const oldTimer=viewPulseTimers.get(el);
+    if(oldTimer){clearTimeout(oldTimer);viewPulseTimers.delete(el);}
+    const oldHandler=viewPulseHandlers.get(el);
+    if(oldHandler){el.removeEventListener("animationend",oldHandler);viewPulseHandlers.delete(el);}
+    el.classList.remove(...VIEW_PULSE_CLASSES);
   }
   function pulseView(el, kind="view-drill-in"){
     if(!el||reduce())return;
-    clearTimeout(viewPulseTimer);
     clearViewPulse(el);
     void el.offsetWidth;
     if(el.id==="section-body")el.classList.add("view-cards-in");
-    el.classList.add(kind);
-    el.addEventListener("animationend",()=>clearViewPulse(el),{once:true});
-    viewPulseTimer=setTimeout(()=>clearViewPulse(el),650);
+    if(kind)el.classList.add(kind);
+    const onEnd=e=>{if(e.target===el)clearViewPulse(el);};
+    viewPulseHandlers.set(el,onEnd);
+    el.addEventListener("animationend",onEnd);
+    viewPulseTimers.set(el,setTimeout(()=>clearViewPulse(el),950));
+  }
+  function triggerWallWave(){
+    if(reduce()||wall.hidden||!tiles.size)return;
+    const wallTop=wall.offsetTop;
+    const viewTop=Math.max(0,scroller.scrollTop-wallTop);
+    const viewBot=viewTop+scroller.clientHeight;
+    const visibleTiles=[];
+    for(const [id,b] of tiles){
+      const box=layoutById.get(id);
+      if(!box)continue;
+      if(box.y+box.h<viewTop-120||box.y>viewBot+180)continue;
+      visibleTiles.push({b,box});
+    }
+    if(!visibleTiles.length)return;
+    const viewH=Math.max(320,scroller.clientHeight);
+    const viewW=Math.max(320,scroller.clientWidth);
+    for(const {b,box} of visibleTiles){
+      if(b._waveTimer){clearTimeout(b._waveTimer);b._waveTimer=0;}
+      b.classList.remove("tile-wave-in");
+      const relY=Math.max(0,(box.y-viewTop)/viewH);
+      const relX=Math.max(0,Math.min(1,box.x/viewW));
+      const delay=Math.min(200,Math.round(relY*155+relX*45));
+      b.style.setProperty("--wave-delay",delay+"ms");
+    }
+    void wall.offsetWidth;
+    for(const {b} of visibleTiles){
+      b.classList.add("tile-wave-in");
+      const cleanup=e=>{
+        if(e&&e.target!==b)return;
+        b.classList.remove("tile-wave-in");
+        b.removeEventListener("animationend",cleanup);
+        if(b._waveTimer){clearTimeout(b._waveTimer);b._waveTimer=0;}
+      };
+      b.addEventListener("animationend",cleanup);
+      b._waveTimer=setTimeout(()=>cleanup(),760);
+    }
   }
   function travelDockDrop(fromBtn, toBtn){
     if(!fromBtn||!toBtn||fromBtn===toBtn||reduce())return;
@@ -526,13 +686,19 @@
     const saved=tabStates.get(page);
     const kind=(pageOrder[page]??0)>(pageOrder[prevPage]??0)?"view-slide-left":"view-slide-right";
     if(saved && page!==state.page){
-      path.push(...saved.path);restore(saved.snap);
-      pulseView(isGrid()?wall:$("section-body"),kind);
+      path.push(...saved.path);
+      pendingWallAnim=kind;
+      pendingWallWave=true;
+      pendingSectionAnim=kind;
+      restore(saved.snap);
     } else {
+      const animKind=prevPage===page?"view-drill-out":kind;
       lastTagsCatalog=null;tagsCatalogFetchKey="";
       Object.assign(state,{page,folder:"",tag:"",scopeFolder:"",include:[],exclude:[],categoryPath:[],savedTags:false,tagSort:"count",tagDraft:{include:[],exclude:[]},randomSeed:"",sort:"latest"});
-      render();scroller.scrollTop=0;
-      pulseView(isGrid()?wall:$("section-body"),prevPage===page?"view-drill-out":kind);
+      pendingWallAnim=animKind;
+      pendingWallWave=true;
+      pendingSectionAnim=animKind;
+      render({keepScroll:false});
     }
     const toBtn=navEl.querySelector('[data-page="'+state.page+'"]');
     travelDockDrop(fromBtn,toBtn);
@@ -544,11 +710,12 @@
     state.folder=key==="folder"?value.name:folder;
     state.tag=key==="tag"?value.name:"";
     Object.assign(state,{include:key==="tag"?[value]:[],exclude:[]});
-    state.sort=state.tag?"random":"latest";
+    if(state.sort==="fit"&&!state.include.length)state.sort="latest";
     if(state.sort==="random")reshuffle();
     pendingWallAnim="view-drill-in";
-    render();scroller.scrollTop=0;
-    if(!isGrid())pulseView($("section-body"),"view-drill-in");
+    pendingWallWave=true;
+    pendingSectionAnim="view-drill-in";
+    render({keepScroll:false});
   }
   async function back(){
     if(!path.length){
@@ -557,9 +724,10 @@
     }
     const previous=path.pop();if(!previous)return;
     pendingWallAnim="view-drill-out";
+    pendingWallWave=true;
+    pendingSectionAnim="view-drill-out";
     newScreen();if(!(await restore(previous.snap)))return;
     if(previous.reader){const {photo,snapshot}=previous.reader;openViewer(photo,false,snapshot);}
-    else if(!isGrid())pulseView($("section-body"),"view-drill-out");
   }
   function notice(text,undoFn){
     const box=$("flash");box.firstElementChild.textContent=text;
@@ -925,10 +1093,10 @@
   }
 
   function applyTileBox(b,box){
-    b.style.cssText='left:'+box.x+'px;top:'+box.y+'px;width:'+box.w+'px;height:'+box.h+'px;--tile-delay:'+Math.min(160,Math.round((box.y%420)/420*120))+'ms';
+    b.style.cssText='left:'+box.x+'px;top:'+box.y+'px;width:'+box.w+'px;height:'+box.h+'px;--tile-delay:'+Math.min(200,Math.round((box.y%520)/520*190))+'ms';
   }
 
-  // 图库刷新时按差异过渡：幸存瓦片 FLIP 归位，被移除的瓦片缩小淡出，新增瓦片走 tile-reveal。
+  // 图库刷新时按差异过渡：幸存瓦片 FLIP 归位，被移除的瓦片缩小淡出，新增瓦片（含撤销恢复的已知图）柔和入场。
   function snapshotWall(){
     const snap=new Map();
     for(const [id,b] of tiles){
@@ -939,23 +1107,30 @@
   }
   function animateWallDiff(snap){
     if(!snap||reduce())return;
+    const hadOld=snap.size>0;
     const remaining=new Map(snap);
     for(const [id,b] of tiles){
       const old=remaining.get(id);
-      if(!old)continue;
+      if(!old){
+        if(hadOld&&b.classList.contains("tile-known")&&b.animate){
+          b.animate([{opacity:0,transform:"scale(.94) translateY(8px)"},{opacity:1,transform:"none"}],
+            {duration:400,easing:"cubic-bezier(.16, .84, .32, 1)"});
+        }
+        continue;
+      }
       remaining.delete(id);
       const now=b.getBoundingClientRect();
       const dx=old.x-now.left,dy=old.y-now.top;
       if(Math.abs(dx)<.5&&Math.abs(dy)<.5)continue;
       b.getAnimations().forEach(a=>a.cancel());
-      b.animate([{transform:'translate('+dx+'px,'+dy+'px)'},{transform:'none'}],{duration:280,easing:'cubic-bezier(.22, 1, .36, 1)'});
+      b.animate([{transform:'translate('+dx+'px,'+dy+'px)'},{transform:'none'}],{duration:440,easing:'cubic-bezier(.16, .84, .32, 1)'});
     }
     for(const [,old] of remaining){
       const b=old.el;
       if(!b||b.isConnected)continue;
       b.style.pointerEvents='none';
       wall.append(b);
-      const exit=b.animate([{opacity:1,transform:'none'},{opacity:0,transform:'scale(.94)'}],{duration:180,easing:'cubic-bezier(.4, 0, 1, 1)',fill:'forwards'});
+      const exit=b.animate([{opacity:1,transform:'none'},{opacity:0,transform:'scale(.94)'}],{duration:280,easing:'cubic-bezier(.4, 0, .6, 1)',fill:'forwards'});
       exit.finished.catch(()=>{}).finally(()=>b.remove());
     }
   }
@@ -976,21 +1151,36 @@
         if(im.complete&&im.naturalWidth>0)im.classList.add("is-loaded");
         b.classList.toggle("tile-known",known||im.classList.contains("is-loaded")||tiles.size>500);
       }else{
-        // 内容换新：旧图淡出、新图淡入，结束后新图成为主图
+        // 内容换新：先解码新图，再在旧图保持 opacity:1 垫底的情况下单向淡入覆盖，完成后更新主图并保留监听
         b._swapSrc=p.src;
-        const next=im.cloneNode(false);
-        next.removeAttribute("src");
+        const swapToken=Symbol("swap");
+        b._swapToken=swapToken;
+        const next=document.createElement("img");
+        next.alt="";next.decoding="async";next.draggable=false;
         next.className="tile-img-swap is-loaded";
+        next.style.opacity="0";
+        const cleanup=()=>{next.remove();if(b._swapToken===swapToken)b._swapSrc=null;};
+        const reveal=()=>{
+          if(b._swapToken!==swapToken||!b.isConnected){next.remove();return;}
+          rememberLoadedSrc(p.src);
+          b.append(next);
+          b.classList.add("tile-known");
+          const fade=next.animate([{opacity:0},{opacity:1}],{duration:340,easing:"cubic-bezier(.16, .84, .32, 1)",fill:"forwards"});
+          fade.finished.catch(()=>{}).finally(()=>{
+            if(b._swapToken!==swapToken||!b.isConnected){next.remove();return;}
+            im.src=p.src;
+            im.classList.add("is-loaded");
+            const finish=()=>cleanup();
+            if(typeof im.decode==="function")im.decode().then(finish,finish);
+            else requestAnimationFrame(finish);
+          });
+        };
+        next.addEventListener("error",cleanup,{once:true});
+        next.addEventListener("load",()=>{
+          if(typeof next.decode==="function")next.decode().then(reveal,reveal);
+          else reveal();
+        },{once:true});
         next.src=p.src;
-        b.append(next);
-        im.animate([{opacity:1},{opacity:0}],{duration:240,easing:"cubic-bezier(.22, 1, .36, 1)",fill:"forwards"});
-        const fade=next.animate([{opacity:0},{opacity:1}],{duration:240,easing:"cubic-bezier(.22, 1, .36, 1)"});
-        b.classList.add("tile-known");
-        fade.finished.catch(()=>{}).finally(()=>{
-          if(b._swapSrc===p.src)b._swapSrc=null;
-          if(next.isConnected&&b.firstElementChild===im){b.replaceChild(next,im);next.className=im.className;}
-          else next.remove();
-        });
       }
     }
     if(state.selectMode)b.setAttribute("aria-pressed",String(state.selected.has(p.id)));
@@ -1065,7 +1255,7 @@
         const a=before.get(b),z=b.getBoundingClientRect();if(!a||!a.width||!z.width)continue;
         if(Math.abs(a.left-z.left)+Math.abs(a.top-z.top)+Math.abs(a.width-z.width)<.3)continue;
         b.animate([{transform:'translate('+(a.left-z.left)+'px,'+(a.top-z.top)+'px) scale('+a.width/z.width+','+a.height/z.height+')'},{transform:'none'}],
-          {duration:280,easing:"cubic-bezier(.22, 1, .36, 1)"});
+          {duration:440,easing:"cubic-bezier(.16, .84, .32, 1)"});
       }
     }
     syncWallScrollbar();
@@ -1076,8 +1266,14 @@
     if(!open)$("find").value="";
     if(!open && state.query){
       state.query="";
-      render();
-      scroller.scrollTop=searchReturnScroll;
+      if(isGrid()){
+        pendingScrollPlan={type:"restore",top:searchReturnScroll};
+        pendingWallWave=true;
+      }else{
+        pendingSectionAnim="view-cards-in";
+      }
+      render({keepScroll:true});
+      if(!isGrid())scroller.scrollTop=searchReturnScroll;
     }
     if(open)$("find").focus({preventScroll:true});
     else if(restoreFocus)$("search-btn").focus({preventScroll:true});
@@ -1111,17 +1307,21 @@
     };
     if(hasFolder){
       ensureChip("folder","文件夹 · "+(state.folder||"当前目录"),"","移除文件夹筛选",()=>{
-        state.scopeFolder="";state.folder="";lastTagsCatalog=null;tagsCatalogFetchKey="";clearSelection();render({keepScroll:false});
+        const hadFilter=hasMainWallFilter();
+        state.scopeFolder="";state.folder="";lastTagsCatalog=null;tagsCatalogFetchKey="";clearSelection();
+        prepareMainFilterScroll(hadFilter,hasMainWallFilter());
+        pendingWallWave=true;
+        render({keepScroll:true});
       });
     }
     for(const t of state.include){
       ensureChip("inc:"+t.id,t.name,"","移除标签「"+t.name+"」",()=>{
-        state.include=state.include.filter(x=>x.id!==t.id);syncTagHeading();clearSelection();pendingWallAnim="view-fade-in";render({keepScroll:false});
+        applyTagFilter(state.include.filter(x=>x.id!==t.id),state.exclude,false);
       });
     }
     for(const t of state.exclude){
       ensureChip("exc:"+t.id,"排除 "+t.name,"filter-chip-exclude","取消排除「"+t.name+"」",()=>{
-        state.exclude=state.exclude.filter(x=>x.id!==t.id);syncTagHeading();clearSelection();pendingWallAnim="view-fade-in";render({keepScroll:false});
+        applyTagFilter(state.include,state.exclude.filter(x=>x.id!==t.id),false);
       });
     }
     if(state.include.length===1&&!state.exclude.length){
@@ -1144,7 +1344,13 @@
         clear=document.createElement("button");clear.type="button";clear.className="filter-clear";
         clear.dataset.chipKey="clear";clear.textContent="清除全部";
       }
-      clear.onclick=()=>{state.scopeFolder="";state.folder="";lastTagsCatalog=null;tagsCatalogFetchKey="";state.include=[];state.exclude=[];syncTagHeading();clearSelection();render({keepScroll:false});};
+      clear.onclick=()=>{
+        const hadFilter=hasMainWallFilter();
+        state.scopeFolder="";state.folder="";lastTagsCatalog=null;tagsCatalogFetchKey="";state.include=[];state.exclude=[];syncTagHeading();clearSelection();
+        prepareMainFilterScroll(hadFilter,false);
+        pendingWallWave=true;
+        render({keepScroll:true});
+      };
       nextNodes.push(clear);
     }
     const sameOrder=box.children.length===nextNodes.length&&nextNodes.every((n,i)=>box.children[i]===n);
@@ -1184,6 +1390,11 @@
     $("play-btn").hidden=!grid||inlineTags||state.page==="trash"||!visible.length;
     $("navigation").querySelectorAll("[data-page]").forEach(b=>{if(b.dataset.page===state.page)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");});
     const section=$("section-body");wall.hidden=!grid;$("empty").hidden=true;section.hidden=grid&&!inlineTags;
+    // 在隐藏标签卡片网格前预先锁住 #wall 占位高度，防止 #scroller 高度塌陷把 scrollTop 强行拉回 0
+    if(inlineTags&&pendingInlineAlign){
+      const holdH=Math.max(scroller.clientHeight,scroller.scrollTop+scroller.clientHeight);
+      wall.style.minHeight=holdH+"px";
+    }
     if(!grid||inlineTags){
       if(activeTagCatalog){
         const inlinePreview=inlineTags?{
@@ -1202,7 +1413,7 @@
               anchor:anchorBtn,label:"排序",align:"end",
               items:orders.map(([value,label])=>({
                 label,checked:state.sort===value,
-                run:()=>{if(state.sort===value)return;state.sort=value;if(value==="random")reshuffle();pendingWallAnim="view-fade-in";render({keepScroll:true});}
+                run:()=>{if(state.sort===value&&value!=="random")return;state.sort=value;if(value==="random")reshuffle();pendingWallWave=true;render({keepScroll:true});}
               }))
             });
           },
@@ -1212,6 +1423,7 @@
         AlbumSections.renderHost({element:section,page:state.page,catalog:activeTagCatalog,loading:tagLoading,query:state.query,
           path:state.categoryPath,saved:state.savedTags,sort:state.tagSort,viewMode:state.tagViewMode,folder:state.scopeFolder,draft:state.tagDraft,
           inlinePreview,
+          forcePulse:Boolean(!grid&&pendingSectionAnim),
           countPhotos:(inc,exc,signal)=>countTagFilter(inc,exc,signal),
           onDraftChange:nextDraft=>{
             state.tagDraft=nextDraft;
@@ -1219,13 +1431,18 @@
           },
           onApplyTags:(inc,exc)=>openInlineTagFilter(inc,exc),
           onFolder:f=>enter("folder",f),onTag:t=>openInlineTagFilter([t],[]),
-          onPath:(p,saved=false)=>{state.include=[];state.exclude=[];state.tag="";if(state.sort==="fit")state.sort="latest";clearSelection();state.categoryPath=p;state.savedTags=saved;render();},
-          onSearchChange:(val,quiet=false)=>{state.query=val;$("find").value=val;if(!quiet){state.include=[];state.exclude=[];state.tag="";if(state.sort==="fit")state.sort="latest";clearSelection();render();}},
+          onPath:(p,saved=false)=>{pendingInlineAlign=false;wall.style.minHeight="";state.include=[];state.exclude=[];state.tag="";if(state.sort==="fit")state.sort="latest";clearSelection();state.categoryPath=p;state.savedTags=saved;render();},
+          onSearchChange:(val,quiet=false)=>{state.query=val;$("find").value=val;if(!quiet){pendingInlineAlign=false;wall.style.minHeight="";state.include=[];state.exclude=[];state.tag="";if(state.sort==="fit")state.sort="latest";clearSelection();render();}},
           onSortChange:nextSort=>{state.tagSort=nextSort;render();},
           onViewModeChange:nextMode=>{state.tagViewMode=nextMode;render();},
           onBookmark:t=>hostChange("bookmark",[t],{tag:t.id,value:!t.bookmarked},t.bookmarked?"已取消收藏标签":"已收藏标签"),
           onLoadMore:()=>live.loadMoreTags(scope),
           onClearSearch:()=>setSearch(false),onImport:openImportSettings});
+        if(!grid&&pendingSectionAnim){
+          const secAnim=pendingSectionAnim;
+          pendingSectionAnim="";
+          pulseView(section,secAnim==="view-cards-in"?"":secAnim);
+        }
       }else if(!inlineTags){section.replaceChildren();}
     }
     if(grid){
@@ -1235,6 +1452,10 @@
         wall.classList.add("is-updating");
       }else if(staleLoading){
         resetVirtualWall();
+        if(inlineTags&&pendingInlineAlign){
+          const holdH=Math.max(scroller.clientHeight,scroller.scrollTop+scroller.clientHeight);
+          wall.style.minHeight=holdH+"px";
+        }
         clearTimeout(wallLoadingTimer);
         wallLoadingTimer=setTimeout(()=>{
           const cur=live.current();
@@ -1244,39 +1465,90 @@
         },220);
       }else{
         clearTimeout(wallLoadingTimer);
+        clearTimeout(emptyDelayTimer);
+        emptyDelayToken++;
         wall.classList.remove("is-updating");
         const scopeSwap=Boolean(scope.id!==renderedWallScopeId);
         if(visible.length){
-          const refreshSnap=scopeSwap||reduce()?null:snapshotWall();
+          const wantsWave=Boolean(pendingWallWave);
+          const dirAnim=pendingWallAnim;
+          const refreshSnap=scopeSwap||wantsWave||reduce()?null:snapshotWall();
           computeLayout(visible,!keepScroll||scopeSwap);
-          syncVisibleTiles();
+          if(inlineTags&&pendingInlineAlign){
+            wall.style.minHeight="";
+            pendingInlineAlign=false;
+            syncVisibleTiles();
+            alignInlineResults(true);
+          }else{
+            wall.style.minHeight="";
+            applyPendingScrollPlan(scope);
+            syncVisibleTiles();
+          }
           animateWallDiff(refreshSnap);
           syncWallScrollbar();
-          if(scopeSwap){
+          if(scopeSwap||wantsWave||dirAnim){
             renderedWallScopeId=scope.id;
-            pulseView(wall,pendingWallAnim||"view-fade-in");
             pendingWallAnim="";
+            pendingWallWave=false;
+            if(dirAnim&&dirAnim!=="view-fade-in"&&dirAnim!=="wave"){
+              pulseView(wall,dirAnim);
+            }
+            triggerWallWave();
           }
         }else{
-          resetVirtualWall();
+          wall.style.minHeight="";
+          const wasSameScopeNonEmpty=!scopeSwap&&tiles.size>0&&!reduce();
+          const exitingTiles=wasSameScopeNonEmpty?[...tiles.values()]:[];
+          const showEmptyBox=()=>{
+            const box=$("empty");box.replaceChildren();const t=document.createElement("strong"),line=document.createElement("p");
+            t.textContent=state.query?"没有匹配的照片":state.page==="trash"?"回收站是空的":state.page==="favorites"?"还没有收藏的照片":"这里还没有照片";
+            line.textContent=state.query?"试试其他文件名或标签。":state.page==="favorites"?"看图时点按爱心，即可在这里找到它。":state.page==="trash"?"移入回收站的照片可以在这里恢复。":"在设置中选取图片，就能在这里浏览。";
+            box.append(t,line);
+            if(!scope.loading&&!scope.error&&!state.query&&!state.include.length&&!state.exclude.length&&state.page==="photos"){
+              line.textContent="导入文件夹后，照片会出现在这里。";
+              const btn=document.createElement("button");btn.className="album-section-action";btn.textContent="打开导入设置";btn.onclick=openImportSettings;box.append(btn);
+            }
+            box.hidden=false;
+          };
           renderedWallScopeId=scope?.id||"";
           pendingWallAnim="";
-          const box=$("empty");box.replaceChildren();const t=document.createElement("strong"),line=document.createElement("p");
-          t.textContent=state.query?"没有匹配的照片":state.page==="trash"?"回收站是空的":state.page==="favorites"?"还没有收藏的照片":"这里还没有照片";
-          line.textContent=state.query?"试试其他文件名或标签。":state.page==="favorites"?"看图时点按爱心，即可在这里找到它。":state.page==="trash"?"移入回收站的照片可以在这里恢复。":"在设置中选取图片，就能在这里浏览。";
-          box.append(t,line);
-          if(!scope.loading&&!scope.error&&!state.query&&!state.include.length&&!state.exclude.length&&state.page==="photos"){
-            line.textContent="导入文件夹后，照片会出现在这里。";
-            const btn=document.createElement("button");btn.className="album-section-action";btn.textContent="打开导入设置";btn.onclick=openImportSettings;box.append(btn);
+          pendingWallWave=false;
+          pendingScrollPlan=null;
+          if(inlineTags&&pendingInlineAlign){
+            pendingInlineAlign=false;
+            alignInlineResults(true);
           }
-          box.hidden=false;
+          if(wasSameScopeNonEmpty){
+            tiles.clear();
+            layoutKey="";layoutBoxes=[];layoutById.clear();layoutHeights=[];layoutWallHeight=0;tallestTile=0;layoutCount=0;
+            const tok=++emptyDelayToken;
+            for(const b of exitingTiles){
+              b.style.pointerEvents="none";
+              const exit=b.animate([{opacity:1,transform:"none"},{opacity:0,transform:"scale(.94)"}],{duration:280,easing:"cubic-bezier(.4, 0, .6, 1)",fill:"forwards"});
+              exit.finished.catch(()=>{}).finally(()=>b.remove());
+            }
+            emptyDelayTimer=setTimeout(()=>{
+              if(tok!==emptyDelayToken)return;
+              wall.replaceChildren();
+              wall.style.height="";
+              showEmptyBox();
+            },240);
+          }else{
+            resetVirtualWall();
+            showEmptyBox();
+          }
         }
       }
     }else{
       clearTimeout(wallLoadingTimer);
+      clearTimeout(emptyDelayTimer);
+      emptyDelayToken++;
       wall.classList.remove("is-updating");
+      wall.style.minHeight="";
       renderedWallScopeId="";
       pendingWallAnim="";
+      pendingWallWave=false;
+      pendingInlineAlign=false;
       resetVirtualWall();
       closeQuickFilter();
     }
@@ -1287,7 +1559,7 @@
       const box=$("empty"),t=document.createElement("strong");box.replaceChildren(t);box.hidden=false;
       t.textContent="暂时无法读取图库";
       const line=document.createElement("p");line.textContent=scope.error;box.append(line);
-      const again=document.createElement("button");again.className="album-section-action";again.textContent="重新连接";again.onclick=refreshLibrary;box.append(again);
+      const again=document.createElement("button");again.className="album-section-action";again.textContent="重新连接";again.onclick=()=>refreshLibrary(undefined,{animate:true});box.append(again);
     }else if(!grid&&!activeTagCatalog&&scope.loading){
       const box=$("empty"),t=document.createElement("strong");box.replaceChildren(t);box.hidden=false;
       t.textContent="正在读取图库…";
@@ -1305,6 +1577,7 @@
     const bounds=scroller.getBoundingClientRect();
     const anchor=scroller.scrollTop>0 && document.elementFromPoint(bounds.left+bounds.width*.4,bounds.top+bounds.height*.45)?.closest(".tile");
     const anchorTop=anchor ? anchor.getBoundingClientRect().top : 0;
+    let pendingDensityChange=false;
     api.closeMenu?.();
     AlbumSettings.open({
       trigger, settings,
@@ -1317,6 +1590,7 @@
           if(state.density!==value){
             state.density=value;
             deferredRefresh=true;
+            pendingDensityChange=true;
           }
         }
       },
@@ -1324,11 +1598,18 @@
         if(pendingLibraryRefresh){
           pendingLibraryRefresh=false;
           deferredRefresh=false;
-          refreshLibrary();
+          pendingDensityChange=false;
+          refreshLibrary(undefined,{animate:true});
         }else if(deferredRefresh){
           deferredRefresh=false;
-          render();
-          if(anchor?.isConnected)scroller.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
+          if(pendingDensityChange&&isGrid()&&!wall.hidden){
+            pendingDensityChange=false;
+            arrange(true,anchor?.dataset.id||state.focused);
+          }else{
+            pendingDensityChange=false;
+            render();
+            if(anchor?.isConnected)scroller.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
+          }
         }
       }
     });
@@ -1381,7 +1662,7 @@
     updateButton.classList.add("is-leaving");
     updateHideTimer=setTimeout(()=>{updateButton.classList.remove("is-leaving");updateButton.hidden=true;},170);
   }
-  updateButton.onclick=()=>{hideLibraryUpdate();header?.update();clearSelection();refreshLibrary();};
+  updateButton.onclick=()=>{hideLibraryUpdate();header?.update();clearSelection();refreshLibrary(undefined,{animate:true});};
   let polling=false;
   setInterval(async()=>{
     const scope=live.current();
@@ -1417,7 +1698,7 @@
       deferredRefresh=true;
       return;
     }
-    refreshLibrary();
+    refreshLibrary(undefined,{animate:true});
   });
   window.addEventListener("blur",cancelPendingPreview);
   $("nav-back").onclick=back;
@@ -1427,6 +1708,20 @@
     if(quickFilter?.isOpen())closeQuickFilter();else if(state.selectMode)clearSelection(true);else if(searchMorph.isOpen())setSearch(false,true);else if(isInlineTagPhotos())exitInlineTagPhotos(true);else if(!isGrid()&&state.page==="tags"&&(state.tagDraft.include.length||state.tagDraft.exclude.length)){state.tagDraft={include:[],exclude:[]};if(!AlbumSections.updateHostDraft?.($("section-body"),state.tagDraft))render();}else if(path.length)back();
   });
   const api={state,render,items,isGrid,isFavorite,reshuffle,notice,undo,scrollWall,clearSelection,selectAll,favorite,recycle,refresh:refreshOnly,refreshAndRescan,restore:rows=>recycle(rows,false),
+    requestWallRefresh(mode="wave"){
+      if(mode==="wave")pendingWallWave=true;
+      else{pendingWallAnim=mode;pendingWallWave=true;}
+    },
+    onQueryChanged(){
+      if(isGrid()){
+        pendingScrollPlan=state.query?{type:"top"}:{type:"restore",top:searchReturnScroll};
+        pendingWallWave=true;
+        render({keepScroll:true});
+      }else{
+        pendingSectionAnim="view-cards-in";
+        render({keepScroll:false});
+      }
+    },
     selectFilters:kind=>chooseFilter(kind),
     systemRecycle:p=>hostChange("system_recycle",[p],{confirmed:true},"已移至系统回收站"),
     customColumns:()=>sessionColumns,

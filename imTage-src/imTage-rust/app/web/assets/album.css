@@ -6,6 +6,7 @@
   background: white;
   color: #171719;
   --motion: cubic-bezier(.22, 1, .36, 1);
+  --motion-wall: cubic-bezier(.16, .84, .32, 1);
   --motion-spring: cubic-bezier(.34, 1.32, .64, 1);
   --chrome-time: 260ms;
   --accent: #007aff;
@@ -258,39 +259,49 @@ body.settings-visible #wall-scrollbar {
   to { background-position: 140% 0; }
 }
 #section-body { transition: filter var(--chrome-time) var(--motion); }
-#wall.view-fade-in { animation: view-fade-in 210ms var(--motion); }
-#wall.view-slide-left, #section-body.view-slide-left { animation: view-slide-left 240ms var(--motion); }
-#wall.view-slide-right, #section-body.view-slide-right { animation: view-slide-right 240ms var(--motion); }
-#wall.view-drill-in, #section-body.view-drill-in { animation: view-drill-in 250ms var(--motion); }
-#wall.view-drill-out, #section-body.view-drill-out { animation: view-drill-out 230ms var(--motion); }
-@keyframes view-fade-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-@keyframes view-slide-left { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: none; } }
-@keyframes view-slide-right { from { opacity: 0; transform: translateX(-18px); } to { opacity: 1; transform: none; } }
-@keyframes view-drill-in { from { opacity: 0; transform: scale(.975) translateY(10px); } to { opacity: 1; transform: none; } }
-@keyframes view-drill-out { from { opacity: 0; transform: scale(1.018); } to { opacity: 1; transform: none; } }
+#wall.view-fade-in { animation: view-fade-in 380ms var(--motion-wall); }
+#wall.view-slide-left, #section-body.view-slide-left { animation: view-slide-left 400ms var(--motion-wall); }
+#wall.view-slide-right, #section-body.view-slide-right { animation: view-slide-right 400ms var(--motion-wall); }
+#wall.view-drill-in, #section-body.view-drill-in { animation: view-drill-in 420ms var(--motion-wall); }
+#wall.view-drill-out, #section-body.view-drill-out { animation: view-drill-out 380ms var(--motion-wall); }
+@keyframes view-fade-in { from { opacity: .22; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes view-slide-left { from { opacity: .12; transform: translateX(22px); } to { opacity: 1; transform: none; } }
+@keyframes view-slide-right { from { opacity: .12; transform: translateX(-22px); } to { opacity: 1; transform: none; } }
+@keyframes view-drill-in { from { opacity: .12; transform: scale(.972) translateY(12px); } to { opacity: 1; transform: none; } }
+@keyframes view-drill-out { from { opacity: .12; transform: scale(1.02); } to { opacity: 1; transform: none; } }
 .tile {
   position: absolute; display: block; border-radius: 5px; background: #f1f1f2;
   overflow: clip; overflow-anchor: none; transform-origin: 0 0;
 }
+.tile.tile-wave-in {
+  animation: tile-wave-in 460ms var(--motion-wall) backwards;
+  animation-delay: var(--wave-delay, 0ms);
+}
+@keyframes tile-wave-in {
+  from { opacity: .16; transform: translateY(12px) scale(.982); }
+  to { opacity: 1; transform: none; }
+}
 .tile img {
   width: 100%; height: 100%; display: block; object-fit: cover;
   opacity: 0; clip-path: inset(0 round 5px);
-  transition: opacity 220ms ease, clip-path 180ms var(--motion), transform 260ms var(--motion);
+  transition: opacity 320ms ease, clip-path 220ms var(--motion-wall), transform 300ms var(--motion-wall);
 }
 .tile img.is-loaded { opacity: 1; }
 .tile img.tile-img-swap { position: absolute; inset: 0; }
 @keyframes tile-reveal {
-  from { opacity: 0; filter: blur(12px) saturate(.92); transform: scale(1.04); }
+  from { opacity: 0; filter: blur(10px) saturate(.94); transform: scale(1.035); }
   to { opacity: 1; filter: blur(0) saturate(1); transform: none; }
 }
 .tile:not(.tile-known) img.is-loaded {
-  animation: tile-reveal 340ms var(--motion) backwards;
+  animation: tile-reveal 500ms var(--motion-wall) backwards;
   animation-delay: var(--tile-delay, 0ms);
 }
 @media (prefers-reduced-motion: reduce) {
-  .tile:not(.tile-known) img.is-loaded { animation: none; }
+  .tile:not(.tile-known) img.is-loaded,
+  .tile.tile-wave-in { animation: none; }
 }
-html[data-reduce="true"] .tile:not(.tile-known) img.is-loaded { animation: none; }
+html[data-reduce="true"] .tile:not(.tile-known) img.is-loaded,
+html[data-reduce="true"] .tile.tile-wave-in { animation: none; }
 #app:not([data-selecting=true]) .tile:hover img { transform: scale(1.024); }
 #app:not([data-selecting=true]) .tile:active img { transform: scale(.985); }
 .tile[aria-pressed=true] img { clip-path: inset(4px round 4px); }

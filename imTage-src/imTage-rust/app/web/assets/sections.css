@@ -96,11 +96,11 @@
   position: relative;
 }
 #section-body.view-cards-in .album-section-card {
-  animation: card-in 260ms var(--motion, ease) backwards;
-  animation-delay: calc(var(--stagger, 0) * 20ms);
+  animation: card-in 380ms var(--motion-wall, var(--motion, ease)) backwards;
+  animation-delay: calc(var(--stagger, 0) * 28ms);
 }
 @keyframes card-in {
-  from { opacity: 0; transform: translateY(10px) scale(.975); }
+  from { opacity: .12; transform: translateY(12px) scale(.975); }
   to { opacity: 1; transform: none; }
 }
 
@@ -689,8 +689,8 @@
   box-shadow: inset 0 0 0 1px rgb(15 23 42 / .07);
   cursor: pointer;
   text-align: left;
-  animation: card-in 210ms var(--motion, ease) backwards;
-  animation-delay: calc(var(--stagger, 0) * 16ms);
+  animation: card-in 340ms var(--motion-wall, var(--motion, ease)) backwards;
+  animation-delay: calc(var(--stagger, 0) * 22ms);
 }
 .tag-cat-card.is-sub {
   width: 132px;
@@ -1078,8 +1078,8 @@
   cursor: pointer;
   text-align: left;
   user-select: none;
-  animation: card-in 210ms var(--motion, ease) backwards;
-  animation-delay: calc(var(--stagger, 0) * 14ms);
+  animation: card-in 340ms var(--motion-wall, var(--motion, ease)) backwards;
+  animation-delay: calc(var(--stagger, 0) * 20ms);
   transition: transform 200ms var(--motion, ease), filter 200ms var(--motion, ease), box-shadow 200ms var(--motion, ease);
 }
 .tag-cat-card {
@@ -1563,7 +1563,7 @@
   pointer-events: none;
 }
 .tag-slot-grid.is-switching {
-  animation: tag-pane-in 180ms var(--motion, ease);
+  animation: tag-pane-in 340ms var(--motion-wall, var(--motion, ease));
 }
 html[data-reduce="true"] .tag-slot-grid.is-switching {
   animation: none !important;

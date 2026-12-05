@@ -28,16 +28,14 @@
   --av-page-ms: 240;
   --av-page-shift: 28;
 }
-#viewer::backdrop { background: #08080a; }
+#viewer::backdrop { background: transparent; }
 #viewer.av-opening { background: transparent; }
-#viewer.av-opening::backdrop { background: transparent; }
 #viewer.av-opening .av-top-veil,
 #viewer.av-opening .av-topbar,
 #viewer.av-opening .av-bottom-veil,
 #viewer.av-opening .av-bottom,
 #viewer.av-opening .av-edge-zone,
-#viewer.av-opening .av-panel { opacity: 0; }
-#viewer.av-returning::backdrop { background: transparent; }
+#viewer.av-opening .av-panel { opacity: 0; transition: none !important; }
 #viewer.av-returning { pointer-events: none; }
 #viewer *, #viewer *::before, #viewer *::after { box-sizing: border-box; }
 #viewer [hidden] { display: none !important; }
