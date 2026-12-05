@@ -245,18 +245,40 @@ body.settings-visible #wall-scrollbar {
   opacity: 0; transform: translateY(-4px);
   transition: opacity 160ms ease, transform 160ms var(--motion);
 }
-#wall { position: relative; transition: opacity 150ms ease, filter var(--chrome-time) var(--motion); }
+#wall {
+  position: relative;
+  transform-origin: center top;
+  transition:
+    opacity 220ms var(--motion-wall),
+    transform 240ms var(--motion-wall),
+    filter 220ms var(--motion-wall);
+}
 #wall.is-updating { pointer-events: none; }
-#wall.is-updating::before {
-  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px;
-  background: linear-gradient(90deg, transparent, rgb(0 122 255 / .55), transparent) no-repeat;
-  background-size: 40% 100%;
-  animation: wall-syncing 1.1s ease-in-out infinite;
+#wall.is-transitioning {
+  opacity: .42;
+  transform: scale(.988) translateY(4px);
+  filter: blur(2.5px) saturate(.92);
   pointer-events: none;
 }
+#wall-progress-bar {
+  position: fixed;
+  left: 0; right: 0;
+  top: var(--win-bar-h, 0px);
+  height: 2px;
+  z-index: 8;
+  opacity: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgb(0 122 255 / .62), transparent) no-repeat;
+  background-size: 42% 100%;
+  transition: opacity 180ms ease;
+}
+#wall-progress-bar.is-active {
+  opacity: 1;
+  animation: wall-syncing 1.15s ease-in-out infinite;
+}
 @keyframes wall-syncing {
-  from { background-position: -40% 0; }
-  to { background-position: 140% 0; }
+  from { background-position: -42% 0; }
+  to { background-position: 142% 0; }
 }
 #section-body { transition: filter var(--chrome-time) var(--motion); }
 #wall.view-fade-in { animation: view-fade-in 380ms var(--motion-wall); }
@@ -299,9 +321,11 @@ body.settings-visible #wall-scrollbar {
 @media (prefers-reduced-motion: reduce) {
   .tile:not(.tile-known) img.is-loaded,
   .tile.tile-wave-in { animation: none; }
+  #wall.is-transitioning { transform: none; filter: none; opacity: .72; }
 }
 html[data-reduce="true"] .tile:not(.tile-known) img.is-loaded,
 html[data-reduce="true"] .tile.tile-wave-in { animation: none; }
+html[data-reduce="true"] #wall.is-transitioning { transform: none; filter: none; opacity: .72; }
 #app:not([data-selecting=true]) .tile:hover img { transform: scale(1.024); }
 #app:not([data-selecting=true]) .tile:active img { transform: scale(.985); }
 .tile[aria-pressed=true] img { clip-path: inset(4px round 4px); }

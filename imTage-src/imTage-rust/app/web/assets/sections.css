@@ -1638,6 +1638,15 @@ html[data-reduce="true"] .tag-slot-grid.is-switching {
   color: #5b5c64;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  transition: color 160ms ease, opacity 160ms ease;
+}
+.tag-qf-stat.is-loading {
+  color: var(--accent, #007aff);
+  animation: qf-stat-pulse 1.1s ease-in-out infinite;
+}
+@keyframes qf-stat-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .45; }
 }
 .tag-qf-clear {
   height: 26px;

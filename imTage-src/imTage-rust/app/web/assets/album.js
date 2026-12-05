@@ -159,9 +159,108 @@
   let quickFilter=null;
   let lastTagsCatalog=null, tagsCatalogFetchKey="", tagsCatalogRequest;
   let renderedWallScopeId="", pendingWallAnim="", pendingWallWave=false, pendingSectionAnim="", wallLoadingTimer=0, emptyDelayTimer=0, emptyDelayToken=0;
+  let wallTransGen=0, wallTransActive=false, wallTransStartedAt=0, wallProgressTimer=0, filterDebounceTimer=0, pendingFilterCommit=null;
   let filterReturnScroll=null, pendingScrollPlan=null;
   let tagGridReturnScroll=0, pendingInlineAlign=false;
   let wallScrollTarget=0, wallScrollRaf=0, wallScrollLastTs=0;
+  const wallProgressBar=document.createElement("div");
+  wallProgressBar.id="wall-progress-bar";
+  wallProgressBar.setAttribute("aria-hidden","true");
+  app.append(wallProgressBar);
+
+  function showWallProgressDelayed(){
+    if(wallProgressTimer||wallProgressBar.classList.contains("is-active"))return;
+    wallProgressTimer=setTimeout(()=>{
+      wallProgressTimer=0;
+      if(wallTransActive||wall.classList.contains("is-updating"))wallProgressBar.classList.add("is-active");
+    },120);
+  }
+  function hideWallProgress(){
+    clearTimeout(wallProgressTimer);
+    wallProgressTimer=0;
+    wallProgressBar.classList.remove("is-active");
+  }
+  function enterWallTransition(){
+    wallTransGen++;
+    if(!wallTransActive){
+      wallTransActive=true;
+      wallTransStartedAt=performance.now();
+    }
+    if(isGrid()&&!wall.hidden&&tiles.size>0){
+      wall.classList.add("is-transitioning");
+    }
+    showWallProgressDelayed();
+  }
+  function cancelWallTransition(){
+    wallTransGen++;
+    clearTimeout(filterDebounceTimer);
+    filterDebounceTimer=0;
+    pendingFilterCommit=null;
+    wallTransActive=false;
+    hideWallProgress();
+    wall.classList.remove("is-transitioning");
+  }
+  function flushPendingFilter(){
+    if(!pendingFilterCommit)return;
+    const run=pendingFilterCommit;
+    clearTimeout(filterDebounceTimer);
+    filterDebounceTimer=0;
+    pendingFilterCommit=null;
+    run();
+  }
+  function waitForViewportDecode(capMs=160){
+    if(reduce()||wall.hidden||!tiles.size)return Promise.resolve();
+    const wallTop=wall.offsetTop;
+    const viewTop=Math.max(0,scroller.scrollTop-wallTop);
+    const viewBot=viewTop+scroller.clientHeight;
+    const waiters=[];
+    for(const [id,b] of tiles){
+      const box=layoutById.get(id);
+      if(!box||box.y+box.h<viewTop-40||box.y>viewBot+40)continue;
+      const im=b.firstElementChild;
+      if(!im||im.tagName!=="IMG")continue;
+      if(im.complete&&im.naturalWidth>0){
+        if(typeof im.decode==="function")waiters.push(im.decode().catch(()=>{}));
+      }else{
+        waiters.push(new Promise(resolve=>{
+          const done=()=>{
+            if(im.naturalWidth>0&&typeof im.decode==="function")im.decode().then(resolve,resolve);
+            else resolve();
+          };
+          im.addEventListener("load",done,{once:true});
+          im.addEventListener("error",resolve,{once:true});
+        }));
+      }
+    }
+    if(!waiters.length)return Promise.resolve();
+    return Promise.race([Promise.all(waiters),new Promise(r=>setTimeout(r,capMs))]);
+  }
+  function scheduleWallReveal({dirAnim="",wantsWave=false}={}){
+    const gen=++wallTransGen;
+    const wasTransitioning=wallTransActive;
+    const runReveal=()=>{
+      if(gen!==wallTransGen)return;
+      wallTransActive=false;
+      hideWallProgress();
+      wall.classList.remove("is-transitioning");
+      if(dirAnim&&dirAnim!=="view-fade-in"&&dirAnim!=="wave"){
+        pulseView(wall,dirAnim);
+      }
+      if(wantsWave||dirAnim)triggerWallWave();
+      if(quickFilter?.isOpen()&&isGrid()){
+        quickFilter.sync({include:state.include,exclude:state.exclude,loading:false,countText:quickFilterCountText()});
+      }
+    };
+    if(reduce()||(!wasTransitioning&&!wantsWave&&!dirAnim)){
+      runReveal();
+      return;
+    }
+    const minBeat=wasTransitioning?140:0;
+    const remainingBeat=wasTransitioning?Math.max(0,minBeat-(performance.now()-wallTransStartedAt)):0;
+    const decodeWait=wasTransitioning?waitForViewportDecode(160):Promise.resolve();
+    const beatWait=remainingBeat>8?new Promise(r=>setTimeout(r,remainingBeat)):Promise.resolve();
+    Promise.all([decodeWait,beatWait]).then(runReveal);
+  }
   let header;
   let searchMorph;
   let searchReturnScroll=0;
@@ -227,6 +326,7 @@
     if(!isInlineTagPhotos())lastTagsCatalog=null;
     else ensureTagsCatalog(true);
     if(animate){
+      if(isGrid()&&!wall.hidden&&tiles.size>0)enterWallTransition();
       pendingWallWave=true;
       pendingSectionAnim="view-cards-in";
     }
@@ -385,9 +485,10 @@
     state.tag=AlbumSections.tagHeading(state.include,state.exclude,true);
     if(state.sort==="fit"&&!state.include.length)state.sort="latest";
   }
-  function applyTagFilter(inc,exc,inline=false){
+  function applyTagFilter(inc,exc,inline=false,{debounceMs=0}={}){
     if(inline){
       if(!inc.length&&!exc.length){
+        cancelWallTransition();
         exitInlineTagPhotos(true);
         return;
       }
@@ -395,9 +496,24 @@
       state.exclude=[...exc];
       syncTagHeading();
       clearSelection();
-      pendingInlineAlign=true;
-      pendingWallWave=true;
-      render({keepScroll:true});
+      enterWallTransition();
+      const commit=()=>{
+        pendingInlineAlign=true;
+        pendingWallWave=true;
+        render({keepScroll:true});
+      };
+      if(debounceMs>0){
+        clearTimeout(filterDebounceTimer);
+        pendingFilterCommit=commit;
+        if(quickFilter?.isOpen()){
+          quickFilter.sync({include:state.include,exclude:state.exclude,loading:true,countText:"筛选中…"});
+        }
+        const delay=live.hasCached(state,true)?45:debounceMs;
+        filterDebounceTimer=setTimeout(flushPendingFilter,delay);
+      }else{
+        clearTimeout(filterDebounceTimer);filterDebounceTimer=0;pendingFilterCommit=null;
+        commit();
+      }
       return;
     }
     const hadFilter=hasMainWallFilter();
@@ -406,8 +522,24 @@
     syncTagHeading();
     clearSelection();
     prepareMainFilterScroll(hadFilter,hasMainWallFilter());
-    pendingWallWave=true;
-    render({keepScroll:true});
+    enterWallTransition();
+    const commit=()=>{
+      pendingWallWave=true;
+      render({keepScroll:true});
+    };
+    if(debounceMs>0){
+      renderActiveFilters(true);
+      clearTimeout(filterDebounceTimer);
+      pendingFilterCommit=commit;
+      if(quickFilter?.isOpen()){
+        quickFilter.sync({include:state.include,exclude:state.exclude,loading:true,countText:"筛选中…"});
+      }
+      const delay=live.hasCached(state,true)?45:debounceMs;
+      filterDebounceTimer=setTimeout(flushPendingFilter,delay);
+    }else{
+      clearTimeout(filterDebounceTimer);filterDebounceTimer=0;pendingFilterCommit=null;
+      commit();
+    }
   }
   function openInlineTagFilter(inc,exc){
     cancelPendingPreview();
@@ -420,6 +552,7 @@
     state.tagDraft={include:[],exclude:[]};
     syncTagHeading();
     clearSelection();
+    if(wasInline)enterWallTransition();
     pendingInlineAlign=true;
     pendingWallWave=true;
     render({keepScroll:true});
@@ -456,6 +589,7 @@
   }
   function quickFilterCountText(){
     if(!isGrid())return "";
+    if(pendingFilterCommit||wallTransActive)return "筛选中…";
     const scope=live.current();
     const visible=items();
     if(scope?.loading&&!visible.length)return "统计中…";
@@ -484,6 +618,7 @@
       clearSelection();
       if(isGrid()&&!isInlineTagPhotos()){
         prepareMainFilterScroll(hadFilter,hasMainWallFilter());
+        enterWallTransition();
         pendingWallWave=true;
       }else{
         pendingSectionAnim="view-cards-in";
@@ -507,12 +642,13 @@
         return HostLibrary.json(HostLibrary.endpoint("/v1/tags",{...params,folder:state.scopeFolder||""}));
       },
       onChange(next){
-        applyTagFilter(next.include,next.exclude,inline);
+        applyTagFilter(next.include,next.exclude,inline,{debounceMs:160});
         if(inline&&!isInlineTagPhotos())$("more").focus({preventScroll:true});
       },
       onClose(){
         if(fromTitle)anchor.setAttribute("aria-expanded","false");
         quickFilter=null;
+        flushPendingFilter();
       }
     });
     if(fromTitle)anchor.setAttribute("aria-expanded","true");
@@ -598,7 +734,7 @@
     return true;
   }
   function newScreen(){
-    cancelPendingPreview();closeQuickFilter();api.closeMenu?.();state.focused="";state.selected.clear();state.selectMode=false;selectingFrom="";
+    cancelPendingPreview();cancelWallTransition();closeQuickFilter();api.closeMenu?.();state.focused="";state.selected.clear();state.selectMode=false;selectingFrom="";
     state.query="";$("find").value="";searchReturnScroll=0;filterReturnScroll=null;pendingScrollPlan=null;pendingInlineAlign=false;wall.style.minHeight="";
     searchMorph.setOpen(false,{animate:false});
   }
@@ -1268,6 +1404,7 @@
       state.query="";
       if(isGrid()){
         pendingScrollPlan={type:"restore",top:searchReturnScroll};
+        enterWallTransition();
         pendingWallWave=true;
       }else{
         pendingSectionAnim="view-cards-in";
@@ -1310,6 +1447,7 @@
         const hadFilter=hasMainWallFilter();
         state.scopeFolder="";state.folder="";lastTagsCatalog=null;tagsCatalogFetchKey="";clearSelection();
         prepareMainFilterScroll(hadFilter,hasMainWallFilter());
+        enterWallTransition();
         pendingWallWave=true;
         render({keepScroll:true});
       });
@@ -1348,6 +1486,7 @@
         const hadFilter=hasMainWallFilter();
         state.scopeFolder="";state.folder="";lastTagsCatalog=null;tagsCatalogFetchKey="";state.include=[];state.exclude=[];syncTagHeading();clearSelection();
         prepareMainFilterScroll(hadFilter,false);
+        enterWallTransition();
         pendingWallWave=true;
         render({keepScroll:true});
       };
@@ -1413,7 +1552,7 @@
               anchor:anchorBtn,label:"排序",align:"end",
               items:orders.map(([value,label])=>({
                 label,checked:state.sort===value,
-                run:()=>{if(state.sort===value&&value!=="random")return;state.sort=value;if(value==="random")reshuffle();pendingWallWave=true;render({keepScroll:true});}
+                run:()=>{if(state.sort===value&&value!=="random")return;state.sort=value;if(value==="random")reshuffle();enterWallTransition();pendingWallWave=true;render({keepScroll:true});}
               }))
             });
           },
@@ -1450,12 +1589,15 @@
       const staleLoading=Boolean(scope.loading&&!visible.length);
       if(staleLoading&&tiles.size>0){
         wall.classList.add("is-updating");
+        if(!wallTransActive)enterWallTransition();
+        else wall.classList.add("is-transitioning");
       }else if(staleLoading){
         resetVirtualWall();
         if(inlineTags&&pendingInlineAlign){
           const holdH=Math.max(scroller.clientHeight,scroller.scrollTop+scroller.clientHeight);
           wall.style.minHeight=holdH+"px";
         }
+        showWallProgressDelayed();
         clearTimeout(wallLoadingTimer);
         wallLoadingTimer=setTimeout(()=>{
           const cur=live.current();
@@ -1472,7 +1614,7 @@
         if(visible.length){
           const wantsWave=Boolean(pendingWallWave);
           const dirAnim=pendingWallAnim;
-          const refreshSnap=scopeSwap||wantsWave||reduce()?null:snapshotWall();
+          const refreshSnap=scopeSwap||wantsWave||wallTransActive||reduce()?null:snapshotWall();
           computeLayout(visible,!keepScroll||scopeSwap);
           if(inlineTags&&pendingInlineAlign){
             wall.style.minHeight="";
@@ -1486,17 +1628,15 @@
           }
           animateWallDiff(refreshSnap);
           syncWallScrollbar();
-          if(scopeSwap||wantsWave||dirAnim){
+          if(scopeSwap||wantsWave||dirAnim||wallTransActive){
             renderedWallScopeId=scope.id;
             pendingWallAnim="";
             pendingWallWave=false;
-            if(dirAnim&&dirAnim!=="view-fade-in"&&dirAnim!=="wave"){
-              pulseView(wall,dirAnim);
-            }
-            triggerWallWave();
+            scheduleWallReveal({dirAnim,wantsWave:Boolean(wantsWave||scopeSwap||wallTransActive)});
           }
         }else{
           wall.style.minHeight="";
+          cancelWallTransition();
           const wasSameScopeNonEmpty=!scopeSwap&&tiles.size>0&&!reduce();
           const exitingTiles=wasSameScopeNonEmpty?[...tiles.values()]:[];
           const showEmptyBox=()=>{
@@ -1543,6 +1683,7 @@
       clearTimeout(wallLoadingTimer);
       clearTimeout(emptyDelayTimer);
       emptyDelayToken++;
+      cancelWallTransition();
       wall.classList.remove("is-updating");
       wall.style.minHeight="";
       renderedWallScopeId="";
@@ -1553,7 +1694,8 @@
       closeQuickFilter();
     }
     if(quickFilter?.isOpen() && grid){
-      quickFilter.sync({include:state.include,exclude:state.exclude,countText:quickFilterCountText()});
+      const isLoadingFilter=Boolean(pendingFilterCommit||wallTransActive||(scope.loading&&!visible.length));
+      quickFilter.sync({include:state.include,exclude:state.exclude,loading:isLoadingFilter,countText:quickFilterCountText()});
     }
     if(!(grid?visible.length:activeTagCatalog)&&scope.error){
       const box=$("empty"),t=document.createElement("strong");box.replaceChildren(t);box.hidden=false;
@@ -1573,6 +1715,7 @@
   function openSettings(){
     cancelPendingPreview();
     closeQuickFilter();
+    cancelWallTransition();
     const trigger=$("settings-button");
     const bounds=scroller.getBoundingClientRect();
     const anchor=scroller.scrollTop>0 && document.elementFromPoint(bounds.left+bounds.width*.4,bounds.top+bounds.height*.45)?.closest(".tile");
@@ -1709,12 +1852,14 @@
   });
   const api={state,render,items,isGrid,isFavorite,reshuffle,notice,undo,scrollWall,clearSelection,selectAll,favorite,recycle,refresh:refreshOnly,refreshAndRescan,restore:rows=>recycle(rows,false),
     requestWallRefresh(mode="wave"){
+      if(isGrid()&&!wall.hidden&&tiles.size>0)enterWallTransition();
       if(mode==="wave")pendingWallWave=true;
       else{pendingWallAnim=mode;pendingWallWave=true;}
     },
     onQueryChanged(){
       if(isGrid()){
         pendingScrollPlan=state.query?{type:"top"}:{type:"restore",top:searchReturnScroll};
+        enterWallTransition();
         pendingWallWave=true;
         render({keepScroll:true});
       }else{

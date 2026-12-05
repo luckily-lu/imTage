@@ -1988,6 +1988,9 @@
         if (closed) return;
         if (next.include) incMap = new Map(next.include.map(t => [t.id, t]));
         if (next.exclude) excMap = new Map(next.exclude.map(t => [t.id, t]));
+        if (next.loading !== undefined) {
+          liveBadge.classList.toggle('is-loading', Boolean(next.loading));
+        }
         if (next.countText !== undefined) {
           liveBadge.textContent = next.countText;
           liveBadge.hidden = !next.countText;
