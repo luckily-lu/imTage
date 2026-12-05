@@ -27,26 +27,180 @@
     const entryId = start?.entryId ?? items[index].id;
     let currentPhoto = items[index];
     let seconds = [3, 5, 10].includes(options.seconds) ? options.seconds : 5;
-    let playMode = Boolean(options.play), running = playMode && items.length > 1;
+    let playMode = Boolean(options.play), running = playMode && (items.length > 1 || Boolean(options.loadMore));
     let playOrigin = null, ended = false;
     let controls = Boolean(start?.controls);
     let panelVisible = playMode ? false : (start?.panel !== undefined ? Boolean(start.panel) : rememberedPanelOpen);
     let filmOpen = Boolean(start?.film);
     let scale = 1, offsetX = 0, offsetY = 0, fit = 1, imageWidth = 0, imageHeight = 0;
     let frame = null, request = 0, ready = false, failed = false, fullscreenOwned = false;
-    let timer, hideTimer, clickTimer, drag = null, selectedTag = null, animation, outgoingFrame = null;
+    let timer, hideTimer, clickTimer, draftTimer, preloadTimer, drag = null, selectedTag = null, animation, outgoingFrame = null;
+    let progressAnim = null, playCycleStart = 0, playCycleMs = 0, consecutivePlayErrors = 0;
     let pendingTarget = null, navDir = 0, confirmDialogOpen = false, panelConfirmClose = null;
     let sessionZoom = { mode: "fit", scale: 1 };
     let loadMore = options.loadMore, moreRequest, busy = false;
     let loadPrevious, previousRequest;
     let sequence = new AbortController(), refreshing, refreshFailed = false, tagWrite;
     const details = new WeakMap();
-    let originalRequest, displayedUrl, decodingUrl;
+    const IMAGE_CACHE_MAX = 10;
+    const imageCache = new Map();
+    const inflightOriginals = new Map();
+    const deferredRevokeUrls = new Set();
+    const prefetchControllers = new Set();
+    let originalRequest;
+
+    function isUrlInStage(url) {
+      if (!url) return false;
+      for (const el of stage.querySelectorAll("img.av-frame")) {
+        if (el.getAttribute("src") === url || el._blobUrl === url) return true;
+      }
+      return false;
+    }
+    function safeRevokeUrl(url) {
+      if (!url) return;
+      if (isUrlInStage(url)) {
+        deferredRevokeUrls.add(url);
+        return;
+      }
+      URL.revokeObjectURL(url);
+      deferredRevokeUrls.delete(url);
+    }
+    function flushDeferredRevokes() {
+      for (const url of [...deferredRevokeUrls]) {
+        if (!isUrlInStage(url)) {
+          URL.revokeObjectURL(url);
+          deferredRevokeUrls.delete(url);
+        }
+      }
+    }
+    function decodeImageElement(img) {
+      const loadDone = (img.complete && img.naturalWidth > 0)
+        ? Promise.resolve()
+        : new Promise((resolve, reject) => {
+            img.addEventListener("load", resolve, { once: true });
+            img.addEventListener("error", () => reject(new Error("decode_error")), { once: true });
+          });
+      return loadDone.then(() => typeof img.decode === "function" ? img.decode().catch(() => {}) : undefined);
+    }
+    function touchImageCache(key, entry) {
+      imageCache.delete(key);
+      imageCache.set(key, entry);
+      if (imageCache.size > IMAGE_CACHE_MAX) {
+        for (const [oldKey, oldEntry] of imageCache) {
+          if (oldKey === key) continue;
+          if (!isUrlInStage(oldEntry.blobUrl)) {
+            imageCache.delete(oldKey);
+            if (oldEntry.blobUrl) safeRevokeUrl(oldEntry.blobUrl);
+            if (imageCache.size <= IMAGE_CACHE_MAX) break;
+          }
+        }
+      }
+    }
+    function fetchOriginalCached(item, signal, priority = "high") {
+      const key = item.originalSrc || item.src;
+      const hit = imageCache.get(key);
+      if (hit) {
+        touchImageCache(key, hit);
+        return Promise.resolve(hit);
+      }
+      if (!item.originalSrc) {
+        const probe = new Image();
+        probe.src = item.src;
+        return decodeImageElement(probe).then(() => {
+          const entry = { key, blobUrl: null, src: item.src, w: item.w || probe.naturalWidth, h: item.h || probe.naturalHeight };
+          touchImageCache(key, entry);
+          return entry;
+        });
+      }
+      if (inflightOriginals.has(key)) {
+        const shared = inflightOriginals.get(key);
+        if (!signal) return shared;
+        return new Promise((resolve, reject) => {
+          if (signal.aborted) { reject(Object.assign(new Error("Aborted"), { name: "AbortError" })); return; }
+          const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          signal.addEventListener("abort", onAbort, { once: true });
+          shared.then(
+            val => { signal.removeEventListener("abort", onAbort); resolve(val); },
+            err => { signal.removeEventListener("abort", onAbort); reject(err); }
+          );
+        });
+      }
+      const ctrl = new AbortController();
+      const onCallerAbort = () => ctrl.abort();
+      if (signal) {
+        if (signal.aborted) return Promise.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+      const task = (async () => {
+        let blobUrl = null;
+        try {
+          const response = await fetch(item.originalSrc, { signal: ctrl.signal, priority });
+          if (!response.ok) {
+            throw Object.assign(new Error(response.status === 404 ? "原图丢失" : "暂时无法读取原图"), { problem: response.status === 404 ? "原图丢失" : "暂时无法读取原图" });
+          }
+          const bytes = await response.blob();
+          if (ctrl.signal.aborted || currentSession !== session) {
+            throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+          }
+          blobUrl = URL.createObjectURL(bytes);
+          const probe = new Image();
+          probe.src = blobUrl;
+          await decodeImageElement(probe);
+          if (currentSession !== session) {
+            URL.revokeObjectURL(blobUrl);
+            throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+          }
+          const entry = { key, blobUrl, src: blobUrl, w: item.w || probe.naturalWidth, h: item.h || probe.naturalHeight };
+          touchImageCache(key, entry);
+          return entry;
+        } catch (err) {
+          if (blobUrl) URL.revokeObjectURL(blobUrl);
+          if (err.name === "AbortError") throw err;
+          if (err.problem) throw err;
+          throw Object.assign(err, { problem: err.message === "decode_error" ? "无法解码原图" : "无法连接图库主机" });
+        } finally {
+          if (signal) signal.removeEventListener("abort", onCallerAbort);
+          if (inflightOriginals.get(key) === task) inflightOriginals.delete(key);
+        }
+      })();
+      inflightOriginals.set(key, task);
+      return task;
+    }
+    function scheduleNeighborPreload(centerIndex) {
+      clearTimeout(preloadTimer);
+      if (centerIndex < 0 || !items.length) return;
+      preloadTimer = setTimeout(() => {
+        if (currentSession !== session || leaving) return;
+        const targets = [];
+        if (centerIndex + 1 < items.length) targets.push(items[centerIndex + 1]);
+        else if (playMode && items.length > 1 && !loadMore) targets.push(items[0]);
+        if (!playMode && centerIndex - 1 >= 0) targets.push(items[centerIndex - 1]);
+        for (const neighbor of targets) {
+          if (!neighbor) continue;
+          const key = neighbor.originalSrc || neighbor.src;
+          if (imageCache.has(key) || inflightOriginals.has(key)) continue;
+          const ctrl = new AbortController();
+          prefetchControllers.add(ctrl);
+          fetchOriginalCached(neighbor, ctrl.signal, "low").catch(() => {}).finally(() => prefetchControllers.delete(ctrl));
+        }
+      }, 60);
+    }
     function releaseOriginals(all = false) {
+      clearTimeout(draftTimer);
       originalRequest?.abort();
-      if (decodingUrl) URL.revokeObjectURL(decodingUrl);
-      decodingUrl = undefined;
-      if (all && displayedUrl) {URL.revokeObjectURL(displayedUrl);displayedUrl = undefined;}
+      originalRequest = undefined;
+      if (all) {
+        clearTimeout(preloadTimer);
+        for (const ctrl of prefetchControllers) ctrl.abort();
+        prefetchControllers.clear();
+        for (const entry of imageCache.values()) {
+          if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl);
+        }
+        imageCache.clear();
+        inflightOriginals.clear();
+        for (const url of deferredRevokeUrls) URL.revokeObjectURL(url);
+        deferredRevokeUrls.clear();
+      }
     }
 
     dialog.setAttribute("aria-label", "照片阅读器");
@@ -178,6 +332,7 @@
       sequence = new AbortController();
       const {signal} = sequence;
       const current = photo();
+      const prevItems = items, prevIndex = index, prevLoadMore = loadMore, prevLoadPrevious = loadPrevious;
       // A draft for the displayed photo can still receive its full-resolution original.
       if (pendingTarget !== null && pendingTarget !== index) {
         request++;
@@ -202,7 +357,10 @@
       }).catch(err => {
         if (signal.aborted) return;
         refreshFailed = true;
-        running = false;
+        items = prevItems;
+        index = prevIndex;
+        loadMore = prevLoadMore;
+        loadPrevious = prevLoadPrevious;
         report(err.message);
       }).finally(() => {
         if (signal.aborted) return;
@@ -490,9 +648,14 @@
       clearTimeout(timer);
       clearTimeout(hideTimer);
       clearTimeout(clickTimer);
+      clearTimeout(draftTimer);
+      clearTimeout(preloadTimer);
       clearTimeout(feedbackTimer);
+      progressAnim?.cancel();
+      progressAnim = null;
       animation?.cancel();
-      outgoingFrame?.remove();
+      for (const el of stage.querySelectorAll("img.av-frame")) el.remove();
+      frame = null;
       outgoingFrame = null;
       events.abort();
       if (fullscreenOwned && document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -549,13 +712,11 @@
 
     function popup(label, symbol, choices, selected, choose, showIcon = false) {
       const trigger = button(label, symbol, () => {
-        clearTimeout(timer);
-        syncProgress(false);
         const activeKey = typeof selected === "function" ? selected() : selected;
         window.AlbumPopover.open({
           anchor: trigger, container: dialog, label,
           items: choices.map(([key, name]) => ({label: name, checked: key === activeKey, run: () => choose(key)})),
-          onClose: () => {if (currentSession === session && running) {schedule(); activity();}}
+          onClose: () => {if (currentSession === session && running) activity();}
         });
       }, "", true, 15);
       if (!showIcon) trigger.querySelector("svg")?.remove();
@@ -603,55 +764,140 @@
       btn.title = zc.label;
       btn.setAttribute("aria-label", zc.label);
     }
-    function syncProgress(active = true) {
+    function syncProgress(restart = false) {
       progressBar.classList.remove("av-progress-active");
-      if (playMode) {
-        progressTrack.hidden = false;
-        if (active && running && ready && pendingTarget === null && !reducedMotion()) {
-          progressBar.style.setProperty("--av-duration", seconds + "s");
-          void progressBar.offsetWidth;
-          progressBar.classList.add("av-progress-active");
-        }
-      } else {
+      if (!playMode) {
+        progressAnim?.cancel();
+        progressAnim = null;
         progressTrack.hidden = true;
+        return;
+      }
+      progressTrack.hidden = false;
+      if (!running || !ready || pendingTarget !== null || refreshing || reducedMotion()) {
+        if (!running || reducedMotion()) {
+          progressAnim?.cancel();
+          progressAnim = null;
+          progressBar.style.transform = "scaleX(0)";
+        }
+        return;
+      }
+      if (!restart && progressAnim && progressAnim.playState === "running") return;
+      progressAnim?.cancel();
+      const duration = Math.max(100, playCycleMs || seconds * 1000);
+      const elapsed = restart ? 0 : Math.max(0, Math.min(duration, performance.now() - playCycleStart));
+      const fromScale = elapsed / duration;
+      if (progressBar.animate) {
+        progressAnim = progressBar.animate(
+          [{ transform: `scaleX(${fromScale})` }, { transform: "scaleX(1)" }],
+          { duration: Math.max(50, duration - elapsed), easing: "linear", fill: "forwards" }
+        );
       }
     }
 
+    let dockStructKey = "";
+    const dockRefs = {};
     function renderDock() {
+      dialog.classList.toggle("av-play-mode", playMode);
+      const zc = currentZoomChoice();
+      const getZoomSelected = () => currentZoomChoice().selected;
+      const zoomChoices = [["fit","适屏"],["width","适宽"],["raw","原始像素"],["125","125%"],["150","150%"],["200","200%"]];
+      const showFilmToggle = items.length > 1;
+      const nextStructKey = playMode
+        ? "play"
+        : [Boolean(options.onFavorite), showFilmToggle, Boolean(options.onRecycle), Boolean(options.onSystemRecycle), options.recycleLabel || ""].join(":");
+
+      const patchInPlace = () => {
+        if (playMode) {
+          const playState = items.length === 1 && !loadMore ? "仅一张" : running ? "播放中" : "已暂停";
+          dockRefs.playStateEl.textContent = playState;
+          dockRefs.playStateEl.classList.toggle("av-running", running);
+          const toggleLabel = running ? "暂停" : "继续";
+          const toggleIcon = running ? "pause" : "play";
+          if (dockRefs.toggleBtn.dataset.tool !== toggleIcon) {
+            dockRefs.toggleBtn.dataset.tool = toggleIcon;
+            dockRefs.toggleBtn.innerHTML = icon(toggleIcon, 14);
+            dockRefs.toggleBtn.append(element("span", "", toggleLabel));
+          } else {
+            const sp = dockRefs.toggleBtn.querySelector("span");
+            if (sp) sp.textContent = toggleLabel;
+          }
+          dockRefs.toggleBtn.title = toggleLabel;
+          dockRefs.toggleBtn.setAttribute("aria-label", toggleLabel);
+          dockRefs.toggleBtn.disabled = items.length <= 1 && !loadMore;
+          const secLabel = seconds + " 秒";
+          const secSpan = dockRefs.secBtn.querySelector("span");
+          if (secSpan) secSpan.textContent = secLabel;
+          dockRefs.secBtn.title = secLabel;
+          dockRefs.secBtn.setAttribute("aria-label", secLabel);
+          syncZoomUI();
+          syncProgress(false);
+          return;
+        }
+        if (dockRefs.favBtn) {
+          const liked = Boolean(options.isFavorite?.(photo()));
+          const favLabel = liked ? "已收藏" : "收藏";
+          dockRefs.favBtn.classList.toggle("av-liked", liked);
+          dockRefs.favBtn.setAttribute("aria-pressed", String(liked));
+          dockRefs.favBtn.title = favLabel;
+          dockRefs.favBtn.setAttribute("aria-label", favLabel);
+          const sp = dockRefs.favBtn.querySelector("span");
+          if (sp) sp.textContent = favLabel;
+          dockRefs.favBtn.disabled = busy;
+        }
+        dockRefs.tagsBtn.classList.toggle("is-active", panelVisible);
+        dockRefs.tagsBtn.setAttribute("aria-expanded", String(panelVisible));
+        dockRefs.playButton.disabled = !items.length;
+        if (dockRefs.filmBtn) {
+          dockRefs.filmBtn.classList.toggle("is-active", filmOpen);
+          dockRefs.filmBtn.setAttribute("aria-pressed", String(filmOpen));
+        }
+        syncZoomUI();
+        syncTagCountBadge();
+        syncProgress(false);
+      };
+
+      if (dockStructKey === nextStructKey && dock.childElementCount > 0) {
+        patchInPlace();
+        return;
+      }
+
       if (window.AlbumPopover.isOpen(dialog)) window.AlbumPopover.close(false);
       const focusedTool = dock.contains(document.activeElement) && document.activeElement.matches(":focus-visible") && document.activeElement.dataset.tool;
       if (focusedTool) queueMicrotask(() => {
         if (dialog.open && [dialog, document.body].includes(document.activeElement))
           dock.querySelector('[data-tool="' + focusedTool + '"]')?.focus({preventScroll: true});
       });
+      dockStructKey = nextStructKey;
       dock.replaceChildren();
-      dialog.classList.toggle("av-play-mode", playMode);
-      const zc = currentZoomChoice();
-      const getZoomSelected = () => currentZoomChoice().selected;
-      const zoomChoices = [["fit","适屏"],["width","适宽"],["raw","原始像素"],["125","125%"],["150","150%"],["200","200%"]];
 
       if (playMode) {
         const bar = element("div", "av-slide-bar");
-        const playState = items.length === 1 && !loadMore ? "仅一张" : ended ? "已播完" : running ? "播放中" : "已暂停";
-        bar.append(element("span", "av-play-state" + (running ? " av-running" : ""), playState));
-        const toggle = button(ended ? "重播" : running ? "暂停" : "继续", ended ? "replay" : running ? "pause" : "play", togglePlay, "", true, 14);
-        toggle.disabled = (items.length <= 1 && !loadMore) || failed;
+        const playStateEl = element("span", "av-play-state", "");
+        const toggleBtn = button("暂停", "pause", togglePlay, "", true, 14);
+        const secBtn = popup(seconds + " 秒", "clock", [[3,"3 秒"],[5,"5 秒"],[10,"10 秒"]], () => seconds, value => {
+          seconds = value;
+          options.onSeconds?.(value);
+          if (running) schedule();
+          renderDock();
+        }, false);
+        const zoomBtn = popup(zc.label, "zoom", zoomChoices, getZoomSelected, changeView, false);
         bar.append(
-          toggle,
+          playStateEl,
+          toggleBtn,
           element("span", "av-divider"),
-          popup(seconds + " 秒", "clock", [[3,"3 秒"],[5,"5 秒"],[10,"10 秒"]], () => seconds, value => {
-            seconds = value;
-            options.onSeconds?.(value);
-            if (running) schedule();
-            renderDock();
-          }, false),
+          secBtn,
           element("span", "av-divider"),
-          popup(zc.label, "zoom", zoomChoices, getZoomSelected, changeView, false),
+          zoomBtn,
           element("span", "av-divider"),
           button("退出播放", "x", goBack, "", true, 13)
         );
         dock.append(bar);
-        syncProgress();
+        dockRefs.playStateEl = playStateEl;
+        dockRefs.toggleBtn = toggleBtn;
+        dockRefs.secBtn = secBtn;
+        dockRefs.favBtn = null;
+        dockRefs.filmBtn = null;
+        patchInPlace();
         return;
       }
 
@@ -660,11 +906,10 @@
       leftSpacer.setAttribute("aria-hidden", "true");
 
       const center = element("div", "av-dock-center");
+      let favBtn = null;
       if (options.onFavorite) {
-        const liked = Boolean(options.isFavorite?.(photo()));
-        const fav = button(liked ? "已收藏" : "收藏", "heart", toggleFavorite, liked ? "av-liked" : "", true, 15);
-        fav.setAttribute("aria-pressed", String(liked));
-        center.append(fav);
+        favBtn = button("收藏", "heart", toggleFavorite, "", true, 15);
+        center.append(favBtn);
       }
 
       const tagsBtn = button("标签", "tags", e => setPanel(!panelVisible, e.detail === 0, true), panelVisible ? "is-active" : "", true, 15);
@@ -676,18 +921,16 @@
       const zoomBtn = popup(zc.label, "zoom", zoomChoices, getZoomSelected, changeView, false);
       center.append(zoomBtn);
       const playButton = button("播放", "play", beginPlay, "", true, 14);
-      playButton.disabled = !items.length;
       center.append(playButton);
 
       const right = element("div", "av-dock-right");
-      const showFilmToggle = items.length > 1;
+      let filmBtn = null;
       if (showFilmToggle) {
-        const filmBtn = button("缩略胶片条", "film", () => {
+        filmBtn = button("缩略胶片条", "film", () => {
           filmOpen = !filmOpen;
           renderFilm();
           renderDock();
         }, "av-btn-icon" + (filmOpen ? " is-active" : ""), false, 15);
-        filmBtn.setAttribute("aria-pressed", String(filmOpen));
         right.append(filmBtn);
       }
       if (options.onRecycle || options.onSystemRecycle) {
@@ -718,39 +961,75 @@
 
       grid.append(leftSpacer, center, right);
       dock.append(grid);
-      syncTagCountBadge();
-      syncProgress(false);
+      dockRefs.favBtn = favBtn;
+      dockRefs.tagsBtn = tagsBtn;
+      dockRefs.playButton = playButton;
+      dockRefs.filmBtn = filmBtn;
+      patchInPlace();
     }
 
+    const filmNodes = new Map();
     function renderFilm() {
       const show = filmOpen && !playMode && items.length > 1;
       filmWrap.hidden = !show;
       dialog.classList.toggle("av-film-open", show);
-      if (!show) {film.replaceChildren(); return;}
+      if (!show) {
+        film.replaceChildren();
+        filmNodes.clear();
+        return;
+      }
       const first = Math.max(0, Math.min(index - 4, items.length - 9));
-      const thumbs = items.slice(first, first + 9).map((item, i) => {
+      const slice = items.slice(first, first + 9);
+      const wantIds = new Set(slice.map(item => item.id));
+      for (const [id, btn] of filmNodes) {
+        if (!wantIds.has(id)) {
+          btn.remove();
+          filmNodes.delete(id);
+        }
+      }
+      const ordered = [];
+      for (let i = 0; i < slice.length; i++) {
+        const item = slice[i];
         const position = first + i;
-        const thumb = element("button"), img = element("img");
-        thumb.type = "button";
+        let thumb = filmNodes.get(item.id);
+        if (!thumb) {
+          thumb = element("button");
+          thumb.type = "button";
+          const img = element("img");
+          img.alt = "";
+          img.draggable = false;
+          img.src = item.thumb || item.src;
+          thumb.append(img);
+          thumb.onclick = async e => {
+            if (e.detail > 0) dialog.focus({preventScroll: true});
+            if (tagWrite) await tagWrite.catch(() => {});
+            const {signal} = sequence;
+            if (refreshing) await refreshing;
+            if (signal.aborted || leaving) return;
+            const clicked = thumb._item;
+            const target = items.findIndex(row => row.id === clicked.id);
+            if (target >= 0 && index !== target) {navDir = target > index ? 1 : -1; load(target);}
+          };
+          filmNodes.set(item.id, thumb);
+        } else {
+          const img = thumb.firstElementChild;
+          const desiredSrc = item.thumb || item.src;
+          if (img && img.getAttribute("src") !== desiredSrc) img.src = desiredSrc;
+        }
+        thumb._item = item;
         thumb.title = item.title;
         thumb.setAttribute("aria-label", loadPrevious ? item.title : "第 " + (position + 1) + " 张，" + item.title);
         if (index === position) thumb.setAttribute("aria-current", "true");
-        img.src = item.thumb || item.src;
-        img.alt = "";
-        img.draggable = false;
-        thumb.append(img);
-        thumb.onclick = async e => {
-          if (e.detail > 0) dialog.focus({preventScroll: true});
-          if (tagWrite) await tagWrite.catch(() => {});
-          const {signal} = sequence;
-          if (refreshing) await refreshing;
-          if (signal.aborted || leaving) return;
-          const target = items.findIndex(row => row.id === item.id);
-          if (target >= 0 && index !== target) {navDir = target > index ? 1 : -1; load(target);}
-        };
-        return thumb;
-      });
-      film.replaceChildren(...thumbs);
+        else thumb.removeAttribute("aria-current");
+        ordered.push(thumb);
+      }
+      const sameOrder = film.children.length === ordered.length && ordered.every((n, i) => film.children[i] === n);
+      if (!sameOrder) {
+        for (let i = 0; i < ordered.length; i++) {
+          const node = ordered[i];
+          if (film.children[i] !== node) film.insertBefore(node, film.children[i] || null);
+        }
+      }
       const active = film.querySelector('[aria-current="true"]');
       if (active) film.scrollLeft += active.getBoundingClientRect().left - film.getBoundingClientRect().left - (film.clientWidth - active.offsetWidth) / 2;
     }
@@ -771,8 +1050,8 @@
       fullscreen.setAttribute("aria-label", fullscreen.title);
       fullscreen.innerHTML = icon(isFull ? "shrink" : "screen", 15);
       const empty = !items.length && !refreshing && !refreshFailed;
-      prev.disabled = empty || (index === 0 && !loadPrevious);
-      next.disabled = empty || (index >= 0 && index === items.length - 1 && !loadMore);
+      prev.disabled = empty || (playMode ? (items.length <= 1 && !loadPrevious) : (index === 0 && !loadPrevious));
+      next.disabled = empty || (playMode ? (items.length <= 1 && !loadMore) : (index >= 0 && index === items.length - 1 && !loadMore));
     }
 
     function focusTag(name) {
@@ -1068,6 +1347,7 @@
     function zoomAt(factor, clientX, clientY) {
       if (!ready) return;
       animation?.cancel();
+      removeStaleFrames(frame);
       const rect = stage.getBoundingClientRect(), before = scale;
       scale = bound(factor, Math.min(.25, rawScale()), Math.max(8, rawScale()));
       if (Math.abs(scale - 1) < .005) {
@@ -1085,17 +1365,26 @@
       syncZoomUI();
     }
 
+    function removeStaleFrames(keepEl) {
+      for (const el of stage.querySelectorAll("img.av-frame")) {
+        if (el !== keepEl) el.remove();
+      }
+      if (outgoingFrame && outgoingFrame !== keepEl) outgoingFrame = null;
+      flushDeferredRevokes();
+    }
+
     function arrival(fromTile, dissolve = false) {
       const dir = navDir;
       navDir = 0;
+      const wasOpening = dialog.classList.contains("av-opening");
       if (reducedMotion() || !frame?.animate) {
         dialog.classList.remove("av-opening");
-        outgoingFrame?.remove(); outgoingFrame = null;
+        removeStaleFrames(frame);
         return;
       }
       const dest = frame.getBoundingClientRect(), src = options.sourceElement?.getBoundingClientRect();
       if (fromTile && src?.width > 0 && src?.height > 0 && dest.width > 0) {
-        outgoingFrame?.remove(); outgoingFrame = null;
+        removeStaleFrames(frame);
         dialog.classList.remove("av-opening");
         const ratio = Math.max(src.width / dest.width, src.height / dest.height);
         const dx = src.left + src.width / 2 - dest.left - dest.width / 2;
@@ -1104,10 +1393,10 @@
         const cropY = Math.max(0, (100 - src.height / (ratio * dest.height) * 100) / 2);
         dialog.animate([{backgroundColor: "transparent"}, {backgroundColor: "#08080a"}], {duration: 240, easing: "cubic-bezier(.22, 1, .36, 1)"});
         if (controls) {
-          topVeil.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 50, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
-          topBar.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 50, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
-          bottomVeil.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 50, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
-          bottom.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 50, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
+          topVeil.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 40, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
+          topBar.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 40, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
+          bottomVeil.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 40, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
+          bottom.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 40, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
         }
         if (panelVisible) {
           panel.animate([{opacity: 0, transform: "translateX(16px)"}, {opacity: 1, transform: "none"}], {duration: 240, easing: "cubic-bezier(.22, 1, .36, 1)"});
@@ -1117,28 +1406,52 @@
            {transform: frame.style.transform, clipPath: "inset(0%)"}],
           {duration: 240, easing: "cubic-bezier(.2,.75,.25,1)"}
         );
+      } else if (wasOpening) {
+        removeStaleFrames(frame);
+        dialog.classList.remove("av-opening");
+        dialog.animate([{opacity: 0}, {opacity: 1}], {duration: 200, easing: "cubic-bezier(.22, 1, .36, 1)"});
       } else if (dissolve && outgoingFrame) {
         dialog.classList.remove("av-opening");
         const old = outgoingFrame;
         outgoingFrame = null;
-        old.animate([{opacity: 1}, {opacity: 0}], {duration: 320, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "forwards"})
-          .finished.finally(() => old.remove());
-        const zoomStart = Math.abs(scale - 1) < .001 ? " scale(1.015)" : "";
+        // 旧图前 40% 保持 opacity:1 垫底防漏黑，后半段平滑淡出以柔和消除不同画幅边缘
+        const oldFade = old.animate(
+          [{opacity: 1}, {opacity: 1, offset: .4}, {opacity: 0}],
+          {duration: 340, easing: "linear", fill: "forwards"}
+        );
+        const zoomStart = Math.abs(scale - 1) < .001 ? " scale(1.014)" : "";
         animation = frame.animate(
           [{opacity: 0, transform: frame.style.transform + zoomStart}, {opacity: 1, transform: frame.style.transform}],
-          {duration: 320, easing: "cubic-bezier(.22, 1, .36, 1)"}
+          {duration: 340, easing: "cubic-bezier(.22, 1, .36, 1)"}
         );
-      } else {
+        Promise.allSettled([animation.finished, oldFade.finished]).finally(() => {
+          old.remove();
+          flushDeferredRevokes();
+        });
+      } else if (outgoingFrame) {
         dialog.classList.remove("av-opening");
-        outgoingFrame?.remove(); outgoingFrame = null;
+        const old = outgoingFrame;
+        outgoingFrame = null;
         const cs = getComputedStyle(dialog);
         const num = (name, fallback) => { const v = parseFloat(cs.getPropertyValue(name)); return Number.isFinite(v) && v > 0 ? v : fallback; };
-        const pageMs = num('--av-page-ms', 240), pageShift = num('--av-page-shift', 28);
-        const slide = dir ? " translateX(" + (dir * pageShift) + "px) scale(.985)" : "";
+        const pageMs = Math.min(220, num('--av-page-ms', 210)), pageShift = Math.min(20, num('--av-page-shift', 18));
+        const slide = dir ? " translateX(" + (dir * pageShift) + "px)" : "";
+        const oldFade = old.animate(
+          [{opacity: 1}, {opacity: 1, offset: .42}, {opacity: 0}],
+          {duration: pageMs, easing: "linear", fill: "forwards"}
+        );
         animation = frame.animate(
-          [{opacity: .45, transform: frame.style.transform + slide}, {opacity: 1, transform: frame.style.transform}],
+          [{opacity: 0, transform: frame.style.transform + slide}, {opacity: 1, transform: frame.style.transform}],
           {duration: pageMs, easing: "cubic-bezier(.22, 1, .36, 1)"}
         );
+        Promise.allSettled([animation.finished, oldFade.finished]).finally(() => {
+          old.remove();
+          flushDeferredRevokes();
+        });
+      } else {
+        dialog.classList.remove("av-opening");
+        removeStaleFrames(frame);
+        animation = frame.animate([{opacity: 0}, {opacity: 1}], {duration: 180, easing: "cubic-bezier(.22, 1, .36, 1)"});
       }
     }
 
@@ -1146,92 +1459,99 @@
       panelConfirmClose?.();
       clearTimeout(timer);
       clearTimeout(clickTimer);
-      releaseOriginals();
-      outgoingFrame?.remove(); outgoingFrame = null;
+      releaseOriginals(false);
       const dissolve = playMode && running && !fromTile && !saved;
       const token = ++request, item = target < 0 ? saved.photo : items[target];
+      if (!item) return;
       pendingTarget = target;
-      const img = new Image();
-      img.className = "av-frame";
-      img.alt = item.title;
-      img.draggable = false;
-      let draft;
+      let draft = null;
+      let committed = false;
+
+      function createFrameElement(srcUrl, blobUrl = null) {
+        const el = new Image();
+        el.className = "av-frame";
+        el.alt = item.title;
+        el.draggable = false;
+        if (blobUrl) el._blobUrl = blobUrl;
+        el.src = srcUrl;
+        return el;
+      }
+
       function swapFrame(nextImg, preserveOutgoing) {
         if (preserveOutgoing && frame && frame.isConnected && !reducedMotion()) {
-          outgoingFrame?.remove();
+          for (const el of stage.querySelectorAll("img.av-frame")) {
+            if (el !== frame) el.remove();
+          }
           outgoingFrame = frame;
-          stage.insertBefore(nextImg, outgoingFrame.nextSibling);
+          stage.insertBefore(nextImg, error);
         } else {
-          frame?.remove();
-          stage.prepend(nextImg);
+          stage.insertBefore(nextImg, error);
+          removeStaleFrames(nextImg);
         }
         frame = nextImg;
       }
-      if (item.originalSrc && (!playMode || !frame)) {
-        const preview = new Image();
-        preview.className = "av-frame"; preview.alt = item.title; preview.draggable = false;
-        preview.onload = () => {
-          if (token !== request || currentSession !== session || pendingTarget === null) return;
-          animation?.cancel(); swapFrame(preview, dissolve);
-          draft = preview; index = pendingTarget; currentPhoto = item; error.hidden = true; ready = true; failed = false;
-          imageWidth = item.w || preview.naturalWidth; imageHeight = item.h || preview.naturalHeight;
-          if (!saved) applySessionZoom(); else fitFrame();
-          resetDetails();
-          if (saved) {restore(saved); position();} else if (panelVisible) {renderTags(); updateDetails();}
-          renderTitle(); renderFilm(); renderDock();
-          updateDetails(undefined, false, true);
-          if (!saved) arrival(fromTile, dissolve);
-        };
-        preview.src = item.src;
+
+      function mountDraft(draftImg) {
+        if (committed || token !== request || currentSession !== session || pendingTarget === null) return;
+        animation?.cancel();
+        swapFrame(draftImg, Boolean(frame && !fromTile && !saved));
+        draft = draftImg;
+        index = pendingTarget;
+        currentPhoto = item;
+        error.hidden = true;
+        ready = true;
+        failed = false;
+        imageWidth = item.w || draftImg.naturalWidth;
+        imageHeight = item.h || draftImg.naturalHeight;
+        if (!saved) applySessionZoom(); else fitFrame();
+        resetDetails();
+        if (saved) {restore(saved); position();} else if (panelVisible) {renderTags(); updateDetails();}
+        renderTitle();
+        renderFilm();
+        renderDock();
+        updateDetails(undefined, false, true);
+        if (!saved) arrival(fromTile, dissolve);
       }
-      function commit(success, problem = "原图丢失") {
-        if (token !== request || currentSession !== session) return;
+
+      function handleFailure(problem = "原图丢失") {
+        if (committed || token !== request || currentSession !== session) return;
+        committed = true;
+        clearTimeout(draftTimer);
         const positionInResults = pendingTarget;
         pendingTarget = null;
-        if (success) {
-          if (displayedUrl) URL.revokeObjectURL(displayedUrl);
-          displayedUrl = decodingUrl; decodingUrl = undefined;
-        } else {
-          dialog.classList.remove("av-opening");
-          error.textContent = problem;
-          if (problem !== "原图丢失" && draft) {
-            running = false; failed = true; error.hidden = true;
-            setControls(true); renderDock(); report(problem + "，当前显示缩略图"); return;
+        dialog.classList.remove("av-opening");
+        error.textContent = problem;
+        if (playMode && running && items.length > 1) {
+          consecutivePlayErrors++;
+          if (consecutivePlayErrors < items.length) {
+            report(problem + "，自动跳过下一张");
+            renderDock();
+            timer = setTimeout(() => {
+              if (currentSession === session && playMode && running) step(1, true);
+            }, 1200);
+            return;
           }
+          running = false;
+          report("当前列表照片均无法加载，已停止播放");
         }
-        if (success && draft && frame === draft) {
-          const old = draft;
-          old.onload = null;
-          const dissolveIn = () => {
-            if (token !== request || currentSession !== session) { old.src = img.src; return; }
-            img.style.cssText = old.style.cssText;
-            swapFrame(img, true);
-            old.animate([{opacity: 1}, {opacity: 0}], {duration: 320, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "forwards"})
-              .finished.finally(() => { if (outgoingFrame === old) outgoingFrame = null; old.remove(); });
-            frame.animate([{opacity: 0}, {opacity: 1}], {duration: 320, easing: "cubic-bezier(.22, 1, .36, 1)"});
-          };
-          if (reducedMotion() || !old.animate) old.src = img.src;
-          else if (animation && animation.playState === "running") animation.finished.catch(() => {}).then(dissolveIn);
-          else dissolveIn();
-          if (running) schedule();
+        if (problem !== "原图丢失" && draft) {
+          failed = true;
+          error.hidden = true;
+          setControls(true);
+          renderDock();
+          report(problem + "，当前显示预览图");
           return;
         }
         animation?.cancel();
         index = positionInResults;
         currentPhoto = item;
-        ready = success;
-        failed = !success;
-        if (success) swapFrame(img, dissolve);
-        else {outgoingFrame?.remove(); outgoingFrame = null; frame?.remove(); frame = null;}
-        error.hidden = success;
-        if (success) {
-          imageWidth = item.w || img.naturalWidth;
-          imageHeight = item.h || img.naturalHeight;
-        } else {
-          running = false;
-          stage.classList.remove("av-zoomed");
-          setControls(true);
-        }
+        ready = false;
+        failed = true;
+        removeStaleFrames(null);
+        frame = null;
+        error.hidden = false;
+        stage.classList.remove("av-zoomed");
+        setControls(true);
         if (!saved) applySessionZoom(); else fitFrame();
         resetDetails();
         if (saved) {restore(saved); position();}
@@ -1240,28 +1560,116 @@
         renderTitle();
         renderFilm();
         renderDock();
-        if (success) updateDetails(undefined, false, true);
-        if (success && !saved) arrival(fromTile, dissolve);
+      }
+
+      function commitSuccess(entry, decodedImg) {
+        if (committed || token !== request || currentSession !== session) return;
+        committed = true;
+        clearTimeout(draftTimer);
+        consecutivePlayErrors = 0;
+        const positionInResults = pendingTarget;
+        pendingTarget = null;
+
+        // 若此前已展示了同张照片的缩略图/预览图，则原地无黑底覆盖升级为原图
+        if (draft && frame === draft) {
+          const old = draft;
+          const upgradeIn = () => {
+            if (token !== request || currentSession !== session || frame !== old) return;
+            decodedImg.style.cssText = old.style.cssText;
+            stage.insertBefore(decodedImg, error);
+            frame = decodedImg;
+            if (reducedMotion() || !decodedImg.animate) {
+              old.remove();
+              flushDeferredRevokes();
+              return;
+            }
+            const fade = decodedImg.animate(
+              [{opacity: 0}, {opacity: 1}],
+              {duration: 180, easing: "cubic-bezier(.22, 1, .36, 1)"}
+            );
+            fade.finished.catch(() => {}).finally(() => {
+              old.remove();
+              flushDeferredRevokes();
+            });
+          };
+          if (animation && animation.playState === "running") animation.finished.catch(() => {}).then(upgradeIn);
+          else upgradeIn();
+          scheduleNeighborPreload(index);
+          if (running) schedule();
+          return;
+        }
+
+        animation?.cancel();
+        index = positionInResults;
+        currentPhoto = item;
+        ready = true;
+        failed = false;
+        swapFrame(decodedImg, Boolean(frame && !fromTile && !saved));
+        error.hidden = true;
+        imageWidth = entry.w || item.w || decodedImg.naturalWidth;
+        imageHeight = entry.h || item.h || decodedImg.naturalHeight;
+        if (!saved) applySessionZoom(); else fitFrame();
+        resetDetails();
+        if (saved) {restore(saved); position();}
+        else if (panelVisible) {renderTags(); updateDetails();}
+        if (saved?.panel) updateDetails(saved);
+        renderTitle();
+        renderFilm();
+        renderDock();
+        updateDetails(undefined, false, true);
+        if (!saved) arrival(fromTile, dissolve);
+        scheduleNeighborPreload(index);
         if (running) schedule();
       }
-      img.onload = () => commit(true);
-      img.onerror = () => commit(false, item.originalSrc ? "无法解码原图" : "原图丢失");
-      if (item.originalSrc) {
-        originalRequest = new AbortController();
-        fetch(item.originalSrc, {signal: originalRequest.signal, priority:"high"}).then(async response => {
-          if (!response.ok) {commit(false, response.status === 404 ? "原图丢失" : "暂时无法读取原图"); return;}
-          const bytes = await response.blob();
-          if (token !== request || currentSession !== session) return;
-          decodingUrl = URL.createObjectURL(bytes); img.src = decodingUrl;
-        }).catch(err => {if (err.name !== "AbortError") commit(false, "无法连接图库主机");});
-      } else img.src = item.src;
+
+      const cacheKey = item.originalSrc || item.src;
+      const cached = imageCache.get(cacheKey);
+      if (cached) {
+        touchImageCache(cacheKey, cached);
+        const imgEl = createFrameElement(cached.src, cached.blobUrl);
+        decodeImageElement(imgEl).then(
+          () => commitSuccess(cached, imgEl),
+          () => handleFailure("无法解码原图")
+        );
+        return;
+      }
+
+      // 进入大图时（fromTile）：先用已缓存的瓦片缩略图解码后立刻完成共享元素展开，再后台无缝覆盖升级原图
+      if (fromTile && item.originalSrc && options.sourceElement) {
+        const thumbImg = createFrameElement(item.src);
+        decodeImageElement(thumbImg).then(() => mountDraft(thumbImg), () => {});
+      } else if (!fromTile && item.originalSrc) {
+        // 手动/播放切图且原图未命中缓存：120ms 阈值内优先直切原图；超时才回退 512px /preview 避免长等待
+        draftTimer = setTimeout(() => {
+          if (committed || token !== request || currentSession !== session) return;
+          const previewUrl = item.previewSrc || item.src;
+          if (!previewUrl) return;
+          const previewImg = createFrameElement(previewUrl);
+          decodeImageElement(previewImg).then(() => mountDraft(previewImg), () => {});
+        }, 120);
+      }
+
+      originalRequest = new AbortController();
+      fetchOriginalCached(item, originalRequest.signal, "high").then(async entry => {
+        if (committed || token !== request || currentSession !== session) return;
+        const imgEl = createFrameElement(entry.src, entry.blobUrl);
+        await decodeImageElement(imgEl);
+        commitSuccess(entry, imgEl);
+      }).catch(err => {
+        if (err.name === "AbortError") return;
+        handleFailure(err.problem || "暂时无法读取原图");
+      });
     }
 
     function schedule() {
       clearTimeout(timer);
-      syncProgress();
       if (running && ready && pendingTarget === null && !refreshing) {
-        timer = setTimeout(() => step(1, true), seconds * 1000);
+        playCycleStart = performance.now();
+        playCycleMs = seconds * 1000;
+        syncProgress(true);
+        timer = setTimeout(() => step(1, true), playCycleMs);
+      } else {
+        syncProgress(false);
       }
     }
 
@@ -1270,16 +1678,21 @@
       running = false;
       clearTimeout(timer);
       clearTimeout(hideTimer);
-      if (pendingTarget !== null && frame) {request++; pendingTarget = null;}
+      progressAnim?.cancel();
+      progressAnim = null;
+      if (pendingTarget !== null && frame) {request++; pendingTarget = null; releaseOriginals(false);}
       setControls(true);
       renderDock();
     }
 
     function togglePlay() {
-      if (!playMode || (items.length <= 1 && !loadMore) || failed) return;
+      if (!playMode || (items.length <= 1 && !loadMore)) return;
       if (running) {pause(); return;}
       running = true;
-      if (ended) {ended = false; load(0);}
+      failed = false;
+      consecutivePlayErrors = 0;
+      ended = false;
+      if (!ready && items.length) load(bound(index, 0, items.length - 1));
       else schedule();
       renderDock();
       activity();
@@ -1292,6 +1705,7 @@
       playMode = true;
       running = items.length > 1 || Boolean(loadMore);
       ended = false;
+      consecutivePlayErrors = 0;
       setControls(true);
       renderTitle();
       renderFilm();
@@ -1310,8 +1724,9 @@
       if (refreshing) await refreshing;
       const outdated = () => signal.aborted || request !== ticket || leaving || (automatic && !running);
       if (outdated() || !items.length) return;
-      const needPrevious = direction < 0 && (pendingTarget ?? index) === 0 && loadPrevious;
-      if (needPrevious || (direction > 0 && (pendingTarget ?? index) === items.length - 1 && loadMore)) {
+      const baseIndex = pendingTarget ?? index;
+      const needPrevious = direction < 0 && baseIndex === 0 && loadPrevious;
+      if (needPrevious || (direction > 0 && baseIndex === items.length - 1 && loadMore)) {
         try {
           if (!needPrevious) await morePhotos();
           else {
@@ -1333,23 +1748,34 @@
             refreshSequence();
             return step(direction, automatic, false);
           }
-          if (automatic) pause();
           report(err.message);
+          if (automatic && playMode && running) {
+            if (items.length > 1) {
+              navDir = 1;
+              load(0);
+            } else {
+              schedule();
+            }
+          }
           return;
         }
         if (outdated()) return;
       }
-      const target = bound((pendingTarget ?? index) + direction, 0, items.length - 1);
-      if (!automatic) pause();
-      if (automatic && target === index) {
-        running = false;
-        ended = true;
-        setControls(true);
-        renderDock();
-      } else if (target !== index) {
+      const curPos = pendingTarget ?? index;
+      let target;
+      if (playMode && items.length > 1) {
+        if (direction > 0 && curPos >= items.length - 1 && !loadMore) target = 0;
+        else if (direction < 0 && curPos <= 0 && !loadPrevious) target = items.length - 1;
+        else target = bound(curPos + direction, 0, items.length - 1);
+      } else {
+        target = bound(curPos + direction, 0, items.length - 1);
+      }
+      if (target !== index) {
         ended = false;
         navDir = direction;
         load(target);
+      } else if (playMode && running && items.length > 1) {
+        schedule();
       }
     }
 
@@ -1399,9 +1825,8 @@
     }
 
     async function systemRecycle() {
-      if (!options.onSystemRecycle || busy || confirmDialogOpen) return;
+      if (!options.onSystemRecycle || busy || confirmDialogOpen || playMode) return;
       const item = photo();
-      if (running) pause();
       busy = true;
       try {if (await options.onSystemRecycle(item) === false) {report("照片未能移至系统回收站"); return;}}
       catch (err) {report(err.message); return;}
@@ -1412,9 +1837,8 @@
     }
 
     async function recycle() {
-      if (!options.onRecycle || busy || confirmDialogOpen) return;
+      if (!options.onRecycle || busy || confirmDialogOpen || playMode) return;
       const item = photo();
-      if (running) pause();
       if (options.recycleLabel !== "恢复") {
         const ok = await confirmViewerTrash(item);
         if (!ok || currentSession !== session) return;
@@ -1620,6 +2044,7 @@
       if (!drag.moved && Math.hypot(dx, dy) < 4) return;
       if (!drag.moved) {
         animation?.cancel(); clearTimeout(clickTimer);
+        removeStaleFrames(frame);
         stage.classList.add("av-dragging");
       }
       drag.moved = true;
@@ -1635,8 +2060,10 @@
         clearTimeout(clickTimer);
         clickTimer = setTimeout(() => {
           if (panelVisible && matchMedia("(max-width: 740px)").matches) setPanel(false);
-          else if (playMode) togglePlay();
-          else setControls(!controls);
+          else {
+            setControls(!controls);
+            if (controls && playMode && running) activity();
+          }
         }, 230);
       }
     });
@@ -1654,11 +2081,10 @@
         }
       });
     });
-    listen(document, "visibilitychange", () => {if (document.hidden) pause();});
     listen(document, "fullscreenchange", () => {if (!document.fullscreenElement) fullscreenOwned = false; renderTitle();});
     listen(window, "resize", () => {position(); if (!window.AlbumPopover.isOpen(dialog)) renderDock();});
 
-    if (!start && !reducedMotion() && options.sourceElement) dialog.classList.add("av-opening");
+    if (!start && !reducedMotion()) dialog.classList.add("av-opening");
     if (panelVisible) {
       dialog.classList.add("av-panel-instant", "av-panel-open");
       panel.inert = false;

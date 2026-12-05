@@ -188,13 +188,13 @@ fn get(client: &Client, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
                     } else {
                         "image/jpeg"
                     };
-                    let versioned_thumb = matches!(kind, "thumb" | "preview")
+                    let versioned_media = matches!(kind, "thumb" | "preview" | "original")
                         && request.uri().query().is_some_and(|q| {
                             q.split('&')
                                 .filter_map(|p| p.strip_prefix("v="))
                                 .any(|v| !v.is_empty() && v != "0")
                         });
-                    let cache_ctrl = if versioned_thumb {
+                    let cache_ctrl = if versioned_media {
                         "private, max-age=3600"
                     } else {
                         "private, no-store"

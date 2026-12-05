@@ -76,6 +76,7 @@
         w: row.width, h: row.height, title: row.name,
         sizeLabel: formatBytes(row.bytes),
         src: thumbnail(row.id, row.thumbnailVersion),
+        previewSrc: preview(row.id, row.thumbnailVersion),
         originalSrc: photoPath(row.id) + '/original?v=' + row.thumbnailVersion
       });
     }
@@ -251,11 +252,34 @@
       scopes.set(scope.id,scope);
       // Keep the visible rows and scroll extent intact until the replacement is ready.
       const fresh = {...scope, rows:[], records:new Map(previous.records), loading:null, cursor:null, done:false, error:''};
+      const previousTagCount = previous.type === 'tags' ? (previous.catalog?.items?.length || 0) : 0;
       scope.loading = (async () => {
         do {
           await next(fresh);
         } while (active === scope && !fresh.done && !fresh.error &&
           fresh.rows.length < Math.min(previous.rows.length, visibleWallRows()));
+        if (previous.type === 'tags' && previousTagCount > 240 && fresh.catalog && !fresh.error) {
+          while (active === scope && !scope.abort.signal.aborted &&
+            fresh.catalog.hasMore && fresh.catalog.items.length < previousTagCount) {
+            try {
+              const params = {
+                ...fresh.params,
+                offset: String(fresh.catalog.items.length),
+                limit: '240',
+              };
+              const more = await json(endpoint('/v1/tags', params), {signal: scope.abort.signal});
+              if (active !== scope || scope.abort.signal.aborted) break;
+              const seen = new Set(fresh.catalog.items.map(t => t.id));
+              const appended = (more.items || []).filter(t => !seen.has(t.id));
+              fresh.catalog.items.push(...appended);
+              fresh.catalog.hasMore = Boolean(more.hasMore) && appended.length > 0;
+              fresh.catalog.total = more.total ?? fresh.catalog.items.length;
+            } catch (error) {
+              if (error.name !== 'AbortError') fresh.error = error.message;
+              break;
+            }
+          }
+        }
         if (!scope.abort.signal.aborted && !fresh.error) {
           Object.assign(scope, {rows:fresh.rows, records:fresh.records, cursor:fresh.cursor,
             seed:fresh.seed, done:fresh.done, catalog:fresh.catalog, revision:fresh.revision});

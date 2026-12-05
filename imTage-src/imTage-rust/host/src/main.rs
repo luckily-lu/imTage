@@ -309,12 +309,17 @@ fn load_pack_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
     }
 }
 
-fn webp_response(bytes: Vec<u8>) -> Result<Reply> {
+fn webp_response(bytes: Vec<u8>, cacheable: bool) -> Result<Reply> {
     let len = bytes.len();
+    let cache_ctrl = if cacheable {
+        "private, max-age=3600"
+    } else {
+        "private, no-store"
+    };
     Ok(Response::builder()
         .header("Content-Type", "image/webp")
         .header("Content-Length", len)
-        .header("Cache-Control", "private, no-store")
+        .header("Cache-Control", cache_ctrl)
         .body(
             Full::new(Bytes::from(bytes))
                 .map_err(|never| match never {})
@@ -322,9 +327,9 @@ fn webp_response(bytes: Vec<u8>) -> Result<Reply> {
         )?)
 }
 
-fn media(host: &Host, id: i64, kind: &str) -> Result<Reply> {
+fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
     if kind == "thumb" {
-        return webp_response(load_pack_thumb(host, id)?);
+        return webp_response(load_pack_thumb(host, id)?, cacheable);
     }
 
     if kind == "preview" {
@@ -344,9 +349,9 @@ fn media(host: &Host, id: i64, kind: &str) -> Result<Reply> {
             expected_bytes,
             mtime,
         ) {
-            return webp_response(bytes);
+            return webp_response(bytes, cacheable);
         }
-        return webp_response(load_pack_thumb(host, id)?);
+        return webp_response(load_pack_thumb(host, id)?, cacheable);
     }
 
     let (path, format, expected_bytes, mtime): (String, String, u64, i64) = host
@@ -378,10 +383,15 @@ fn media(host: &Host, id: i64, kind: &str) -> Result<Reply> {
     };
     let len = meta.len();
     let stream = ReaderStream::new(tokio::fs::File::from_std(file).take(len)).map_ok(Frame::data);
+    let cache_ctrl = if cacheable {
+        "private, max-age=3600"
+    } else {
+        "private, no-store"
+    };
     Ok(Response::builder()
         .header("Content-Type", mime)
         .header("Content-Length", len)
-        .header("Cache-Control", "private, no-store")
+        .header("Cache-Control", cache_ctrl)
         .body(StreamBody::new(stream).boxed_unsync())?)
 }
 
@@ -542,9 +552,10 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
                     .next()
                     .and_then(|v| v.parse::<i64>().ok())
                     .context("NOT_FOUND")?;
+                let cacheable = query.get("v").is_some_and(|v| !v.is_empty() && v != "0");
                 match (parts.next(), parts.next()) {
                     (None, None) => browse::detail(host, id)?,
-                    (Some(kind @ ("thumb" | "preview" | "original")), None) => return media(host, id, kind),
+                    (Some(kind @ ("thumb" | "preview" | "original")), None) => return media(host, id, kind, cacheable),
                     _ => bail!("NOT_FOUND"),
                 }
             }

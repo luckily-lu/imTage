@@ -96,10 +96,11 @@
       image.loading = 'lazy';
       image.decoding = 'async';
       image.draggable = false;
+      if (loadedThumbSrcs.has(photo.src)) image.classList.add('is-loaded');
       image.addEventListener('error', () => { image.hidden = true; }, { once: true });
-      image.addEventListener('load', () => image.classList.add('is-loaded'), { once: true });
+      image.addEventListener('load', () => { rememberThumbSrc(photo.src); image.classList.add('is-loaded'); }, { once: true });
       image.src = photo.src;
-      if (image.complete && image.naturalWidth > 0) image.classList.add('is-loaded');
+      if (image.complete && image.naturalWidth > 0) { rememberThumbSrc(photo.src); image.classList.add('is-loaded'); }
       cover.append(image);
     }
 
@@ -616,6 +617,10 @@
     const subInner = node('div', 'tag-sub-bar-inner');
     subSlot.append(subInner);
     const gridSlot = node('section', 'tag-sec tag-slot-grid');
+    const inlineHeadSlot = node('div', 'tag-inline-head-slot');
+    inlineHeadSlot.hidden = true;
+    const tagListSlot = node('div', 'tag-list-slot');
+    gridSlot.append(inlineHeadSlot, tagListSlot);
     paneBody.append(savedSlot, catSlot, subSlot, gridSlot);
 
     const multiPill = node('div', 'tag-multi-pill');
@@ -1150,11 +1155,53 @@
       return head;
     }
 
+    let pulseGridTimer = 0;
+    let pulseGridHandler = null;
     function pulseGrid() {
       if (isReduced()) return;
+      if (pulseGridTimer) { clearTimeout(pulseGridTimer); pulseGridTimer = 0; }
+      if (pulseGridHandler) { gridSlot.removeEventListener('animationend', pulseGridHandler); pulseGridHandler = null; }
       gridSlot.classList.remove('is-switching');
       void gridSlot.offsetWidth;
       gridSlot.classList.add('is-switching');
+      pulseGridHandler = e => {
+        if (e.target !== gridSlot) return;
+        gridSlot.classList.remove('is-switching');
+        gridSlot.removeEventListener('animationend', pulseGridHandler);
+        pulseGridHandler = null;
+        if (pulseGridTimer) { clearTimeout(pulseGridTimer); pulseGridTimer = 0; }
+      };
+      gridSlot.addEventListener('animationend', pulseGridHandler);
+      pulseGridTimer = setTimeout(() => {
+        gridSlot.classList.remove('is-switching');
+        if (pulseGridHandler) { gridSlot.removeEventListener('animationend', pulseGridHandler); pulseGridHandler = null; }
+        pulseGridTimer = 0;
+      }, 560);
+    }
+
+    let lastInlineHeadKey = '';
+    let activeTagGridEl = null;
+    let activeTagMoreWrap = null;
+    let activeTagObserver = null;
+    let activeTagList = [];
+
+    function makeTagMoreNode(total, loaded, onLoadMore) {
+      const moreWrap = node('div', 'album-section-more');
+      const rem = Math.max(0, total - loaded);
+      const moreBtn = button(`加载更多标签 (剩余 ${counts.format(rem)})`, () => onLoadMore(), 'album-section-action');
+      moreWrap.append(moreBtn);
+      if (typeof IntersectionObserver === 'function') {
+        activeTagObserver?.disconnect();
+        const io = new IntersectionObserver(ents => {
+          if (ents.some(e => e.isIntersecting) && moreWrap.isConnected) {
+            io.disconnect();
+            onLoadMore();
+          }
+        }, { rootMargin: '360px 0px' });
+        io.observe(moreWrap);
+        activeTagObserver = io;
+      }
+      return moreWrap;
     }
 
     const ws = {
@@ -1174,6 +1221,7 @@
           saved = false,
           sort = 'count',
           inlinePreview = null,
+          forcePulse = false,
           onLoadMore,
           onClearSearch,
         } = nextOptions;
@@ -1199,35 +1247,90 @@
         syncSubBar(tree, path, saved);
 
         if (inlinePreview) {
-          lastGridKey = '';
+          // 保留 tagListSlot DOM 不销毁，退出内联预览时可零闪烁原样回归并精准恢复滚动位置
+          tagListSlot.hidden = true;
+          inlineHeadSlot.hidden = false;
           gridSlot.classList.remove('is-loading');
-          const restoreTitleFocus = document.activeElement === inlineFilterTitle;
-          gridSlot.replaceChildren(renderInlinePreviewHead(inlinePreview));
-          if (restoreTitleFocus) inlineFilterTitle.focus({ preventScroll: true });
+          const inc = inlinePreview.include || [];
+          const exc = inlinePreview.exclude || [];
+          const inlineKey = JSON.stringify([
+            inc.map(t => `${t.id}:${t.name}:${Boolean(t.bookmarked)}`),
+            exc.map(t => `${t.id}:${t.name}`),
+            inlinePreview.sort,
+            inlinePreview.count,
+            Boolean(inlinePreview.done),
+            Boolean(inlinePreview.loading),
+          ]);
+          if (inlineKey !== lastInlineHeadKey || !inlineHeadSlot.childElementCount) {
+            lastInlineHeadKey = inlineKey;
+            const restoreTitleFocus = document.activeElement === inlineFilterTitle;
+            inlineHeadSlot.replaceChildren(renderInlinePreviewHead(inlinePreview));
+            if (restoreTitleFocus) inlineFilterTitle.focus({ preventScroll: true });
+          }
           multiPill.classList.remove('is-on');
           wrap.classList.remove('has-multi-pill');
           return;
         }
 
+        const exitedInline = !inlineHeadSlot.hidden;
+        inlineHeadSlot.hidden = true;
+        tagListSlot.hidden = false;
+
         gridSlot.classList.toggle('is-loading', Boolean(loading));
-        if (loading && gridSlot.childElementCount > 0) {
+        if (loading && tagListSlot.childElementCount > 0) {
           syncDraftIndicators();
           return;
         }
 
         const navKey = JSON.stringify([path, saved, sort, query]);
+        const sampleHead = entries.slice(0, 32).map(e => `${e.id}:${Boolean(e.bookmarked)}:${e.count}:${e.coverId}:${e.thumbnailVersion}`).join(',');
+        const sampleTail = entries.length > 32 ? entries.slice(-8).map(e => `${e.id}:${Boolean(e.bookmarked)}:${e.count}:${e.coverId}:${e.thumbnailVersion}`).join(',') : '';
         const gridKey = JSON.stringify([
           navKey,
-          catalog?.revision,
+          total,
           entries.length,
           Boolean(catalog?.hasMore),
-          entries.slice(0, 24).map(e => `${e.id}:${Boolean(e.bookmarked)}:${e.count}:${e.coverId}`).join(','),
+          sampleHead,
+          sampleTail,
         ]);
 
-        if (gridKey !== lastGridKey) {
+        const canAppendMore =
+          lastNavKey === navKey &&
+          activeTagGridEl &&
+          activeTagGridEl.isConnected &&
+          entries.length > activeTagList.length &&
+          activeTagList.length > 0 &&
+          activeTagList[0].id === entries[0]?.id &&
+          activeTagList[activeTagList.length - 1].id === entries[activeTagList.length - 1]?.id &&
+          !forcePulse;
+
+        if (canAppendMore) {
+          const frag = document.createDocumentFragment();
+          for (let i = activeTagList.length; i < entries.length; i++) {
+            const card = createVisualTagCard(entries[i]);
+            card.style.setProperty('--stagger', String(Math.min(i - activeTagList.length, 12)));
+            frag.append(card);
+          }
+          activeTagGridEl.append(frag);
+          activeTagList = entries.slice();
+          lastGridKey = gridKey;
+          activeTagMoreWrap?.remove();
+          activeTagMoreWrap = null;
+          activeTagObserver?.disconnect();
+          activeTagObserver = null;
+          if (catalog?.hasMore && onLoadMore) {
+            activeTagMoreWrap = makeTagMoreNode(total, entries.length, onLoadMore);
+            tagListSlot.append(activeTagMoreWrap);
+          }
+        } else if (gridKey !== lastGridKey) {
           const isSwitch = lastNavKey !== '' && lastNavKey !== navKey;
           lastNavKey = navKey;
           lastGridKey = gridKey;
+          activeTagGridEl = null;
+          activeTagMoreWrap = null;
+          activeTagObserver?.disconnect();
+          activeTagObserver = null;
+          activeTagList = entries.slice();
 
           const gridNodes = [];
           if (entries.length) {
@@ -1246,23 +1349,12 @@
               if (idx < 20) card.style.setProperty('--stagger', String(idx));
               gridEl.append(card);
             }
+            activeTagGridEl = gridEl;
             gridNodes.push(gridEl);
 
             if (catalog?.hasMore && onLoadMore) {
-              const moreWrap = node('div', 'album-section-more');
-              const rem = Math.max(0, total - entries.length);
-              const moreBtn = button(`加载更多标签 (剩余 ${counts.format(rem)})`, () => onLoadMore(), 'album-section-action');
-              moreWrap.append(moreBtn);
-              gridNodes.push(moreWrap);
-              if (typeof IntersectionObserver === 'function') {
-                const io = new IntersectionObserver(ents => {
-                  if (ents.some(e => e.isIntersecting) && moreWrap.isConnected) {
-                    io.disconnect();
-                    onLoadMore();
-                  }
-                }, { rootMargin: '360px 0px' });
-                io.observe(moreWrap);
-              }
+              activeTagMoreWrap = makeTagMoreNode(total, entries.length, onLoadMore);
+              gridNodes.push(activeTagMoreWrap);
             }
           } else if (query) {
             gridNodes.push(empty('没有匹配的标签', '试试标签名称、英文原名或更短的关键词。', 'search',
@@ -1273,8 +1365,10 @@
             gridNodes.push(empty('这里还没有标签', '导入并完成自动打标后，标签会按分类汇总在此。', 'tags'));
           }
 
-          gridSlot.replaceChildren(...gridNodes);
-          if (isSwitch) pulseGrid();
+          tagListSlot.replaceChildren(...gridNodes);
+          if (isSwitch || forcePulse || exitedInline) pulseGrid();
+        } else if (exitedInline || forcePulse) {
+          pulseGrid();
         }
 
         syncDraftIndicators();
@@ -1283,16 +1377,26 @@
     return ws;
   }
 
+  const hostFolderSessions = new WeakMap();
+
   function renderHost(options) {
-    const {element, page, catalog, query} = options;
+    const {element, page, catalog, query, forcePulse = false} = options;
     if(page==='folders') {
+      const entries=catalog.items || [];
+      const folders=entries.filter(row=>normalize(row.name).includes(normalize(query)));
+      const foldersKey = JSON.stringify([
+        query || '',
+        folders.map(row => `${row.id}:${row.label}:${row.name}:${row.count}:${row.coverId}:${row.thumbnailVersion}`),
+      ]);
+      const prev = hostFolderSessions.get(element);
+      if (prev && prev.wrap.isConnected && prev.key === foldersKey && !forcePulse) {
+        return;
+      }
       const wrap = node('div','album-sections');
       const toCard = row => ({
         key:row.id, name:row.name, count:row.count,
         cover:row.coverId ? {src:(HostLibrary.preview||HostLibrary.thumbnail)(row.coverId,row.thumbnailVersion)} : null
       });
-      const entries=catalog.items || [];
-      const folders=entries.filter(row=>normalize(row.name).includes(normalize(query)));
       const cards=folders.map(row=>{
         const card=toCard(row);card.name=row.label;
         card.path=row.name.includes('/')?row.name.slice(0,row.name.lastIndexOf('/')):'';
@@ -1302,6 +1406,7 @@
       else wrap.append(query?empty('没有匹配的文件夹','试试文件夹名称或上级路径。','folder',button('清除搜索',options.onClearSearch)):
         empty('还没有导入文件夹','在导入设置中选择存放照片的文件夹。','folder',button('打开导入设置',options.onImport)));
       element.replaceChildren(wrap);
+      hostFolderSessions.set(element, { key: foldersKey, wrap });
     } else {
       renderHostTags(options);
     }
