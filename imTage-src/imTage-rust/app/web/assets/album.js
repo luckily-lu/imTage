@@ -981,12 +981,7 @@
     const mode=state.selectMode, trash=state.page==="trash";
     app.dataset.selecting=String(mode);
     dockLens.style.opacity="0";
-    for(const [id,button] of tiles){
-      if(mode)button.setAttribute("aria-pressed",String(state.selected.has(id)));
-      else button.removeAttribute("aria-pressed");
-      button.setAttribute("aria-label",(mode?"选择 ":"查看 ")+button.dataset.title);
-      button.title=button.dataset.title+(mode?" · 单击增减选择":" · 单击查看，双击多选");
-    }
+    for(const button of tiles.values())syncTileSelection(button,button.photo);
     $("batch").hidden=$("selection-actions").hidden=$("selection-hint").hidden=!mode;
     $("commands").hidden=$("navigation").hidden=mode;
     const tagHeading=$("tag-heading"),pageLabel=$("page-label");
@@ -1229,6 +1224,8 @@
   }
 
   function applyTileBox(b,box){
+    if(b._layoutBox===box)return;
+    b._layoutBox=box;
     b.style.cssText='left:'+box.x+'px;top:'+box.y+'px;width:'+box.w+'px;height:'+box.h+'px;--tile-delay:'+Math.min(200,Math.round((box.y%520)/520*190))+'ms';
   }
 
@@ -1271,9 +1268,19 @@
     }
   }
 
+  function syncTileSelection(b,p){
+    const mode=state.selectMode, selected=mode && state.selected.has(p.id);
+    if(b._selectMode===mode && b._selected===selected && b.dataset.title===p.title)return;
+    b._selectMode=mode;b._selected=selected;
+    b.dataset.title=p.title;
+    if(mode)b.setAttribute("aria-pressed",String(selected));
+    else b.removeAttribute("aria-pressed");
+    b.setAttribute("aria-label",(mode?"选择 ":"查看 ")+p.title);
+    b.title=p.title+(mode?" · 单击增减选择":" · 单击查看，双击多选");
+  }
+
   function syncTileState(b,p){
     b.photo=p;
-    b.dataset.title=p.title;
     const im=b.firstElementChild;
     const current=b._swapSrc||im.getAttribute("src");
     if(current!==p.src){
@@ -1319,10 +1326,7 @@
         next.src=p.src;
       }
     }
-    if(state.selectMode)b.setAttribute("aria-pressed",String(state.selected.has(p.id)));
-    else b.removeAttribute("aria-pressed");
-    b.setAttribute("aria-label",(state.selectMode?"选择 ":"查看 ")+p.title);
-    b.title=p.title+(state.selectMode?" · 单击增减选择":" · 单击查看，双击多选");
+    syncTileSelection(b,p);
   }
 
   function syncVisibleTiles(){

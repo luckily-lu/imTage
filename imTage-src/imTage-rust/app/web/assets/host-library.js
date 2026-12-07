@@ -65,6 +65,7 @@
 
   function create(onChange, visibleWallRows = () => 0) {
     const scopes = new Map();
+    const tagPageIds = new WeakMap();
     let active;
     let refreshTail = Promise.resolve(), queuedRefresh;
     let lastCategoryOrder = null;
@@ -262,18 +263,7 @@
           while (active === scope && !scope.abort.signal.aborted &&
             fresh.catalog.hasMore && fresh.catalog.items.length < previousTagCount) {
             try {
-              const params = {
-                ...fresh.params,
-                offset: String(fresh.catalog.items.length),
-                limit: '240',
-              };
-              const more = await json(endpoint('/v1/tags', params), {signal: scope.abort.signal});
-              if (active !== scope || scope.abort.signal.aborted) break;
-              const seen = new Set(fresh.catalog.items.map(t => t.id));
-              const appended = (more.items || []).filter(t => !seen.has(t.id));
-              fresh.catalog.items.push(...appended);
-              fresh.catalog.hasMore = Boolean(more.hasMore) && appended.length > 0;
-              fresh.catalog.total = more.total ?? fresh.catalog.items.length;
+              if (!await appendTags(fresh, scope)) fresh.catalog.hasMore = false;
             } catch (error) {
               if (error.name !== 'AbortError') fresh.error = error.message;
               break;
@@ -378,22 +368,29 @@
       Object.assign(scope,{revision:page.revision,cursor:page.nextCursor,done:!page.nextCursor});
       onChange();
     }
+    async function appendTags(scope, owner) {
+      const catalog = scope.catalog, start = catalog.items.length;
+      const params = {...scope.params, offset:String(start), limit:'240'};
+      const result = await json(endpoint('/v1/tags', params), {signal:owner.abort.signal});
+      if (active !== owner || owner.abort.signal.aborted) return;
+      let seen = tagPageIds.get(catalog);
+      if (!seen) {
+        seen = new Set(catalog.items.map(tag => tag.id));
+        tagPageIds.set(catalog, seen);
+      }
+      for (const tag of result.items || []) {
+        if (!seen.has(tag.id)) {
+          seen.add(tag.id);
+          catalog.items.push(tag);
+        }
+      }
+      catalog.hasMore = Boolean(result.hasMore);
+      catalog.total = result.total ?? catalog.items.length;
+      return catalog.items.length - start;
+    }
     async function loadMoreTags(scope = active) {
       if (!scope || scope.type !== 'tags' || !scope.catalog?.hasMore || scope.loadingMore) return false;
-      scope.loadingMore = (async () => {
-        const params = {
-          ...scope.params,
-          offset: String(scope.catalog.items.length),
-          limit: '240',
-        };
-        const result = await json(endpoint('/v1/tags', params), {signal: scope.abort.signal});
-        if (active !== scope || scope.abort.signal.aborted) return false;
-        const seen = new Set(scope.catalog.items.map(t => t.id));
-        scope.catalog.items.push(...(result.items || []).filter(t => !seen.has(t.id)));
-        scope.catalog.hasMore = Boolean(result.hasMore);
-        scope.catalog.total = result.total ?? scope.catalog.items.length;
-        return true;
-      })().catch(error => {
+      scope.loadingMore = appendTags(scope, scope).then(added => added !== undefined).catch(error => {
         if (error.name !== 'AbortError') scope.error = error.message;
         return false;
       }).finally(() => {

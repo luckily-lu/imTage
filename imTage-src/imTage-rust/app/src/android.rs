@@ -20,7 +20,6 @@ struct Bridge {
     trim: bool,
     back: bool,
     progress: Option<f32>,
-    right: bool,
     cancel_preview: bool,
     preview_applied: bool,
     resume: bool,
@@ -90,12 +89,6 @@ pub(super) fn font_scale() -> f32 {
     } else {
         1.
     }
-}
-pub(super) fn back_progress() -> Option<f32> {
-    BRIDGE.lock().unwrap().progress
-}
-pub(super) fn back_from_right() -> bool {
-    BRIDGE.lock().unwrap().right
 }
 fn node(
     ctx: &Context,
@@ -415,12 +408,11 @@ pub extern "system" fn Java_org_imtage_gallery_GalleryActivity_nativeBack(
     _: EnvUnowned<'_>,
     _: JClass<'_>,
     progress: f32,
-    right: jni::sys::jboolean,
+    _right: jni::sys::jboolean,
     cancelled: jni::sys::jboolean,
 ) {
     let mut b = BRIDGE.lock().unwrap();
     b.progress = (!cancelled).then_some(progress.clamp(0., 1.));
-    b.right = right;
     b.cancel_preview |= cancelled;
     repaint(&b);
 }

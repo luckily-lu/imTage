@@ -22,7 +22,7 @@ pub(super) fn page(
     let current = if spec.include_empty {
         None
     } else {
-        fetch_photos_by_ids(db, spec, &[id], true)?.remove(&id)
+        fetch_photos_by_ids(db, spec, &[id])?.remove(&id)
     };
     let Some(current) = current else {
         return Ok(json!({"anchored":false,"revision":rev,"items":[]}));
@@ -60,10 +60,7 @@ pub(super) fn page(
             where_sql.push("a0.weight_q>=?".into());
             args.push(Sql::Integer(weight));
         }
-        for &(tid, _) in &spec.include[1..] {
-            where_sql.push("exists(select 1 from assignments a where a.photo=p.id and a.tid=? and a.weight_q is not null)".into());
-            args.push(Sql::Integer(tid));
-        }
+        require_tags(&spec.include[1..], &mut where_sql, &mut args);
         "assignments a0 join photos p on p.id=a0.photo"
     } else {
         "photos p"
@@ -97,7 +94,7 @@ pub(super) fn page(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let has_previous = ids.len() > width;
     ids.truncate(width);
-    let mut fetched = fetch_photos_by_ids(db, spec, &ids, true)?;
+    let mut fetched = fetch_photos_by_ids(db, spec, &ids)?;
     let mut items: Vec<_> = ids
         .iter()
         .rev()

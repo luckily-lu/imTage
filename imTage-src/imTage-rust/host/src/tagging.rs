@@ -1013,11 +1013,12 @@ fn store_batch_results(
                 tid
             };
             let sq = stats::score_to_q(score);
-            tx.execute(
+            tx.prepare_cached(
                 "insert into assignments(photo,tid,score_q,manual,weight_q) values(?1,?2,?3,0,?3)
                  on conflict(photo,tid) do update set
                    score_q=excluded.score_q,
-                   weight_q=case when assignments.manual=1 then 10001 when assignments.manual=0 then excluded.score_q else null end",
+                   weight_q=case when assignments.manual=1 then 10001 when assignments.manual=0 then excluded.score_q else null end"
+            )?.execute(
                 params![id, tid, sq],
             )?;
         }

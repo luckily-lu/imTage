@@ -76,7 +76,11 @@ fn check_jpeg(bytes: &[u8]) -> Result<()> {
             continue;
         }
         if rest[1] == 0xda {
-            ensure!(rest.windows(2).any(|w| w == [0xff, 0xd9]), "truncated_jpeg");
+            // The EOI normally occupies the final two bytes. Trailing metadata is allowed.
+            ensure!(
+                rest.windows(2).rev().any(|w| w == [0xff, 0xd9]),
+                "truncated_jpeg"
+            );
             return Ok(());
         }
         let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));

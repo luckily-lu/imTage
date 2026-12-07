@@ -420,7 +420,8 @@ pub struct Host {
     pub aliases: HashMap<String, Vec<String>>,
     pub tag_cache: RwLock<HashMap<String, (i64, bool)>>,
     pub tid_cats: RwLock<HashMap<i64, Vec<(String, String)>>>,
-    pub global_tags: Mutex<Option<(String, Arc<crate::browse::TagCatalog>)>>,
+    // Keep one global catalog and the most recently browsed folder tree.
+    pub tag_catalogs: Mutex<[Option<Arc<crate::browse::TagCatalog>>; 2]>,
     pub queries: crate::query_cancel::Registry,
     pub random_ranks: Mutex<Option<(String, Arc<Vec<(u64, i64)>>)>>,
     pub folder_tags_cache: Mutex<VecDeque<(String, Value)>>,
@@ -501,7 +502,7 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
     )?;
     if !has_photos {
         db.execute_batch(include_str!("schema.sql"))?;
-        db.execute_batch("pragma user_version=3;")?;
+        db.execute_batch("pragma user_version=4;")?;
         return Ok(());
     }
     if user_version < 2 {
@@ -583,6 +584,13 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
         db.execute_batch("pragma user_version=3;")?;
     } else {
         db.execute_batch(include_str!("schema.sql"))?;
+    }
+    if user_version < 4 {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "insert into tags_text_fts(tags_text_fts) values('rebuild'); pragma user_version=4;",
+        )?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -762,7 +770,7 @@ impl Host {
             aliases,
             tag_cache: RwLock::new(tag_cache_map),
             tid_cats: RwLock::new(tid_cats_map),
-            global_tags: Mutex::new(None),
+            tag_catalogs: Mutex::new([None, None]),
             queries: Default::default(),
             random_ranks: Mutex::new(None),
             folder_tags_cache: Mutex::new(VecDeque::with_capacity(16)),

@@ -1,7 +1,7 @@
 use crate::{stats, store::*};
 use anyhow::{Context, Result, bail, ensure};
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader};
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as Sql};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -801,21 +801,6 @@ pub fn file_stamp(path: &Path) -> Result<(i64, i64)> {
     ))
 }
 
-fn read_and_hash(path: &Path) -> Result<(Vec<u8>, String)> {
-    let meta = path.metadata()?;
-    ensure!(meta.len() > 0 && meta.len() <= BYTE_LIMIT, "图片体积超过 32 MiB 上限");
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    File::open(path)?
-        .take(BYTE_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        !bytes.is_empty() && bytes.len() as u64 <= BYTE_LIMIT,
-        "图片体积超过 32 MiB 上限"
-    );
-    let sha = hex::encode(Sha256::digest(&bytes));
-    Ok((bytes, sha))
-}
-
 fn file_sha256(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -1416,6 +1401,20 @@ enum WalkMsg {
     WalkError(String),
 }
 
+struct PriorPhoto {
+    id: i64,
+    bytes: i64,
+    mtime: i64,
+    missing: bool,
+    thumb_version: i64,
+    archived: i64,
+    cl_done: i64,
+    sha: String,
+    pack: Option<i64>,
+    offset: Option<i64>,
+    length: Option<i64>,
+}
+
 struct DecodeJob {
     path: PathBuf,
     path_text: String,
@@ -1423,8 +1422,8 @@ struct DecodeJob {
     file_name: String,
     bytes: i64,
     mtime: i64,
-    existing: Option<(i64, i64, i64, bool, i64, i64, i64, String)>, // id, old_b, old_m, missing, v, archived, cl_done, old_sha
-    needs_decode: bool,
+    existing: Option<PriorPhoto>,
+    hash_only: bool,
 }
 
 #[allow(clippy::type_complexity)]
@@ -1600,15 +1599,6 @@ fn scan(
                     WalkMsg::Paths(p) => p,
                 };
 
-                struct Prepped {
-                    path: PathBuf,
-                    path_text: String,
-                    lower_key: String,
-                    folder_rel: String,
-                    file_name: String,
-                    bytes: i64,
-                    mtime: i64,
-                }
                 let mut valid = Vec::with_capacity(paths.len());
                 for path in paths {
                     if !verified_source(&path) {
@@ -1651,15 +1641,15 @@ fn scan(
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
-                    let lower_key = path_text.to_lowercase();
-                    valid.push(Prepped {
+                    valid.push(DecodeJob {
                         path,
                         path_text,
-                        lower_key,
                         folder_rel: rel_parent,
                         file_name,
                         bytes,
                         mtime,
+                        existing: None,
+                        hash_only: false,
                     });
                 }
 
@@ -1667,150 +1657,67 @@ fn scan(
                     continue;
                 }
 
-                #[allow(clippy::type_complexity)]
-                type PriorRow = (
-                    i64,
-                    i64,
-                    i64,
-                    bool,
-                    i64,
-                    i64,
-                    i64,
-                    String,
-                    Option<i64>,
-                    Option<i64>,
-                    Option<i64>,
-                );
-                let mut existing_map: HashMap<String, PriorRow> = HashMap::with_capacity(valid.len());
-                let placeholders: String = (0..valid.len()).map(|_| "?").collect::<Vec<_>>().join(",");
+                let mut existing = HashMap::with_capacity(valid.len());
+                let placeholders = std::iter::repeat_n("?", valid.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
                 let sql = format!(
-                    "select id, path, bytes, mtime, missing, thumb_version, archived, cl_done, sha256, pack, off, len
+                    "select id,path,bytes,mtime,missing,thumb_version,archived,cl_done,sha256,pack,off,len
                      from photos where path in ({placeholders})"
                 );
-                let args: Vec<Sql> = valid
-                    .iter()
-                    .map(|p| Sql::Text(p.path_text.clone()))
-                    .collect();
-                if let Ok(mut stmt) = db.prepare(&sql) {
-                    if let Ok(mut rows) = stmt.query(params_from_iter(args)) {
-                        while let Ok(Some(r)) = rows.next() {
-                            let path_str: String = r.get(1).unwrap_or_default();
-                            if let (
-                                Ok(id),
-                                Ok(b),
-                                Ok(m),
-                                Ok(missing),
-                                Ok(v),
-                                Ok(archived),
-                                Ok(cl_done),
-                                Ok(sha),
-                                Ok(pack),
-                                Ok(off),
-                                Ok(len),
-                            ) = (
-                                r.get(0),
-                                r.get(2),
-                                r.get(3),
-                                r.get(4),
-                                r.get(5),
-                                r.get(6),
-                                r.get(7),
-                                r.get(8),
-                                r.get(9),
-                                r.get(10),
-                                r.get(11),
-                            ) {
-                                existing_map.insert(
-                                    path_str.to_lowercase(),
-                                    (id, b, m, missing, v, archived, cl_done, sha, pack, off, len),
-                                );
-                            }
-                        }
+                if let Ok(mut stmt) = db.prepare_cached(&sql) {
+                    let paths = params_from_iter(valid.iter().map(|job| &job.path_text));
+                    if let Ok(rows) = stmt.query_map(paths, |r| {
+                        let path = r.get::<_, String>(1)?.to_lowercase();
+                        let photo = PriorPhoto {
+                            id: r.get(0)?,
+                            bytes: r.get(2)?,
+                            mtime: r.get(3)?,
+                            missing: r.get(4)?,
+                            thumb_version: r.get(5)?,
+                            archived: r.get(6)?,
+                            cl_done: r.get(7)?,
+                            sha: r.get(8)?,
+                            pack: r.get(9)?,
+                            offset: r.get(10)?,
+                            length: r.get(11)?,
+                        };
+                        Ok((path, photo))
+                    }) {
+                        existing.extend(rows.flatten());
                     }
                 }
 
-                for item in valid {
+                for mut job in valid {
                     if cancelled() {
                         break;
                     }
-                    if let Some((id, b, m, missing, v, archived, cl_done, old_sha, pack, off, len)) =
-                        existing_map.remove(&item.lower_key)
+                    job.existing = existing.remove(&job.path_text.to_lowercase());
+                    if let Some(old) = &job.existing
+                        && old.bytes == job.bytes
+                        && old.mtime == job.mtime
+                        && thumb_available(&host_ref.data, old.pack, old.offset, old.length, old.thumb_version)
                     {
-                        if b == item.bytes && m == item.mtime {
-                            let has_thumb = thumb_available(&host_ref.data, pack, off, len, v);
-                            if has_thumb && archived == 0 && !missing {
-                                if old_sha.is_empty() {
-                                    let job = DecodeJob {
-                                        path: item.path,
-                                        path_text: item.path_text,
-                                        folder_rel: item.folder_rel,
-                                        file_name: item.file_name,
-                                        bytes: item.bytes,
-                                        mtime: item.mtime,
-                                        existing: Some((
-                                            id, b, m, missing, v, archived, cl_done, old_sha,
-                                        )),
-                                        needs_decode: false,
-                                    };
-                                    let _ = decode_tx.send(job);
-                                } else {
-                                    let _ = cls_commit_tx.send(CommitItem::Skip {
-                                        id,
-                                        needs_tag: cl_done == 0,
-                                    });
+                        if old.sha.is_empty() {
+                            job.hash_only = true;
+                        } else {
+                            let item = if old.archived == 0 && !old.missing {
+                                CommitItem::Skip { id: old.id, needs_tag: old.cl_done == 0 }
+                            } else {
+                                CommitItem::Tier1Wake {
+                                    id: old.id,
+                                    folder_rel: job.folder_rel,
+                                    file_name: job.file_name,
+                                    archived: old.archived,
+                                    cl_done: old.cl_done,
+                                    sha: None,
                                 }
-                                continue;
-                            }
-                            if has_thumb {
-                                if old_sha.is_empty() {
-                                    let job = DecodeJob {
-                                        path: item.path,
-                                        path_text: item.path_text,
-                                        folder_rel: item.folder_rel,
-                                        file_name: item.file_name,
-                                        bytes: item.bytes,
-                                        mtime: item.mtime,
-                                        existing: Some((
-                                            id, b, m, missing, v, archived, cl_done, old_sha,
-                                        )),
-                                        needs_decode: false,
-                                    };
-                                    let _ = decode_tx.send(job);
-                                } else {
-                                    let _ = cls_commit_tx.send(CommitItem::Tier1Wake {
-                                        id,
-                                        folder_rel: item.folder_rel,
-                                        file_name: item.file_name,
-                                        archived,
-                                        cl_done,
-                                        sha: None,
-                                    });
-                                }
-                                continue;
-                            }
+                            };
+                            let _ = cls_commit_tx.send(item);
+                            continue;
                         }
-                        let _ = decode_tx.send(DecodeJob {
-                            path: item.path,
-                            path_text: item.path_text,
-                            folder_rel: item.folder_rel,
-                            file_name: item.file_name,
-                            bytes: item.bytes,
-                            mtime: item.mtime,
-                            existing: Some((id, b, m, missing, v, archived, cl_done, old_sha)),
-                            needs_decode: true,
-                        });
-                    } else {
-                        let _ = decode_tx.send(DecodeJob {
-                            path: item.path,
-                            path_text: item.path_text,
-                            folder_rel: item.folder_rel,
-                            file_name: item.file_name,
-                            bytes: item.bytes,
-                            mtime: item.mtime,
-                            existing: None,
-                            needs_decode: true,
-                        });
                     }
+                    let _ = decode_tx.send(job);
                 }
             }
             drop(decode_tx);
@@ -1833,111 +1740,52 @@ fn scan(
                     };
                     let Ok(djob) = job else { break };
 
-                    if let Some((id, b, m, missing, _v, archived, cl_done, old_sha)) =
-                        djob.existing
-                    {
-                        if !djob.needs_decode {
-                            // Hash-only path for existing file without sha256
-                            let sha = file_sha256(&djob.path).ok();
-                            if archived == 0 && !missing {
-                                // Only update sha if unchanged
-                                let _ = tx.send(CommitItem::Tier1Wake {
-                                    id,
-                                    folder_rel: djob.folder_rel,
-                                    file_name: djob.file_name,
-                                    archived,
-                                    cl_done,
-                                    sha,
-                                });
-                            } else {
-                                let _ = tx.send(CommitItem::Tier1Wake {
-                                    id,
-                                    folder_rel: djob.folder_rel,
-                                    file_name: djob.file_name,
-                                    archived,
-                                    cl_done,
-                                    sha,
-                                });
-                            }
-                            continue;
-                        }
-
-                        if b == djob.bytes && m == djob.mtime {
-                            // Rebuild thumb only, keep tags
-                            let res = (|| -> Result<CommitItem> {
-                                let (raw, sha_calc) = read_and_hash(&djob.path)?;
-                                let (_, _, _, webp) = decode_and_thumb_from_bytes(&raw)?;
-                                ensure!(
-                                    file_stamp(&djob.path)? == (djob.bytes, djob.mtime),
-                                    "生成缩略图期间原图已更改"
-                                );
-                                Ok(CommitItem::RebuildThumb {
-                                    id,
-                                    folder_rel: djob.folder_rel,
-                                    file_name: djob.file_name,
-                                    archived,
-                                    cl_done,
-                                    sha: if old_sha.is_empty() {
-                                        Some(sha_calc)
-                                    } else {
-                                        None
-                                    },
-                                    webp,
-                                })
-                            })();
-                            match res {
-                                Ok(item) => {
-                                    let _ = tx.send(item);
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(CommitItem::Error {
-                                        path: Some(djob.path),
-                                        msg: format!("{e:#}"),
-                                    });
-                                }
-                            }
-                        } else {
-                            // File content changed on disk
-                            let res = (|| -> Result<CommitItem> {
-                                let (raw, sha) = read_and_hash(&djob.path)?;
-                                let (width, height, format, webp) =
-                                    decode_and_thumb_from_bytes(&raw)?;
-                                ensure!(
-                                    file_stamp(&djob.path)? == (djob.bytes, djob.mtime),
-                                    "生成缩略图期间原图已更改"
-                                );
-                                Ok(CommitItem::Changed {
-                                    id,
-                                    folder_rel: djob.folder_rel,
-                                    file_name: djob.file_name,
-                                    width,
-                                    height,
-                                    bytes: djob.bytes,
-                                    format,
-                                    mtime: djob.mtime,
-                                    archived,
-                                    sha,
-                                    webp,
-                                })
-                            })();
-                            match res {
-                                Ok(item) => {
-                                    let _ = tx.send(item);
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(CommitItem::Error {
-                                        path: Some(djob.path),
-                                        msg: format!("{e:#}"),
-                                    });
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Brand new path: single-pass read+hash, check Tier-2 archived match before decoding WebP!
                     let res = (|| -> Result<CommitItem> {
-                        let (raw, sha) = read_and_hash(&djob.path)?;
+                        if let Some(old) = &djob.existing {
+                            if djob.hash_only {
+                                return Ok(CommitItem::Tier1Wake {
+                                    id: old.id,
+                                    folder_rel: djob.folder_rel,
+                                    file_name: djob.file_name,
+                                    archived: old.archived,
+                                    cl_done: old.cl_done,
+                                    sha: file_sha256(&djob.path).ok(),
+                                });
+                            }
+                            let raw = read_image_bytes(&djob.path)?;
+                            let (width, height, format, webp) = decode_and_thumb_from_bytes(&raw)?;
+                            ensure!(
+                                file_stamp(&djob.path)? == (djob.bytes, djob.mtime),
+                                "生成缩略图期间原图已更改"
+                            );
+                            if old.bytes == djob.bytes && old.mtime == djob.mtime {
+                                return Ok(CommitItem::RebuildThumb {
+                                    id: old.id,
+                                    folder_rel: djob.folder_rel,
+                                    file_name: djob.file_name,
+                                    archived: old.archived,
+                                    cl_done: old.cl_done,
+                                    sha: old.sha.is_empty().then(|| hex::encode(Sha256::digest(&raw))),
+                                    webp,
+                                });
+                            }
+                            return Ok(CommitItem::Changed {
+                                id: old.id,
+                                folder_rel: djob.folder_rel,
+                                file_name: djob.file_name,
+                                width,
+                                height,
+                                bytes: djob.bytes,
+                                format,
+                                mtime: djob.mtime,
+                                archived: old.archived,
+                                sha: hex::encode(Sha256::digest(&raw)),
+                                webp,
+                            });
+                        }
+
+                        let raw = read_image_bytes(&djob.path)?;
+                        let sha = hex::encode(Sha256::digest(&raw));
                         if has_arch.load(Ordering::Relaxed) {
                             let db = host.read_db()?;
                             let cands: Vec<(

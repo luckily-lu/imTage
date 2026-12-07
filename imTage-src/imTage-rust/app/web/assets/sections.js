@@ -36,31 +36,6 @@
     return img;
   }
 
-  function enableWheelHorizontal(strip) {
-    let remainder = 0;
-    strip.addEventListener('wheel', event => {
-      const vertical = event.deltaY;
-      if (event.ctrlKey || event.metaKey || event.shiftKey || !event.cancelable ||
-          !vertical || Math.abs(event.deltaX) >= Math.abs(vertical)) {
-        remainder = 0;
-        return;
-      }
-      const left = strip.scrollLeft;
-      const end = strip.scrollWidth - strip.clientWidth;
-      if (end <= 0 || (vertical > 0 && left >= end - 0.5) || (vertical < 0 && left <= 0.5)) {
-        remainder = 0;
-        return;
-      }
-      let delta = vertical;
-      if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) delta *= parseFloat(getComputedStyle(strip).lineHeight) || 16;
-      if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) delta *= strip.clientWidth;
-      event.preventDefault();
-      const target = Math.max(0, Math.min(end, left + delta + remainder));
-      strip.scrollLeft = target;
-      remainder = target - strip.scrollLeft;
-    }, { passive: false });
-  }
-
   const normalize = (text) => text.normalize('NFKC').toLocaleLowerCase().trim();
   function node(name, className, text) {
     const result = document.createElement(name);
@@ -129,7 +104,8 @@
     let rendered = appendChunk(0, 120);
     if (rendered < items.length) {
       const sentinel = node('div', 'album-section-more');
-      const moreBtn = button(`加载更多 (${counts.format(items.length - rendered)})`, () => {
+      let observer = null;
+      function loadMore() {
         sentinel.remove();
         rendered = appendChunk(rendered, 120);
         if (rendered < items.length) {
@@ -138,22 +114,13 @@
         } else {
           observer?.disconnect();
         }
-      }, 'album-section-link');
+      }
+      const moreBtn = button(`加载更多 (${counts.format(items.length - rendered)})`, loadMore, 'album-section-link');
       sentinel.append(moreBtn);
       result.append(sentinel);
-      let observer = null;
       if (typeof IntersectionObserver === 'function') {
         observer = new IntersectionObserver(entries => {
-          if (entries.some(e => e.isIntersecting) && sentinel.isConnected) {
-            sentinel.remove();
-            rendered = appendChunk(rendered, 120);
-            if (rendered < items.length) {
-              moreBtn.textContent = `加载更多 (${counts.format(items.length - rendered)})`;
-              result.append(sentinel);
-            } else {
-              observer.disconnect();
-            }
-          }
+          if (entries.some(e => e.isIntersecting) && sentinel.isConnected) loadMore();
         }, { rootMargin: '400px 0px' });
         observer.observe(sentinel);
       }
@@ -176,226 +143,6 @@
     );
     if (action) result.append(action);
     return result;
-  }
-
-  function renderTreeSidebar({ tree = [], totalTags = 0, bookmarkCount = 0, path = [], saved = false, query = '', onSelect }) {
-    const aside = node('aside', 'tag-tree-col');
-    aside.setAttribute('aria-label', '标签分类');
-
-    const mkBtn = (label, countText, onClick, cls = 'tag-tree-btn') => {
-      const btn = node('button', cls);
-      btn.type = 'button';
-      const nameSpan = node('span', 'tag-tree-name', label);
-      nameSpan.title = label;
-      const numSpan = node('span', 'tag-tree-num', countText);
-      btn.append(nameSpan, numSpan);
-      btn.addEventListener('click', () => onClick());
-      return { btn, numSpan };
-    };
-
-    const allRow = mkBtn('全部标签', totalTags > 0 ? counts.format(totalTags) : '', () => onSelect([], false));
-    const savedRow = mkBtn('已收藏', bookmarkCount > 0 ? counts.format(bookmarkCount) : '0', () => onSelect([], true));
-    const topGroup = node('div', 'tag-tree-group');
-    topGroup.append(allRow.btn, savedRow.btn);
-    aside.append(topGroup);
-
-    const sep = node('div', 'tag-tree-sep');
-    const catGroup = node('div', 'tag-tree-group');
-    aside.append(sep, catGroup);
-
-    let lastTreeKey = '';
-    const branches = [];
-
-    function sync(next) {
-      const nextTree = next.tree || [];
-      const nextTotal = next.totalTags ?? 0;
-      const nextBm = next.bookmarkCount ?? 0;
-      const nextPath = next.path || [];
-      const nextSaved = Boolean(next.saved);
-      const nextQuery = next.query || '';
-      if (next.onSelect) onSelect = next.onSelect;
-
-      allRow.numSpan.textContent = nextTotal > 0 ? counts.format(nextTotal) : '';
-      savedRow.numSpan.textContent = nextBm > 0 ? counts.format(nextBm) : '0';
-
-      const isAll = !nextSaved && !nextPath.length && !nextQuery;
-      if (isAll) allRow.btn.setAttribute('aria-current', 'true');
-      else allRow.btn.removeAttribute('aria-current');
-      if (nextSaved && !nextQuery) savedRow.btn.setAttribute('aria-current', 'true');
-      else savedRow.btn.removeAttribute('aria-current');
-
-      const treeKey = JSON.stringify(nextTree.map(c => [c.id, c.tagCount, (c.subcategories || []).map(s => [s.id, s.tagCount])]));
-      if (treeKey !== lastTreeKey) {
-        lastTreeKey = treeKey;
-        branches.length = 0;
-        catGroup.replaceChildren();
-        sep.hidden = !nextTree.length;
-        for (const cat of nextTree) {
-          const wrap = node('div', 'tag-tree-branch');
-          const catBtn = mkBtn(cat.name, cat.tagCount ? counts.format(cat.tagCount) : '', () => onSelect([cat.id], false));
-          wrap.append(catBtn.btn);
-          const subButtons = [];
-          let subWrap = null;
-          if (cat.subcategories?.length) {
-            subWrap = node('div', 'tag-sub-wrap');
-            const subList = node('div', 'tag-sub-list');
-            for (const sub of cat.subcategories) {
-              const subBtn = mkBtn(
-                sub.name,
-                sub.tagCount ? counts.format(sub.tagCount) : '',
-                () => onSelect([cat.id, sub.id], false),
-                'tag-tree-btn is-sub'
-              );
-              subButtons.push({ id: sub.id, btn: subBtn.btn });
-              subList.append(subBtn.btn);
-            }
-            subWrap.append(subList);
-            wrap.append(subWrap);
-          }
-          branches.push({ id: cat.id, btn: catBtn.btn, subWrap, subButtons });
-          catGroup.append(wrap);
-        }
-      }
-
-      for (const b of branches) {
-        const active = !nextSaved && !nextQuery && nextPath[0] === b.id;
-        if (active && !nextPath[1]) b.btn.setAttribute('aria-current', 'true');
-        else b.btn.removeAttribute('aria-current');
-        if (b.subWrap) {
-          b.subWrap.classList.toggle('is-open', active);
-          b.subWrap.inert = !active;
-          for (const sb of b.subButtons) {
-            if (active && nextPath[1] === sb.id) sb.btn.setAttribute('aria-current', 'true');
-            else sb.btn.removeAttribute('aria-current');
-          }
-        }
-      }
-    }
-
-    aside.addEventListener('keydown', e => {
-      if (e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
-      const btn = e.target.closest('.tag-tree-btn');
-      if (!btn) return;
-      const visibleBtns = [...aside.querySelectorAll('.tag-tree-btn')].filter(el => {
-        const sw = el.closest('.tag-sub-wrap');
-        return !sw || sw.classList.contains('is-open');
-      });
-      const idx = visibleBtns.indexOf(btn);
-      if (idx < 0) return;
-      const next = visibleBtns[e.key === 'ArrowDown' ? (idx + 1) % visibleBtns.length : (idx - 1 + visibleBtns.length) % visibleBtns.length];
-      e.preventDefault();
-      next?.focus({ preventScroll: true });
-    });
-
-    sync({ tree, totalTags, bookmarkCount, path, saved, query, onSelect });
-    aside._syncTree = sync;
-    return aside;
-  }
-
-  function renderTagCell(tag, options) {
-    const {
-      included = false,
-      excluded = false,
-      showCategory = false,
-      visual = false,
-      onClick,
-      onDoubleClick,
-      onOpen,
-      onExclude,
-      onBookmark,
-    } = options;
-    const cell = node('div', visual ? 'tag-cell is-visual' : 'tag-cell');
-    cell.dataset.tagId = tag.id;
-    if (included) cell.classList.add('is-included');
-    if (excluded) cell.classList.add('is-excluded');
-    if (tag.bookmarked) cell.classList.add('is-bookmarked');
-
-    const main = node('button', 'tag-cell-main');
-    main.type = 'button';
-    main.title = tag.name + (onOpen ? '（单击加入筛选 · 双击直接查看）' : '');
-
-    if (visual) {
-      const thumbBox = node('span', 'tag-cell-thumb');
-      thumbBox.append(icon('tags', 15));
-      const img = thumbImage(tag.coverId, tag.thumbnailVersion);
-      if (img) thumbBox.append(img);
-      const badge = node('span', 'tag-cell-badge');
-      badge.setAttribute('aria-hidden', 'true');
-      thumbBox.append(badge);
-      main.append(thumbBox);
-    }
-
-    const textWrap = node('span', 'tag-cell-text');
-    textWrap.append(node('span', 'tag-cell-name', tag.name));
-    if (visual) {
-      const metaParts = [`${counts.format(tag.count ?? 0)} 张`];
-      if (showCategory && tag.category && tag.category !== '其他') {
-        metaParts.push(tag.subcategory && tag.subcategory !== '未分类' ? tag.subcategory : tag.category);
-      }
-      textWrap.append(node('span', 'tag-cell-cat', metaParts.join(' · ')));
-    } else if (showCategory && tag.category) {
-      const catLabel = tag.subcategory && tag.subcategory !== '未分类'
-        ? `${tag.category} · ${tag.subcategory}`
-        : tag.category;
-      textWrap.append(node('span', 'tag-cell-cat', catLabel));
-    }
-    main.append(textWrap);
-    if (!visual) {
-      main.append(node('span', 'tag-cell-count', counts.format(tag.count ?? 0)));
-    }
-
-    main.addEventListener('click', () => onClick?.(tag));
-    if (onDoubleClick) {
-      main.addEventListener('dblclick', e => {
-        e.preventDefault();
-        onDoubleClick(tag);
-      });
-    }
-    cell.append(main);
-
-    if (onOpen || onExclude || onBookmark) {
-      const acts = node('span', 'tag-cell-acts');
-      if (onOpen) {
-        const go = node('button', 'tag-cell-act is-open');
-        go.type = 'button';
-        go.title = `直接查看「${tag.name}」`;
-        go.setAttribute('aria-label', go.title);
-        go.innerHTML = window.albumIcon('arrowRight', 13) || '→';
-        go.addEventListener('click', e => {
-          e.stopPropagation();
-          onOpen(tag);
-        });
-        acts.append(go);
-      }
-      if (onExclude) {
-        const ex = node('button', 'tag-cell-act is-exclude');
-        ex.type = 'button';
-        ex.setAttribute('aria-pressed', String(excluded));
-        ex.title = excluded ? '取消排除' : '排除此标签';
-        ex.setAttribute('aria-label', excluded ? `取消排除「${tag.name}」` : `排除标签「${tag.name}」`);
-        ex.innerHTML = window.albumIcon('minus', 13) || '−';
-        ex.addEventListener('click', e => {
-          e.stopPropagation();
-          onExclude(tag);
-        });
-        acts.append(ex);
-      }
-      if (onBookmark) {
-        const star = node('button', 'tag-cell-act is-star');
-        star.type = 'button';
-        star.setAttribute('aria-pressed', String(Boolean(tag.bookmarked)));
-        star.title = tag.bookmarked ? '取消收藏标签' : '收藏标签';
-        star.setAttribute('aria-label', `${tag.bookmarked ? '取消收藏' : '收藏'}标签「${tag.name}」`);
-        star.innerHTML = window.albumIcon('star', 13) || '★';
-        star.addEventListener('click', e => {
-          e.stopPropagation();
-          onBookmark(tag);
-        });
-        acts.append(star);
-      }
-      cell.append(acts);
-    }
-    return cell;
   }
 
   function renderComposerChips(container, { include, exclude, onFlip, onRemove }) {
@@ -428,13 +175,6 @@
       ...exclude.map(t => buildOrReuse(t, true)),
     ];
     container.replaceChildren(...nextNodes);
-  }
-
-  function formatMatchCount(state) {
-    if (!state || state.loading) return '正在统计…';
-    if (state.count === null || state.count === undefined) return '';
-    const num = counts.format(state.count);
-    return state.exact === false ? `匹配 ${num}+ 张照片` : `匹配 ${num} 张照片`;
   }
 
   function attachMomentumRail(wrapEl, railEl) {
@@ -1380,10 +1120,11 @@
   const hostFolderSessions = new WeakMap();
 
   function renderHost(options) {
-    const {element, page, catalog, query, forcePulse = false} = options;
+    const {element, page, catalog, query = '', forcePulse = false} = options;
     if(page==='folders') {
       const entries=catalog.items || [];
-      const folders=entries.filter(row=>normalize(row.name).includes(normalize(query)));
+      const needle=normalize(query);
+      const folders=entries.filter(row=>normalize(row.name).includes(needle));
       const foldersKey = JSON.stringify([
         query || '',
         folders.map(row => `${row.id}:${row.label}:${row.name}:${row.count}:${row.coverId}:${row.thumbnailVersion}`),
