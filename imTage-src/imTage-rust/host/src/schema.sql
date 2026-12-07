@@ -65,6 +65,19 @@ create table if not exists tags(
  bookmark integer not null default 0,
  version integer not null default 1
 );
+create virtual table if not exists tags_text_fts using fts5(
+ id, name, aliases, content='tags', content_rowid='tid', tokenize='trigram'
+);
+create trigger if not exists tags_text_ai after insert on tags begin
+ insert into tags_text_fts(rowid,id,name,aliases) values(new.tid,new.id,new.name,new.aliases);
+end;
+create trigger if not exists tags_text_ad after delete on tags begin
+ insert into tags_text_fts(tags_text_fts,rowid,id,name,aliases) values('delete',old.tid,old.id,old.name,old.aliases);
+end;
+create trigger if not exists tags_text_au after update of tid,id,name,aliases on tags begin
+ insert into tags_text_fts(tags_text_fts,rowid,id,name,aliases) values('delete',old.tid,old.id,old.name,old.aliases);
+ insert into tags_text_fts(rowid,id,name,aliases) values(new.tid,new.id,new.name,new.aliases);
+end;
 create table if not exists categories(
  tid integer not null references tags(tid) on delete cascade,
  cat text not null,

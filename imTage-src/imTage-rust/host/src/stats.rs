@@ -221,29 +221,12 @@ pub fn apply_folder_delta(
         }
     }
 
-    if let Some(n) = new {
-        if n.is_visible() && n.thumb_version > 0 {
-            ensure_folder_stats_row(tx, n.folder)?;
-            let cur: Option<(Option<i64>, i64)> = tx
-                .query_row(
-                    "select cover_photo, cover_imported from folder_stats where folder=?",
-                    [n.folder],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let should_set = match cur {
-                None | Some((None, _)) => true,
-                Some((Some(cid), cimp)) => {
-                    cid == n.id || (n.imported, n.id) > (cimp, cid)
-                }
-            };
-            if should_set {
-                tx.execute(
-                    "update folder_stats set cover_photo=?, cover_imported=?, cover_thumb=? where folder=?",
-                    params![n.id, n.imported, n.thumb_version, n.folder],
-                )?;
-            }
-        }
+    if let Some(n) = new.filter(|p| p.is_visible() && p.thumb_version > 0) {
+        // Every affected folder already has a row. Compare and replace its cover in one lookup.
+        tx.prepare_cached(
+            "update folder_stats set cover_photo=?1, cover_imported=?2, cover_thumb=?3 where folder=?4
+             and (cover_photo is null or cover_photo=?1 or (cover_imported,cover_photo)<(?2,?1))"
+        )?.execute(params![n.id, n.imported, n.thumb_version, n.folder])?;
     }
     Ok(())
 }
@@ -334,6 +317,25 @@ pub fn recompute_category_cover(tx: &Connection, cat: &str, sub: &str) -> Result
     Ok(())
 }
 
+fn category_weights(
+    host: &Host,
+    tx: &Connection,
+    tags: &[(i64, i64)],
+) -> Result<HashMap<(String, String), i64>> {
+    let mut weights: HashMap<_, i64> = HashMap::new();
+    for &(tid, weight) in tags {
+        for (cat, sub) in host.categories_for_tid(tx, tid)? {
+            for key in [(cat.clone(), String::new()), (cat, sub)] {
+                weights
+                    .entry(key)
+                    .and_modify(|w| *w = (*w).max(weight))
+                    .or_insert(weight);
+            }
+        }
+    }
+    Ok(weights)
+}
+
 pub fn apply_photo_tag_diff(
     host: &Host,
     tx: &Connection,
@@ -341,39 +343,17 @@ pub fn apply_photo_tag_diff(
     old_tags: &[(i64, i64)],
     new_tags: &[(i64, i64)],
 ) -> Result<()> {
+    if old_tags == new_tags {
+        return Ok(());
+    }
     let old_map: HashMap<i64, i64> = old_tags.iter().copied().collect();
     let new_map: HashMap<i64, i64> = new_tags.iter().copied().collect();
     let mut all_tids: HashSet<i64> = old_map.keys().copied().collect();
     all_tids.extend(new_map.keys().copied());
 
     let can_cover = photo.thumb_version > 0;
-    let mut old_cats: HashMap<(String, String), i64> = HashMap::new();
-    let mut new_cats: HashMap<(String, String), i64> = HashMap::new();
-
-    for (tid, wq) in old_tags {
-        for (cat, sub) in host.categories_for_tid(tx, *tid)? {
-            old_cats
-                .entry((cat.clone(), String::new()))
-                .and_modify(|v| *v = (*v).max(*wq))
-                .or_insert(*wq);
-            old_cats
-                .entry((cat, sub))
-                .and_modify(|v| *v = (*v).max(*wq))
-                .or_insert(*wq);
-        }
-    }
-    for (tid, wq) in new_tags {
-        for (cat, sub) in host.categories_for_tid(tx, *tid)? {
-            new_cats
-                .entry((cat.clone(), String::new()))
-                .and_modify(|v| *v = (*v).max(*wq))
-                .or_insert(*wq);
-            new_cats
-                .entry((cat, sub))
-                .and_modify(|v| *v = (*v).max(*wq))
-                .or_insert(*wq);
-        }
-    }
+    let old_cats = category_weights(host, tx, old_tags)?;
+    let new_cats = category_weights(host, tx, new_tags)?;
 
     for tid in all_tids {
         let o = old_map.get(&tid).copied();
@@ -381,23 +361,16 @@ pub fn apply_photo_tag_diff(
         if o == n {
             continue;
         }
-        tx.execute("insert or ignore into tag_stats(tid) values(?)", [tid])?;
-        let delta: i64 = match (o.is_some(), n.is_some()) {
-            (false, true) => 1,
-            (true, false) => -1,
-            _ => 0,
-        };
-        if delta != 0 {
-            tx.execute(
-                "update tag_stats set photo_count = max(0, photo_count + ?) where tid=?",
-                params![delta, tid],
-            )?;
-        }
-        let cur: (Option<i64>, i64, i64) = tx.query_row(
-            "select cover_photo, cover_weight_q, cover_imported from tag_stats where tid=?",
-            [tid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let delta = i64::from(n.is_some()) - i64::from(o.is_some());
+        let cur: (Option<i64>, i64, i64) = tx
+            .prepare_cached(
+                "insert into tag_stats(tid,photo_count) values(?1,max(0,?2))
+             on conflict(tid) do update set photo_count=max(0,photo_count+?2)
+             returning cover_photo,cover_weight_q,cover_imported",
+            )?
+            .query_row(params![tid, delta], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
         match n {
             None => {
                 if cur.0 == Some(photo.id) {
@@ -438,26 +411,16 @@ pub fn apply_photo_tag_diff(
         if o == n {
             continue;
         }
-        tx.execute(
-            "insert or ignore into category_stats(cat,sub) values(?,?)",
-            params![key.0, key.1],
-        )?;
-        let delta: i64 = match (o.is_some(), n.is_some()) {
-            (false, true) => 1,
-            (true, false) => -1,
-            _ => 0,
-        };
-        if delta != 0 {
-            tx.execute(
-                "update category_stats set photo_count = max(0, photo_count + ?) where cat=? and sub=?",
-                params![delta, key.0, key.1],
-            )?;
-        }
-        let cur: (Option<i64>, i64, i64) = tx.query_row(
-            "select cover_photo, cover_weight_q, cover_imported from category_stats where cat=? and sub=?",
-            params![key.0, key.1],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let delta = i64::from(n.is_some()) - i64::from(o.is_some());
+        let cur: (Option<i64>, i64, i64) = tx
+            .prepare_cached(
+                "insert into category_stats(cat,sub,photo_count) values(?1,?2,max(0,?3))
+             on conflict(cat,sub) do update set photo_count=max(0,photo_count+?3)
+             returning cover_photo,cover_weight_q,cover_imported",
+            )?
+            .query_row(params![key.0, key.1, delta], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
         match n {
             None => {
                 if cur.0 == Some(photo.id) {
@@ -603,7 +566,7 @@ pub fn refresh_tag_covers_for_photo(host: &Host, tx: &Connection, photo: &PhotoS
         return Ok(());
     }
     let tags = load_effective_photo_tags(tx, photo.id)?;
-    let mut cats: HashMap<(String, String), i64> = HashMap::new();
+    let cats = category_weights(host, tx, &tags)?;
     for (tid, wq) in tags {
         tx.execute("insert or ignore into tag_stats(tid) values(?)", [tid])?;
         let cur: (Option<i64>, i64, i64) = tx.query_row(
@@ -616,14 +579,6 @@ pub fn refresh_tag_covers_for_photo(host: &Host, tx: &Connection, photo: &PhotoS
                 "update tag_stats set cover_photo=?, cover_weight_q=?, cover_imported=? where tid=?",
                 params![photo.id, wq, photo.imported, tid],
             )?;
-        }
-        for (cat, sub) in host.categories_for_tid(tx, tid)? {
-            cats.entry((cat.clone(), String::new()))
-                .and_modify(|v| *v = (*v).max(wq))
-                .or_insert(wq);
-            cats.entry((cat, sub))
-                .and_modify(|v| *v = (*v).max(wq))
-                .or_insert(wq);
         }
     }
     for ((cat, sub), wq) in cats {
@@ -855,7 +810,7 @@ mod tests {
         migrate_if_needed(&mut db).unwrap();
 
         let ver: i64 = db.query_row("pragma user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
         let spec: i64 = db
             .query_row("select thumb_spec from photos where id=101", [], |r| r.get(0))
             .unwrap();
