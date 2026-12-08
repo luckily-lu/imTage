@@ -24,10 +24,7 @@ fn main() {
     }
 }
 
-#[cfg(not(any(windows, target_os = "android")))]
-fn main() -> eframe::Result<()> {
-    imtage_app::run_desktop()
+#[cfg(not(windows))]
+fn main() {
+    compile_error!("imtage currently targets Windows only");
 }
-
-#[cfg(target_os = "android")]
-fn main() {}
