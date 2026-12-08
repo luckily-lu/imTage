@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, RwLock},
     time::UNIX_EPOCH,
 };
 
@@ -183,6 +183,7 @@ impl DecodeSemaphore {
 
 pub struct PreviewCache {
     dir: PathBuf,
+    maintenance: RwLock<()>,
     max_bytes: u64,
     max_entries: usize,
     index: Mutex<Option<CacheIndex>>,
@@ -198,6 +199,7 @@ impl PreviewCache {
     pub fn with_limits(dir: PathBuf, max_bytes: u64, max_entries: usize) -> Self {
         Self {
             dir,
+            maintenance: RwLock::new(()),
             max_bytes,
             max_entries,
             index: Mutex::new(None),
@@ -207,6 +209,7 @@ impl PreviewCache {
     }
 
     pub fn clear(&self) -> u64 {
+        let _maintenance = self.maintenance.write().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let mut reclaimed = 0u64;
         if let Ok(entries) = fs::read_dir(&self.dir) {
@@ -222,6 +225,38 @@ impl PreviewCache {
         }
         *guard = Some(CacheIndex::default());
         reclaimed
+    }
+
+    pub fn clear_photos(&self, photos: &HashSet<i64>) -> Result<(usize, u64)> {
+        if photos.is_empty() {
+            return Ok((0, 0));
+        }
+        // Finish any decode that started before the rescan before removing its output.
+        let _maintenance = self.maintenance.write().unwrap_or_else(|e| e.into_inner());
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => return Err(e.into()),
+        };
+        let mut count = 0;
+        let mut bytes = 0;
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let id = name.strip_suffix(".webp").and_then(|s| s.strip_prefix('p'))
+                .and_then(|s| s.split_once("-tv")).and_then(|(id, _)| id.parse().ok());
+            if id.is_some_and(|id: i64| photos.contains(&id)) && entry.file_type()?.is_file() {
+                let size = entry.metadata()?.len();
+                fs::remove_file(entry.path())?;
+                if let Some(index) = index.as_mut() {
+                    index.remove_entry(&name);
+                }
+                count += 1;
+                bytes += size;
+            }
+        }
+        Ok((count, bytes))
     }
 
     fn scan_dir(dir: &Path) -> CacheIndex {
@@ -360,6 +395,7 @@ impl PreviewCache {
         expected_bytes: u64,
         expected_mtime: i64,
     ) -> Result<Vec<u8>> {
+        let _maintenance = self.maintenance.read().unwrap_or_else(|e| e.into_inner());
         let key = cache_key(photo_id, thumb_version, expected_bytes, expected_mtime);
         if let Some(cached) = self.try_read_cached(&key) {
             return Ok(cached);

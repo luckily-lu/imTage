@@ -2,6 +2,7 @@ mod actions;
 mod browse;
 mod folder_summary;
 mod import;
+mod missing_thumbs;
 mod preview;
 mod query_cancel;
 mod short_search;
@@ -472,6 +473,13 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
             ("POST", "/v1/admin/thumbs/clear") => {
                 ensure!(data["confirmed"] == true, "LOCAL_CONFIRMATION_REQUIRED");
                 import::clear_thumbs(host)?
+            }
+            ("POST", "/v1/admin/thumbs/clear-missing") => {
+                ensure!(data["confirmed"] == true, "LOCAL_CONFIRMATION_REQUIRED");
+                let source = data.get("sourceId").map(|v| {
+                    v.as_str().context("无效来源 ID")?.parse::<i64>().context("无效来源 ID")
+                }).transpose()?;
+                missing_thumbs::clear(host, source)?
             }
             ("POST", "/v1/admin/import" | "/v1/admin/rescan") => {
                 import::queue(host.clone(), &data)?

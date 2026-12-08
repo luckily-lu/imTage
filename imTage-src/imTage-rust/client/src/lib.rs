@@ -251,6 +251,9 @@ impl Client {
             .http
             .post(self.url_for(path)?)
             .header("Idempotency-Key", key);
+        if path == "/v1/admin/thumbs/clear-missing" {
+            req = req.timeout(Duration::from_secs(3600));
+        }
         if !self.token.is_empty() {
             req = req.bearer_auth(&self.token);
         }
