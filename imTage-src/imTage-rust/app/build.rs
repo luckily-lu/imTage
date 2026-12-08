@@ -3,8 +3,20 @@ fn main() {
         println!("cargo:rerun-if-changed=imtage.rc");
         println!("cargo:rerun-if-changed=imtage.manifest");
         println!("cargo:rerun-if-changed=../../../imTage-assets/imTage-icon.ico");
-        embed_resource::compile_for("imtage.rc", ["imtage"], embed_resource::NONE)
+        let version = [
+            concat!(
+                "IMTAGE_FILE_VERSION=",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                ",",
+                env!("CARGO_PKG_VERSION_MINOR"),
+                ",",
+                env!("CARGO_PKG_VERSION_PATCH"),
+                ",0"
+            ),
+            concat!("IMTAGE_VERSION_TEXT=\"", env!("CARGO_PKG_VERSION"), "\""),
+        ];
+        embed_resource::compile_for("imtage.rc", ["imtage"], version)
             .manifest_required()
-            .expect("embed the imTage Windows icon");
+            .expect("embed the imTage Windows resources");
     }
 }
