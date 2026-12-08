@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -96,6 +96,39 @@ pub fn reclaimable_summary(host: &Host, db: &Connection) -> Result<(i64, u64)> {
         }
     }
     Ok((count, bytes))
+}
+
+pub fn reclaimable_by_source(host: &Host, db: &Connection) -> Result<HashMap<i64, i64>> {
+    let mut counts: HashMap<i64, i64> = db
+        .prepare(
+            "select f.source, count(*)
+             from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
+             where p.archived=0 and p.missing=1
+               and (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
+               and s.removed=0
+             group by f.source",
+        )?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let preview_sizes = host.preview_cache.cached_photo_sizes();
+    if !preview_sizes.is_empty() {
+        let mut stmt = db.prepare_cached(
+            "select f.source, (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
+             from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
+             where p.id=? and p.archived=0 and p.missing=1 and s.removed=0",
+        )?;
+        for photo_id in preview_sizes.into_keys() {
+            if let Some((source_id, has_thumb)) = stmt
+                .query_row([photo_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))
+                .optional()?
+            {
+                if !has_thumb {
+                    *counts.entry(source_id).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    Ok(counts)
 }
 
 /// A replacement volume is journaled before writing it. The transaction that publishes

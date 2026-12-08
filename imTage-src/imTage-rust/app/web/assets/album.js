@@ -13,7 +13,6 @@
   navEl.append(dockLens,dockDrop);
   Object.entries(navIcons).forEach(([key,symbol])=>{
     const btn=document.createElement("button"); btn.dataset.page=key;
-    window.AlbumTooltip?.set(btn,pages[key],"",{place:"top"});
     btn.innerHTML=albumIcon(symbol)+'<span class="dock-label">'+pages[key]+'</span>';
     navEl.append(btn);
   });

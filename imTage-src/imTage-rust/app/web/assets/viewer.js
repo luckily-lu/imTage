@@ -483,7 +483,6 @@
     if (options.onTagEdit) {
       addToggle = element("button", "av-add-toggle");
       addToggle.type = "button";
-      setTip(addToggle, "添加人工标签");
       addToggle.setAttribute("aria-label", "添加人工标签");
       addToggle.setAttribute("aria-expanded", "false");
       addToggle.innerHTML = icon("plus", 13);
@@ -496,7 +495,6 @@
       addInput.setAttribute("aria-label", "添加人工标签");
       const addCancel = element("button", "av-add-cancel");
       addCancel.type = "button";
-      setTip(addCancel, "收起", "Esc");
       addCancel.setAttribute("aria-label", "收起添加人工标签");
       addCancel.innerHTML = icon("x", 12);
 
@@ -617,9 +615,7 @@
         const label = element("span", "", (isExclude ? "− " : "") + t.name);
         const rem = element("button", "av-fbar-rem");
         rem.type = "button";
-        const remLabel = "移除筛选「" + t.name + "」";
-        setTip(rem, remLabel);
-        rem.setAttribute("aria-label", remLabel);
+        rem.setAttribute("aria-label", "移除筛选「" + t.name + "」");
         rem.innerHTML = icon("x", 10);
         rem.onclick = () => {
           const nextInc = isExclude ? activeInclude : activeInclude.filter(x => tagKey(x) !== tagKey(t));
@@ -1146,9 +1142,6 @@
           const row = element("div", "av-tag-row " + tier + (inInc ? " is-inc" : inExc ? " is-exc" : ""));
           const main = element("button", "av-tag-main", tag);
           main.type = "button";
-          setTip(main, options.onApplyFilter
-            ? (inInc ? "点击从筛选移出「" + tag + "」" : "点击叠加筛选「" + tag + "」")
-            : ("筛选标签「" + tag + "」"));
           main.dataset.tagName = tag;
           main.disabled = !options.onTag && !options.onApplyFilter;
           main.onclick = () => {
@@ -1182,10 +1175,8 @@
               const incBtn = element("button", "av-tag-act" + (inInc ? " is-filter-on" : ""));
               incBtn.type = "button";
               incBtn.innerHTML = icon("plus", 12);
-              const incLabel = inInc ? "取消叠加筛选" : "叠加筛选";
-              setTip(incBtn, incLabel);
               incBtn.setAttribute("aria-pressed", String(inInc));
-              incBtn.setAttribute("aria-label", incLabel);
+              incBtn.setAttribute("aria-label", inInc ? "取消叠加筛选" : "叠加筛选");
               incBtn.onclick = e => {
                 e.stopPropagation();
                 if (e.detail > 0) dialog.focus({preventScroll: true});
@@ -1194,10 +1185,8 @@
               const excBtn = element("button", "av-tag-act" + (inExc ? " is-filter-exc" : ""));
               excBtn.type = "button";
               excBtn.innerHTML = icon("minus", 12);
-              const excLabel = inExc ? "取消排除" : "排除此标签";
-              setTip(excBtn, excLabel);
               excBtn.setAttribute("aria-pressed", String(inExc));
-              excBtn.setAttribute("aria-label", excLabel);
+              excBtn.setAttribute("aria-label", inExc ? "取消排除" : "排除此标签");
               excBtn.onclick = e => {
                 e.stopPropagation();
                 if (e.detail > 0) dialog.focus({preventScroll: true});
@@ -1209,9 +1198,7 @@
               const star = element("button", "av-tag-act" + (record.bookmarked ? " is-bookmarked" : ""));
               star.type = "button";
               star.innerHTML = icon("star", 13);
-              const starLabel = record.bookmarked ? "取消收藏此标签" : "收藏此标签";
-              setTip(star, starLabel);
-              star.setAttribute("aria-label", starLabel);
+              star.setAttribute("aria-label", record.bookmarked ? "取消收藏此标签" : "收藏此标签");
               star.onclick = async e => {
                 e.stopPropagation();
                 if (e.detail > 0) dialog.focus({preventScroll: true});
@@ -1235,9 +1222,7 @@
               del.type = "button";
               del.innerHTML = icon("trash", 13);
               const action = record.source === "manual" ? "tag_clear" : "tag_block";
-              const delLabel = record.source === "manual" ? "移除此人工标签" : "在这张图屏蔽此标签";
-              setTip(del, delLabel);
-              del.setAttribute("aria-label", delLabel);
+              del.setAttribute("aria-label", record.source === "manual" ? "移除此人工标签" : "在这张图屏蔽此标签");
               del.onclick = async e => {
                 e.stopPropagation();
                 if (e.detail > 0) dialog.focus({preventScroll: true});

@@ -277,6 +277,8 @@ pub fn tasks(host: &Host) -> Result<Value> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
 
+    let reclaimable_missing = crate::missing_thumbs::reclaimable_by_source(host, &db)?;
+
     let sources = db
         .prepare(
             "select s.id, s.path, s.label, s.auto_tag,
@@ -310,6 +312,7 @@ pub fn tasks(host: &Host) -> Result<Value> {
                 "failedTagCount": r.get::<_, i64>(7)?,
                 "trashCount": r.get::<_, i64>(8)?,
                 "missingCount": r.get::<_, i64>(9)?,
+                "missingReclaimableCount": reclaimable_missing.get(&sid).copied().unwrap_or(0),
                 "scanning": active_task.is_some(),
                 "activeTaskId": active_task,
             }))

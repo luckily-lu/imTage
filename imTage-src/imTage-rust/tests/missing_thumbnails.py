@@ -189,6 +189,7 @@ def run(exe, root):
         assert api("admin/status")["missingCount"] == 1
         assert api("admin/status")["missingReclaimableCount"] == 0
         assert api("admin/status")["missingReclaimableBytes"] == 0
+        assert api("admin/tasks")["sources"][0]["missingReclaimableCount"] == 0
         assert not list((data / "packs").glob("*.pack"))
     print("OK: mixed and empty packs, scoped and global cleanup, byte counts, rollback, metadata, rescan, restart")
 

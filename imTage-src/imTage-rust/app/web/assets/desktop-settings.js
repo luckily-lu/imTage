@@ -261,7 +261,6 @@
       const running = cleaningMissing || Boolean(prog.running);
       const reclaimable = Number(status.missingReclaimableCount ?? status.missingCount) || 0;
       const reclaimableBytes = Number(status.missingReclaimableBytes) || 0;
-      const totalMissing = Number(status.missingCount) || 0;
 
       if (running) {
         const card = make("div", "settings-row missing-clean-card");
@@ -341,8 +340,6 @@
       } else if (reclaimable > 0) {
         const sizeHint = reclaimableBytes > 0 ? `（约 ${fmtBytes(reclaimableBytes)}）` : "";
         detail = `发现 ${fmtNum(reclaimable)} 张原图缺失的残留缓存${sizeHint}，可释放它们的缩略图和高清预览空间。`;
-      } else if (totalMissing > 0) {
-        detail = `已无残留缩略图或高清预览缓存（保留 ${fmtNum(totalMissing)} 条原图缺失索引，原图放回后重扫即可恢复标签与收藏）`;
       } else {
         detail = "当前无缺失原图的残留缩略图或高清预览缓存";
       }
@@ -541,13 +538,14 @@
         head.append(titleWrap, controls);
 
         const pathLine = make("div", "settings-detail host-mono source-path", fmtPath(s.path));
+        const missingCache = Number(s.missingReclaimableCount ?? 0) || 0;
         const statsParts = [
           `${fmtNum(s.photoCount)} 张照片`,
           `已标注 ${fmtNum(s.taggedCount)}`,
           s.pendingTagCount ? `待标 ${fmtNum(s.pendingTagCount)}` : "",
           s.failedTagCount ? `标注失败 ${fmtNum(s.failedTagCount)}` : "",
           s.trashCount ? `回收站 ${fmtNum(s.trashCount)}` : "",
-          s.missingCount ? `原图缺失 ${fmtNum(s.missingCount)}` : "",
+          missingCache ? `原图缺失 ${fmtNum(missingCache)}` : "",
         ].filter(Boolean);
         const statsLine = make("div", "settings-detail host-num source-stats", statsParts.join(" · "));
 
