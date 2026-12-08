@@ -677,6 +677,9 @@ impl Host {
             (cert, key)
         };
         tx.commit()?;
+        if let Err(err) = crate::missing_thumbs::reap_unused_packs(&db, &data) {
+            eprintln!("缩略图旧卷待下次清理：{err:#}");
+        }
         crate::import::audit_packs(&mut db, &data)?;
 
         let dict_path = std::env::var_os("IMTAGE_TAG_DICTIONARY")
@@ -915,14 +918,16 @@ impl Host {
 
     pub fn status(&self) -> Result<Value> {
         let db = self.read_db()?;
-        let counts: (i64, i64, i64, i64, i64) = db.query_row(
-            "select coalesce((select sum(fs.active_count) from folder_stats fs join folders f on f.id=fs.folder join sources s on s.id=f.source where s.removed=0),0),
+        let counts: (i64, i64, i64, i64, i64, i64) = db.query_row(
+            "select coalesce(sum(fs.active_count),0),
                     (select count(*) from sources where removed=0),
-                    coalesce((select sum(fs.trash_count) from folder_stats fs join folders f on f.id=fs.folder join sources s on s.id=f.source where s.removed=0),0),
+                    coalesce(sum(fs.trash_count),0),
                     coalesce((select sum(archived_count) from folder_stats),0),
-                    (select count(*) from tasks where state in ('queued','counting','running'))",
+                    (select count(*) from tasks where state in ('queued','counting','running')),
+                    coalesce(sum(fs.missing_count),0)
+             from folder_stats fs join folders f on f.id=fs.folder join sources s on s.id=f.source where s.removed=0",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?;
         let devices = db
             .prepare("select id,name from devices order by rowid desc")?
@@ -961,6 +966,7 @@ impl Host {
             "trashCount": counts.2,
             "archivedCount": counts.3,
             "activeScans": counts.4,
+            "missingCount": counts.5,
             "sharing": setting(&db, "sharing")? == "1",
             "keepRunning": setting(&db, "keepRunning")? == "1",
             "dataDir": self.data,

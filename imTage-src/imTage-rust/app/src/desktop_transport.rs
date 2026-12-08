@@ -343,6 +343,7 @@ fn post(client: &Client, request: &Request<Vec<u8>>, owner: &Window) -> Response
         | "/v1/admin/sources/update"
         | "/v1/admin/sources/remove"
         | "/v1/admin/archived/purge"
+        | "/v1/admin/thumbs/clear-missing"
         | "/v1/admin/thumbs/clear" => {
             client.post(path, value)
         }

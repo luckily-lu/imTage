@@ -48,7 +48,9 @@
   const fmtBytes = bytes => {
     const b = Number(bytes) || 0;
     if (b >= 1073741824) return (b / 1073741824).toFixed(2) + " GiB";
-    return (b / 1048576).toFixed(1) + " MiB";
+    if (b >= 1048576) return (b / 1048576).toFixed(1) + " MiB";
+    if (b >= 1024) return (b / 1024).toFixed(1) + " KiB";
+    return fmtNum(b) + " B";
   };
   const fmtDuration = sec => {
     const s = Math.max(0, Math.round(Number(sec) || 0));
@@ -160,6 +162,7 @@
     let busy = false, fetching = false, autoTag = true, checkingUpdate = false;
     let timer, expiry, copyTimer;
     let confirmRevoke, confirmRemove, confirmPurge = false, confirmClearHistory = false, confirmClearThumbs = false;
+    let confirmMissing = null;
     let sourcesExpanded = false, historyExpanded = false, tagSourcesExpanded = false;
     let confirmRetag = null; // null | "all" | sourceId
     let renaming = null; // null | { id, value }
@@ -232,13 +235,46 @@
       if (tagDot) tagDot.hidden = !taggingActive;
     }
 
+    function missingThumbRow(sourceId, count) {
+      const scope = sourceId ?? "all";
+      const redraw = sourceId == null ? drawHost : drawLibrary;
+      const title = "清理缺失原图的缩略图";
+      const scanning = Boolean(status.activeScans);
+      const toggle = value => { confirmMissing = value; redraw(); };
+      const confirming = confirmMissing === scope;
+      const button = confirming
+        ? action("确认清理", "confirm-missing-" + scope, () => submit(async () => {
+            say("正在清理缩略图并释放磁盘空间…");
+            const body = { confirmed: true };
+            if (sourceId != null) body.sourceId = sourceId;
+            const res = await request("/v1/admin/thumbs/clear-missing", body);
+            confirmMissing = null;
+            const skipped = res.skipped ? `，跳过 ${fmtNum(res.skipped)} 张已找回或无法确认的原图` : "";
+            say(`已清理 ${fmtNum(res.clearedThumbs)} 张缩略图、${fmtNum(res.clearedPreviews)} 个高清预览，释放 ${fmtBytes(res.reclaimedBytes)}${skipped}`);
+            refreshWall();
+          }), "is-danger")
+        : action("清理…", "clear-missing-" + scope, () => toggle(scope));
+      button.setAttribute("aria-label", confirming ? "确认清理缺失原图的缩略图" : title);
+      if (!count || scanning) {
+        button.disabled = true;
+        button.dataset.keepDisabled = "true";
+      }
+      const controls = make("div", "host-choices");
+      if (confirming) controls.append(action("取消", "cancel-missing-" + scope, () => toggle(null)));
+      controls.append(button);
+      const detail = scanning ? "请等待扫描完成"
+        : confirming ? "标签和收藏会保留。原图放回后，重新扫描即可生成缩略图。"
+        : `重扫发现 ${fmtNum(count)} 张原图缺失，可释放它们的缩略图和高清预览空间。`;
+      return row(title, detail, controls);
+    }
+
     function drawLibrary() {
       if (!status || !tasks || signal.aborted) return;
       // Avoid tearing down the inline rename input while the user is typing.
       if (renaming && library.contains(document.activeElement) && document.activeElement.classList.contains("source-rename-input")) {
         return;
       }
-      const stamp = JSON.stringify([tasks, pendingDrop, autoTag, confirmRemove, confirmPurge, confirmClearHistory, sourcesExpanded, historyExpanded, renaming?.id]);
+      const stamp = JSON.stringify([tasks, pendingDrop, autoTag, confirmRemove, confirmPurge, confirmClearHistory, confirmMissing, status.activeScans, sourcesExpanded, historyExpanded, renaming?.id]);
       if (stamp === drawnLib) {
         syncDisabled();
         return;
@@ -431,6 +467,7 @@
         const statsLine = make("div", "settings-detail host-num source-stats", statsParts.join(" · "));
 
         card.append(head, pathLine, statsLine);
+        if (s.missingCount) card.append(missingThumbRow(s.id, s.missingCount));
 
         if (renaming?.id === s.id) {
           const form = make("form", "source-inline-edit");
@@ -493,7 +530,7 @@
         const keepIndices = new Set();
         for (let i = 0; i < SOURCE_COLLAPSE_LIMIT; i++) keepIndices.add(i);
         sources.forEach((s, idx) => {
-          if (renaming?.id === s.id || confirmRemove === s.id || s.scanning) keepIndices.add(idx);
+          if (renaming?.id === s.id || confirmRemove === s.id || confirmMissing === s.id || s.scanning) keepIndices.add(idx);
         });
         displaySourceRows = [...keepIndices].sort((a, b) => a - b).map(i => sourceRows[i]);
         const hiddenCount = sources.length - displaySourceRows.length;
@@ -928,7 +965,7 @@
 
     function drawHost() {
       if (!status || signal.aborted) return;
-      const stamp = JSON.stringify([status, pair, confirmRevoke, confirmClearThumbs]);
+      const stamp = JSON.stringify([status, pair, confirmRevoke, confirmClearThumbs, confirmMissing]);
       if (stamp === drawnHost) {
         syncDisabled();
         return;
@@ -1004,6 +1041,7 @@
         dirRow,
         row("缩略图 pack 占用", "WebP 缩略图数据卷", fmtBytes(status.packBytes)),
         row("高清封面缓存", "标签与文件夹按需预览缓存（上限 300 MB）", fmtBytes(status.previewBytes || 0)),
+        missingThumbRow(null, status.missingCount || 0),
         row(
           "清理缩略图缓存",
           confirmClearThumbs
