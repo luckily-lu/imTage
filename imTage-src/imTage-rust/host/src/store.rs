@@ -428,6 +428,7 @@ pub struct Host {
     pub pack_writer: Mutex<crate::import::PackWriter>,
     pub verified_model_stamp: Mutex<Option<(u64, i64)>>,
     pub preview_cache: crate::preview::PreviewCache,
+    pub missing_cleanup: Mutex<crate::missing_thumbs::CleanupProgress>,
     _lock: File,
 }
 
@@ -780,6 +781,7 @@ impl Host {
             pack_writer: Mutex::new(crate::import::PackWriter::new(initial_next_pack)),
             verified_model_stamp: Mutex::new(None),
             preview_cache,
+            missing_cleanup: Mutex::new(crate::missing_thumbs::CleanupProgress::default()),
             _lock: lock,
         }))
     }
@@ -959,6 +961,16 @@ impl Host {
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum::<u64>();
         let tagging = self.tagger.brief(&db)?;
+        let (missing_reclaimable_count, missing_reclaimable_bytes) = if counts.5 > 0 {
+            crate::missing_thumbs::reclaimable_summary(self, &db)?
+        } else {
+            (0, 0)
+        };
+        let missing_cleanup = self
+            .missing_cleanup
+            .lock()
+            .map(|p| p.to_json())
+            .unwrap_or_else(|_| crate::missing_thumbs::CleanupProgress::default().to_json());
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "photoCount": counts.0,
@@ -967,6 +979,9 @@ impl Host {
             "archivedCount": counts.3,
             "activeScans": counts.4,
             "missingCount": counts.5,
+            "missingReclaimableCount": missing_reclaimable_count,
+            "missingReclaimableBytes": missing_reclaimable_bytes,
+            "missingCleanup": missing_cleanup,
             "sharing": setting(&db, "sharing")? == "1",
             "keepRunning": setting(&db, "keepRunning")? == "1",
             "dataDir": self.data,

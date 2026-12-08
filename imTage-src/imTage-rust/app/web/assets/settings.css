@@ -252,7 +252,8 @@
 #settings-modal .host-action.is-primary:enabled:hover { background: rgb(0 122 255 / .19); color: #0051ab; }
 #settings-modal .host-action.is-danger { background: rgb(217 45 32 / .11); color: #b42318; }
 #settings-modal .host-action.is-danger:enabled:hover { background: rgb(217 45 32 / .18); color: #912018; }
-.host-action:focus-visible, .host-icon-btn:focus-visible {
+html[data-focus-modality="keyboard"] .host-action:focus-visible,
+html[data-focus-modality="keyboard"] .host-icon-btn:focus-visible {
   outline: 2px solid var(--settings-blue);
   outline-offset: 2px;
 }
@@ -271,12 +272,24 @@
 .host-icon-btn:enabled:active { transform: scale(.94); }
 .host-choices { display: flex; flex-wrap: wrap; gap: 6px; }
 .host-feedback {
-  margin: 0 0 12px;
+  position: sticky;
+  top: 66px;
+  z-index: 3;
+  margin: 0 24px 12px;
   padding: 9px 14px;
   border-radius: 12px;
-  background: rgb(15 23 42 / .05);
+  background: rgb(252 253 255 / .88);
+  -webkit-backdrop-filter: blur(16px) saturate(1.8);
+  backdrop-filter: blur(16px) saturate(1.8);
+  border: 1px solid rgb(15 23 42 / .08);
+  box-shadow: 0 4px 14px -4px rgb(15 23 42 / .12);
   font-size: 13px;
+  color: var(--settings-ink);
   overflow-wrap: anywhere;
+}
+.missing-clean-result {
+  color: #15803d;
+  margin-block-start: 4px;
 }
 
 .status-badge {
@@ -326,20 +339,20 @@
   100% { transform: translateX(300%); }
 }
 
-#settings-modal .settings-row:is(.scan-card, .source-card, .history-row, .tag-hero, .tag-source-row) {
+#settings-modal .settings-row:is(.scan-card, .source-card, .history-row, .tag-hero, .tag-source-row, .missing-clean-card) {
   flex-direction: column;
   align-items: stretch;
   justify-content: flex-start;
   gap: 8px;
   min-block-size: 0;
 }
-.scan-card-top, .source-card-head, .history-row-top, .tag-hero-top, .tag-source-top {
+.scan-card-top, .source-card-head, .history-row-top, .tag-hero-top, .tag-source-top, .missing-clean-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
-.scan-card-title, .source-card-title, .tag-hero-title, .tag-source-title {
+.scan-card-title, .source-card-title, .tag-hero-title, .tag-source-title, .missing-clean-title {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -510,11 +523,11 @@
 }
 
 #settings-modal button.settings-row:is(:active, [aria-expanded='true']) { background: var(--settings-pressed); }
-#settings-modal :is(.settings-back, .settings-import, [role='tab']):focus-visible {
+html[data-focus-modality="keyboard"] #settings-modal :is(.settings-back, .settings-import, [role='tab']):focus-visible {
   outline: 2px solid var(--settings-blue);
   outline-offset: 2px;
 }
-#settings-modal button.settings-row:focus-visible {
+html[data-focus-modality="keyboard"] #settings-modal button.settings-row:focus-visible {
   outline: 2px solid var(--settings-blue);
   outline-offset: -3px;
   border-radius: 8px;

@@ -180,6 +180,37 @@
       }
       return {items, loadMore:readerPages({...page, revision})};
     }
+    function countParamsOf(params = {}) {
+      const clean = {};
+      for (const [k, v] of Object.entries(params)) {
+        if (["sort", "seed", "cursor", "limit", "anchor", "previous", "atRevision"].includes(k)) continue;
+        if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+      }
+      return clean;
+    }
+    function fetchTotalCount(scope) {
+      if (!scope || scope.type !== 'photos') return;
+      scope.countAbort?.abort();
+      const ctrl = new AbortController();
+      scope.countAbort = ctrl;
+      scope.totalCountLoading = true;
+      const onScopeAbort = () => ctrl.abort();
+      scope.abort.signal.addEventListener('abort', onScopeAbort, {once: true});
+      countPhotos(countParamsOf(scope.params), ctrl.signal).then(res => {
+        if (ctrl.signal.aborted || scope.abort.signal.aborted) return;
+        const n = Number(res?.count);
+        if (Number.isFinite(n)) scope.totalCount = n;
+        scope.totalCountLoading = false;
+        if (active === scope && !scope.restoring) onChange();
+      }).catch(error => {
+        if (error?.name === 'AbortError' || ctrl.signal.aborted) return;
+        scope.totalCountLoading = false;
+        if (active === scope && !scope.restoring) onChange();
+      }).finally(() => {
+        scope.abort.signal.removeEventListener('abort', onScopeAbort);
+        if (scope.countAbort === ctrl) scope.countAbort = null;
+      });
+    }
     function next(scope = active) {
       if (!scope || scope.done) return Promise.resolve([]);
       if (scope.loading) return scope.loading;
@@ -191,6 +222,11 @@
           added.forEach(row => scope.records.set(row.id, row));
           scope.rows.push(...added);
           scope.revision = result.revision;
+          if (scope.done) {
+            scope.countAbort?.abort();
+            scope.totalCount = scope.rows.length;
+            scope.totalCountLoading = false;
+          }
           return added;
         }
         const result = await json(endpoint('/v1/' + scope.type, scope.params), {signal:scope.abort.signal});
@@ -218,7 +254,7 @@
       }
       active = scopes.get(id);
       if (!active) {
-        active = {...filter, id, seed:filter.shuffle, rows:[], records:new Map(), abort:new AbortController(), done:false};
+        active = {...filter, id, seed:filter.shuffle, rows:[], records:new Map(), abort:new AbortController(), done:false, totalCount:null, totalCountLoading:false, countAbort:null};
         if (scopes.size >= 8) {
           const oldest = scopes.keys().next().value;
           scopes.get(oldest).abort.abort();
@@ -226,6 +262,7 @@
         }
         scopes.set(id, active);
         next(active);
+        if (active.type === 'photos') fetchTotalCount(active);
       } else {
         scopes.delete(id);
         scopes.set(id, active);
@@ -248,11 +285,12 @@
       scopes.forEach(scope => scope.abort.abort());
       scopes.clear();
       if (!previous) return Promise.resolve();
-      const scope = {...previous, abort:new AbortController(), loadingMore:null, restoring:true};
+      const scope = {...previous, abort:new AbortController(), loadingMore:null, restoring:true, countAbort:null};
       active = scope;
       scopes.set(scope.id,scope);
+      if (scope.type === 'photos') fetchTotalCount(scope);
       // Keep the visible rows and scroll extent intact until the replacement is ready.
-      const fresh = {...scope, rows:[], records:new Map(previous.records), loading:null, cursor:null, done:false, error:''};
+      const fresh = {...scope, rows:[], records:new Map(previous.records), loading:null, cursor:null, done:false, error:'', countAbort:null};
       const previousTagCount = previous.type === 'tags' ? (previous.catalog?.items?.length || 0) : 0;
       scope.loading = (async () => {
         do {
@@ -273,6 +311,11 @@
         if (!scope.abort.signal.aborted && !fresh.error) {
           Object.assign(scope, {rows:fresh.rows, records:fresh.records, cursor:fresh.cursor,
             seed:fresh.seed, done:fresh.done, catalog:fresh.catalog, revision:fresh.revision});
+          if (fresh.type === 'photos' && fresh.done) {
+            scope.countAbort?.abort();
+            scope.totalCount = fresh.rows.length;
+            scope.totalCountLoading = false;
+          }
         }
         scope.error=fresh.error;
         scope.restoring=false;

@@ -11,12 +11,14 @@
   <link rel="stylesheet" href="./assets/glass-header.css">
   <link rel="stylesheet" href="./assets/settings.css">
   <link rel="stylesheet" href="./assets/popover.css">
+  <link rel="stylesheet" href="./assets/tooltip.css">
   <link rel="stylesheet" href="./assets/glass-material.css">
   <link rel="stylesheet" href="./assets/search-morph.css">
   <script defer src="./assets/glass-material.js"></script>
   <script defer src="./assets/icons.js"></script>
   <script defer src="./assets/host-library.js"></script>
   <script defer src="./assets/popover.js"></script>
+  <script defer src="./assets/tooltip.js"></script>
   <script defer src="./assets/sections.js"></script>
   <script defer src="./assets/viewer.js"></script>
   <script defer src="./assets/actions.js"></script>
@@ -31,18 +33,18 @@
     <main id="scroller" tabindex="-1">
       <header id="page-head">
         <div class="title-block">
-          <button id="nav-back" class="round" aria-label="返回上一级" hidden><span data-icon="back"></span></button>
+          <button id="nav-back" class="round" data-tooltip="返回上一级" aria-label="返回上一级" hidden><span data-icon="back"></span></button>
           <h1 id="heading" aria-live="polite"><span id="page-label">照片</span><button id="tag-heading" type="button" aria-haspopup="dialog" aria-expanded="false" hidden></button></h1>
           <div id="context"><span id="count"></span><i></i><button id="sort" aria-haspopup="menu"><span id="sort-name">最新导入</span><span data-icon="chevron"></span></button><span id="selection-hint" hidden>单击增减选择 · Shift 连选</span></div>
         </div>
         <div id="commands" role="group" aria-label="浏览工具">
           <div data-morph-field role="search">
-            <button id="search-btn" data-morph-toggle class="round" type="button" title="搜索当前范围（Ctrl+F）" aria-label="搜索当前范围" aria-expanded="false" aria-controls="find"><span data-icon="search"></span></button>
+            <button id="search-btn" data-morph-toggle class="round" type="button" data-tooltip="搜索当前范围" data-shortcut="Ctrl+F" aria-label="搜索当前范围" aria-expanded="false" aria-controls="find"><span data-icon="search"></span></button>
             <input id="find" type="search" placeholder="搜索照片、标签或文件夹" aria-label="搜索当前范围" autocomplete="off" inert>
-            <button id="close-search" data-morph-close type="button" title="关闭搜索（Esc）" aria-label="关闭搜索" inert><span data-icon="x"></span></button>
+            <button id="close-search" data-morph-close type="button" data-tooltip="关闭搜索" data-shortcut="Esc" aria-label="关闭搜索" inert><span data-icon="x"></span></button>
           </div>
-          <button id="play-btn"><span data-icon="play"></span><span>播放</span></button>
-          <button id="more" class="round" title="浏览选项" aria-label="浏览选项" aria-haspopup="menu"><span data-icon="more"></span></button>
+          <button id="play-btn" data-tooltip="幻灯片播放" data-shortcut="F5"><span data-icon="play"></span><span>播放</span></button>
+          <button id="more" class="round" data-tooltip="浏览选项" aria-label="浏览选项" aria-haspopup="menu"><span data-icon="more"></span></button>
         </div>
         <div id="batch" hidden><button id="select-range" type="button" class="liquid-glass">全选</button><button id="cancel-selection" type="button" class="liquid-glass">完成</button></div>
       </header>
@@ -59,13 +61,13 @@
       <div class="win-brand">
         <span class="win-brand-name">imTage</span>
       </div>
-      <div class="win-drag-center" title="拖动以移动窗口，双击最大化/还原">
+      <div class="win-drag-center">
         <span class="win-drag-pill" aria-hidden="true"></span>
       </div>
       <div id="win-controls" role="group" aria-label="窗口控制">
-        <button id="win-min" type="button" title="最小化" aria-label="最小化"><span data-icon="winMin"></span></button>
-        <button id="win-max" type="button" title="最大化" aria-label="最大化"><span data-icon="winMax"></span></button>
-        <button id="win-close" type="button" title="关闭" aria-label="关闭"><span data-icon="x"></span></button>
+        <button id="win-min" type="button" data-tooltip="最小化" aria-label="最小化"><span data-icon="winMin"></span></button>
+        <button id="win-max" type="button" data-tooltip="最大化" aria-label="最大化"><span data-icon="winMax"></span></button>
+        <button id="win-close" type="button" data-tooltip="关闭" aria-label="关闭"><span data-icon="x"></span></button>
       </div>
     </div>
     <div id="dock">
@@ -76,7 +78,7 @@
         <button id="batch-bin" type="button"><span data-icon="trash"></span><span>移入回收站</span></button>
       </div>
       <span class="dock-settings-surface liquid-glass" aria-hidden="true"></span>
-      <button id="settings-button" type="button" title="设置" aria-label="设置" aria-haspopup="dialog"><span data-icon="settings"></span></button>
+      <button id="settings-button" type="button" data-tooltip="设置" aria-label="设置" aria-haspopup="dialog"><span data-icon="settings"></span></button>
     </div>
     <div id="flash" role="status" hidden><span></span><button id="undo" hidden>撤销</button></div>
   </div>

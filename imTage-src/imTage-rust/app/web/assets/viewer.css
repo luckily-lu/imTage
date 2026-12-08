@@ -93,6 +93,11 @@
 #viewer button:focus-visible,
 #viewer summary:focus-visible,
 #viewer input:focus-visible {
+  outline: none;
+}
+html[data-focus-modality="keyboard"] #viewer button:focus-visible,
+html[data-focus-modality="keyboard"] #viewer summary:focus-visible,
+html[data-focus-modality="keyboard"] #viewer input:focus-visible {
   outline: 2px solid var(--av-accent);
   outline-offset: 2px;
 }
@@ -396,12 +401,12 @@ html.win-frameless #viewer .av-win-controls .av-win-close:hover {
   transition: opacity 160ms ease, background-color 140ms ease, transform 140ms var(--motion, ease);
 }
 #viewer .av-edge-zone:hover .av-edge-chevron,
-#viewer .av-edge-zone:focus-visible .av-edge-chevron {
+html[data-focus-modality="keyboard"] #viewer .av-edge-zone:focus-visible .av-edge-chevron {
   opacity: 1;
   background: rgb(14 14 18 / .54);
   color: #fff;
 }
-#viewer .av-edge-zone:focus-visible .av-edge-chevron {
+html[data-focus-modality="keyboard"] #viewer .av-edge-zone:focus-visible .av-edge-chevron {
   outline: 2px solid var(--av-accent);
   outline-offset: 2px;
 }

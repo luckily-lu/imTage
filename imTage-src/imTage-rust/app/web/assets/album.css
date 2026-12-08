@@ -71,7 +71,8 @@ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
 button, input { font: inherit; color: inherit; }
 button { appearance: none; background: transparent; border: 0; padding: 0; cursor: pointer; }
 button:disabled { cursor: default; opacity: .42; }
-:focus-visible { outline: 2px solid #0074e9; outline-offset: 2px; }
+:focus-visible { outline: none; }
+html[data-focus-modality="keyboard"] :focus-visible { outline: 2px solid #0074e9; outline-offset: 2px; }
 button svg, [data-icon] svg { display: block; stroke-width: 1.8; }
 .album-symbol-small :is(path, rect, circle):not([stroke-width]),
 :is(#win-controls, #sort, .av-win-controls) .album-symbol :is(path, rect, circle) {
@@ -209,7 +210,8 @@ body.settings-visible #wall-scrollbar {
 #settings-button:hover { color: #111114; background-color: var(--fill-hover); }
 #navigation button:active, #settings-button:active { transform: scale(var(--press-icon)); }
 #settings-button:active { background-color: var(--fill-active); }
-#navigation button:focus-visible, #settings-button:focus-visible {
+html[data-focus-modality="keyboard"] #navigation button:focus-visible,
+html[data-focus-modality="keyboard"] #settings-button:focus-visible {
   outline: 2px solid var(--focus-ring); outline-offset: -3px;
 }
 .dock-label {
@@ -335,7 +337,7 @@ html[data-reduce="true"] #wall.is-transitioning { transform: none; filter: none;
 }
 .tile:focus-visible { outline: none; }
 .tile:hover::after { box-shadow: inset 0 0 0 1.5px rgb(255 255 255 / .82), inset 0 0 0 2.5px rgb(0 0 0 / .16); }
-.tile:focus-visible::after { box-shadow: inset 0 0 0 2px #222, inset 0 0 0 4px #fff; }
+html[data-focus-modality="keyboard"] .tile:focus-visible::after { box-shadow: inset 0 0 0 2px #222, inset 0 0 0 4px #fff; }
 .tile[aria-pressed=true]::after { box-shadow: inset 0 0 0 2.5px var(--accent, #007aff); }
 .tile-broken {
   position: absolute; inset: 0; display: grid; place-items: center;

@@ -22,6 +22,10 @@
     const listen = (target, type, fn, opts = {}) => target.addEventListener(type, fn, {...opts, signal: events.signal});
     const start = options.startState;
     let items = [...options.items];
+    let totalCount = typeof options.totalCount === "number" ? options.totalCount : (!options.loadMore ? items.length : null);
+    let countRequest;
+    const numFmt = new Intl.NumberFormat("zh-CN");
+    const fmtCount = n => numFmt.format(Number(n) || 0);
     const savedIndex = start && items.findIndex(p => p.id === start.id);
     let index = savedIndex >= 0 && start ? savedIndex : bound(options.index ?? 0, 0, items.length - 1);
     const entryId = start?.entryId ?? items[index].id;
@@ -232,7 +236,7 @@
       '<div class="av-top-veil" aria-hidden="true"></div>' +
       '<header class="av-topbar av-win-titlebar" role="banner" aria-label="阅读器顶栏">' +
       '<div class="av-heading"><span class="av-name"></span><span class="av-sep-dot">·</span><span class="av-count"></span></div>' +
-      '<div class="av-win-drag-center" title="拖动以移动窗口，双击最大化/还原"><span class="av-win-grip" aria-hidden="true"></span></div>' +
+      '<div class="av-win-drag-center"><span class="av-win-grip" aria-hidden="true"></span></div>' +
       '<div class="av-top-right"></div>' +
       '</header>';
 
@@ -326,13 +330,28 @@
       return moreRequest;
     }
 
+    function syncViewerTotalCount() {
+      if (!options.countFilter || currentSession !== session) return;
+      countRequest?.abort();
+      const ctrl = new AbortController();
+      countRequest = ctrl;
+      options.countFilter(activeInclude, activeExclude, ctrl.signal).then(res => {
+        if (ctrl.signal.aborted || currentSession !== session) return;
+        const n = Number(res?.count);
+        if (Number.isFinite(n)) {
+          totalCount = n;
+          renderTitle();
+        }
+      }).catch(() => {});
+    }
+
     function refreshSequence() {
       if (!options.reloadSequence || currentSession !== session) return;
       sequence.abort();
       sequence = new AbortController();
       const {signal} = sequence;
       const current = photo();
-      const prevItems = items, prevIndex = index, prevLoadMore = loadMore, prevLoadPrevious = loadPrevious;
+      const prevItems = items, prevIndex = index, prevLoadMore = loadMore, prevLoadPrevious = loadPrevious, prevTotal = totalCount;
       // A draft for the displayed photo can still receive its full-resolution original.
       if (pendingTarget !== null && pendingTarget !== index) {
         request++;
@@ -342,15 +361,18 @@
       if (pendingTarget !== null) pendingTarget = -1;
       items = [];
       index = -1;
+      totalCount = null;
       loadMore = moreRequest = undefined;
       loadPrevious = previousRequest = undefined;
       refreshFailed = false;
       clearTimeout(timer);
+      syncViewerTotalCount();
       refreshing = options.reloadSequence(current, signal).then(result => {
         if (signal.aborted) return;
         items = result.items;
         loadMore = result.loadMore;
         loadPrevious = result.loadPrevious;
+        if (!loadMore && !loadPrevious) totalCount = items.length;
         index = items.findIndex(item => item.id === current.id);
         if (pendingTarget !== null) pendingTarget = index;
         if (!items.length) running = false;
@@ -361,6 +383,7 @@
         index = prevIndex;
         loadMore = prevLoadMore;
         loadPrevious = prevLoadPrevious;
+        totalCount = prevTotal;
         report(err.message);
       }).finally(() => {
         if (signal.aborted) return;
@@ -389,10 +412,15 @@
       return tagWrite;
     }
 
-    function button(label, symbol, action, className = "", showText = false, iconSize = 17) {
+    const setTip = (el, label, shortcut = "", opts = null) => {
+      if (window.AlbumTooltip) window.AlbumTooltip.set(el, label, shortcut, opts);
+      else if (el) el.removeAttribute("title");
+    };
+
+    function button(label, symbol, action, className = "", showText = false, iconSize = 17, shortcut = "") {
       const node = element("button", "av-btn" + (className ? " " + className : ""));
       node.type = "button";
-      node.title = label;
+      setTip(node, label, shortcut);
       node.dataset.tool = symbol;
       node.setAttribute("aria-label", label);
       node.innerHTML = icon(symbol, iconSize);
@@ -407,7 +435,7 @@
     function winButton(label, symbol, action, className = "") {
       const node = element("button", className);
       node.type = "button";
-      node.title = label;
+      setTip(node, label);
       node.setAttribute("aria-label", label);
       node.innerHTML = icon(symbol, 12);
       node.onclick = e => {
@@ -417,7 +445,7 @@
       return node;
     }
 
-    const back = button("返回", "return", goBack, "av-btn-icon", false, 17);
+    const back = button("返回相册", "return", goBack, "av-btn-icon", false, 17, "Esc");
     get("heading").prepend(back);
 
     const fullscreen = button("全屏", "screen", toggleScreen, "av-btn-icon", false, 15);
@@ -431,10 +459,10 @@
     winControls.append(winMin, winMax, winClose);
     get("top-right").append(fullscreen, element("span", "av-win-sep"), winControls);
 
-    function edgeButton(label, symbol, className, delta) {
+    function edgeButton(label, symbol, className, delta, shortcut) {
       const btn = element("button", "av-edge-zone " + className);
       btn.type = "button";
-      btn.title = label;
+      setTip(btn, label, shortcut);
       btn.setAttribute("aria-label", label);
       const chevron = element("span", "av-edge-chevron");
       chevron.innerHTML = icon(symbol, 22);
@@ -445,8 +473,8 @@
       };
       return btn;
     }
-    const prev = edgeButton("上一张", "back", "av-prev", -1);
-    const next = edgeButton("下一张", "right", "av-next", 1);
+    const prev = edgeButton("上一张", "back", "av-prev", -1, "←");
+    const next = edgeButton("下一张", "right", "av-next", 1, "→");
     workspace.insertBefore(prev, bottom);
     workspace.insertBefore(next, bottom);
 
@@ -455,7 +483,7 @@
     if (options.onTagEdit) {
       addToggle = element("button", "av-add-toggle");
       addToggle.type = "button";
-      addToggle.title = "添加人工标签";
+      setTip(addToggle, "添加人工标签");
       addToggle.setAttribute("aria-label", "添加人工标签");
       addToggle.setAttribute("aria-expanded", "false");
       addToggle.innerHTML = icon("plus", 13);
@@ -468,7 +496,7 @@
       addInput.setAttribute("aria-label", "添加人工标签");
       const addCancel = element("button", "av-add-cancel");
       addCancel.type = "button";
-      addCancel.title = "收起";
+      setTip(addCancel, "收起", "Esc");
       addCancel.setAttribute("aria-label", "收起添加人工标签");
       addCancel.innerHTML = icon("x", 12);
 
@@ -589,8 +617,9 @@
         const label = element("span", "", (isExclude ? "− " : "") + t.name);
         const rem = element("button", "av-fbar-rem");
         rem.type = "button";
-        rem.title = "移除筛选「" + t.name + "」";
-        rem.setAttribute("aria-label", rem.title);
+        const remLabel = "移除筛选「" + t.name + "」";
+        setTip(rem, remLabel);
+        rem.setAttribute("aria-label", remLabel);
         rem.innerHTML = icon("x", 10);
         rem.onclick = () => {
           const nextInc = isExclude ? activeInclude : activeInclude.filter(x => tagKey(x) !== tagKey(t));
@@ -640,6 +669,7 @@
       if (currentSession !== session) return;
       currentSession = undefined;
       sequence.abort();
+      countRequest?.abort();
       resizeObserver?.disconnect();
       releaseOriginals(true);
       if (window.AlbumPopover.isOpen(dialog)) window.AlbumPopover.close(false);
@@ -761,8 +791,8 @@
       const zc = currentZoomChoice();
       const span = btn.querySelector("span");
       if (span) span.textContent = zc.label;
-      btn.title = zc.label;
-      btn.setAttribute("aria-label", zc.label);
+      setTip(btn, "缩放：" + zc.label, "+/-", { place: "top" });
+      btn.setAttribute("aria-label", "缩放：" + zc.label);
     }
     function syncProgress(restart = false) {
       progressBar.classList.remove("av-progress-active");
@@ -821,14 +851,14 @@
             const sp = dockRefs.toggleBtn.querySelector("span");
             if (sp) sp.textContent = toggleLabel;
           }
-          dockRefs.toggleBtn.title = toggleLabel;
+          setTip(dockRefs.toggleBtn, toggleLabel, "Space", { place: "top" });
           dockRefs.toggleBtn.setAttribute("aria-label", toggleLabel);
           dockRefs.toggleBtn.disabled = items.length <= 1 && !loadMore;
           const secLabel = seconds + " 秒";
           const secSpan = dockRefs.secBtn.querySelector("span");
           if (secSpan) secSpan.textContent = secLabel;
-          dockRefs.secBtn.title = secLabel;
-          dockRefs.secBtn.setAttribute("aria-label", secLabel);
+          setTip(dockRefs.secBtn, "切换间隔：" + secLabel, "", { place: "top" });
+          dockRefs.secBtn.setAttribute("aria-label", "切换间隔：" + secLabel);
           syncZoomUI();
           syncProgress(false);
           return;
@@ -838,7 +868,7 @@
           const favLabel = liked ? "已收藏" : "收藏";
           dockRefs.favBtn.classList.toggle("av-liked", liked);
           dockRefs.favBtn.setAttribute("aria-pressed", String(liked));
-          dockRefs.favBtn.title = favLabel;
+          setTip(dockRefs.favBtn, liked ? "取消收藏" : "收藏", "N", { place: "top" });
           dockRefs.favBtn.setAttribute("aria-label", favLabel);
           const sp = dockRefs.favBtn.querySelector("span");
           if (sp) sp.textContent = favLabel;
@@ -873,7 +903,7 @@
       if (playMode) {
         const bar = element("div", "av-slide-bar");
         const playStateEl = element("span", "av-play-state", "");
-        const toggleBtn = button("暂停", "pause", togglePlay, "", true, 14);
+        const toggleBtn = button("暂停", "pause", togglePlay, "", true, 14, "Space");
         const secBtn = popup(seconds + " 秒", "clock", [[3,"3 秒"],[5,"5 秒"],[10,"10 秒"]], () => seconds, value => {
           seconds = value;
           options.onSeconds?.(value);
@@ -889,7 +919,7 @@
           element("span", "av-divider"),
           zoomBtn,
           element("span", "av-divider"),
-          button("退出播放", "x", goBack, "", true, 13)
+          button("退出播放", "x", goBack, "", true, 13, "Esc")
         );
         dock.append(bar);
         dockRefs.playStateEl = playStateEl;
@@ -908,11 +938,11 @@
       const center = element("div", "av-dock-center");
       let favBtn = null;
       if (options.onFavorite) {
-        favBtn = button("收藏", "heart", toggleFavorite, "", true, 15);
+        favBtn = button("收藏", "heart", toggleFavorite, "", true, 15, "N");
         center.append(favBtn);
       }
 
-      const tagsBtn = button("标签", "tags", e => setPanel(!panelVisible, e.detail === 0, true), panelVisible ? "is-active" : "", true, 15);
+      const tagsBtn = button("标签", "tags", e => setPanel(!panelVisible, e.detail === 0, true), panelVisible ? "is-active" : "", true, 15, "M");
       tagsBtn.setAttribute("aria-expanded", String(panelVisible));
       const countBadge = element("span", "av-tag-count");
       tagsBtn.append(countBadge);
@@ -920,7 +950,8 @@
 
       const zoomBtn = popup(zc.label, "zoom", zoomChoices, getZoomSelected, changeView, false);
       center.append(zoomBtn);
-      const playButton = button("播放", "play", beginPlay, "", true, 14);
+      const playButton = button("播放", "play", beginPlay, "", true, 14, "F5");
+      setTip(playButton, "幻灯片播放", "F5", { place: "top" });
       center.append(playButton);
 
       const right = element("div", "av-dock-right");
@@ -943,7 +974,8 @@
             recycle,
             "av-btn-icon" + (isRestore ? "" : " av-danger"),
             false,
-            15
+            15,
+            options.onSystemRecycle ? "" : "Del"
           );
           right.append(trashBtn);
         }
@@ -954,7 +986,8 @@
             systemRecycle,
             "av-btn-icon av-danger",
             false,
-            15
+            15,
+            "Del"
           ));
         }
       }
@@ -1017,7 +1050,6 @@
           if (img && img.getAttribute("src") !== desiredSrc) img.src = desiredSrc;
         }
         thumb._item = item;
-        thumb.title = item.title;
         thumb.setAttribute("aria-label", loadPrevious ? item.title : "第 " + (position + 1) + " 张，" + item.title);
         if (index === position) thumb.setAttribute("aria-current", "true");
         else thumb.removeAttribute("aria-current");
@@ -1035,19 +1067,27 @@
     }
 
     function renderTitle() {
-      get("name").textContent = photo().title;
-      get("name").title = photo().title;
+      const nameEl = get("name");
+      nameEl.textContent = photo().title;
+      setTip(nameEl, photo().title, "", { overflow: true, place: "bottom" });
       const count = get("count");
       if (refreshing) count.textContent = "正在更新筛选…";
       else if (refreshFailed) count.textContent = "更新失败，翻页重试";
-      else if (index >= 0) count.textContent = loadPrevious ? "附近已载入 " + items.length + " 张" : (index + 1) + " / " + items.length;
+      else if (index >= 0) {
+        const effectiveTotal = typeof totalCount === "number" ? Math.max(totalCount, items.length) : items.length;
+        count.textContent = loadPrevious
+          ? (typeof totalCount === "number" ? "共 " + fmtCount(effectiveTotal) + " 张" : "附近已载入 " + fmtCount(items.length) + " 张")
+          : fmtCount(index + 1) + " / " + fmtCount(effectiveTotal);
+      }
       else count.textContent = items.length ? "当前照片不在筛选结果中" : "无匹配照片";
-      back.title = playMode ? "退出播放" : "返回相册";
-      back.setAttribute("aria-label", back.title);
+      const backLabel = playMode ? "退出播放" : "返回相册";
+      setTip(back, backLabel, "Esc", { place: "bottom" });
+      back.setAttribute("aria-label", backLabel);
       fullscreen.hidden = !document.fullscreenEnabled;
       const isFull = Boolean(document.fullscreenElement);
-      fullscreen.title = isFull ? "退出全屏" : "全屏";
-      fullscreen.setAttribute("aria-label", fullscreen.title);
+      const fsLabel = isFull ? "退出全屏" : "全屏";
+      setTip(fullscreen, fsLabel, isFull ? "Esc" : "", { place: "bottom" });
+      fullscreen.setAttribute("aria-label", fsLabel);
       fullscreen.innerHTML = icon(isFull ? "shrink" : "screen", 15);
       const empty = !items.length && !refreshing && !refreshFailed;
       prev.disabled = empty || (playMode ? (items.length <= 1 && !loadPrevious) : (index === 0 && !loadPrevious));
@@ -1106,9 +1146,9 @@
           const row = element("div", "av-tag-row " + tier + (inInc ? " is-inc" : inExc ? " is-exc" : ""));
           const main = element("button", "av-tag-main", tag);
           main.type = "button";
-          main.title = options.onApplyFilter
+          setTip(main, options.onApplyFilter
             ? (inInc ? "点击从筛选移出「" + tag + "」" : "点击叠加筛选「" + tag + "」")
-            : ("筛选标签「" + tag + "」");
+            : ("筛选标签「" + tag + "」"));
           main.dataset.tagName = tag;
           main.disabled = !options.onTag && !options.onApplyFilter;
           main.onclick = () => {
@@ -1142,9 +1182,10 @@
               const incBtn = element("button", "av-tag-act" + (inInc ? " is-filter-on" : ""));
               incBtn.type = "button";
               incBtn.innerHTML = icon("plus", 12);
-              incBtn.title = inInc ? "取消叠加筛选" : "叠加筛选";
+              const incLabel = inInc ? "取消叠加筛选" : "叠加筛选";
+              setTip(incBtn, incLabel);
               incBtn.setAttribute("aria-pressed", String(inInc));
-              incBtn.setAttribute("aria-label", incBtn.title);
+              incBtn.setAttribute("aria-label", incLabel);
               incBtn.onclick = e => {
                 e.stopPropagation();
                 if (e.detail > 0) dialog.focus({preventScroll: true});
@@ -1153,9 +1194,10 @@
               const excBtn = element("button", "av-tag-act" + (inExc ? " is-filter-exc" : ""));
               excBtn.type = "button";
               excBtn.innerHTML = icon("minus", 12);
-              excBtn.title = inExc ? "取消排除" : "排除此标签";
+              const excLabel = inExc ? "取消排除" : "排除此标签";
+              setTip(excBtn, excLabel);
               excBtn.setAttribute("aria-pressed", String(inExc));
-              excBtn.setAttribute("aria-label", excBtn.title);
+              excBtn.setAttribute("aria-label", excLabel);
               excBtn.onclick = e => {
                 e.stopPropagation();
                 if (e.detail > 0) dialog.focus({preventScroll: true});
@@ -1167,8 +1209,9 @@
               const star = element("button", "av-tag-act" + (record.bookmarked ? " is-bookmarked" : ""));
               star.type = "button";
               star.innerHTML = icon("star", 13);
-              star.title = record.bookmarked ? "取消收藏此标签" : "收藏此标签";
-              star.setAttribute("aria-label", star.title);
+              const starLabel = record.bookmarked ? "取消收藏此标签" : "收藏此标签";
+              setTip(star, starLabel);
+              star.setAttribute("aria-label", starLabel);
               star.onclick = async e => {
                 e.stopPropagation();
                 if (e.detail > 0) dialog.focus({preventScroll: true});
@@ -1192,8 +1235,9 @@
               del.type = "button";
               del.innerHTML = icon("trash", 13);
               const action = record.source === "manual" ? "tag_clear" : "tag_block";
-              del.title = record.source === "manual" ? "移除此人工标签" : "在这张图屏蔽此标签";
-              del.setAttribute("aria-label", del.title);
+              const delLabel = record.source === "manual" ? "移除此人工标签" : "在这张图屏蔽此标签";
+              setTip(del, delLabel);
+              del.setAttribute("aria-label", delLabel);
               del.onclick = async e => {
                 e.stopPropagation();
                 if (e.detail > 0) dialog.focus({preventScroll: true});
@@ -1858,7 +1902,10 @@
       }
       const target = items.findIndex(row => row.id === item.id);
       const pending = pendingTarget === null ? null : items[pendingTarget];
-      if (target >= 0) items.splice(target, 1);
+      if (target >= 0) {
+        items.splice(target, 1);
+        if (typeof totalCount === "number") totalCount = Math.max(items.length, totalCount - 1);
+      }
       if (!items.length) {dismiss(); return;}
       index = items.indexOf(photo());
       if (pending) pendingTarget = items.indexOf(pending);
@@ -2103,6 +2150,7 @@
     }
     renderTitle();
     renderDock();
+    if (totalCount === null) syncViewerTotalCount();
     load(index, start, !start);
     activity();
     return true;

@@ -1037,8 +1037,6 @@ pub fn photos(host: &Host, reader: &Connection, q: &Query) -> Result<Value> {
     Ok(json!({"items": selected, "nextCursor": next, "revision": rev, "seed": seed}))
 }
 
-const PHOTO_COUNT_CAP: i64 = 100_000;
-
 pub fn photo_count_from_db(db: &Connection, q: &Query) -> Result<Value> {
     let rev = revision(db)?;
     let spec = ScopeSpec::from_query(db, q)?;
@@ -1047,18 +1045,27 @@ pub fn photo_count_from_db(db: &Connection, q: &Query) -> Result<Value> {
     }
     let plain = !spec.favorites && spec.exclude_tids.is_empty() && spec.search.is_empty();
     let global = spec.folder_ids.is_none() && !spec.trash;
-    let raw = if plain && spec.include.is_empty() {
+    let raw: i64 = if plain && spec.include.is_empty() {
         folder_total(db, spec.folder_ids.as_deref(), spec.trash)?
     } else if plain && global && spec.include.len() == 1 {
         spec.include[0].1
+    } else if spec.favorites
+        && global
+        && spec.include.is_empty()
+        && spec.exclude_tids.is_empty()
+        && spec.search.is_empty()
+    {
+        db.query_row(
+            "select count(*) from photos where archived=0 and recycled=0 and missing=0 and favorite=1",
+            [],
+            |r| r.get(0),
+        )?
     } else {
-        let (ids, mut args) = spec.matching_ids(db, false)?;
-        args.push(Sql::Integer(PHOTO_COUNT_CAP + 1));
-        db.prepare_cached(&format!("select count(*) from ({ids} limit ?)"))?
+        let (ids, args) = spec.matching_ids(db, false)?;
+        db.prepare_cached(&format!("select count(*) from ({ids})"))?
             .query_row(params_from_iter(args), |r| r.get(0))?
     };
-    let exact = raw <= PHOTO_COUNT_CAP || (plain && global && spec.include.len() <= 1);
-    Ok(json!({"count":if exact {raw} else {PHOTO_COUNT_CAP},"exact":exact,"revision":rev}))
+    Ok(json!({"count": raw, "exact": true, "revision": rev}))
 }
 
 pub fn photo_count(db: &Connection, q: &Query) -> Result<Value> {
