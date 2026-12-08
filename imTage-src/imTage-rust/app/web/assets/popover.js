@@ -36,7 +36,7 @@
     menu.anchor.removeAttribute('aria-controls');
     menu.layer.inert = true;
     menu.layer.style.pointerEvents = 'none';
-    if (restoreFocus && menu.anchor.isConnected) menu.anchor.focus({preventScroll: true});
+    if (restoreFocus && window.albumKeyboardModality?.() && menu.anchor.isConnected) menu.anchor.focus({preventScroll: true});
     departing = menu;
     menu.onClose?.();
     if (reduce() || !menu.layer.isConnected) { dispose(menu); return; }

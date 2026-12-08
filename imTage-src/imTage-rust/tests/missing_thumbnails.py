@@ -123,6 +123,8 @@ def run(exe, root):
             scan(api, "rescan", {"sourceId": sources[folder]})
         (root / "returned").rename(originals["returned"])
         assert api("admin/status")["missingCount"] == 3
+        assert api("admin/status")["missingReclaimableCount"] == 3
+        assert api("admin/status")["missingReclaimableBytes"] > 0
         cleanup = "admin/thumbs/clear-missing"
         for invalid in ({}, {"confirmed": True, "sourceId": None}, {"confirmed": True, "sourceId": "9999"}):
             api(cleanup, invalid, rejected=True)
@@ -149,6 +151,8 @@ def run(exe, root):
         result = api(cleanup, {"confirmed": True})
         assert result["clearedThumbs"] == result["clearedPreviews"] == 1, result
         assert result["reclaimedBytes"] == size - disk_bytes() == len(before["other"]) + len(previews["other"])
+        assert api("admin/status")["missingCount"] == 3
+        assert api("admin/status")["missingReclaimableCount"] == 1
         assert api(cleanup, {"confirmed": True})["reclaimedBytes"] == 0
         (root / "absent").rename(originals["absent"])
         scan(api, "rescan", {"sourceId": sources["one"]})
@@ -182,6 +186,9 @@ def run(exe, root):
         assert size > 0
         result = api(cleanup, {"confirmed": True})
         assert result["clearedThumbs"] == 1 and result["reclaimedBytes"] == size and disk_bytes() == 0
+        assert api("admin/status")["missingCount"] == 1
+        assert api("admin/status")["missingReclaimableCount"] == 0
+        assert api("admin/status")["missingReclaimableBytes"] == 0
         assert not list((data / "packs").glob("*.pack"))
     print("OK: mixed and empty packs, scoped and global cleanup, byte counts, rollback, metadata, rescan, restart")
 

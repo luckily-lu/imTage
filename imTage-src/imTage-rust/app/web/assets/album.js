@@ -12,16 +12,36 @@
   const dockDrop=document.createElement("span");dockDrop.className="dock-travel-drop";dockDrop.setAttribute("aria-hidden","true");
   navEl.append(dockLens,dockDrop);
   Object.entries(navIcons).forEach(([key,symbol])=>{
-    const btn=document.createElement("button"); btn.dataset.page=key;btn.title=pages[key];
+    const btn=document.createElement("button"); btn.dataset.page=key;
+    window.AlbumTooltip?.set(btn,pages[key],"",{place:"top"});
     btn.innerHTML=albumIcon(symbol)+'<span class="dock-label">'+pages[key]+'</span>';
     navEl.append(btn);
   });
 
-  // Input modality tracking for keyboard-only focus rings
+  // Strict input modality tracking: only active keyboard navigation shows focus rings
   let lastInputKeyboard=false;
-  document.addEventListener("pointerdown",()=>{lastInputKeyboard=false;},true);
+  let kbdMoveOrigin=null;
+  const setFocusModality=isKbd=>{
+    lastInputKeyboard=Boolean(isKbd);
+    document.documentElement.dataset.focusModality=lastInputKeyboard?"keyboard":"pointer";
+    if(!lastInputKeyboard)kbdMoveOrigin=null;
+  };
+  setFocusModality(false);
+  document.addEventListener("pointerdown",()=>setFocusModality(false),true);
+  document.addEventListener("mousedown",()=>setFocusModality(false),true);
+  document.addEventListener("touchstart",()=>setFocusModality(false),{capture:true,passive:true});
+  document.addEventListener("pointermove",e=>{
+    if(!lastInputKeyboard||e.pointerType!=="mouse")return;
+    if(!kbdMoveOrigin){kbdMoveOrigin={x:e.clientX,y:e.clientY};return;}
+    if(Math.hypot(e.clientX-kbdMoveOrigin.x,e.clientY-kbdMoveOrigin.y)>6)setFocusModality(false);
+  },{capture:true,passive:true});
   document.addEventListener("keydown",e=>{
-    if(["Tab","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Enter"," ","Escape","Home","End","PageUp","PageDown"].includes(e.key))lastInputKeyboard=true;
+    if(e.metaKey||e.ctrlKey||e.altKey)return;
+    if(e.key==="Tab"){setFocusModality(true);return;}
+    if(!["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"].includes(e.key))return;
+    if(e.target?.closest?.("input, textarea, select, [contenteditable]"))return;
+    if($("viewer")?.open&&!e.target?.closest?.(".album-menu-list, .av-confirm-dialog, .av-panel-confirm"))return;
+    setFocusModality(true);
   },true);
   window.albumKeyboardModality=()=>lastInputKeyboard;
 
@@ -61,7 +81,9 @@
   function syncWinMax(){
     const max=document.documentElement.dataset.maximized==="true";
     for(const btn of document.querySelectorAll("#win-max, #viewer .av-win-max")){
-      btn.title=max?"还原":"最大化";btn.setAttribute("aria-label",btn.title);
+      const label=max?"还原":"最大化";
+      window.AlbumTooltip?.set(btn,label,"",{place:"bottom"});
+      btn.setAttribute("aria-label",label);
       btn.innerHTML=albumIcon(max?"winRestore":"winMax");
     }
   }
@@ -405,6 +427,7 @@
   }
   function countTagFilter(inc,exc,signal){
     return live.countPhotos({
+      q:state.query.trim(),
       folder:state.scopeFolder||"",
       include:inc.map(t=>t.id).join(","),
       exclude:exc.map(t=>t.id).join(","),
@@ -592,9 +615,10 @@
     if(pendingFilterCommit||wallTransActive)return "筛选中…";
     const scope=live.current();
     const visible=items();
-    if(scope?.loading&&!visible.length)return "统计中…";
-    if(scope?.done)return visible.length+" 张";
-    return visible.length?visible.length+"+ 张":"0 张";
+    if(typeof scope?.totalCount==="number")return fmtCount.format(scope.totalCount)+" 张";
+    if(scope?.done)return fmtCount.format(visible.length)+" 张";
+    if(scope?.totalCountLoading||(scope?.loading&&!visible.length))return "统计中…";
+    return visible.length?fmtCount.format(visible.length)+"+ 张":"0 张";
   }
   function closeQuickFilter(){
     quickFilter?.close?.();
@@ -990,7 +1014,7 @@
     pageLabel.hidden=showTags;
     if(showTags){
       tagHeading.textContent=AlbumSections.tagHeading(state.include,state.exclude);
-      tagHeading.title="打开标签浏览 · "+state.tag;
+      window.AlbumTooltip?.set(tagHeading,"打开标签浏览 · "+state.tag,"",{place:"bottom"});
     }else{
       pageLabel.textContent=mode?"已选 "+state.selected.size+" 张":(isInlineTagPhotos()?pages[state.page]:(state.tag||state.folder||pages[state.page]));
     }
@@ -1035,6 +1059,7 @@
     const origin=navSnapshot();
     let viewerFilterChanged=false;
     AlbumViewer.open({items:list,index:Math.max(0,idx),play,startState,sourceElement:tiles.get(anchorId),seconds:settings.seconds,
+      totalCount:typeof scope?.totalCount==="number"?scope.totalCount:(scope?.done?list.length:null),
       onSeconds:value=>{settings.seconds=value;window.DesktopSettings?.savePreference("seconds",value);},
       loadDetails:(p,force)=>live.detail(p,force),
       loadMore:live.readerPages(scope),
@@ -1276,7 +1301,8 @@
     if(mode)b.setAttribute("aria-pressed",String(selected));
     else b.removeAttribute("aria-pressed");
     b.setAttribute("aria-label",(mode?"选择 ":"查看 ")+p.title);
-    b.title=p.title+(mode?" · 单击增减选择":" · 单击查看，双击多选");
+    b.setAttribute("aria-label",p.title+(mode?"，"+(selected?"已选择":"未选择"):""));
+    if(b.hasAttribute("title"))b.removeAttribute("title");
   }
 
   function syncTileState(b,p){
@@ -1417,7 +1443,7 @@
       if(!isGrid())scroller.scrollTop=searchReturnScroll;
     }
     if(open)$("find").focus({preventScroll:true});
-    else if(restoreFocus)$("search-btn").focus({preventScroll:true});
+    else if(restoreFocus&&lastInputKeyboard)$("search-btn").focus({preventScroll:true});
   }
   function renderActiveFilters(grid){
     const box=$("active-filters");
@@ -1437,7 +1463,7 @@
         btn.innerHTML="<span></span>"+albumIcon("x",12);
       }
       btn.className="filter-chip"+(cls?" "+cls:"");
-      btn.title=title;
+      window.AlbumTooltip?.set(btn,title);
       btn.firstElementChild.textContent=text;
       btn.onclick=()=>{
         if(reduce()){onClick();return;}
@@ -1517,15 +1543,23 @@
     const tagLoading=Boolean(!grid&&state.page==="tags"&&!scope?.catalog&&scope?.loading);
     const hasFilters=renderActiveFilters(grid);
     $("nav-back").hidden=!(path.length||inlineTags);
-    if(inlineTags){$("count").textContent="";$("count").title="";}
+    if(inlineTags){$("count").textContent="";window.AlbumTooltip?.clear($("count"));}
     else{
-      const count=grid?(scope.done?fmtCount.format(visible.length)+" 张照片":visible.length?"已载入 "+fmtCount.format(visible.length)+" 张":""):activeTagCatalog?(isTagsWs?"":fmtCount.format(activeTagCatalog.items.length)+" 个文件夹"):"";
-      if(hasFilters){$("count").textContent=count||"0 张照片";$("count").title="";}
+      const gridCount=typeof scope?.totalCount==="number"
+        ? fmtCount.format(scope.totalCount)+" 张照片"
+        : scope?.done
+          ? fmtCount.format(visible.length)+" 张照片"
+          : visible.length
+            ? "已载入 "+fmtCount.format(visible.length)+" 张"
+            : (scope?.totalCountLoading||scope?.loading)?"统计中…":"";
+      const count=grid?gridCount:activeTagCatalog?(isTagsWs?"":fmtCount.format(activeTagCatalog.items.length)+" 个文件夹"):"";
+      if(hasFilters){$("count").textContent=count||"0 张照片";window.AlbumTooltip?.clear($("count"));}
       else{
         const tagNames=[...state.include.map(t=>t.name),...state.exclude.map(t=>"排除 "+t.name)];
         const range=[state.folder,...tagNames].filter(Boolean).join(" · ");
         $("count").textContent=[range,count].filter(Boolean).join(" · ");
-        $("count").title=range;
+        if(range)window.AlbumTooltip?.set($("count"),range,"",{overflow:true,place:"bottom"});
+        else window.AlbumTooltip?.clear($("count"));
       }
     }
     $("sort").hidden=!grid||inlineTags||state.page==="trash";$("context").querySelector("i").hidden=$("sort").hidden;
@@ -1545,6 +1579,8 @@
           exclude:state.exclude,
           sort:state.sort,
           count:visible.length,
+          totalCount:typeof scope?.totalCount==="number"?scope.totalCount:null,
+          totalCountLoading:Boolean(scope?.totalCountLoading),
           done:Boolean(scope?.done),
           loading:Boolean(scope?.loading),
           onBack:()=>exitInlineTagPhotos(true),

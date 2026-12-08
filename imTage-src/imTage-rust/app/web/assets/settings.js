@@ -25,7 +25,7 @@
       current.dialog.replaceChildren();
       session = undefined;
       current.onClosed?.();
-      if (restoreFocus && current.trigger?.isConnected) current.trigger.focus({ preventScroll: true });
+      if (restoreFocus && window.albumKeyboardModality?.() && current.trigger?.isConnected) current.trigger.focus({ preventScroll: true });
     });
   }
 
@@ -105,7 +105,7 @@
             <section role="tabpanel" id="settings-about" aria-labelledby="settings-about-tab" hidden></section>
           </div>
         </div>
-        <button class="settings-back liquid-glass" type="button" aria-label="关闭设置" title="关闭设置（Esc）">
+        <button class="settings-back liquid-glass" type="button" aria-label="关闭设置" data-tooltip="关闭设置" data-shortcut="Esc" data-tooltip-place="bottom">
           <span data-tab-icon="x" aria-hidden="true"></span>
         </button>
       </div>`;

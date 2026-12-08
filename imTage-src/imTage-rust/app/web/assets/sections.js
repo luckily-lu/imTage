@@ -81,7 +81,7 @@
 
     const details = node('span', 'album-section-card-details');
     const name = node('span', 'album-section-card-name', item.name);
-    name.title = item.name;
+    window.AlbumTooltip?.set(name, item.name, '', { overflow: true });
     details.append(name, node('span', 'album-section-count', `${counts.format(item.count)} 张`));
     openButton.append(cover, details);
     if (item.path) openButton.append(node('span', 'album-section-path', item.path));
@@ -160,7 +160,7 @@
       wrap.dataset.chipKey = chipKey;
       const toggle = node('button', 'tag-draft-toggle', (isExclude ? '排除 ' : '') + tag.name);
       toggle.type = 'button';
-      toggle.title = isExclude ? '点击切换为包含' : '点击切换为排除';
+      window.AlbumTooltip?.set(toggle, isExclude ? '点击切换为包含' : '点击切换为排除');
       toggle.addEventListener('click', () => onFlip(tag, isExclude));
       const rem = node('button', 'tag-draft-remove');
       rem.type = 'button';
@@ -512,7 +512,7 @@
         const chk = card.querySelector('.tag-card-check');
         if (chk) {
           chk.setAttribute('aria-pressed', String(isInc));
-          chk.title = isInc ? '移出多选' : '加入多标签筛选';
+          window.AlbumTooltip?.set(chk, isInc ? '移出多选' : '加入多标签筛选');
         }
       }
     }
@@ -543,7 +543,7 @@
       const chk = node('button', 'tag-card-check');
       chk.type = 'button';
       chk.setAttribute('aria-pressed', 'false');
-      chk.title = '加入多标签筛选';
+      window.AlbumTooltip?.set(chk, '加入多标签筛选');
       chk.setAttribute('aria-label', `选择标签「${row.name}」`);
       chk.innerHTML = window.albumIcon('check', 12) || '✓';
       chk.addEventListener('click', e => {
@@ -823,11 +823,13 @@
       }
 
       if (inlinePreview) {
-        const badgeText = inlinePreview.loading && !inlinePreview.count
-          ? '统计中…'
+        const badgeText = typeof inlinePreview.totalCount === 'number'
+          ? `${counts.format(inlinePreview.totalCount)} 张`
           : inlinePreview.done
             ? `${counts.format(inlinePreview.count)} 张`
-            : `已载入 ${counts.format(inlinePreview.count)} 张`;
+            : (inlinePreview.loading || inlinePreview.totalCountLoading) && !inlinePreview.count
+              ? '统计中…'
+              : `已载入 ${counts.format(inlinePreview.count)} 张`;
         items.push(node('span', 'tag-ws-total', badgeText));
       } else if (!loading) {
         items.push(node('span', 'tag-ws-total', `${counts.format(total)} 个`));
@@ -853,15 +855,17 @@
       backBtn.addEventListener('click', () => ws.options.inlinePreview?.onBack?.());
       left.append(backBtn);
 
-      const countText = inlinePreview.loading && !inlinePreview.count
-        ? '载入中…'
+      const countText = typeof inlinePreview.totalCount === 'number'
+        ? `${counts.format(inlinePreview.totalCount)} 张`
         : inlinePreview.done
           ? `${counts.format(inlinePreview.count)} 张`
-          : `已载入 ${counts.format(inlinePreview.count)} 张`;
+          : (inlinePreview.loading || inlinePreview.totalCountLoading) && !inlinePreview.count
+            ? '统计中…'
+            : `已载入 ${counts.format(inlinePreview.count)} 张`;
 
       const title = node('h3', 'tag-inline-title');
       inlineFilterTitle.textContent = tagHeading(inc, exc);
-      inlineFilterTitle.title = '打开标签浏览 · ' + tagHeading(inc, exc, true);
+      window.AlbumTooltip?.set(inlineFilterTitle, '打开标签浏览 · ' + tagHeading(inc, exc, true));
       title.append(inlineFilterTitle);
       left.append(title, node('span', 'tag-sec-num', countText));
 
@@ -1250,7 +1254,7 @@
 
     const closeBtn = node('button', 'tag-qf-close');
     closeBtn.type = 'button';
-    closeBtn.title = '关闭（Esc）';
+    window.AlbumTooltip?.set(closeBtn, '关闭', 'Esc', { place: 'bottom' });
     closeBtn.setAttribute('aria-label', '关闭标签筛选');
     closeBtn.innerHTML = window.albumIcon('x', 14) || '×';
     head.append(inputWrap, liveBadge, clearBtn, closeBtn);
@@ -1389,7 +1393,7 @@
           btn = node('button', isExclude ? 'tag-qf-chip is-exclude' : 'tag-qf-chip');
           btn.type = 'button';
           btn.dataset.chipKey = key;
-          btn.title = isExclude ? `取消排除「${tag.name}」` : `移除标签「${tag.name}」`;
+          window.AlbumTooltip?.set(btn, isExclude ? `取消排除「${tag.name}」` : `移除标签「${tag.name}」`);
           const text = node('span', '', (isExclude ? '排除 ' : '') + tag.name);
           const xEl = node('span', 'tag-qf-chip-x');
           xEl.innerHTML = window.albumIcon('x', 11) || '×';
@@ -1535,7 +1539,7 @@
         card.type = 'button';
         card.dataset.tagId = item.id;
         card.setAttribute('aria-pressed', String(inc));
-        card.title = item.name;
+        window.AlbumTooltip?.set(card, item.name);
         if (pulse && idx < 15) card.style.setProperty('--stagger', String(idx));
 
         const ph = node('span', 'tag-qf-ph');
@@ -1631,7 +1635,7 @@
       excMap.clear();
       notifyChange();
     };
-    closeBtn.onclick = () => close(false, true);
+    closeBtn.onclick = e => close(false, e.detail === 0);
     inputClear.onclick = () => {
       input.value = '';
       inputClear.hidden = true;
@@ -1702,7 +1706,7 @@
       events.abort();
       onClose?.();
       const anchorEl = getAnchor();
-      if (restoreFocus) (anchorEl?.offsetWidth ? anchorEl : document.getElementById('more'))?.focus({ preventScroll: true });
+      if (restoreFocus && window.albumKeyboardModality?.()) (anchorEl?.offsetWidth ? anchorEl : document.getElementById('more'))?.focus({ preventScroll: true });
       if (immediate || isReduced() || !pop.animate) {
         openAnim?.cancel();
         pop.remove();

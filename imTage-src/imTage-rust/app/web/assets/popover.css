@@ -114,7 +114,7 @@
 :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:is(:hover,:focus-visible) {
   background: transparent;
 }
-:is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:focus-visible {
+html[data-focus-modality="keyboard"] :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:focus-visible {
   outline: 1.5px solid #4c4d545e;
   outline-offset: -2px;
 }
@@ -149,7 +149,7 @@
   background: rgb(255 255 255 / .08);
 }
 #viewer .album-menu-list .album-menu-option:is(:hover,:focus-visible) { background: transparent; }
-#viewer .album-menu-list .album-menu-option:focus-visible { outline: 1.5px solid #5b9bff; }
+html[data-focus-modality="keyboard"] #viewer .album-menu-list .album-menu-option:focus-visible { outline: 1.5px solid #5b9bff; }
 #viewer .album-menu-list .album-menu-option:active { background: rgb(255 255 255 / .14); }
 #viewer .album-menu-option .album-menu-mark { color: rgb(236 236 242 / .55); }
 #viewer .album-menu-mark svg.album-symbol { color: #5b9bff; }

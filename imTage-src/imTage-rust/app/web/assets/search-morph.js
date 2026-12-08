@@ -180,7 +180,7 @@
       commands.dataset.searchOpen=String(open);
       toggle.setAttribute('aria-expanded',String(open));
       toggle.setAttribute('aria-label',open?'收起搜索':'搜索当前范围');
-      toggle.title=open?'收起搜索':'搜索当前范围（Ctrl+F）';
+      window.AlbumTooltip?.set(toggle,open?'收起搜索':'搜索当前范围',open?'Esc':'Ctrl+F',{place:'bottom'});
       input.inert=close.inert=!open;
       more.inert=play.inert=open;
       if (!animate || window.albumReducedMotion()) {

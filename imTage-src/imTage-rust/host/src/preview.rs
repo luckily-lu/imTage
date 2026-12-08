@@ -227,6 +227,25 @@ impl PreviewCache {
         reclaimed
     }
 
+    pub fn cached_photo_sizes(&self) -> HashMap<i64, u64> {
+        let mut sizes = HashMap::new();
+        let Ok(mut guard) = self.index.lock() else {
+            return sizes;
+        };
+        let idx = self.ensure_index(&mut guard);
+        for (name, entry) in &idx.entries {
+            let id = name
+                .strip_suffix(".webp")
+                .and_then(|s| s.strip_prefix('p'))
+                .and_then(|s| s.split_once("-tv"))
+                .and_then(|(id, _)| id.parse::<i64>().ok());
+            if let Some(id) = id {
+                *sizes.entry(id).or_insert(0) += entry.bytes;
+            }
+        }
+        sizes
+    }
+
     pub fn clear_photos(&self, photos: &HashSet<i64>) -> Result<(usize, u64)> {
         if photos.is_empty() {
             return Ok((0, 0));

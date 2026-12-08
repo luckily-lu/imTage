@@ -55,7 +55,7 @@
 #commands.search-morph [data-morph-field] input:is(:focus,:focus-visible) {
   outline:none; border:0; box-shadow:none;
 }
-#commands.search-morph button:focus-visible { outline:2px solid #007aff; outline-offset:-3px; }
+html[data-focus-modality="keyboard"] #commands.search-morph button:focus-visible { outline:2px solid #007aff; outline-offset:-3px; }
 #commands.search-morph input::placeholder { color:#5a5c64; opacity:1; }
 #commands.search-morph input::-webkit-search-cancel-button { display:none; }
 .sm-material { pointer-events:none; position:absolute; top:0; right:0; height:100%; }
