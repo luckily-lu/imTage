@@ -5,7 +5,7 @@ use onnx_protobuf::{
     AttributeProto, GraphProto, Message, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     attribute_proto::AttributeType, tensor_proto::DataType,
 };
-use std::{collections::HashSet, path::Path};
+use std::collections::HashSet;
 
 fn node(op: &str, inputs: &[&str], output: &str) -> NodeProto {
     NodeProto {
@@ -51,8 +51,8 @@ fn gelu(graph: &mut GraphProto, prefix: &str, output: &str) {
     graph.node.push(node("Mul", &[&x, &gate], output));
 }
 
-pub fn optimize(path: &Path) -> Result<Vec<u8>> {
-    let mut model = ModelProto::parse_from_bytes(&std::fs::read(path)?)?;
+pub fn optimize(model_bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut model = ModelProto::parse_from_bytes(model_bytes)?;
     let graph = model.graph.as_mut().context("CL graph is missing")?;
     let mut counts = (0, 0);
     for op in std::mem::take(&mut graph.node) {

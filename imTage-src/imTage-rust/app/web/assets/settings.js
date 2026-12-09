@@ -15,8 +15,6 @@
     panel.inert = true;
     current.dialog.classList.remove('settings-entered');
     document.body.classList.remove('settings-visible');
-    // 等真正呈现的离场过渡结束，包含打开途中反向收起及系统减少动态效果。
-    // 在最后一帧之前保留原生模态隔离，避免焦点或顶层切换打断背景恢复。
     const finishes = panel.getAnimations().map(animation => animation.finished);
     Promise.allSettled(finishes).then(() => {
       if (session !== current) return;
@@ -110,7 +108,7 @@
         </button>
       </div>`;
     for (const mark of dialog.querySelectorAll('[data-tab-icon]')) {
-      mark.innerHTML = window.albumIcon(mark.dataset.tabIcon, 18);
+      mark.replaceChildren(window.albumIconNode(mark.dataset.tabIcon, 18));
     }
     const scroll = dialog.querySelector('.settings-scroll');
     const header = dialog.querySelector('.settings-head');
@@ -123,14 +121,12 @@
     let currentTabIdx = 0;
     function moveTabPill(active, instant = false) {
       if (!tabPill || !active) return;
+      const w = active.offsetWidth, h = active.offsetHeight, x = active.offsetLeft, y = active.offsetTop;
       if (instant) tabPill.style.transition = 'none';
-      tabPill.style.width = active.offsetWidth + 'px';
-      tabPill.style.height = active.offsetHeight + 'px';
-      tabPill.style.transform = `translate(${active.offsetLeft}px, ${active.offsetTop}px)`;
-      if (instant) {
-        void tabPill.offsetWidth;
-        tabPill.style.transition = '';
-      }
+      tabPill.style.width = w + 'px';
+      tabPill.style.height = h + 'px';
+      tabPill.style.transform = `translate(${x}px, ${y}px)`;
+      if (instant) { void tabPill.offsetWidth; tabPill.style.transition = ''; }
     }
     function updateOrientation() {
       tablist.setAttribute('aria-orientation', compact.matches ? 'horizontal' : 'vertical');
@@ -198,32 +194,20 @@
     durationRow.addEventListener('click', e => {
       if (e.detail > 0) durationRow.blur();
       window.AlbumPopover.open({
-        anchor: durationRow,
-        label: '播放间隔',
-        container: dialog,
+        anchor: durationRow, label: '播放间隔', container: dialog,
         items: intervals.map(seconds => ({
           label: seconds + ' 秒', checked: current.seconds === seconds,
-          run() {
-            current.seconds = seconds;
-            durationText.textContent = seconds + ' 秒';
-            onSetting('seconds', seconds);
-          },
+          run() { current.seconds = seconds; durationText.textContent = seconds + ' 秒'; onSetting('seconds', seconds); },
         })),
       });
     }, listener);
     densityRow.addEventListener('click', e => {
       if (e.detail > 0) densityRow.blur();
       window.AlbumPopover.open({
-        anchor: densityRow,
-        label: '默认网格密度',
-        container: dialog,
+        anchor: densityRow, label: '默认网格密度', container: dialog,
         items: densities.map(([value, label]) => ({
           label, checked: current.density === value,
-          run() {
-            current.density = value;
-            densityText.textContent = label;
-            onSetting('density', value);
-          },
+          run() { current.density = value; densityText.textContent = label; onSetting('density', value); },
         })),
       });
     }, listener);
@@ -255,10 +239,9 @@
     dialog.showModal();
     moveTabPill(tabs[0], true);
     dialog.focus({ preventScroll: true });
-    // Commit the initial transform once so opening and closing follow the same curve.
     dialog.querySelector('.settings-window').getBoundingClientRect();
     dialog.classList.add('settings-entered');
   }
 
-  window.AlbumSettings = { open, close, isOpen: () => Boolean(session) };
+  window.AlbumSettings = { open, isOpen: () => Boolean(session) };
 })();

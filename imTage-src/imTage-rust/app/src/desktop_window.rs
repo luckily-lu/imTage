@@ -1,9 +1,9 @@
+use crate::desktop_transport::{self, LocalHost};
 use anyhow::{Context, Result};
-use imtage_client::Client;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Condvar, Mutex},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
@@ -14,14 +14,12 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             DefWindowProcW, EnableMenuItem, GetCursorPos, GetSystemMenu, GetSystemMetrics,
-            GetWindowLongW, IsZoomed,
-            PostMessageW, SetWindowPos, TrackPopupMenu, GWL_STYLE, HTCAPTION, HTTOP, HTTOPLEFT,
-            HTTOPRIGHT, MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NCCALCSIZE_PARAMS, SC_CLOSE,
-            SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, TPM_LEFTALIGN, TPM_RETURNCMD,
-            SM_CXSMICON, SM_CYSMICON, TPM_RIGHTBUTTON, WM_NCCALCSIZE, WM_NCDESTROY,
-            WM_NCLBUTTONDOWN, WM_SYSCOMMAND,
-            WS_CAPTION,
+            GetWindowLongW, IsZoomed, PostMessageW, SetWindowPos, TrackPopupMenu, GWL_STYLE,
+            HTCAPTION, HTTOP, HTTOPLEFT, HTTOPRIGHT, MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED,
+            NCCALCSIZE_PARAMS, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
+            SM_CXSMICON, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NCCALCSIZE,
+            WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WS_CAPTION,
         },
     },
 };
@@ -43,6 +41,13 @@ const START: &str = "imtage://localhost/";
 const ORIGIN_URL: &str = "http://imtage.localhost";
 const FRAME_SUBCLASS_ID: usize = 0x694e;
 
+fn hwnd_of(frame: &impl HasWindowHandle) -> Option<HWND> {
+    let RawWindowHandle::Win32(win) = frame.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(win.hwnd.get() as HWND)
+}
+
 unsafe extern "system" fn frame_proc(
     hwnd: HWND,
     msg: u32,
@@ -58,12 +63,11 @@ unsafe extern "system" fn frame_proc(
             let orig_top = params.rgrc[0].top;
             let orig_bottom = params.rgrc[0].bottom;
             let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-            if IsZoomed(hwnd) != 0 {
-                let top_inset = (orig_bottom - params.rgrc[0].bottom).max(0);
-                params.rgrc[0].top = orig_top + top_inset;
+            params.rgrc[0].top = if IsZoomed(hwnd) != 0 {
+                orig_top + (orig_bottom - params.rgrc[0].bottom).max(0)
             } else {
-                params.rgrc[0].top = orig_top;
-            }
+                orig_top
+            };
             return result;
         }
     }
@@ -74,21 +78,10 @@ unsafe extern "system" fn frame_proc(
 }
 
 fn install_frameless(window: &Window) {
-    let Ok(handle) = window.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(win) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = win.hwnd.get() as HWND;
+    let Some(hwnd) = hwnd_of(window) else { return };
     unsafe {
         if SetWindowSubclass(hwnd, Some(frame_proc), FRAME_SUBCLASS_ID, 0) != 0 {
-            let margins = MARGINS {
-                cxLeftWidth: 0,
-                cxRightWidth: 0,
-                cyTopHeight: 1,
-                cyBottomHeight: 0,
-            };
+            let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             let corner: u32 = 2; // DWMWCP_ROUND
             let _ = DwmSetWindowAttribute(
@@ -111,13 +104,7 @@ fn install_frameless(window: &Window) {
 }
 
 fn start_native_drag(window: &Window, hit_test: u32) {
-    let Ok(handle) = window.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(win) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = win.hwnd.get() as HWND;
+    let Some(hwnd) = hwnd_of(window) else { return };
     unsafe {
         if (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) == 0 {
             return;
@@ -134,13 +121,7 @@ fn start_native_drag(window: &Window, hit_test: u32) {
 }
 
 fn show_system_menu(window: &Window) {
-    let Ok(handle) = window.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(win) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = win.hwnd.get() as HWND;
+    let Some(hwnd) = hwnd_of(window) else { return };
     unsafe {
         let menu = GetSystemMenu(hwnd, 0);
         if menu.is_null() {
@@ -174,14 +155,12 @@ fn show_system_menu(window: &Window) {
 }
 
 enum DesktopEvent {
-    HostStarted,
+    HostReady,
+    HostFailed(String),
     Close { keep_running: bool },
     Fullscreen(bool),
     Dropped(PathBuf),
-    DragWindow,
-    ResizeNorth,
-    ResizeNorthWest,
-    ResizeNorthEast,
+    NativeDrag(u32),
     SystemMenu,
     Minimize,
     ToggleMaximize,
@@ -212,35 +191,109 @@ fn app_document(url: &str) -> bool {
     )
 }
 
+#[derive(Clone)]
+enum HostState {
+    Pending,
+    Ready(LocalHost),
+    Failed(String),
+}
+
+struct HostGate {
+    state: Mutex<HostState>,
+    cv: Condvar,
+}
+
+impl HostGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(HostState::Pending),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn set(&self, next: HostState) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) -> std::result::Result<LocalHost, String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &*guard {
+                HostState::Pending => {
+                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                HostState::Ready(client) => return Ok(client.clone()),
+                HostState::Failed(msg) => return Err(msg.clone()),
+            }
+        }
+    }
+
+    fn get_ready(&self) -> Option<LocalHost> {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            HostState::Ready(c) => Some(c.clone()),
+            _ => None,
+        }
+    }
+}
+
 type Job = (Request<Vec<u8>>, RequestAsyncResponder);
 
-// Multiple thumbnails may decode concurrently. Disk, host and native picker waits
-// must never run on the WebView's message pump.
-fn resources(client: &Client, window: &Arc<Window>, workers: usize) -> Result<mpsc::Sender<Job>> {
+fn spawn_lane(
+    name: &'static str,
+    gate: &Arc<HostGate>,
+    window: &Arc<Window>,
+    workers: usize,
+) -> Result<mpsc::Sender<Job>> {
     let (tx, rx) = mpsc::channel::<Job>();
     let rx = Arc::new(Mutex::new(rx));
     for index in 0..workers {
         let rx = rx.clone();
-        let client = client.clone();
+        let gate = gate.clone();
         let window = Arc::downgrade(window);
         std::thread::Builder::new()
-            .name(format!("album-resource-{index}"))
+            .name(format!("album-{name}-{index}"))
             .spawn(move || loop {
-                let job = rx.lock().expect("resource queue").recv();
-                let Ok((req, reply)) = job else { break };
+                let Ok((req, reply)) = rx.lock().expect("resource queue").recv() else {
+                    break;
+                };
                 let Some(window) = window.upgrade() else {
                     break;
                 };
-                reply.respond(crate::desktop_transport::handle(&client, req, &window));
+                match gate.wait() {
+                    Ok(client) => reply.respond(desktop_transport::handle(&client, req, &window)),
+                    Err(msg) => reply.respond(desktop_transport::error(StatusCode::SERVICE_UNAVAILABLE, &msg)),
+                }
             })?;
     }
     Ok(tx)
 }
 
+fn is_media_get(req: &Request<Vec<u8>>) -> bool {
+    if req.method() != "GET" {
+        return false;
+    }
+    let Some(rest) = req.uri().path().strip_prefix("/v1/photos/") else {
+        return false;
+    };
+    rest.contains('/')
+}
+
+fn is_slow_request(req: &Request<Vec<u8>>) -> bool {
+    req.method() == "POST"
+        && matches!(
+            req.uri().path(),
+            "/desktop/import-folder"
+                | "/desktop/relocate-source"
+                | "/desktop/check-update"
+                | "/v1/admin/thumbs/clear-missing"
+        )
+}
+
 struct Desktop {
     trace: StartupTrace,
-    client: Option<Client>,
-    startup: Option<std::thread::JoinHandle<Result<Client>>>,
+    gate: Arc<HostGate>,
+    startup: Option<std::thread::JoinHandle<()>>,
     events: EventLoopProxy<DesktopEvent>,
     // Destroy the child controller before destroying the parent HWND.
     view: Option<WebView>,
@@ -270,12 +323,12 @@ impl Desktop {
             return;
         }
         self.closing = true;
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.gate.get_ready() else {
+            return;
+        };
         let proxy = self.events.clone();
         std::thread::spawn(move || {
-            let keep_running = client
-                .get("/v1/admin/status")
-                .is_ok_and(|v| v["keepRunning"] == true);
+            let keep_running = client.keep_running_on_close();
             let _ = proxy.send_event(DesktopEvent::Close { keep_running });
         });
     }
@@ -302,45 +355,49 @@ impl Desktop {
         let window = Arc::new(events.create_window(attributes)?);
         install_frameless(&window);
         self.trace.mark("window-created");
-        self.window = Some(window);
-        let proxy = self.events.clone();
-        self.startup = Some(std::thread::Builder::new().name("gallery-startup".into()).spawn(move || {
-            let result = imtage_client::desktop();
-            let _ = proxy.send_event(DesktopEvent::HostStarted);
-            result
-        })?);
-        Ok(())
-    }
+        self.window = Some(window.clone());
 
-    fn finish_startup(&mut self) -> Result<()> {
-        let client = self.startup.take().context("图库启动任务不存在")?.join()
-            .map_err(|_| anyhow::anyhow!("图库启动任务中断"))??;
-        self.client = Some(client);
-        self.trace.mark("host-ready");
-        let window = self.window.as_ref().context("图库窗口不存在")?.clone();
-        let data = if let Some(dir) = std::env::var_os("IMTAGE_DATA_DIR") {
-            PathBuf::from(dir)
-        } else {
-            std::env::current_exe()?
-                .parent()
-                .context("无法定位程序目录")?
-                .join("imTage-rust-data")
-        };
+        // Start host connection in parallel with WebView2 creation and asset parsing.
+        let gate = self.gate.clone();
+        let startup_proxy = self.events.clone();
+        let startup_trace = self.trace.clone();
+        self.startup = Some(
+            std::thread::Builder::new()
+                .name("gallery-startup".into())
+                .spawn(move || match LocalHost::connect() {
+                    Ok(client) => {
+                        startup_trace.mark("host-ready");
+                        gate.set(HostState::Ready(client));
+                        let _ = startup_proxy.send_event(DesktopEvent::HostReady);
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        gate.set(HostState::Failed(msg.clone()));
+                        let _ = startup_proxy.send_event(DesktopEvent::HostFailed(msg));
+                    }
+                })?,
+        );
+
+        let data = desktop_transport::resolve_data_dir()?;
         let mut context = WebContext::new(Some(data.join("webview")));
-        let client = self.client.as_ref().unwrap();
-        let dispatch = resources(client, &window, 6)?;
-        // A cancellation must still get to the host when all six readers are busy.
-        let cancellations = resources(client, &window, 1)?;
+        let api_lane = spawn_lane("api", &self.gate, &window, 4)?;
+        let media_lane = spawn_lane("media", &self.gate, &window, 8)?;
+        let cancel_lane = spawn_lane("cancel", &self.gate, &window, 1)?;
+        let slow_gate = self.gate.clone();
+        let slow_window = Arc::downgrade(&window);
         let proxy = self.events.clone();
         let drop_events = self.events.clone();
         let trace = self.trace.clone();
-        let trace_script = if trace.path.is_some() {
-            include_str!("../web/assets/startup-trace.js")
-        } else { "" };
-        let view = WebViewBuilder::new_with_web_context(&mut context)
-            .with_initialization_script(trace_script)
+        let mut builder = WebViewBuilder::new_with_web_context(&mut context);
+        if trace.path.is_some() {
+            builder = builder.with_initialization_script(include_str!("../web/assets/startup-trace.js"));
+        }
+        let view = builder
             .with_url(START)
-            .with_bounds(wry::Rect { position: PhysicalPosition::new(0, 0).into(), size: window.inner_size().into() })
+            .with_bounds(wry::Rect {
+                position: PhysicalPosition::new(0, 0).into(),
+                size: window.inner_size().into(),
+            })
             .with_devtools(false)
             .with_browser_accelerator_keys(false)
             .with_default_context_menus(false)
@@ -358,17 +415,19 @@ impl Desktop {
             .with_permission_handler(|_| PermissionResponse::Deny)
             .with_initialization_script("document.addEventListener('fullscreenchange',()=>{const on=Boolean(document.fullscreenElement);if(document.documentElement)document.documentElement.dataset.fullscreen=String(on);window.ipc.postMessage(on?'fullscreen:on':'fullscreen:off');});")
             .with_ipc_handler(move |req| {
-                if !app_document(&req.uri().to_string()) { return; }
+                if !app_document(&req.uri().to_string()) {
+                    return;
+                }
                 match req.body().as_str() {
                     "perf:first-list" => trace.mark("first-list"),
                     "perf:first-thumbnail" => trace.mark("first-thumbnail"),
                     "perf:first-screen" => trace.mark("first-screen"),
                     "fullscreen:on" => { let _ = proxy.send_event(DesktopEvent::Fullscreen(true)); }
                     "fullscreen:off" => { let _ = proxy.send_event(DesktopEvent::Fullscreen(false)); }
-                    "win:drag" => { let _ = proxy.send_event(DesktopEvent::DragWindow); }
-                    "win:resize-n" => { let _ = proxy.send_event(DesktopEvent::ResizeNorth); }
-                    "win:resize-nw" => { let _ = proxy.send_event(DesktopEvent::ResizeNorthWest); }
-                    "win:resize-ne" => { let _ = proxy.send_event(DesktopEvent::ResizeNorthEast); }
+                    "win:drag" => { let _ = proxy.send_event(DesktopEvent::NativeDrag(HTCAPTION)); }
+                    "win:resize-n" => { let _ = proxy.send_event(DesktopEvent::NativeDrag(HTTOP)); }
+                    "win:resize-nw" => { let _ = proxy.send_event(DesktopEvent::NativeDrag(HTTOPLEFT)); }
+                    "win:resize-ne" => { let _ = proxy.send_event(DesktopEvent::NativeDrag(HTTOPRIGHT)); }
                     "win:sysmenu" => { let _ = proxy.send_event(DesktopEvent::SystemMenu); }
                     "win:minimize" => { let _ = proxy.send_event(DesktopEvent::Minimize); }
                     "win:toggle-max" => { let _ = proxy.send_event(DesktopEvent::ToggleMaximize); }
@@ -385,7 +444,29 @@ impl Desktop {
                     reply.respond(Response::builder().status(StatusCode::FORBIDDEN).body(Vec::new()).unwrap());
                     return;
                 }
-                let queue = if req.uri().path() == "/v1/query/cancel" { &cancellations } else { &dispatch };
+                if let Some(static_resp) = desktop_transport::try_static(&req) {
+                    reply.respond(static_resp);
+                    return;
+                }
+                if is_slow_request(&req) {
+                    let gate = slow_gate.clone();
+                    let win = slow_window.clone();
+                    std::thread::spawn(move || {
+                        let Some(window) = win.upgrade() else { return };
+                        match gate.wait() {
+                            Ok(client) => reply.respond(desktop_transport::handle(&client, req, &window)),
+                            Err(msg) => reply.respond(desktop_transport::error(StatusCode::SERVICE_UNAVAILABLE, &msg)),
+                        }
+                    });
+                    return;
+                }
+                let queue = if req.uri().path() == "/v1/query/cancel" {
+                    &cancel_lane
+                } else if is_media_get(&req) {
+                    &media_lane
+                } else {
+                    &api_lane
+                };
                 if let Err(err) = queue.send((req, reply)) {
                     err.0.1.respond(Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(Vec::new()).unwrap());
                 }
@@ -394,10 +475,6 @@ impl Desktop {
             .context("无法启动系统 WebView2，请检查 Microsoft Edge WebView2 Runtime")?;
         view.focus()?;
         self.view = Some(view);
-        if self.closing {
-            self.closing = false;
-            self.begin_close();
-        }
         Ok(())
     }
 }
@@ -423,30 +500,30 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
                 }
                 self.sync_maximized();
             }
-            WindowEvent::Focused(true) => {
-                self.sync_maximized();
-            }
-            WindowEvent::CloseRequested => {
-                self.begin_close();
-            }
+            WindowEvent::Focused(true) => self.sync_maximized(),
+            WindowEvent::CloseRequested => self.begin_close(),
             _ => (),
         }
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, message: DesktopEvent) {
         match message {
-            DesktopEvent::HostStarted => {
-                if let Err(err) = self.finish_startup() {
-                    self.startup_error = Some(err);
-                    events.exit();
+            DesktopEvent::HostReady => {
+                if self.closing {
+                    self.closing = false;
+                    self.begin_close();
                 }
+            }
+            DesktopEvent::HostFailed(msg) => {
+                self.startup_error = Some(anyhow::anyhow!("{msg}"));
+                events.exit();
             }
             DesktopEvent::Dropped(path) => {
                 if let Some(view) = &self.view {
                     self.drop_id += 1;
                     let id = self.drop_id.to_string();
-                    let detail = serde_json::json!({"id":id,"path":path.to_string_lossy()});
-                    crate::desktop_transport::remember_drop(id, path);
+                    let detail = serde_json::json!({"id": id, "path": path.to_string_lossy()});
+                    desktop_transport::remember_drop(id, path);
                     let script = format!("window.dispatchEvent(new CustomEvent('imtage-folder-drop',{{detail:{detail}}}))");
                     let _ = view.evaluate_script(&script);
                 }
@@ -456,24 +533,9 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
                     window.set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
                 }
             }
-            DesktopEvent::DragWindow => {
+            DesktopEvent::NativeDrag(hit) => {
                 if let Some(window) = &self.window {
-                    start_native_drag(window, HTCAPTION);
-                }
-            }
-            DesktopEvent::ResizeNorth => {
-                if let Some(window) = &self.window {
-                    start_native_drag(window, HTTOP);
-                }
-            }
-            DesktopEvent::ResizeNorthWest => {
-                if let Some(window) = &self.window {
-                    start_native_drag(window, HTTOPLEFT);
-                }
-            }
-            DesktopEvent::ResizeNorthEast => {
-                if let Some(window) = &self.window {
-                    start_native_drag(window, HTTOPRIGHT);
+                    start_native_drag(window, hit);
                 }
             }
             DesktopEvent::SystemMenu => {
@@ -491,9 +553,7 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
                     window.set_maximized(!window.is_maximized());
                 }
             }
-            DesktopEvent::RequestClose => {
-                self.begin_close();
-            }
+            DesktopEvent::RequestClose => self.begin_close(),
             DesktopEvent::Close { keep_running } => {
                 self.closing = false;
                 if !keep_running || !self.window.as_deref().is_some_and(crate::tray::hide) {
@@ -505,13 +565,16 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
 }
 
 pub fn run() -> Result<()> {
-    let trace = StartupTrace { start: std::time::Instant::now(), path: std::env::var_os("IMTAGE_STARTUP_TRACE").map(PathBuf::from) };
+    let trace = StartupTrace {
+        start: std::time::Instant::now(),
+        path: std::env::var_os("IMTAGE_STARTUP_TRACE").map(PathBuf::from),
+    };
     let events = EventLoop::<DesktopEvent>::with_user_event().build()?;
     let mut desktop = Desktop {
         trace,
-        events: events.create_proxy(),
-        client: None,
+        gate: HostGate::new(),
         startup: None,
+        events: events.create_proxy(),
         view: None,
         window: None,
         closing: false,
@@ -520,11 +583,14 @@ pub fn run() -> Result<()> {
         startup_error: None,
     };
     let result = events.run_app(&mut desktop);
+    // Destroy the WebView and native window immediately before draining host shutdown.
+    drop(desktop.view.take());
+    drop(desktop.window.take());
     if let Some(startup) = desktop.startup.take() {
-        desktop.client = startup.join().ok().and_then(Result::ok);
+        let _ = startup.join();
     }
-    if let Some(client) = &desktop.client {
-        imtage_client::shutdown_desktop(client);
+    if let Some(client) = desktop.gate.get_ready() {
+        client.shutdown();
     }
     if let Some(err) = desktop.startup_error {
         return Err(err);

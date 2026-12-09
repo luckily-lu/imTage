@@ -4,4 +4,7 @@ resolver = "2"
 
 [profile.release]
 debug = 0
-strip = "debuginfo"
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,7 +1,21 @@
-//! Private WebView resource handler. The WebView never receives the host's bearer token.
-use imtage_client::Client;
+//! Private WebView resource handler and pooled loopback HTTP/1.1 client.
+//! The WebView never receives the host's bearer token.
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{cmp::Ordering, ffi::c_void, path::PathBuf, sync::Mutex};
+use std::{
+    cmp::Ordering,
+    ffi::c_void,
+    fs::{self, File},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    net::{SocketAddr, TcpStream},
+    num::NonZeroU16,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::Command,
+    sync::{Arc, Mutex},
+    thread::sleep,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
@@ -25,21 +39,373 @@ const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_LATEST_RELEASE_PATH: &str = "/repos/luckily-lu/imTage/releases/latest";
 const GITHUB_TAGS_PATH: &str = "/repos/luckily-lu/imTage/tags?per_page=20";
 const MAX_GITHUB_BODY: usize = 512 * 1024;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
+const LONG_TIMEOUT: Duration = Duration::from_secs(3600);
 static PICKER: Mutex<()> = Mutex::new(());
-// Each process owns one album window. Only an Explorer drop can supply this path.
 static DROPPED_FOLDER: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
 
 pub fn remember_drop(id: String, path: PathBuf) {
     *DROPPED_FOLDER.lock().expect("dropped folder") = Some((id, path));
 }
 
+pub fn resolve_data_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("IMTAGE_DATA_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    Ok(std::env::current_exe()?
+        .parent()
+        .context("无法定位程序目录")?
+        .join("imTage-rust-data"))
+}
+
+#[derive(Clone)]
+pub struct LocalHost {
+    addr: SocketAddr,
+    auth_header: Arc<str>,
+    pool: Arc<Mutex<Vec<TcpStream>>>,
+    window: Arc<File>,
+}
+
+fn read_http_response(stream: TcpStream, max_body: usize) -> Result<(u16, Vec<u8>, Option<TcpStream>)> {
+    let mut reader = BufReader::with_capacity(16 * 1024, stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    ensure!(n > 0, "unexpected eof reading status");
+    let status: u16 = line
+        .split_ascii_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .context("invalid http status line")?;
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut close = false;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            bail!("unexpected eof reading headers");
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse::<usize>().ok();
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = v.to_ascii_lowercase().contains("chunked");
+            } else if k.eq_ignore_ascii_case("connection") {
+                close = v.eq_ignore_ascii_case("close");
+            }
+        }
+    }
+
+    let mut body = if chunked {
+        let mut out = Vec::new();
+        loop {
+            line.clear();
+            ensure!(reader.read_line(&mut line)? > 0, "truncated chunk header");
+            let size_hex = line.trim().split(';').next().unwrap_or("");
+            let size = usize::from_str_radix(size_hex, 16).context("invalid chunk size")?;
+            if size == 0 {
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            ensure!(out.len().saturating_add(size) <= max_body, "图片超出当前设备读取上限");
+            let start = out.len();
+            out.resize(start + size, 0);
+            reader.read_exact(&mut out[start..])?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf)?;
+        }
+        out
+    } else if let Some(len) = content_length {
+        ensure!(len <= max_body, "图片超出当前设备读取上限");
+        let mut out = vec![0u8; len];
+        reader.read_exact(&mut out)?;
+        out
+    } else {
+        close = true;
+        let mut out = Vec::new();
+        reader
+            .by_ref()
+            .take((max_body as u64).saturating_add(1))
+            .read_to_end(&mut out)?;
+        ensure!(out.len() <= max_body, "图片超出当前设备读取上限");
+        out
+    };
+
+    let keep = (!close && (chunked || content_length.is_some())).then(|| reader.into_inner());
+    body.shrink_to(body.len());
+    Ok((status, body, keep))
+}
+
+fn send_http_once(
+    mut stream: TcpStream,
+    method: &str,
+    target: &str,
+    auth_header: &str,
+    idempotency_key: Option<&str>,
+    body: Option<&[u8]>,
+    max_body: usize,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>, Option<TcpStream>)> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut head = String::with_capacity(192 + target.len());
+    use std::fmt::Write as _;
+    let _ = write!(
+        head,
+        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n"
+    );
+    if !auth_header.is_empty() {
+        let _ = write!(head, "Authorization: {auth_header}\r\n");
+    }
+    if let Some(key) = idempotency_key {
+        let _ = write!(head, "Idempotency-Key: {key}\r\n");
+    }
+    if let Some(bytes) = body {
+        let _ = write!(
+            head,
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            bytes.len()
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(bytes)?;
+    } else {
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes())?;
+    }
+    read_http_response(stream, max_body)
+}
+
+impl LocalHost {
+    pub fn connect() -> Result<Self> {
+        let exe = std::env::current_exe()?;
+        let bin = exe.parent().context("无法定位程序目录")?;
+        let port = match fs::read_to_string(bin.join("local-port.txt")) {
+            Ok(value) => value
+                .trim_start_matches('\u{feff}')
+                .trim()
+                .parse::<NonZeroU16>()
+                .context("local-port.txt 必须填写 1 到 65535 之间的端口号")?
+                .get(),
+            Err(err) if err.kind() == ErrorKind::NotFound => 48760,
+            Err(err) => return Err(err).context("无法读取 local-port.txt"),
+        };
+        let data = resolve_data_dir()?;
+        fs::create_dir_all(&data)?;
+        let lease = Arc::new(
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(data.join("windows.lock"))?,
+        );
+        lease.lock_shared()?;
+        // Serialize simultaneous desktop launches until the first host accepts requests.
+        let startup = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(data.join("host-start.lock"))?;
+        startup.lock()?;
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let token_path = data.join("local-token");
+        let probe = |connect_ms: u64| -> std::result::Result<(String, Option<TcpStream>), (bool, String)> {
+            let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(connect_ms))
+                .map_err(|e| (false, e.to_string()))?;
+            let _ = stream.set_nodelay(true);
+            let secret = fs::read_to_string(&token_path).map_err(|e| (true, e.to_string()))?;
+            let auth = format!("Bearer {}", secret.trim());
+            let (status, body, keep) = send_http_once(
+                stream,
+                "GET",
+                "/v1/revision",
+                &auth,
+                None,
+                None,
+                64 * 1024,
+                Duration::from_secs(4),
+            )
+            .map_err(|e| (false, e.to_string()))?;
+            if status == 200 {
+                Ok((auth, keep))
+            } else {
+                let init = status == 503 || String::from_utf8_lossy(&body).contains("HOST_INITIALIZING");
+                Err((init, format!("HTTP {status}")))
+            }
+        };
+
+        let make = |auth: String, keep: Option<TcpStream>| {
+            let mut pool = Vec::with_capacity(16);
+            if let Some(s) = keep {
+                pool.push(s);
+            }
+            Self {
+                addr,
+                auth_header: auth.into(),
+                pool: Arc::new(Mutex::new(pool)),
+                window: lease.clone(),
+            }
+        };
+
+        let mut initializing = match probe(15) {
+            Ok((auth, keep)) => return Ok(make(auth, keep)),
+            Err((init, _)) => init,
+        };
+        let mut child = if initializing {
+            None
+        } else {
+            Some(
+                Command::new(bin.join("imtage-host.exe"))
+                    .arg("--data")
+                    .arg(&data)
+                    .arg("--local-port")
+                    .arg(port.to_string())
+                    .creation_flags(0x08000000)
+                    .spawn()
+                    .context("启动图库主机失败")?,
+            )
+        };
+        let start = Instant::now();
+        loop {
+            match probe(15) {
+                Ok((auth, keep)) => return Ok(make(auth, keep)),
+                Err((init, _)) => {
+                    initializing |= init;
+                    if let Some(child) = child.as_mut() {
+                        if let Some(status) = child.try_wait()? {
+                            bail!("图库主机已退出 ({status})");
+                        }
+                    }
+                    let limit = if initializing {
+                        Duration::from_secs(300)
+                    } else {
+                        Duration::from_secs(20)
+                    };
+                    if start.elapsed() > limit {
+                        if let Some(child) = child.as_mut() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        bail!("图库主机启动超时");
+                    }
+                }
+            }
+            sleep(Duration::from_millis(3));
+        }
+    }
+
+    fn open_stream(&self) -> Result<TcpStream> {
+        let stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(4))?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
+
+    pub fn request_raw(
+        &self,
+        method: &str,
+        target: &str,
+        idempotency_key: Option<&str>,
+        body: Option<&[u8]>,
+        max_body: usize,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>)> {
+        ensure!(target.starts_with("/v1/"), "未知的 API 路径");
+        let pooled = self.pool.lock().ok().and_then(|mut p| p.pop());
+        let (stream, reused) = match pooled {
+            Some(s) => (s, true),
+            None => (self.open_stream()?, false),
+        };
+        let res = send_http_once(
+            stream,
+            method,
+            target,
+            &self.auth_header,
+            idempotency_key,
+            body,
+            max_body,
+            timeout,
+        );
+        let (status, bytes, keep) = match res {
+            Ok(ok) => ok,
+            Err(_) if reused => send_http_once(
+                self.open_stream()?,
+                method,
+                target,
+                &self.auth_header,
+                idempotency_key,
+                body,
+                max_body,
+                timeout,
+            )?,
+            Err(err) => return Err(err),
+        };
+        if let Some(s) = keep {
+            if let Ok(mut pool) = self.pool.lock() {
+                if pool.len() < 16 {
+                    pool.push(s);
+                }
+            }
+        }
+        Ok((status, bytes))
+    }
+
+    pub fn get_json(&self, target: &str) -> Result<Value> {
+        let (status, bytes) = self.request_raw("GET", target, None, None, 64 * 1024 * 1024, DEFAULT_TIMEOUT)?;
+        ensure!((200..300).contains(&status), "HTTP {status}");
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn keep_running_on_close(&self) -> bool {
+        if let Ok(v) = self.get_json("/v1/revision") {
+            if let Some(keep) = v["keepRunning"].as_bool() {
+                return keep;
+            }
+        }
+        self.get_json("/v1/admin/status")
+            .is_ok_and(|v| v["keepRunning"] == true)
+    }
+
+    pub fn shutdown(&self) {
+        if self.window.unlock().is_err() || self.window.try_lock().is_err() {
+            return;
+        }
+        let stopping = self
+            .request_raw("POST", "/v1/admin/shutdown", None, Some(b"{}"), 64 * 1024, Duration::from_secs(4))
+            .ok()
+            .filter(|(s, _)| *s == 200)
+            .and_then(|(_, b)| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v["stopping"] == true);
+        if stopping {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(2)
+                && self
+                    .request_raw("GET", "/v1/revision", None, None, 16 * 1024, Duration::from_millis(250))
+                    .is_ok()
+            {
+                sleep(Duration::from_millis(20));
+            }
+        }
+        let _ = self.window.unlock();
+    }
+}
+
 macro_rules! assets {
     ( $( $name:literal ),+ ) => {
         fn asset(name: &str) -> Option<&'static [u8]> {
             match name {
-                $( $name => Some(include_bytes!(concat!(
-                    "../web/assets/", $name
-                ))), )+
+                $( $name => Some(include_bytes!(concat!("../web/assets/", $name))), )+
                 _ => None,
             }
         }
@@ -96,64 +462,78 @@ fn json_reply(value: Value) -> Response<Vec<u8>> {
     reply(StatusCode::OK, JSON, value.to_string().into_bytes())
 }
 
-fn error(status: StatusCode, message: &str) -> Response<Vec<u8>> {
-    reply(
-        status,
-        JSON,
-        json!({"error":message}).to_string().into_bytes(),
-    )
+pub fn error(status: StatusCode, message: &str) -> Response<Vec<u8>> {
+    reply(status, JSON, json!({"error": message}).to_string().into_bytes())
 }
 
-fn host_error(failure: anyhow::Error) -> Response<Vec<u8>> {
-    // Client::checked preserves the upstream HTTP status and its JSON error message.
-    let text = failure.to_string();
-    if let Some((status, message)) = text.strip_prefix("HTTP ").and_then(|s| s.split_once(" · ")) {
-        if let Ok(code) = StatusCode::from_bytes(status.as_bytes()) {
-            let message =
-                serde_json::from_str::<String>(message).unwrap_or_else(|_| message.into());
-            return error(code, &message);
+fn proxy_json(res: Result<(u16, Vec<u8>)>) -> Response<Vec<u8>> {
+    match res {
+        Ok((code, body)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+            reply(status, JSON, body)
         }
+        Err(err) => error(StatusCode::BAD_GATEWAY, &err.to_string()),
     }
-    error(StatusCode::BAD_GATEWAY, &text)
 }
 
-fn index() -> Response<Vec<u8>> {
-    let html = INDEX
+fn index_html() -> Vec<u8> {
+    INDEX
         .replace(
             "<html lang=\"zh-CN\">",
-            &format!("<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\" data-app-version=\"{APP_VERSION}\">"),
+            &format!(
+                "<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\" data-app-version=\"{APP_VERSION}\">"
+            ),
         )
-        .replace("./assets/", "/assets/");
-    reply(
-        StatusCode::OK,
-        "text/html; charset=utf-8",
-        html.into_bytes(),
-    )
+        .replace("./assets/", "/assets/")
+        .replace(".css\"", &format!(".css?v={APP_VERSION}\""))
+        .replace(".js\"", &format!(".js?v={APP_VERSION}\""))
+        .into_bytes()
 }
 
-fn get(client: &Client, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+/// Synchronously serves embedded static document and assets with zero thread hops.
+pub fn try_static(request: &Request<Vec<u8>>) -> Option<Response<Vec<u8>>> {
+    if *request.method() != Method::GET {
+        return None;
+    }
     let path = request.uri().path();
     if matches!(path, "/" | "/index.html") {
-        return index();
+        return Some(reply(StatusCode::OK, "text/html; charset=utf-8", index_html()));
     }
     if path == "/assets/app-icon.png" {
-        return reply_with_cache(
+        return Some(reply_with_cache(
             StatusCode::OK,
             "image/png",
             APP_ICON.to_vec(),
-            "private, max-age=86400",
-        );
+            "private, max-age=31536000, immutable",
+        ));
     }
-    if let Some(name) = path.strip_prefix("/assets/") {
-        if let Some(bytes) = asset(name) {
-            let mime = if name.ends_with(".css") {
-                "text/css"
-            } else {
-                "text/javascript"
-            };
-            return reply(StatusCode::OK, mime, bytes.to_vec());
-        }
-    }
+    let name = path.strip_prefix("/assets/")?;
+    let bytes = asset(name)?;
+    let mime = if name.ends_with(".css") {
+        "text/css"
+    } else {
+        "text/javascript"
+    };
+    Some(reply_with_cache(
+        StatusCode::OK,
+        mime,
+        bytes.to_vec(),
+        "private, max-age=31536000, immutable",
+    ))
+}
+
+fn pick_folder(owner: &Window, title: &str) -> std::result::Result<Option<PathBuf>, Response<Vec<u8>>> {
+    let Ok(_guard) = PICKER.try_lock() else {
+        return Err(error(StatusCode::CONFLICT, "目录选择窗口已经打开"));
+    };
+    Ok(rfd::FileDialog::new()
+        .set_parent(owner)
+        .set_title(title)
+        .pick_folder())
+}
+
+fn get(client: &LocalHost, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let path = request.uri().path();
     let target = request.uri().path_and_query().map_or(path, |p| p.as_str());
     let allowed_query = matches!(
         path,
@@ -181,8 +561,8 @@ fn get(client: &Client, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
                 "original" => 128 * 1024 * 1024,
                 _ => return error(StatusCode::NOT_FOUND, "未知照片资源"),
             };
-            return match client.bytes_limited(path, limit) {
-                Ok(bytes) => {
+            return match client.request_raw("GET", target, None, None, limit, DEFAULT_TIMEOUT) {
+                Ok((200, bytes)) => {
                     let mime = if matches!(kind, "thumb" | "preview") {
                         "image/webp"
                     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -190,149 +570,34 @@ fn get(client: &Client, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
                     } else {
                         "image/jpeg"
                     };
-                    let versioned_media = matches!(kind, "thumb" | "preview" | "original")
-                        && request.uri().query().is_some_and(|q| {
-                            q.split('&')
-                                .filter_map(|p| p.strip_prefix("v="))
-                                .any(|v| !v.is_empty() && v != "0")
-                        });
-                    let cache_ctrl = if versioned_media {
+                    let versioned = request.uri().query().is_some_and(|q| {
+                        q.split('&')
+                            .filter_map(|p| p.strip_prefix("v="))
+                            .any(|v| !v.is_empty() && v != "0")
+                    });
+                    let cache_ctrl = if versioned {
                         "private, max-age=3600"
                     } else {
                         "private, no-store"
                     };
                     reply_with_cache(StatusCode::OK, mime, bytes, cache_ctrl)
                 }
-                Err(e) => host_error(e),
+                other => proxy_json(other),
             };
         }
     }
-    client
-        .get(target)
-        .map(json_reply)
-        .unwrap_or_else(host_error)
+    proxy_json(client.request_raw("GET", target, None, None, 64 * 1024 * 1024, DEFAULT_TIMEOUT))
 }
 
-fn post(client: &Client, request: &Request<Vec<u8>>, owner: &Window) -> Response<Vec<u8>> {
+fn post(client: &LocalHost, request: &Request<Vec<u8>>, owner: &Window) -> Response<Vec<u8>> {
     if request.body().len() > 1024 * 1024 {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "请求过大");
     }
-    let value = match serde_json::from_slice::<Value>(request.body()) {
-        Ok(v) if v.is_object() => v,
-        _ => return error(StatusCode::BAD_REQUEST, "需要 JSON 对象"),
-    };
     let path = request.uri().path();
-    let result = match path {
-        "/desktop/import-drop" => {
-            let dir = {
-                let mut pending = DROPPED_FOLDER.lock().expect("dropped folder");
-                let Some((ticket, _)) = pending.as_ref() else {
-                    return error(StatusCode::CONFLICT, "请重新拖入要导入的文件夹");
-                };
-                if value["id"].as_str() != Some(ticket.as_str()) {
-                    return error(StatusCode::CONFLICT, "拖入的文件夹已更改");
-                }
-                pending.take().expect("current drop").1
-            };
-            client.post(
-                "/v1/admin/import",
-                json!({"path":dir,"autoTag":value["autoTag"].as_bool().unwrap_or(true)}),
-            )
-        }
-        "/desktop/import-folder" => {
-            let Ok(_guard) = PICKER.try_lock() else {
-                return error(StatusCode::CONFLICT, "目录选择窗口已经打开");
-            };
-            let Some(dir) = rfd::FileDialog::new()
-                .set_parent(owner)
-                .set_title("选择要导入的照片文件夹")
-                .pick_folder()
-            else {
-                return json_reply(json!({"cancelled":true}));
-            };
-            client.post(
-                "/v1/admin/import",
-                json!({"path":dir,"autoTag":value["autoTag"].as_bool().unwrap_or(true)}),
-            )
-        }
-        "/desktop/relocate-source" => {
-            let Some(id) = value["sourceId"].as_str().or_else(|| value["id"].as_str()) else {
-                return error(StatusCode::BAD_REQUEST, "缺少来源 ID");
-            };
-            let Ok(_guard) = PICKER.try_lock() else {
-                return error(StatusCode::CONFLICT, "目录选择窗口已经打开");
-            };
-            let Some(dir) = rfd::FileDialog::new()
-                .set_parent(owner)
-                .set_title("选择迁移后的文件夹")
-                .pick_folder()
-            else {
-                return json_reply(json!({"cancelled":true}));
-            };
-            client.post("/v1/admin/sources/relocate", json!({"sourceId":id,"path":dir}))
-        }
-        "/desktop/open-folder" => {
-            let resolved = if value["target"].as_str() == Some("dataDir") {
-                client
-                    .get("/v1/admin/status")
-                    .and_then(|s| s["dataDir"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("图库路径不可用")))
-            } else if let Some(id) = value["sourceId"].as_str().or_else(|| value["id"].as_str()) {
-                client.get("/v1/admin/tasks").and_then(|t| {
-                    t["sources"]
-                        .as_array()
-                        .and_then(|arr| arr.iter().find(|s| s["id"].as_str() == Some(id)))
-                        .and_then(|s| s["path"].as_str())
-                        .map(str::to_owned)
-                        .ok_or_else(|| anyhow::anyhow!("未找到该文件夹来源"))
-                })
-            } else {
-                return error(StatusCode::BAD_REQUEST, "请指定要打开的目录");
-            };
-            let raw = match resolved {
-                Ok(p) => p,
-                Err(e) => return host_error(e),
-            };
-            let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-                format!(r"\\{unc}")
-            } else if let Some(local) = raw.strip_prefix(r"\\?\") {
-                local.to_owned()
-            } else {
-                raw
-            };
-            let target = std::path::Path::new(&clean);
-            if !target.is_dir() {
-                return error(StatusCode::BAD_REQUEST, "文件夹当前不存在或无法访问");
-            }
-            if let Err(e) = std::process::Command::new("explorer.exe").arg(target).spawn() {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("无法打开资源管理器：{e}"));
-            }
-            return json_reply(json!({"ok":true}));
-        }
-        "/v1/admin/rescan" => {
-            if value["all"] == true {
-                client.post(path, json!({"all":true}))
-            } else {
-                let Some(id) = value["sourceId"].as_str().or_else(|| value["id"].as_str()) else {
-                    return error(StatusCode::BAD_REQUEST, "请选择已导入的文件夹");
-                };
-                let mut body = json!({"sourceId":id});
-                if let Some(tag) = value["autoTag"].as_bool() {
-                    body["autoTag"] = json!(tag);
-                }
-                client.post(path, body)
-            }
-        }
-        "/v1/actions" => {
-            if let Some(key) = request.headers().get("Idempotency-Key") {
-                let Ok(key) = key.to_str() else {
-                    return error(StatusCode::BAD_REQUEST, "操作编号无效");
-                };
-                client.post_with_key(path, key, &value)
-            } else {
-                client.post(path, value)
-            }
-        }
-        "/v1/query/cancel"
+    // Fast zero-reparse pass-through for standard JSON API routes.
+    match path {
+        "/v1/actions"
+        | "/v1/query/cancel"
         | "/v1/admin/settings"
         | "/v1/admin/pair-code"
         | "/v1/admin/revoke"
@@ -347,30 +612,146 @@ fn post(client: &Client, request: &Request<Vec<u8>>, owner: &Window) -> Response
         | "/v1/admin/archived/purge"
         | "/v1/admin/thumbs/clear-missing"
         | "/v1/admin/thumbs/clear" => {
-            client.post(path, value)
+            let key = match request.headers().get("Idempotency-Key") {
+                Some(h) => match h.to_str() {
+                    Ok(s) => Some(s),
+                    Err(_) => return error(StatusCode::BAD_REQUEST, "操作编号无效"),
+                },
+                None => None,
+            };
+            let timeout = if path == "/v1/admin/thumbs/clear-missing" {
+                LONG_TIMEOUT
+            } else {
+                DEFAULT_TIMEOUT
+            };
+            return proxy_json(client.request_raw(
+                "POST",
+                path,
+                key,
+                Some(request.body()),
+                64 * 1024 * 1024,
+                timeout,
+            ));
+        }
+        _ => {}
+    }
+
+    let value = match serde_json::from_slice::<Value>(request.body()) {
+        Ok(v) if v.is_object() => v,
+        _ => return error(StatusCode::BAD_REQUEST, "需要 JSON 对象"),
+    };
+    let forward = |target: &str, payload: Value| {
+        let bytes = payload.to_string().into_bytes();
+        proxy_json(client.request_raw("POST", target, None, Some(&bytes), 64 * 1024 * 1024, DEFAULT_TIMEOUT))
+    };
+
+    match path {
+        "/desktop/import-drop" => {
+            let dir = {
+                let mut pending = DROPPED_FOLDER.lock().expect("dropped folder");
+                let Some((ticket, _)) = pending.as_ref() else {
+                    return error(StatusCode::CONFLICT, "请重新拖入要导入的文件夹");
+                };
+                if value["id"].as_str() != Some(ticket.as_str()) {
+                    return error(StatusCode::CONFLICT, "拖入的文件夹已更改");
+                }
+                pending.take().expect("current drop").1
+            };
+            forward(
+                "/v1/admin/import",
+                json!({"path": dir, "autoTag": value["autoTag"].as_bool().unwrap_or(true)}),
+            )
+        }
+        "/desktop/import-folder" => match pick_folder(owner, "选择要导入的照片文件夹") {
+            Ok(Some(dir)) => forward(
+                "/v1/admin/import",
+                json!({"path": dir, "autoTag": value["autoTag"].as_bool().unwrap_or(true)}),
+            ),
+            Ok(None) => json_reply(json!({"cancelled": true})),
+            Err(resp) => resp,
+        },
+        "/desktop/relocate-source" => {
+            let Some(id) = value["sourceId"].as_str().or_else(|| value["id"].as_str()) else {
+                return error(StatusCode::BAD_REQUEST, "缺少来源 ID");
+            };
+            match pick_folder(owner, "选择迁移后的文件夹") {
+                Ok(Some(dir)) => forward("/v1/admin/sources/relocate", json!({"sourceId": id, "path": dir})),
+                Ok(None) => json_reply(json!({"cancelled": true})),
+                Err(resp) => resp,
+            }
+        }
+        "/desktop/open-folder" => {
+            let resolved = if value["target"].as_str() == Some("dataDir") {
+                client.get_json("/v1/admin/status").and_then(|s| {
+                    s["dataDir"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .context("图库路径不可用")
+                })
+            } else if let Some(id) = value["sourceId"].as_str().or_else(|| value["id"].as_str()) {
+                client.get_json("/v1/admin/tasks").and_then(|t| {
+                    t["sources"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|s| s["id"].as_str() == Some(id)))
+                        .and_then(|s| s["path"].as_str())
+                        .map(str::to_owned)
+                        .context("未找到该文件夹来源")
+                })
+            } else {
+                return error(StatusCode::BAD_REQUEST, "请指定要打开的目录");
+            };
+            let raw = match resolved {
+                Ok(p) => p,
+                Err(e) => return error(StatusCode::BAD_GATEWAY, &e.to_string()),
+            };
+            let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{unc}")
+            } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+                local.to_owned()
+            } else {
+                raw
+            };
+            let target = std::path::Path::new(&clean);
+            if !target.is_dir() {
+                return error(StatusCode::BAD_REQUEST, "文件夹当前不存在或无法访问");
+            }
+            if let Err(e) = Command::new("explorer.exe").arg(target).spawn() {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("无法打开资源管理器：{e}"));
+            }
+            json_reply(json!({"ok": true}))
+        }
+        "/v1/admin/rescan" => {
+            if value["all"] == true {
+                forward(path, json!({"all": true}))
+            } else {
+                let Some(id) = value["sourceId"].as_str().or_else(|| value["id"].as_str()) else {
+                    return error(StatusCode::BAD_REQUEST, "请选择已导入的文件夹");
+                };
+                let mut body = json!({"sourceId": id});
+                if let Some(tag) = value["autoTag"].as_bool() {
+                    body["autoTag"] = json!(tag);
+                }
+                forward(path, body)
+            }
         }
         "/desktop/open-url" => {
             let Some(url) = value["url"].as_str() else {
                 return error(StatusCode::BAD_REQUEST, "请提供要打开的链接");
             };
-            return match open_external_url(url) {
+            match open_external_url(url) {
                 Ok(()) => json_reply(json!({"ok": true})),
                 Err(msg) => error(StatusCode::BAD_REQUEST, &msg),
-            };
+            }
         }
-        "/desktop/check-update" => {
-            return match check_github_update() {
-                Ok(payload) => json_reply(payload),
-                Err((status, msg)) => error(status, &msg),
-            };
-        }
-        _ => return error(StatusCode::NOT_FOUND, "未知操作"),
-    };
-    result.map(json_reply).unwrap_or_else(host_error)
+        "/desktop/check-update" => match check_github_update() {
+            Ok(payload) => json_reply(payload),
+            Err((status, msg)) => error(status, &msg),
+        },
+        _ => error(StatusCode::NOT_FOUND, "未知操作"),
+    }
 }
 
 struct WinHttpHandle(*mut c_void);
-
 impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -386,24 +767,24 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 fn validate_external_url(raw: &str) -> Result<&str, &'static str> {
-    if matches!(raw, "https://huggingface.co/cella110n/cl_tagger_v2" | "https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md") {
+    if matches!(
+        raw,
+        "https://huggingface.co/cella110n/cl_tagger_v2"
+            | "https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md"
+    ) {
         return Ok(raw);
     }
-    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
         return Err("无效的外部链接");
     }
-    if raw != REPO_URL && !raw.starts_with(&format!("{REPO_URL}/")) {
-        return Err("仅允许打开项目源站和模型官方页面");
+    if raw == REPO_URL {
+        return Ok(raw);
     }
-    let parsed = url::Url::parse(raw).map_err(|_| "无效的外部链接")?;
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some("github.com")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || (parsed.path() != "/luckily-lu/imTage"
-            && !parsed.path().starts_with("/luckily-lu/imTage/"))
-    {
+    let Some(rest) = raw.strip_prefix("https://github.com/luckily-lu/imTage/") else {
         return Err("仅允许打开项目源站和模型官方页面");
+    };
+    if rest.split(['/', '?', '#']).any(|seg| seg == "..") {
+        return Err("无效的外部链接");
     }
     Ok(raw)
 }
@@ -428,39 +809,13 @@ fn open_external_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn winhttp_github_get(path: &str) -> Result<(u16, Vec<u8>), String> {
-    let agent = to_wide(&format!("imTage/{APP_VERSION}"));
-    let host = to_wide(GITHUB_API_HOST);
+fn winhttp_get(connect: *mut c_void, path: &str) -> Result<(u16, Vec<u8>), String> {
     let verb = to_wide("GET");
     let object = to_wide(path);
-    let headers =
-        to_wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
-
+    let headers = to_wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
     unsafe {
-        let session = WinHttpHandle(WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        ));
-        if session.0.is_null() {
-            return Err("无法初始化网络请求，请稍后重试".to_owned());
-        }
-        WinHttpSetTimeouts(session.0, 5_000, 6_000, 6_000, 10_000);
-
-        let connect = WinHttpHandle(WinHttpConnect(
-            session.0,
-            host.as_ptr(),
-            INTERNET_DEFAULT_HTTPS_PORT,
-            0,
-        ));
-        if connect.0.is_null() {
-            return Err("无法连接 GitHub，请检查网络或代理设置后重试".to_owned());
-        }
-
         let req = WinHttpHandle(WinHttpOpenRequest(
-            connect.0,
+            connect,
             verb.as_ptr(),
             object.as_ptr(),
             std::ptr::null(),
@@ -471,22 +826,12 @@ fn winhttp_github_get(path: &str) -> Result<(u16, Vec<u8>), String> {
         if req.0.is_null() {
             return Err("无法创建 GitHub 更新请求".to_owned());
         }
-
         let header_len = headers.len().saturating_sub(1) as u32;
-        if WinHttpSendRequest(
-            req.0,
-            headers.as_ptr(),
-            header_len,
-            std::ptr::null(),
-            0,
-            0,
-            0,
-        ) == 0
+        if WinHttpSendRequest(req.0, headers.as_ptr(), header_len, std::ptr::null(), 0, 0, 0) == 0
             || WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0
         {
             return Err("无法连接 GitHub，请检查网络或代理设置后重试".to_owned());
         }
-
         let mut status: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
         if WinHttpQueryHeaders(
@@ -500,8 +845,8 @@ fn winhttp_github_get(path: &str) -> Result<(u16, Vec<u8>), String> {
         {
             return Err("读取 GitHub 响应状态失败".to_owned());
         }
-
         let mut body = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
         loop {
             let mut avail: u32 = 0;
             if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 {
@@ -510,12 +855,10 @@ fn winhttp_github_get(path: &str) -> Result<(u16, Vec<u8>), String> {
             if avail == 0 {
                 break;
             }
-            let remaining = MAX_GITHUB_BODY.saturating_sub(body.len());
-            if remaining == 0 {
+            let to_read = (avail as usize).min(MAX_GITHUB_BODY.saturating_sub(body.len())).min(chunk.len());
+            if to_read == 0 {
                 break;
             }
-            let to_read = (avail as usize).min(remaining).min(16 * 1024);
-            let mut chunk = vec![0u8; to_read];
             let mut read: u32 = 0;
             if WinHttpReadData(req.0, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) == 0 {
                 return Err("读取 GitHub 响应内容失败".to_owned());
@@ -562,17 +905,13 @@ fn compare_versions(candidate: &str, current: &str) -> Option<Ordering> {
 }
 
 fn summarize_notes(body: &str) -> String {
-    let mut lines = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            lines.push(trimmed);
-            if lines.len() >= 3 {
-                break;
-            }
-        }
-    }
-    let joined = lines.join("\n");
+    let joined = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut out: String = joined.chars().take(220).collect();
     if joined.chars().count() > 220 {
         out.push('…');
@@ -580,58 +919,97 @@ fn summarize_notes(body: &str) -> String {
     out
 }
 
-fn check_github_update() -> Result<Value, (StatusCode, String)> {
-    let (status, body) = winhttp_github_get(GITHUB_LATEST_RELEASE_PATH)
-        .map_err(|msg| (StatusCode::BAD_GATEWAY, msg))?;
+fn update_none(message: &str) -> Value {
+    json!({
+        "currentVersion": APP_VERSION,
+        "latestVersion": Value::Null,
+        "hasUpdate": false,
+        "noRelease": true,
+        "repoUrl": REPO_URL,
+        "releaseUrl": REPO_URL,
+        "message": message,
+        "source": "none"
+    })
+}
 
+fn update_found(
+    latest: &str,
+    release_url: &str,
+    release_name: &str,
+    published_at: &str,
+    notes: &str,
+    source: &str,
+) -> Value {
+    json!({
+        "currentVersion": APP_VERSION,
+        "latestVersion": latest,
+        "hasUpdate": compare_versions(latest, APP_VERSION) == Some(Ordering::Greater),
+        "noRelease": false,
+        "repoUrl": REPO_URL,
+        "releaseUrl": release_url,
+        "releaseName": release_name,
+        "publishedAt": published_at,
+        "notes": notes,
+        "source": source
+    })
+}
+
+fn check_github_update() -> Result<Value, (StatusCode, String)> {
+    const RATE_LIMIT_MSG: &str = "GitHub API 访问受限，请稍后再试或直接打开源站查看";
+    let agent = to_wide(&format!("imTage/{APP_VERSION}"));
+    let host = to_wide(GITHUB_API_HOST);
+    let (_session, connect) = unsafe {
+        let session = WinHttpHandle(WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err((StatusCode::BAD_GATEWAY, "无法初始化网络请求，请稍后重试".to_owned()));
+        }
+        WinHttpSetTimeouts(session.0, 5_000, 6_000, 6_000, 10_000);
+        let connect = WinHttpHandle(WinHttpConnect(
+            session.0,
+            host.as_ptr(),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        ));
+        if connect.0.is_null() {
+            return Err((StatusCode::BAD_GATEWAY, "无法连接 GitHub，请检查网络或代理设置后重试".to_owned()));
+        }
+        (session, connect)
+    };
+
+    let (status, body) =
+        winhttp_get(connect.0, GITHUB_LATEST_RELEASE_PATH).map_err(|m| (StatusCode::BAD_GATEWAY, m))?;
     match status {
         200 => {
             let data: Value = serde_json::from_slice(&body)
                 .map_err(|_| (StatusCode::BAD_GATEWAY, "GitHub 响应格式异常".to_owned()))?;
             if let Some(tag_name) = data["tag_name"].as_str().filter(|s| !s.trim().is_empty()) {
                 let latest = clean_version(tag_name);
-                let has_update = compare_versions(latest, APP_VERSION) == Some(Ordering::Greater);
-                let release_url = data["html_url"]
-                    .as_str()
-                    .and_then(|u| validate_external_url(u).ok())
-                    .unwrap_or(REPO_URL);
-                let release_name = data["name"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(tag_name);
-                let published_at = data["published_at"].as_str().unwrap_or("");
+                let url = data["html_url"].as_str().and_then(|u| validate_external_url(u).ok()).unwrap_or(REPO_URL);
+                let name = data["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(tag_name);
                 let notes = data["body"].as_str().map(summarize_notes).unwrap_or_default();
-                return Ok(json!({
-                    "currentVersion": APP_VERSION,
-                    "latestVersion": latest,
-                    "hasUpdate": has_update,
-                    "noRelease": false,
-                    "repoUrl": REPO_URL,
-                    "releaseUrl": release_url,
-                    "releaseName": release_name,
-                    "publishedAt": published_at,
-                    "notes": notes,
-                    "source": "release"
-                }));
+                return Ok(update_found(
+                    latest,
+                    url,
+                    name,
+                    data["published_at"].as_str().unwrap_or(""),
+                    &notes,
+                    "release",
+                ));
             }
         }
-        403 | 429 => {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                "GitHub API 访问受限，请稍后再试或直接打开源站查看".to_owned(),
-            ));
-        }
+        403 | 429 => return Err((StatusCode::TOO_MANY_REQUESTS, RATE_LIMIT_MSG.to_owned())),
         404 => {}
-        _ => {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!("GitHub 返回异常状态（HTTP {status}）"),
-            ));
-        }
+        _ => return Err((StatusCode::BAD_GATEWAY, format!("GitHub 返回异常状态（HTTP {status}）"))),
     }
 
     let (tag_status, tag_body) =
-        winhttp_github_get(GITHUB_TAGS_PATH).map_err(|msg| (StatusCode::BAD_GATEWAY, msg))?;
+        winhttp_get(connect.0, GITHUB_TAGS_PATH).map_err(|m| (StatusCode::BAD_GATEWAY, m))?;
     match tag_status {
         200 => {
             let items: Value = serde_json::from_slice(&tag_body)
@@ -640,65 +1018,30 @@ fn check_github_update() -> Result<Value, (StatusCode, String)> {
                 arr.iter()
                     .filter_map(|item| {
                         let name = item["name"].as_str()?;
-                        let parsed = parse_semver(name)?;
-                        Some((parsed, name))
+                        Some((parse_semver(name)?, name))
                     })
                     .max_by(|a, b| a.0.cmp(&b.0))
             });
             if let Some((_, tag_name)) = best {
-                let latest = clean_version(tag_name);
-                let has_update = compare_versions(latest, APP_VERSION) == Some(Ordering::Greater);
                 let candidate_url = format!("{REPO_URL}/releases/tag/{tag_name}");
-                let release_url = validate_external_url(&candidate_url)
-                    .unwrap_or(REPO_URL)
-                    .to_owned();
-                return Ok(json!({
-                    "currentVersion": APP_VERSION,
-                    "latestVersion": latest,
-                    "hasUpdate": has_update,
-                    "noRelease": false,
-                    "repoUrl": REPO_URL,
-                    "releaseUrl": release_url,
-                    "releaseName": tag_name,
-                    "publishedAt": "",
-                    "notes": "",
-                    "source": "tag"
-                }));
+                return Ok(update_found(
+                    clean_version(tag_name),
+                    validate_external_url(&candidate_url).unwrap_or(REPO_URL),
+                    tag_name,
+                    "",
+                    "",
+                    "tag",
+                ));
             }
-            Ok(json!({
-                "currentVersion": APP_VERSION,
-                "latestVersion": Value::Null,
-                "hasUpdate": false,
-                "noRelease": true,
-                "repoUrl": REPO_URL,
-                "releaseUrl": REPO_URL,
-                "message": "源站暂未发布发行版",
-                "source": "none"
-            }))
+            Ok(update_none("源站暂未发布发行版"))
         }
-        403 | 429 => Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            "GitHub API 访问受限，请稍后再试或直接打开源站查看".to_owned(),
-        )),
-        404 => Ok(json!({
-            "currentVersion": APP_VERSION,
-            "latestVersion": Value::Null,
-            "hasUpdate": false,
-            "noRelease": true,
-            "repoUrl": REPO_URL,
-            "releaseUrl": REPO_URL,
-            "message": "暂未获取到远程发行版（仓库可能尚未发布版本或为私有）",
-            "source": "none"
-        })),
-        _ => Err((
-            StatusCode::BAD_GATEWAY,
-            format!("GitHub 返回异常状态（HTTP {tag_status}）"),
-        )),
+        403 | 429 => Err((StatusCode::TOO_MANY_REQUESTS, RATE_LIMIT_MSG.to_owned())),
+        404 => Ok(update_none("暂未获取到远程发行版（仓库可能尚未发布版本或为私有）")),
+        _ => Err((StatusCode::BAD_GATEWAY, format!("GitHub 返回异常状态（HTTP {tag_status}）"))),
     }
 }
 
-/// Called on the desktop shell's bounded worker pool, after validating the WebView's origin.
-pub fn handle(client: &Client, request: Request<Vec<u8>>, owner: &Window) -> Response<Vec<u8>> {
+pub fn handle(client: &LocalHost, request: Request<Vec<u8>>, owner: &Window) -> Response<Vec<u8>> {
     match *request.method() {
         Method::GET => get(client, &request),
         Method::POST => post(client, &request, owner),

@@ -256,7 +256,6 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
 .album-filter-dialog {
   border: 1px solid rgb(255 255 255 / .82); color: #171719;
   background: rgb(249 250 252 / .88);
-  -webkit-backdrop-filter: blur(28px) saturate(1.75);
   backdrop-filter: blur(28px) saturate(1.75);
   border-radius: 22px;
   width: min(420px, 90vw); padding: 0;
@@ -312,8 +311,6 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
 }
 .album-dialog-btn:hover { background: rgb(15 23 42 / .12); }
 .album-dialog-btn:active { transform: scale(.96); }
-.album-dialog-primary { background: var(--accent, #007aff); color: #fff; }
-.album-dialog-primary:hover { background: #0066d6; }
 .album-dialog-danger { background: #d92d20; color: #fff; }
 .album-dialog-danger:hover { background: #b42318; }
 
@@ -361,9 +358,6 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
 }
 .tag-draft-remove:hover { opacity: 1; }
 
-.tag-pane-body.is-switching {
-  animation: tag-pane-in 210ms var(--motion, ease);
-}
 @keyframes tag-pane-in {
   from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: none; }
@@ -481,28 +475,6 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
   box-shadow: 0 1px 3px rgb(15 23 42 / .10), 0 0 0 .5px rgb(15 23 42 / .05);
 }
 
-.tag-cat-card {
-  position: relative;
-  flex: none;
-  width: 146px;
-  height: 82px;
-  border: 0;
-  padding: 0;
-  border-radius: 10px;
-  overflow: hidden;
-  background: #ececf0;
-  box-shadow: inset 0 0 0 1px rgb(15 23 42 / .07);
-  cursor: pointer;
-  text-align: left;
-  animation: card-in 340ms var(--motion-wall, var(--motion, ease)) backwards;
-  animation-delay: calc(var(--stagger, 0) * 22ms);
-}
-.tag-cat-card.is-sub {
-  width: 132px;
-  height: 70px;
-  border-radius: 9px;
-}
-
 /* Redesigned Full-Width 16:10 Visual Tags Workspace & Momentum Strips */
 .tag-ws-root {
   display: block;
@@ -605,20 +577,16 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
   scrollbar-width: none;
   padding: 8px 6px 12px;
   margin: -8px -6px;
-  -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 34px), transparent 100%);
   mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 34px), transparent 100%);
 }
 .tag-rail::-webkit-scrollbar { display: none; }
 .tag-rail.has-left-fade {
-  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 34px, #000 calc(100% - 34px), transparent 100%);
   mask-image: linear-gradient(90deg, transparent 0%, #000 34px, #000 calc(100% - 34px), transparent 100%);
 }
 .tag-rail.at-end {
-  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 34px, #000 100%);
   mask-image: linear-gradient(90deg, transparent 0%, #000 34px, #000 100%);
 }
 .tag-rail.is-single {
-  -webkit-mask-image: none;
   mask-image: none;
 }
 
@@ -631,7 +599,6 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
   height: 32px;
   border-radius: 50%;
   background: rgb(255 255 255 / .86);
-  -webkit-backdrop-filter: blur(14px) saturate(1.6);
   backdrop-filter: blur(14px) saturate(1.6);
   border: 1px solid rgb(255 255 255 / .92);
   box-shadow: 0 4px 14px rgb(15 23 42 / .18);
@@ -691,10 +658,9 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
   contain: layout paint style;
   box-shadow: 0 2px 8px rgb(15 23 42 / .06), inset 0 0 0 1px rgb(15 23 42 / .08);
 }
-.tag-cat-card.is-sub {
-  width: 156px;
-  height: auto;
-  border-radius: 11px;
+.tag-card:not(.is-rail) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 181px;
 }
 .tag-card.is-rail {
   flex: none;
@@ -776,9 +742,7 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
   height: 50%;
   z-index: 1;
   pointer-events: none;
-  -webkit-backdrop-filter: blur(16px) saturate(1.65) brightness(.97);
   backdrop-filter: blur(16px) saturate(1.65) brightness(.97);
-  -webkit-mask-image: linear-gradient(180deg, transparent 0%, transparent 16%, rgb(0 0 0 / .36) 44%, #000 72%, #000 100%);
   mask-image: linear-gradient(180deg, transparent 0%, transparent 16%, rgb(0 0 0 / .36) 44%, #000 72%, #000 100%);
 }
 .tag-card-glass-tint {
@@ -895,9 +859,7 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
   height: 24px;
   border-radius: 50%;
   border: 1.5px solid rgb(255 255 255 / .9);
-  background: rgb(16 18 24 / .32);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+  background: rgb(16 18 24 / .52);
   color: #fff;
   display: grid;
   place-items: center;
@@ -942,7 +904,7 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
 .tag-multi-pill {
   position: fixed;
   left: 50%;
-  bottom: calc(max(18px, env(safe-area-inset-bottom)) + 74px);
+  bottom: 92px;
   transform: translateX(-50%) translateY(10px);
   z-index: 8;
   max-width: min(760px, calc(100vw - 32px));
@@ -950,7 +912,6 @@ html[data-focus-modality="keyboard"] .album-sections :is(.album-section-link, .a
   padding: 5px 8px 5px 12px;
   border-radius: 999px;
   background: rgb(22 24 30 / .88);
-  -webkit-backdrop-filter: blur(22px) saturate(1.6);
   backdrop-filter: blur(22px) saturate(1.6);
   border: 1px solid rgb(255 255 255 / .14);
   box-shadow: 0 14px 36px -8px rgb(0 0 0 / .38);
@@ -1442,6 +1403,8 @@ html[data-reduce="true"] .tag-slot-grid.is-switching {
   text-align: left;
   cursor: pointer;
   user-select: none;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 88px;
   animation: card-in 190ms var(--motion, ease) backwards;
   animation-delay: calc(var(--stagger, 0) * 12ms);
   transition: transform 160ms var(--motion, ease), box-shadow 160ms var(--motion, ease);
@@ -1527,9 +1490,7 @@ html[data-reduce="true"] .tag-slot-grid.is-switching {
   height: 20px;
   border-radius: 50%;
   border: 1.5px solid rgb(255 255 255 / .9);
-  background: rgb(16 18 24 / .28);
-  -webkit-backdrop-filter: blur(6px);
-  backdrop-filter: blur(6px);
+  background: rgb(16 18 24 / .52);
   color: #fff;
   display: grid;
   place-items: center;

@@ -7,6 +7,7 @@ use windows_sys::Win32::{
 const CALLBACK: u32 = WM_APP + 200;
 const ID: usize = 0x694d;
 pub(super) const APP_ICON_RESOURCE: u16 = 1;
+
 fn icon(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -15,7 +16,7 @@ fn icon(hwnd: HWND) -> NOTIFYICONDATAW {
         ..Default::default()
     }
 }
-// The window and subclass belong to the UI event-loop thread.
+
 unsafe extern "system" fn tray_proc(
     hwnd: HWND,
     msg: u32,
@@ -29,13 +30,14 @@ unsafe extern "system" fn tray_proc(
         Shell_NotifyIconW(NIM_DELETE, &icon(hwnd));
         RemoveWindowSubclass(hwnd, Some(tray_proc), ID);
         if restore {
-            ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
             SetForegroundWindow(hwnd);
             return 0;
         }
     }
     DefSubclassProc(hwnd, msg, w, l)
 }
+
 pub(super) fn hide(frame: &impl HasWindowHandle) -> bool {
     let Ok(handle) = frame.window_handle() else {
         return false;
@@ -59,11 +61,7 @@ pub(super) fn hide(frame: &impl HasWindowHandle) -> bool {
         if data.hIcon.is_null() {
             data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
         }
-        for (out, ch) in data
-            .szTip
-            .iter_mut()
-            .zip("imTage · 点击打开图库".encode_utf16())
-        {
+        for (out, ch) in data.szTip.iter_mut().zip("imTage · 点击打开图库".encode_utf16()) {
             *out = ch;
         }
         if Shell_NotifyIconW(NIM_ADD, &data) == 0 {

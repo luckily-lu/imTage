@@ -41,20 +41,16 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
     if !local {
         ensure!(setting(&tx, "sharing")? == "1", "SHARING_DISABLED");
         ensure!(
-            tx.query_row(
-                "select exists(select 1 from devices where id=?)",
-                [client],
-                |r| r.get::<_, bool>(0)
-            )?,
+            tx.prepare_cached("select exists(select 1 from devices where id=?)")?
+                .query_row([client], |r| r.get::<_, bool>(0))?,
             "UNAUTHORIZED"
         );
     }
     if let Some((h, out)) = tx
-        .query_row(
-            "select hash,result from requests where client=? and key=?",
-            params![client, key],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
+        .prepare_cached("select hash,result from requests where client=? and key=?")?
+        .query_row(params![client, key], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
         .optional()?
     {
         ensure!(h == hash, "IDEMPOTENCY_CONFLICT");
@@ -62,70 +58,119 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
     }
 
     let previous_revision = revision(&tx)?;
-    let tid = if op.starts_with("tag_") || op == "bookmark" {
-        Some(host.register_tag(&tx, tag, "")?)
+    let (tid, inserted_new_tag) = if op.starts_with("tag_") || op == "bookmark" {
+        let (t, ins) = host.register_tag_tracked(&tx, tag, "")?;
+        (Some(t), ins)
     } else {
-        None
+        (None, false)
     };
 
     let mut items = Vec::new();
     let mut any_bumped = false;
+    let mut final_rev = previous_revision;
     if op == "bookmark" {
         let tid = tid.unwrap();
-        let ver: i64 = tx.query_row("select version from tags where tid=?", [tid], |r| r.get(0))?;
+        let ver: i64 = tx
+            .prepare_cached("select version from tags where tid=?")?
+            .query_row([tid], |r| r.get(0))?;
         ensure!(
             body["versions"][tag].as_i64() == Some(ver),
             "VERSION_CONFLICT"
         );
-        tx.execute(
+        tx.prepare_cached(
             "update tags set bookmark=case when ?=0 then 0 when bookmark=0 then ? else bookmark end,version=version+1 where tid=?",
-            params![body["value"].as_bool().context("缺少收藏状态")?, now(), tid],
-        )?;
-        bump(&tx)?;
-        items.push(json!({"id":tag,"ok":true,"version":ver+1}));
+        )?
+        .execute(params![body["value"].as_bool().context("缺少收藏状态")?, now(), tid])?;
+        final_rev = bump(&tx)?;
+        any_bumped = true;
+        items.push(json!({"id": tag, "ok": true, "version": ver + 1}));
     } else {
         let ids = body["ids"].as_array().context("缺少图片 ID")?;
         ensure!(!ids.is_empty() && ids.len() <= 500, "无效批量大小");
         if op == "system_recycle" {
-            ensure!(ids.len() == 1, "系统回收需逐张确认")
+            ensure!(ids.len() == 1, "系统回收需逐张确认");
         }
+        items.reserve(ids.len());
+        let mut already_bumped_rev = None;
+        let mut deferred = stats::DeferredCovers::default();
         for v in ids {
             let id = v.as_str().context("图片 ID 应为字符串")?;
             let pid: i64 = match id.parse() {
                 Ok(n) => n,
                 Err(_) => {
-                    items.push(json!({"id":id,"ok":false,"error":"PHOTO_NOT_FOUND"}));
+                    items.push(json!({"id": id, "ok": false, "error": "PHOTO_NOT_FOUND"}));
                     continue;
                 }
             };
-            let save = tx.savepoint()?;
-            match mutate(host, &save, op, id, pid, body, tid) {
-                Ok(ver) => {
-                    save.commit()?;
-                    any_bumped = true;
-                    items.push(json!({"id":id,"ok":true,"version":ver}));
+            if op == "favorite" {
+                match mutate_favorite(&tx, id, pid, body) {
+                    Ok(ver) => {
+                        any_bumped = true;
+                        items.push(json!({"id": id, "ok": true, "version": ver}));
+                    }
+                    Err(e) => {
+                        items.push(json!({"id": id, "ok": false, "error": e.to_string()}));
+                    }
                 }
-                Err(e) => {
-                    drop(save);
-                    items.push(json!({"id":id,"ok":false,"error":e.to_string()}));
+            } else {
+                let save = tx.savepoint()?;
+                match mutate(host, &save, op, id, pid, body, tid, &mut deferred) {
+                    Ok((ver, rev_opt)) => {
+                        save.commit()?;
+                        any_bumped = true;
+                        if let Some(r) = rev_opt {
+                            already_bumped_rev = Some(r);
+                        }
+                        items.push(json!({"id": id, "ok": true, "version": ver}));
+                    }
+                    Err(e) => {
+                        drop(save);
+                        items.push(json!({"id": id, "ok": false, "error": e.to_string()}));
+                    }
                 }
             }
         }
-        if any_bumped {
-            bump(&tx)?;
+        deferred.flush(&tx)?;
+        if let Some(r) = already_bumped_rev {
+            final_rev = r;
+        } else if any_bumped {
+            final_rev = bump(&tx)?;
         }
     }
-    let out = json!({"items":items,"previousRevision":previous_revision,"revision":revision(&tx)?});
-    tx.execute(
-        "insert into requests values(?,?,?,?)",
-        params![client, key, hash, serde_json::to_string(&out)?],
-    )?;
+    let out = json!({"items": items, "previousRevision": previous_revision, "revision": final_rev});
+    tx.prepare_cached("insert into requests values(?,?,?,?)")?
+        .execute(params![client, key, hash, serde_json::to_string(&out)?])?;
     tx.commit()?;
 
-    if let Some(_) = tid {
+    if tid.is_some() {
         let _ = host.cache_tags_from_db(&db, &[tag.to_owned()]);
     }
+    if inserted_new_tag {
+        host.note_tag_meta_change();
+    }
+    if any_bumped {
+        let tags_changed = matches!(
+            op,
+            "trash" | "restore" | "tag_add" | "tag_block" | "tag_clear" | "bookmark" | "system_recycle"
+        );
+        let folders_changed = matches!(op, "trash" | "restore" | "system_recycle");
+        host.note_change(final_rev, tags_changed, folders_changed);
+    }
     Ok(out)
+}
+
+fn mutate_favorite(db: &Connection, id: &str, pid: i64, body: &Value) -> Result<i64> {
+    let fav = body["value"].as_bool().context("缺少收藏状态")?;
+    let (ver, archived): (i64, i64) = db
+        .prepare_cached("select version, archived from photos where id=?")?
+        .query_row([pid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .context("PHOTO_NOT_FOUND")?;
+    ensure!(archived == 0, "PHOTO_NOT_FOUND");
+    ensure!(Some(ver) == body["versions"][id].as_i64(), "VERSION_CONFLICT");
+    db.prepare_cached("update photos set favorite=?, version=version+1 where id=?")?
+        .execute(params![fav, pid])?;
+    Ok(ver + 1)
 }
 
 fn mutate(
@@ -136,50 +181,57 @@ fn mutate(
     pid: i64,
     body: &Value,
     tid: Option<i64>,
-) -> Result<i64> {
-    let row = db
-        .query_row(
-            "select version,path,bytes,mtime,recycled,archived from photos where id=?",
-            [pid],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            },
-        )
+    deferred: &mut stats::DeferredCovers,
+) -> Result<(i64, Option<i64>)> {
+    let (ver, path_str, bytes, mtime, old_state) = db
+        .prepare_cached(
+            "select version,path,bytes,mtime,folder,archived,missing,recycled,favorite,cl_done,imported,thumb_version
+             from photos where id=?",
+        )?
+        .query_row([pid], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                stats::PhotoState {
+                    id: pid,
+                    folder: r.get(4)?,
+                    archived: r.get(5)?,
+                    missing: r.get(6)?,
+                    recycled: r.get(7)?,
+                    favorite: r.get(8)?,
+                    cl_done: r.get(9)?,
+                    imported: r.get(10)?,
+                    thumb_version: r.get(11)?,
+                },
+            ))
+        })
         .optional()?
         .context("PHOTO_NOT_FOUND")?;
-    ensure!(row.5 == 0, "PHOTO_NOT_FOUND");
-    ensure!(
-        Some(row.0) == body["versions"][id].as_i64(),
-        "VERSION_CONFLICT"
-    );
-
-    let old_state = stats::load_photo_state(db, pid)?.context("PHOTO_NOT_FOUND")?;
+    ensure!(old_state.archived == 0, "PHOTO_NOT_FOUND");
+    ensure!(Some(ver) == body["versions"][id].as_i64(), "VERSION_CONFLICT");
 
     match op {
-        "favorite" => {
-            db.execute(
-                "update photos set favorite=? where id=?",
-                params![body["value"].as_bool().context("缺少收藏状态")?, pid],
-            )?;
-        }
         "trash" | "restore" => {
             let t = if op == "trash" { now() } else { 0 };
-            let eff_tags = stats::load_effective_photo_tags(db, pid)?;
-            db.execute("update photos set recycled=? where id=?", params![t, pid])?;
-            let new_state = stats::load_photo_state(db, pid)?.context("PHOTO_NOT_FOUND")?;
-            stats::apply_folder_delta(db, Some(&old_state), Some(&new_state))?;
+            let mut new_state = old_state.clone();
+            new_state.recycled = t;
+            let vis_changed = old_state.is_visible() != new_state.is_visible();
+            let eff_tags = if vis_changed {
+                stats::load_effective_photo_tags(db, pid)?
+            } else {
+                Vec::new()
+            };
+            db.prepare_cached("update photos set recycled=?, version=version+1 where id=?")?
+                .execute(params![t, pid])?;
+            stats::apply_folder_delta_deferred(db, Some(&old_state), Some(&new_state), Some(deferred))?;
             if old_state.is_visible() && !new_state.is_visible() {
-                stats::apply_photo_tag_diff(host, db, &old_state, &eff_tags, &[])?;
+                stats::apply_photo_tag_diff_deferred(host, db, &old_state, &eff_tags, &[], Some(deferred))?;
             } else if !old_state.is_visible() && new_state.is_visible() {
-                stats::apply_photo_tag_diff(host, db, &new_state, &[], &eff_tags)?;
+                stats::apply_photo_tag_diff_deferred(host, db, &new_state, &[], &eff_tags, Some(deferred))?;
             }
+            Ok((ver + 1, None))
         }
         "tag_add" | "tag_block" | "tag_clear" => {
             let tid = tid.context("无效标签")?;
@@ -188,55 +240,46 @@ fn mutate(
                 "tag_block" => -1,
                 _ => 0,
             };
-            let old_eff = if old_state.is_visible() {
-                stats::load_effective_photo_tags(db, pid)?
-            } else {
-                Vec::new()
+            let existing: Option<(Option<i64>, Option<i64>)> = db
+                .prepare_cached("select weight_q, score_q from assignments where photo=? and tid=?")?
+                .query_row(params![pid, tid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let (old_wq, existing_score_q) = existing.unwrap_or((None, None));
+            let new_wq = match manual {
+                1 => Some(10001),
+                0 => existing_score_q,
+                _ => None,
             };
-            let existing_score_q: Option<i64> = db
-                .query_row(
-                    "select score_q from assignments where photo=? and tid=?",
-                    params![pid, tid],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            let weight_q = stats::compute_weight_q(existing_score_q, manual);
-            db.execute(
+            let init_wq = if manual == 1 { Some(10001) } else { None };
+            db.prepare_cached(
                 "insert into assignments(photo,tid,score_q,manual,weight_q) values(?,?,null,?,?)
                  on conflict(photo,tid) do update set
                    manual=excluded.manual,
                    weight_q=case when excluded.manual=1 then 10001 when excluded.manual=0 then assignments.score_q else null end",
-                params![pid, tid, manual, weight_q],
-            )?;
+            )?
+            .execute(params![pid, tid, manual, init_wq])?;
             if old_state.is_visible() {
-                let new_eff = stats::load_effective_photo_tags(db, pid)?;
-                stats::apply_photo_tag_diff(host, db, &old_state, &old_eff, &new_eff)?;
+                stats::apply_single_tag_diff(host, db, &old_state, tid, old_wq, new_wq, Some(deferred))?;
             }
+            db.prepare_cached("update photos set version=version+1 where id=?")?
+                .execute([pid])?;
+            Ok((ver + 1, None))
         }
         "system_recycle" => {
-            ensure!(row.4 > 0, "请先移入应用回收站");
-            let path = Path::new(&row.1);
+            ensure!(old_state.recycled > 0, "请先移入应用回收站");
+            let path = Path::new(&path_str);
             ensure!(verified_source(path), "原图路径已变更");
-            recycle(path, row.2, row.3)?;
-            let eff_tags = if old_state.is_visible() {
-                stats::load_effective_photo_tags(db, pid)?
-            } else {
-                Vec::new()
-            };
+            recycle(path, bytes, mtime)?;
             let rev = bump(db)?;
-            db.execute("insert into tombstones values(?,?)", params![pid, rev])?;
-            db.execute("delete from photos where id=?", [pid])?;
-            stats::apply_folder_delta(db, Some(&old_state), None)?;
-            if old_state.is_visible() {
-                stats::apply_photo_tag_diff(host, db, &old_state, &eff_tags, &[])?;
-            }
-            return Ok(row.0 + 1);
+            db.prepare_cached("insert into tombstones values(?,?)")?
+                .execute(params![pid, rev])?;
+            db.prepare_cached("delete from photos where id=?")?
+                .execute([pid])?;
+            stats::apply_folder_delta_deferred(db, Some(&old_state), None, Some(deferred))?;
+            Ok((ver + 1, Some(rev)))
         }
         _ => bail!("无效操作"),
     }
-    db.execute("update photos set version=version+1 where id=?", [pid])?;
-    Ok(row.0 + 1)
 }
 
 #[cfg(windows)]
@@ -263,7 +306,6 @@ fn recycle(path: &Path, bytes: i64, mtime: i64) -> Result<()> {
         .unwrap_or(&wide)
         .to_vec();
     plain.push(0);
-    // The bridge pins ancestor handles and vetoes non-recyclable Shell operations.
     match unsafe { imtage_system_recycle(plain.as_ptr(), file.as_raw_handle() as usize) } {
         0 => Ok(()),
         1 => bail!("此卷不支持系统回收站"),

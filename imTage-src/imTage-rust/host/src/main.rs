@@ -26,10 +26,9 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     fs::File,
-    io::{Read, Seek, SeekFrom},
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use store::{Host, Shared, TagBackend};
@@ -59,8 +58,8 @@ enum InitState {
     Failed(String),
 }
 
-fn json_response(status: StatusCode, value: Value) -> Reply {
-    let body = Full::new(Bytes::from(value.to_string()))
+fn json_bytes_response(status: StatusCode, bytes: Bytes) -> Reply {
+    let body = Full::new(bytes)
         .map_err(|never| match never {})
         .boxed_unsync();
     Response::builder()
@@ -70,6 +69,11 @@ fn json_response(status: StatusCode, value: Value) -> Reply {
         .body(body)
         .unwrap()
 }
+
+fn json_response(status: StatusCode, value: Value) -> Reply {
+    json_bytes_response(status, Bytes::from(value.to_string()))
+}
+
 fn error_response(error: anyhow::Error, local: bool) -> Reply {
     let message = error.to_string();
     let status = match message.as_str() {
@@ -88,19 +92,22 @@ fn error_response(error: anyhow::Error, local: bool) -> Reply {
     } else {
         &message
     };
-    json_response(status, json!({"error":error}))
+    json_response(status, json!({"error": error}))
 }
+
 fn lan_peer(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
     }
 }
+
 fn address(port: u16) -> Option<String> {
     let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     probe.connect(("192.0.2.1", 9)).ok()?;
     Some(format!("https://{}:{port}", probe.local_addr().ok()?.ip()))
 }
+
 fn status(host: &Host) -> Result<Value> {
     let mut value = host.status()?;
     let url = address(host.lan_port);
@@ -109,47 +116,100 @@ fn status(host: &Host) -> Result<Value> {
     Ok(value)
 }
 
-fn serve<S>(
-    io: S,
-    service: Arc<Service>,
-    local: bool,
-) -> futures_util::future::BoxFuture<'static, ()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    Box::pin(async move {
-        let handler = service_fn(move |request| {
-            let service = service.clone();
-            async move {
-                let result = route(service, local, request).await;
-                Ok::<_, Infallible>(result.unwrap_or_else(|e| error_response(e, local)))
+fn decode_component(input: &[u8]) -> String {
+    if !input.contains(&b'%') && !input.contains(&b'+') {
+        return String::from_utf8_lossy(input).into_owned();
+    }
+    let hex_val = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        match input[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
             }
-        });
-        let _ = http1::Builder::new()
-            .serve_connection(TokioIo::new(io), handler)
-            .await;
-    })
+            b'%' if i + 2 < input.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-fn serve_initializing<S>(io: S) -> futures_util::future::BoxFuture<'static, ()>
+fn parse_query(raw: Option<&str>) -> browse::Query {
+    let mut map = browse::Query::new();
+    let Some(qs) = raw.filter(|s| !s.is_empty()) else {
+        return map;
+    };
+    for pair in qs.as_bytes().split(|&b| b == b'&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.iter().position(|&b| b == b'=') {
+            Some(pos) => (&pair[..pos], &pair[pos + 1..]),
+            None => (pair, &[][..]),
+        };
+        map.insert(decode_component(k), decode_component(v));
+    }
+    map
+}
+
+async fn serve<S>(io: S, service: Arc<Service>, local: bool)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    Box::pin(async move {
-        let handler = service_fn(move |_request: Request<Incoming>| async move {
-            Ok::<_, Infallible>(json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": "HOST_INITIALIZING"}),
-            ))
-        });
-        let _ = http1::Builder::new()
-            .serve_connection(TokioIo::new(io), handler)
-            .await;
-    })
+    let handler = service_fn(move |request| {
+        let service = service.clone();
+        async move {
+            let result = route(service, local, request).await;
+            Ok::<_, Infallible>(result.unwrap_or_else(|e| error_response(e, local)))
+        }
+    });
+    let _ = http1::Builder::new()
+        .serve_connection(TokioIo::new(io), handler)
+        .await;
+}
+
+async fn serve_initializing<S>(io: S)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let handler = service_fn(move |_request: Request<Incoming>| async move {
+        Ok::<_, Infallible>(json_bytes_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(br#"{"error":"HOST_INITIALIZING"}"#),
+        ))
+    });
+    // Disable keep-alive so connecting clients aren't pinned to 503 after Host transitions to Ready.
+    let _ = http1::Builder::new()
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(io), handler)
+        .await;
 }
 
 impl Service {
-    async fn configure(self: &Arc<Self>, sharing: Option<bool>, keep: Option<bool>) -> Result<()> {
+    fn configure<'a>(
+        self: &'a Arc<Self>,
+        sharing: Option<bool>,
+        keep: Option<bool>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
         let mut lan = self.lan.lock().await;
         let enabled = sharing.unwrap_or(lan.is_some());
         let listeners = if enabled && lan.is_none() {
@@ -177,36 +237,45 @@ impl Service {
         })
         .await??;
         self.host.sharing.send_replace(enabled);
+        if let Some(k) = keep {
+            self.host.keep_running.store(k, Ordering::Release);
+        }
         if let Some((tcp, udp)) = listeners {
+            let tls_cfg = self.host.tls_config()?;
             let (stop, mut signal) = watch::channel(false);
             let app = self.clone();
             let task = tokio::spawn(async move {
-                let acceptor = TlsAcceptor::from(app.host.tls.clone());
-                let discovery = json!({"name":app.host.cert_name,"port":app.host.lan_port,"fingerprint":app.host.fingerprint}).to_string();
+                let acceptor = TlsAcceptor::from(tls_cfg);
+                let discovery = json!({
+                    "name": app.host.cert_name,
+                    "port": app.host.lan_port,
+                    "fingerprint": app.host.fingerprint
+                })
+                .to_string();
                 let mut buf = [0u8; 128];
                 loop {
                     tokio::select! {
                         biased;
-                        _=signal.changed()=>break,
-                        accepted=tcp.accept()=>if let Ok((io,peer))=accepted {
-                            if !lan_peer(peer.ip()){continue}
-                            let acceptor=acceptor.clone();
-                            let svc=app.clone();
-                            let mut closed=signal.clone();
+                        _ = signal.changed() => break,
+                        accepted = tcp.accept() => if let Ok((io, peer)) = accepted {
+                            if !lan_peer(peer.ip()) { continue }
+                            let acceptor = acceptor.clone();
+                            let svc = app.clone();
+                            let mut closed = signal.clone();
                             tokio::spawn(async move {
                                 tokio::select! {
-                                    _=closed.changed()=>(),
-                                    _=async {
-                                        if let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(10),acceptor.accept(io)).await {
-                                            serve(tls,svc,false).await;
+                                    _ = closed.changed() => (),
+                                    _ = async {
+                                        if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(io)).await {
+                                            serve(tls, svc, false).await;
                                         }
-                                    }=>(),
+                                    } => (),
                                 }
                             });
                         },
-                        packet=udp.recv_from(&mut buf)=>if let Ok((n,peer))=packet {
-                            if lan_peer(peer.ip()) && &buf[..n]==b"imtage-discover-v1" {
-                                let _=udp.send_to(discovery.as_bytes(),peer).await;
+                        packet = udp.recv_from(&mut buf) => if let Ok((n, peer)) = packet {
+                            if lan_peer(peer.ip()) && &buf[..n] == b"imtage-discover-v1" {
+                                let _ = udp.send_to(discovery.as_bytes(), peer).await;
                             }
                         }
                     }
@@ -221,37 +290,42 @@ impl Service {
             }
         }
         Ok(())
+        })
     }
 }
 
-fn authorize(host: &Host, local: bool, token: &str) -> Result<String> {
+fn authorize_lan(host: &Host, token: &str) -> Result<String> {
     ensure!(!token.is_empty() && token.len() <= 256, "UNAUTHORIZED");
-    if local {
-        ensure!(token == host.token, "UNAUTHORIZED");
-        Ok("local".into())
-    } else {
-        ensure!(*host.sharing.borrow(), "SHARING_DISABLED");
-        Ok(host
-            .read_db()?
-            .query_row(
-                "select id from devices where token_digest=?",
-                [store::digest(token)],
-                |r| r.get(0),
-            )
-            .optional()?
-            .context("UNAUTHORIZED")?)
+    ensure!(*host.sharing.borrow(), "SHARING_DISABLED");
+    let digest = store::digest(token);
+    if let Some(id) = host.device_tokens.read().unwrap().get(&digest) {
+        return Ok(id.clone());
     }
+    let id: String = host
+        .read_db()?
+        .prepare_cached("select id from devices where token_digest=?")?
+        .query_row([&digest], |r| r.get(0))
+        .optional()?
+        .context("UNAUTHORIZED")?;
+    host.device_tokens.write().unwrap().insert(digest, id.clone());
+    Ok(id)
 }
+
 fn new_pair(host: &Host) -> Result<Value> {
     let mut pair = host.pair.lock().unwrap();
     ensure!(*host.sharing.borrow(), "SHARING_DISABLED");
     let code = store::secret()[..32].to_owned();
     let expires = store::now() + 120_000;
     *pair = Some((store::digest(&code), expires, 0));
-    Ok(
-        json!({"code":code,"expiresAt":expires,"fingerprint":host.fingerprint,"port":host.lan_port,"url":address(host.lan_port)}),
-    )
+    Ok(json!({
+        "code": code,
+        "expiresAt": expires,
+        "fingerprint": host.fingerprint,
+        "port": host.lan_port,
+        "url": address(host.lan_port),
+    }))
 }
+
 fn pair_device(host: &Host, body: &Value) -> Result<Value> {
     let mut slot = host.pair.lock().unwrap();
     ensure!(*host.sharing.borrow(), "SHARING_DISABLED");
@@ -269,22 +343,23 @@ fn pair_device(host: &Host, body: &Value) -> Result<Value> {
     ensure!(!name.is_empty() && name.len() <= 200, "无效设备名称");
     let id = store::secret()[..32].to_owned();
     let token = store::secret();
+    let token_digest = store::digest(&token);
     host.db()?.execute(
         "insert into devices(id,name,token_digest) values(?,?,?)",
-        params![id, name, store::digest(&token)],
+        params![id, name, token_digest],
     )?;
+    host.device_tokens.write().unwrap().insert(token_digest, id.clone());
     *slot = None;
-    Ok(json!({"deviceId":id,"token":token}))
+    Ok(json!({"deviceId": id, "token": token}))
 }
 
 fn load_pack_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
     let row: (Option<i64>, Option<i64>, Option<i64>, i64) = host
         .read_db()?
-        .query_row(
+        .prepare_cached(
             "select pack,off,len,thumb_version from photos where id=? and archived=0 and missing=0",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?
         .context("MEDIA_NOT_FOUND")?;
     let existing = (|| -> Option<Vec<u8>> {
@@ -294,15 +369,7 @@ fn load_pack_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
         let pack = row.0.filter(|&p| p >= 0)?;
         let offset = u64::try_from(row.1?).ok()?;
         let len = usize::try_from(row.2?).ok().filter(|&l| (12..=4 * 1024 * 1024).contains(&l))?;
-        let mut file = File::open(import::pack_path(&host.data, pack)).ok()?;
-        let meta = file.metadata().ok()?;
-        if offset.checked_add(len as u64)? > meta.len() {
-            return None;
-        }
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut buf = vec![0_u8; len];
-        file.read_exact(&mut buf).ok()?;
-        preview::valid_webp_bytes(&buf).then_some(buf)
+        host.read_pack_slice(pack, offset, len)
     })();
     match existing {
         Some(buf) => Ok(buf),
@@ -310,7 +377,7 @@ fn load_pack_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
     }
 }
 
-fn webp_response(bytes: Vec<u8>, cacheable: bool) -> Result<Reply> {
+fn webp_response(bytes: Bytes, cacheable: bool) -> Result<Reply> {
     let len = bytes.len();
     let cache_ctrl = if cacheable {
         "private, max-age=3600"
@@ -322,7 +389,7 @@ fn webp_response(bytes: Vec<u8>, cacheable: bool) -> Result<Reply> {
         .header("Content-Length", len)
         .header("Cache-Control", cache_ctrl)
         .body(
-            Full::new(Bytes::from(bytes))
+            Full::new(bytes)
                 .map_err(|never| match never {})
                 .boxed_unsync(),
         )?)
@@ -330,17 +397,16 @@ fn webp_response(bytes: Vec<u8>, cacheable: bool) -> Result<Reply> {
 
 fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
     if kind == "thumb" {
-        return webp_response(load_pack_thumb(host, id)?, cacheable);
+        return webp_response(Bytes::from(load_pack_thumb(host, id)?), cacheable);
     }
 
     if kind == "preview" {
         let (path, expected_bytes, mtime, thumb_version): (String, u64, i64, i64) = host
             .read_db()?
-            .query_row(
+            .prepare_cached(
                 "select path,bytes,mtime,thumb_version from photos where id=? and archived=0 and missing=0",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
+            )?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional()?
             .context("MEDIA_NOT_FOUND")?;
         if let Ok(bytes) = host.preview_cache.get_or_build(
@@ -352,16 +418,15 @@ fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
         ) {
             return webp_response(bytes, cacheable);
         }
-        return webp_response(load_pack_thumb(host, id)?, cacheable);
+        return webp_response(Bytes::from(load_pack_thumb(host, id)?), cacheable);
     }
 
     let (path, format, expected_bytes, mtime): (String, String, u64, i64) = host
         .read_db()?
-        .query_row(
+        .prepare_cached(
             "select path,format,bytes,mtime from photos where id=? and archived=0 and missing=0",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?
         .context("MEDIA_NOT_FOUND")?;
     let path = PathBuf::from(path);
@@ -377,11 +442,7 @@ fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
                 == mtime,
         "MEDIA_NOT_FOUND"
     );
-    let mime = if format == "png" {
-        "image/png"
-    } else {
-        "image/jpeg"
-    };
+    let mime = if format == "png" { "image/png" } else { "image/jpeg" };
     let len = meta.len();
     let stream = ReaderStream::new(tokio::fs::File::from_std(file).take(len)).map_ok(Frame::data);
     let cache_ctrl = if cacheable {
@@ -394,6 +455,43 @@ fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
         .header("Content-Length", len)
         .header("Cache-Control", cache_ctrl)
         .body(StreamBody::new(stream).boxed_unsync())?)
+}
+
+fn photo_cache_key(rev: i64, path: &str, raw_qs: Option<&str>) -> Option<String> {
+    if path == "/v1/photos/count" {
+        return Some(format!("{rev}:C:{}", raw_qs.unwrap_or("")));
+    }
+    if matches!(path, "/v1/photos" | "/api/v1/assets") {
+        let qs = raw_qs.unwrap_or("");
+        // Strip transient requestId and skip unseeded random requests so auto-seeds remain unique.
+        let mut is_random = false;
+        let mut has_seed = false;
+        let mut cleaned = String::with_capacity(qs.len());
+        for pair in qs.split('&').filter(|p| !p.is_empty()) {
+            if pair.starts_with("requestId=") {
+                continue;
+            }
+            if pair == "sort=random" {
+                is_random = true;
+            } else if pair.starts_with("seed=") && pair.len() > 5 {
+                has_seed = true;
+            }
+            if !cleaned.is_empty() {
+                cleaned.push('&');
+            }
+            cleaned.push_str(pair);
+        }
+        if is_random && !has_seed {
+            return None;
+        }
+        return Some(format!("{rev}:P:{cleaned}"));
+    }
+    if let Some(rest) = path.strip_prefix("/v1/photos/") {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(format!("{rev}:D:{rest}"));
+        }
+    }
+    None
 }
 
 async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -> Result<Reply> {
@@ -412,19 +510,67 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
         ensure!(*host.sharing.borrow(), "SHARING_DISABLED");
         ensure!(!path.starts_with("/v1/admin/"), "LOCAL_ONLY");
     }
-    if !pairing && !local {
+
+    // Single auth verification per request (zero redundant spawn_blocking or DB queries).
+    let client = if pairing {
+        String::new()
+    } else if local {
+        ensure!(!token.is_empty() && token == host.token, "UNAUTHORIZED");
+        "local".to_owned()
+    } else {
         let host = host.clone();
         let token = token.to_owned();
-        tokio::task::spawn_blocking(move || authorize(&host, local, &token)).await??;
-    } else if !pairing && local {
-        ensure!(!token.is_empty() && token == host.token, "UNAUTHORIZED");
+        tokio::task::spawn_blocking(move || authorize_lan(&host, &token)).await??
+    };
+
+    // Fast lock-free async path for /v1/revision (zero spawn_blocking, zero SQLite queries).
+    if method == "GET" && path == "/v1/revision" {
+        let rev = host.current_revision();
+        let payload = if local {
+            let keep = host.keep_running.load(Ordering::Acquire);
+            format!("{{\"revision\":{rev},\"keepRunning\":{keep}}}")
+        } else {
+            format!("{{\"revision\":{rev}}}")
+        };
+        return Ok(json_bytes_response(StatusCode::OK, Bytes::from(payload)));
     }
-    let key = head
-        .headers
-        .get("Idempotency-Key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
+
+    // Fast paths for /v1/folders, /v1/tags, /v1/photos* when cached in memory (zero SQLite / spawn_blocking).
+    let cache_key = if method == "GET" {
+        if path == "/v1/folders" {
+            if let Some(bytes) = browse::folders_cached(host) {
+                return Ok(json_bytes_response(StatusCode::OK, bytes));
+            }
+            None
+        } else if matches!(path, "/v1/tags" | "/api/v1/tag-browser") {
+            let q = parse_query(head.uri.query());
+            if let Some(bytes) = browse::tags_cached_bytes(host, &q) {
+                return Ok(json_bytes_response(StatusCode::OK, bytes));
+            }
+            None
+        } else {
+            let key = photo_cache_key(host.current_revision(), path, head.uri.query());
+            if let Some(ref k) = key {
+                if let Some(bytes) = host.cached_response(k) {
+                    return Ok(json_bytes_response(StatusCode::OK, bytes));
+                }
+            }
+            key
+        }
+    } else {
+        None
+    };
+
+    let key = if method == "POST" && path == "/v1/actions" {
+        head.headers
+            .get("Idempotency-Key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        String::new()
+    };
+
     let data = if method == "POST" {
         let bytes = Limited::new(body, 1024 * 1024)
             .collect()
@@ -439,30 +585,22 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
     } else {
         Value::Null
     };
+
     if local && method == "POST" && path == "/v1/admin/settings" {
         let opt = |key: &str| {
             data.get(key)
                 .map(|v| v.as_bool().context("设置值应为布尔值"))
                 .transpose()
         };
-        service
-            .configure(opt("sharing")?, opt("keepRunning")?)
-            .await?;
+        service.configure(opt("sharing")?, opt("keepRunning")?).await?;
     }
-    let mut query: browse::Query = url::form_urlencoded::parse(head.uri.query().unwrap_or("").as_bytes())
-        .into_owned()
-        .collect();
+
+    let mut query = parse_query(head.uri.query());
     let host = host.clone();
     let method = method.to_owned();
     let path = path.to_owned();
-    let token = token.to_owned();
     tokio::task::spawn_blocking(move || {
         let host = &host;
-        let client = if pairing {
-            String::new()
-        } else {
-            authorize(host, local, &token)?
-        };
         let (method, path) = (method.as_str(), path.as_str());
         let value = match (method, path) {
             ("POST", "/v1/pair") if pairing => pair_device(host, &data)?,
@@ -476,19 +614,16 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
             }
             ("POST", "/v1/admin/thumbs/clear-missing") => {
                 ensure!(data["confirmed"] == true, "LOCAL_CONFIRMATION_REQUIRED");
-                let source = data.get("sourceId").map(|v| {
-                    v.as_str().context("无效来源 ID")?.parse::<i64>().context("无效来源 ID")
-                }).transpose()?;
+                let source = data
+                    .get("sourceId")
+                    .map(|v| v.as_str().context("无效来源 ID")?.parse::<i64>().context("无效来源 ID"))
+                    .transpose()?;
                 missing_thumbs::clear(host, source)?
             }
-            ("POST", "/v1/admin/import" | "/v1/admin/rescan") => {
-                import::queue(host.clone(), &data)?
-            }
+            ("POST", "/v1/admin/import" | "/v1/admin/rescan") => import::queue(host.clone(), &data)?,
             ("POST", "/v1/admin/tasks/cancel") => import::cancel_task(host, &data)?,
             ("POST", "/v1/admin/sources/update") => import::update_source(host.clone(), &data)?,
-            ("POST", "/v1/admin/sources/relocate") => {
-                import::relocate_source(host.clone(), &data)?
-            }
+            ("POST", "/v1/admin/sources/relocate") => import::relocate_source(host.clone(), &data)?,
             ("POST", "/v1/admin/sources/remove") => import::remove_source(host, &data)?,
             ("POST", "/v1/admin/archived/purge") => {
                 ensure!(data["confirmed"] == true, "LOCAL_CONFIRMATION_REQUIRED");
@@ -500,16 +635,12 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
             }
             ("POST", "/v1/admin/tagging/pause") => host.tagger.pause(host)?,
             ("POST", "/v1/admin/tagging/retry-failed") => {
-                let source_id = data["sourceId"]
-                    .as_str()
-                    .and_then(|s| s.parse::<i64>().ok());
+                let source_id = data["sourceId"].as_str().and_then(|s| s.parse::<i64>().ok());
                 host.tagger.retry_failed(host.clone(), source_id)?
             }
             ("POST", "/v1/admin/tagging/retag") => {
                 ensure!(data["confirmed"] == true, "LOCAL_CONFIRMATION_REQUIRED");
-                let source_id = data["sourceId"]
-                    .as_str()
-                    .and_then(|s| s.parse::<i64>().ok());
+                let source_id = data["sourceId"].as_str().and_then(|s| s.parse::<i64>().ok());
                 host.tagger.retag(host.clone(), source_id)?
             }
             ("POST", "/v1/admin/settings") => status(host)?,
@@ -520,39 +651,40 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
                     .or(data["deviceId"].as_str())
                     .context("缺少设备 ID")?;
                 host.db()?.execute("delete from devices where id=?", [id])?;
-                json!({"ok":true})
+                host.device_tokens.write().unwrap().retain(|_, dev| dev != id);
+                json!({"ok": true})
             }
             ("POST", "/v1/admin/shutdown") => {
-                let stopping = {
-                    let db = host.read_db()?;
-                    store::setting(&db, "keepRunning")? != "1"
-                };
+                let stopping = !host.keep_running.load(Ordering::Acquire);
                 if stopping {
                     let stop = host.shutdown.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
                         stop.send_replace(true);
                     });
                 }
-                json!({"ok":true,"stopping":stopping})
+                json!({"ok": true, "stopping": stopping})
             }
-            ("GET", "/v1/revision") => {
-                let db = host.read_db()?;
-                json!({"revision":store::revision(&db)?})
+            ("GET", "/v1/tags" | "/api/v1/tag-browser") => {
+                let id = query.remove("requestId");
+                let bytes = host.queries.read(host, &client, id.as_deref(), |db| {
+                    browse::tags_bytes(host, db, &query)
+                })?;
+                return Ok(json_bytes_response(StatusCode::OK, bytes));
             }
-            ("GET", "/v1/photos/count" | "/v1/photos" | "/api/v1/assets" | "/v1/tags" | "/api/v1/tag-browser") => {
+            ("GET", "/v1/photos/count" | "/v1/photos" | "/api/v1/assets") => {
                 let id = query.remove("requestId");
                 host.queries.read(host, &client, id.as_deref(), |db| match path {
                     "/v1/photos/count" => browse::photo_count(db, &browse::photo_query(query)?),
-                    "/v1/tags" | "/api/v1/tag-browser" => browse::tags(host, db, &query),
                     _ => browse::photos(host, db, &browse::photo_query(query)?),
                 })?
             }
             ("POST", "/v1/query/cancel") => {
-                host.queries.cancel(&client, data["requestId"].as_str().context("缺少请求编号")?)?;
-                json!({"ok":true})
+                host.queries
+                    .cancel(&client, data["requestId"].as_str().context("缺少请求编号")?)?;
+                json!({"ok": true})
             }
-            ("GET", "/v1/folders") => browse::folders(host)?,
+            ("GET", "/v1/folders") => return Ok(json_bytes_response(StatusCode::OK, browse::folders_bytes(host)?)),
             ("POST", "/v1/actions") => actions::apply(host, &client, local, &key, &data)?,
             ("GET", _) if path.starts_with("/v1/photos/") => {
                 let mut parts = path["/v1/photos/".len()..].split('/');
@@ -563,13 +695,19 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
                 let cacheable = query.get("v").is_some_and(|v| !v.is_empty() && v != "0");
                 match (parts.next(), parts.next()) {
                     (None, None) => browse::detail(host, id)?,
-                    (Some(kind @ ("thumb" | "preview" | "original")), None) => return media(host, id, kind, cacheable),
+                    (Some(kind @ ("thumb" | "preview" | "original")), None) => {
+                        return media(host, id, kind, cacheable);
+                    }
                     _ => bail!("NOT_FOUND"),
                 }
             }
             _ => bail!("NOT_FOUND"),
         };
-        Ok(json_response(StatusCode::OK, value))
+        let bytes = Bytes::from(value.to_string());
+        if let Some(k) = cache_key {
+            host.put_response(k, bytes.clone());
+        }
+        Ok(json_bytes_response(StatusCode::OK, bytes))
     })
     .await?
 }
@@ -611,7 +749,8 @@ async fn main() -> Result<()> {
         }
         let cuda_dir = bin.join(TagBackend::Cuda.runtime_dir());
         let directml = TagBackend::AutoDirectMl;
-        if runtime.is_none() && !TagBackend::Cuda.runtime_available(&cuda_dir)
+        if runtime.is_none()
+            && !TagBackend::Cuda.runtime_available(&cuda_dir)
             && (directml.runtime_available(&bin.join(directml.runtime_dir()))
                 || directml.runtime_available(&bin.join("runtime-amd")))
         {
@@ -650,10 +789,7 @@ async fn main() -> Result<()> {
         );
         match res {
             Ok(host) => {
-                let svc = Arc::new(Service {
-                    host,
-                    lan: Mutex::new(None),
-                });
+                let svc = Arc::new(Service { host, lan: Mutex::new(None) });
                 *init_state_bg.write().unwrap() = InitState::Ready(svc);
             }
             Err(e) => {
@@ -675,12 +811,12 @@ async fn main() -> Result<()> {
             }
             res = tcp.accept() => {
                 let (socket, _) = res?;
+                let _ = socket.set_nodelay(true);
                 let current = {
                     let guard = init_state.read().unwrap();
                     match &*guard {
                         InitState::Ready(svc) => Some(svc.clone()),
-                        InitState::Failed(_) => None,
-                        InitState::Initializing => None,
+                        _ => None,
                     }
                 };
                 if let Some(svc) = current {
@@ -695,6 +831,10 @@ async fn main() -> Result<()> {
     let mut stop = service.host.shutdown.subscribe();
     folder_summary::warm(service.host.clone());
     short_search::warm(service.host.clone());
+    let dict_warm_host = service.host.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = dict_warm_host.dict();
+    });
     if *service.host.sharing.borrow() {
         if let Err(e) = service.configure(Some(true), None).await {
             eprintln!("共享启动失败：{e:#}");
@@ -703,11 +843,14 @@ async fn main() -> Result<()> {
     }
     loop {
         tokio::select! {
-            _=stop.changed()=>break,
-            res=tcp.accept()=>{let (socket,_)=res?;tokio::spawn(serve(socket,service.clone(),true));}
+            _ = stop.changed() => break,
+            res = tcp.accept() => {
+                let (socket, _) = res?;
+                let _ = socket.set_nodelay(true);
+                tokio::spawn(serve(socket, service.clone(), true));
+            }
         }
     }
-    // Workers finish their current file before the owning process exits.
     service.host.tagger.stop_for_shutdown();
     while import::active(&service.host)? || service.host.tagger.is_running() {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -717,9 +860,7 @@ async fn main() -> Result<()> {
 
 fn parse_tag_scope(data: &Value) -> Result<tagging::TagScope> {
     if let Some(sid) = data["sourceId"].as_str().filter(|s| !s.is_empty()) {
-        return Ok(tagging::TagScope::SingleSource(
-            sid.parse().context("无效来源 ID")?,
-        ));
+        return Ok(tagging::TagScope::SingleSource(sid.parse().context("无效来源 ID")?));
     }
     match data["scope"].as_str().unwrap_or("all") {
         "auto" => Ok(tagging::TagScope::AutoSources),

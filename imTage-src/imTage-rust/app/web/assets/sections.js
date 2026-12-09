@@ -1,47 +1,30 @@
 (() => {
-  const counts = new Intl.NumberFormat('zh-Hans');
-  const loadedThumbSrcs = new Set();
+  'use strict';
 
-  function rememberThumbSrc(src) {
-    if (!src || loadedThumbSrcs.has(src)) return;
-    if (loadedThumbSrcs.size >= 2000) {
-      const first = loadedThumbSrcs.values().next().value;
-      loadedThumbSrcs.delete(first);
-    }
-    loadedThumbSrcs.add(src);
-  }
+  const { el: node, clamp, snap, fmtNum, isSrcLoaded, rememberSrc, closeDialog } = window.AlbumUI;
+  const normalize = text => text.normalize('NFKC').toLocaleLowerCase().trim();
 
-  function thumbImage(coverId, thumbVersion) {
-    if (!coverId) return null;
-    const src = window.HostLibrary?.preview
-      ? window.HostLibrary.preview(coverId, thumbVersion)
-      : window.HostLibrary?.thumbnail(coverId, thumbVersion);
+  function bindCoverImg(src, extraClass = '') {
     if (!src) return null;
-    const img = node('img');
+    const img = node('img', extraClass);
     img.alt = '';
     img.loading = 'lazy';
     img.decoding = 'async';
     img.draggable = false;
-    if (loadedThumbSrcs.has(src)) img.classList.add('is-loaded');
-    img.addEventListener('load', () => {
-      rememberThumbSrc(src);
-      img.classList.add('is-loaded');
-    }, { once: true });
+    if (isSrcLoaded(src)) img.classList.add('is-loaded');
+    img.addEventListener('load', () => { rememberSrc(src); img.classList.add('is-loaded'); }, { once: true });
     img.addEventListener('error', () => { img.hidden = true; }, { once: true });
     img.src = src;
-    if (img.complete && img.naturalWidth > 0) {
-      rememberThumbSrc(src);
-      img.classList.add('is-loaded');
-    }
+    if (img.complete && img.naturalWidth > 0) { rememberSrc(src); img.classList.add('is-loaded'); }
     return img;
   }
 
-  const normalize = (text) => text.normalize('NFKC').toLocaleLowerCase().trim();
-  function node(name, className, text) {
-    const result = document.createElement(name);
-    if (className) result.className = className;
-    if (text !== undefined) result.textContent = text;
-    return result;
+  function thumbImage(coverId, thumbVersion, extraClass = '') {
+    if (!coverId) return null;
+    const src = window.HostLibrary?.preview
+      ? window.HostLibrary.preview(coverId, thumbVersion)
+      : window.HostLibrary?.thumbnail(coverId, thumbVersion);
+    return bindCoverImg(src, extraClass);
   }
 
   function button(text, action, className = 'album-section-link') {
@@ -54,7 +37,7 @@
   function icon(name, size) {
     const result = node('span', 'album-section-icon');
     result.setAttribute('aria-hidden', 'true');
-    result.innerHTML = window.albumIcon(name, size) || '';
+    result.append(window.albumIconNode(name, size));
     return result;
   }
 
@@ -64,29 +47,14 @@
     const openButton = button(undefined, () => open(item.key), 'album-section-card-button');
     const cover = node('span', `album-section-cover${wide ? ' is-wide' : ''}`);
     cover.append(icon(coverIcon, 28));
-    const photo = item.cover;
-    if (photo) {
-      const image = node('img');
-      image.alt = '';
-      image.loading = 'lazy';
-      image.decoding = 'async';
-      image.draggable = false;
-      if (loadedThumbSrcs.has(photo.src)) image.classList.add('is-loaded');
-      image.addEventListener('error', () => { image.hidden = true; }, { once: true });
-      image.addEventListener('load', () => { rememberThumbSrc(photo.src); image.classList.add('is-loaded'); }, { once: true });
-      image.src = photo.src;
-      if (image.complete && image.naturalWidth > 0) { rememberThumbSrc(photo.src); image.classList.add('is-loaded'); }
-      cover.append(image);
-    }
-
+    if (item.cover?.src) cover.append(bindCoverImg(item.cover.src));
     const details = node('span', 'album-section-card-details');
     const name = node('span', 'album-section-card-name', item.name);
     window.AlbumTooltip?.set(name, item.name, '', { overflow: true });
-    details.append(name, node('span', 'album-section-count', `${counts.format(item.count)} 张`));
+    details.append(name, node('span', 'album-section-count', `${fmtNum(item.count)} 张`));
     openButton.append(cover, details);
     if (item.path) openButton.append(node('span', 'album-section-path', item.path));
     wrapper.append(openButton);
-
     return wrapper;
   }
 
@@ -94,11 +62,13 @@
     const result = node('div', `album-section-grid ${display}`.trim());
     const appendChunk = (start, count) => {
       const end = Math.min(items.length, start + count);
+      const frag = document.createDocumentFragment();
       for (let index = start; index < end; index++) {
         const el = card(items[index], options);
         el.style.setProperty('--stagger', String(Math.min(index - start, 11)));
-        result.append(el);
+        frag.append(el);
       }
+      result.append(frag);
       return end;
     };
     let rendered = appendChunk(0, 120);
@@ -109,21 +79,19 @@
         sentinel.remove();
         rendered = appendChunk(rendered, 120);
         if (rendered < items.length) {
-          moreBtn.textContent = `加载更多 (${counts.format(items.length - rendered)})`;
+          moreBtn.textContent = `加载更多 (${fmtNum(items.length - rendered)})`;
           result.append(sentinel);
         } else {
           observer?.disconnect();
         }
       }
-      const moreBtn = button(`加载更多 (${counts.format(items.length - rendered)})`, loadMore, 'album-section-link');
+      const moreBtn = button(`加载更多 (${fmtNum(items.length - rendered)})`, loadMore, 'album-section-link');
       sentinel.append(moreBtn);
       result.append(sentinel);
-      if (typeof IntersectionObserver === 'function') {
-        observer = new IntersectionObserver(entries => {
-          if (entries.some(e => e.isIntersecting) && sentinel.isConnected) loadMore();
-        }, { rootMargin: '400px 0px' });
-        observer.observe(sentinel);
-      }
+      observer = new IntersectionObserver(entries => {
+        if (entries.some(e => e.isIntersecting) && sentinel.isConnected) loadMore();
+      }, { rootMargin: '400px 0px' });
+      observer.observe(sentinel);
     }
     return result;
   }
@@ -150,10 +118,8 @@
     for (const child of [...container.children]) {
       if (child.dataset.chipKey) existing.set(child.dataset.chipKey, child);
     }
-    const wantedKeys = new Set();
     const buildOrReuse = (tag, isExclude) => {
       const chipKey = (isExclude ? 'exc:' : 'inc:') + tag.id;
-      wantedKeys.add(chipKey);
       let wrap = existing.get(chipKey);
       if (wrap) return wrap;
       wrap = node('span', 'tag-draft-chip' + (isExclude ? ' is-exclude' : ' is-include'));
@@ -165,38 +131,36 @@
       const rem = node('button', 'tag-draft-remove');
       rem.type = 'button';
       rem.setAttribute('aria-label', `移除「${tag.name}」`);
-      rem.innerHTML = window.albumIcon('x', 11) || '×';
+      rem.append(window.albumIconNode('x', 11));
       rem.addEventListener('click', () => onRemove(tag, isExclude));
       wrap.append(toggle, rem);
       return wrap;
     };
-    const nextNodes = [
+    container.replaceChildren(
       ...include.map(t => buildOrReuse(t, false)),
       ...exclude.map(t => buildOrReuse(t, true)),
-    ];
-    container.replaceChildren(...nextNodes);
+    );
   }
 
   function attachMomentumRail(wrapEl, railEl) {
     const leftBtn = node('button', 'tag-rail-arrow is-left');
     leftBtn.type = 'button';
     leftBtn.setAttribute('aria-label', '向左滚动');
-    leftBtn.innerHTML = window.albumIcon('back', 14) || '‹';
+    leftBtn.append(window.albumIconNode('back', 14));
     const rightBtn = node('button', 'tag-rail-arrow is-right');
     rightBtn.type = 'button';
     rightBtn.setAttribute('aria-label', '向右滚动');
-    rightBtn.innerHTML = window.albumIcon('right', 14) || '›';
+    rightBtn.append(window.albumIconNode('right', 14));
     wrapEl.append(leftBtn, rightBtn);
 
-    let target = railEl.scrollLeft;
-    let current = railEl.scrollLeft;
-    let raf = 0;
-    let lastTs = 0;
+    let target = railEl.scrollLeft, current = railEl.scrollLeft;
+    let raf = 0, lastTs = 0, cachedMaxScroll = 0;
 
-    function updateEdges() {
+    function updateEdges(knownMax) {
       if (!railEl.isConnected) return;
-      const maxScroll = Math.max(0, railEl.scrollWidth - railEl.clientWidth);
-      const x = railEl.scrollLeft;
+      const maxScroll = knownMax !== undefined ? knownMax : Math.max(0, railEl.scrollWidth - railEl.clientWidth);
+      cachedMaxScroll = maxScroll;
+      const x = raf ? current : railEl.scrollLeft;
       const isSingle = maxScroll <= 2;
       const hasLeft = !isSingle && x > 4;
       const atEnd = !isSingle && x >= maxScroll - 4;
@@ -211,34 +175,30 @@
       if (!railEl.isConnected) { raf = 0; lastTs = 0; return; }
       const dt = lastTs ? Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000)) : 0.016;
       lastTs = ts;
-      const alpha = 1 - Math.exp(-6.8 * dt);
-      current += (target - current) * alpha;
+      current += (target - current) * (1 - Math.exp(-6.8 * dt));
       if (Math.abs(target - current) < 0.35) {
-        railEl.scrollLeft = target;
         current = target;
         raf = 0;
         lastTs = 0;
-        updateEdges();
+        railEl.scrollLeft = target;
+        updateEdges(cachedMaxScroll);
         return;
       }
       railEl.scrollLeft = current;
-      updateEdges();
+      updateEdges(cachedMaxScroll);
       raf = requestAnimationFrame(step);
     }
 
     function animateBy(deltaPx) {
       const maxScroll = Math.max(0, railEl.scrollWidth - railEl.clientWidth);
+      cachedMaxScroll = maxScroll;
       if (maxScroll <= 2) return;
-      const reduced = window.albumReducedMotion();
-      if (!raf) {
-        current = railEl.scrollLeft;
-        lastTs = 0;
-      }
-      target = Math.max(0, Math.min(maxScroll, (raf ? target : current) + deltaPx));
-      if (reduced) {
+      if (!raf) { current = railEl.scrollLeft; lastTs = 0; }
+      target = clamp((raf ? target : current) + deltaPx, 0, maxScroll);
+      if (window.albumReducedMotion()) {
         railEl.scrollLeft = target;
         current = target;
-        updateEdges();
+        updateEdges(maxScroll);
         return;
       }
       if (!raf) raf = requestAnimationFrame(step);
@@ -247,17 +207,13 @@
     railEl.addEventListener('wheel', event => {
       const vertical = event.deltaY;
       if (event.ctrlKey || event.metaKey || event.shiftKey || !event.cancelable ||
-          !vertical || Math.abs(event.deltaX) >= Math.abs(vertical)) {
-        return;
-      }
+          !vertical || Math.abs(event.deltaX) >= Math.abs(vertical)) return;
       const maxScroll = Math.max(0, railEl.scrollWidth - railEl.clientWidth);
       if (maxScroll <= 2) return;
       event.preventDefault();
       event.stopPropagation();
       const base = raf ? target : railEl.scrollLeft;
-      if ((vertical > 0 && base >= maxScroll - 0.5) || (vertical < 0 && base <= 0.5)) {
-        return;
-      }
+      if ((vertical > 0 && base >= maxScroll - 0.5) || (vertical < 0 && base <= 0.5)) return;
       let dy = vertical;
       if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) dy *= parseFloat(getComputedStyle(railEl).lineHeight) || 16;
       if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) dy *= railEl.clientWidth;
@@ -265,19 +221,34 @@
     }, { passive: false });
 
     railEl.addEventListener('scroll', () => {
-      if (!raf) current = railEl.scrollLeft;
-      updateEdges();
+      if (raf) return;
+      current = railEl.scrollLeft;
+      updateEdges(cachedMaxScroll);
     }, { passive: true });
 
     leftBtn.addEventListener('click', () => animateBy(-Math.round(railEl.clientWidth * 0.62)));
     rightBtn.addEventListener('click', () => animateBy(Math.round(railEl.clientWidth * 0.62)));
-
-    if (typeof ResizeObserver === 'function') {
-      const ro = new ResizeObserver(updateEdges);
-      ro.observe(railEl);
-    }
-    requestAnimationFrame(updateEdges);
+    new ResizeObserver(() => updateEdges()).observe(railEl);
+    requestAnimationFrame(() => updateEdges());
     return updateEdges;
+  }
+
+  function buildCatCard(item, idx, dataKey, onClick) {
+    const btn = node('button', 'tag-cat-card');
+    btn.type = 'button';
+    btn.dataset[dataKey] = item.id;
+    if (idx < 14) btn.style.setProperty('--stagger', String(idx));
+    const ph = node('span', 'tag-card-ph');
+    ph.append(icon('tags', 16));
+    btn.append(ph);
+    const img = thumbImage(item.coverId, item.thumbnailVersion, 'tag-card-img');
+    if (img) btn.append(img);
+    btn.append(node('div', 'tag-card-scrim'));
+    const cap = node('span', 'tag-card-cap');
+    cap.append(node('span', 'tag-card-name', item.name), node('span', 'tag-card-num', `${fmtNum(item.count ?? 0)} 张`));
+    btn.append(cap);
+    btn.addEventListener('click', onClick);
+    return btn;
   }
 
   const hostTagSessions = new WeakMap();
@@ -317,16 +288,26 @@
     const clearX = node('button', 'tag-ws-search-clear');
     clearX.type = 'button';
     clearX.setAttribute('aria-label', '清除筛选词');
-    clearX.innerHTML = window.albumIcon('x', 12) || '×';
+    clearX.append(window.albumIconNode('x', 12));
     clearX.hidden = true;
-    clearX.addEventListener('click', () => ws.options.onSearchChange?.(''));
+    let wsSearchTimer = 0, wsComposing = false;
+    const emitSearch = (val, immediate = false) => {
+      clearTimeout(wsSearchTimer);
+      clearX.hidden = !val;
+      if (immediate || !val) ws.options.onSearchChange?.(val);
+      else wsSearchTimer = setTimeout(() => ws.options.onSearchChange?.(searchInput.value), 120);
+    };
+    clearX.addEventListener('click', () => { searchInput.value = ''; emitSearch('', true); });
     searchLabel.append(icon('search', 14), searchInput, clearX);
-    searchInput.addEventListener('input', () => ws.options.onSearchChange?.(searchInput.value));
+    searchInput.addEventListener('compositionstart', () => { wsComposing = true; });
+    searchInput.addEventListener('compositionend', () => { wsComposing = false; emitSearch(searchInput.value, true); });
+    searchInput.addEventListener('input', e => { if (!wsComposing && !e.isComposing) emitSearch(searchInput.value, false); });
     searchInput.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && searchInput.value) {
+      if (e.key === 'Escape' && searchInput.value && !wsComposing && !e.isComposing) {
         e.preventDefault();
         e.stopPropagation();
-        ws.options.onSearchChange?.('');
+        searchInput.value = '';
+        emitSearch('', true);
       }
     });
 
@@ -337,28 +318,21 @@
     for (const [val, text] of [['count', '按数量'], ['name', '按名称']]) {
       const sb = node('button', 'tag-sort-btn', text);
       sb.type = 'button';
-      sb.addEventListener('click', () => {
-        if (ws.options.sort !== val) ws.options.onSortChange?.(val);
-      });
+      sb.addEventListener('click', () => { if (ws.options.sort !== val) ws.options.onSortChange?.(val); });
       sortButtons[val] = sb;
       sortSeg.append(sb);
     }
-
     wsTools.append(searchLabel, sortSeg);
     wsBar.append(crumbEl, wsTools);
 
     const paneBody = node('div', 'tag-pane-body');
-    const savedSlot = node('section', 'tag-sec tag-slot-saved');
-    savedSlot.hidden = true;
-    const catSlot = node('section', 'tag-sec tag-slot-cats');
-    catSlot.hidden = true;
-    const subSlot = node('div', 'tag-sub-bar-wrap');
-    subSlot.inert = true;
+    const savedSlot = node('section', 'tag-sec tag-slot-saved'); savedSlot.hidden = true;
+    const catSlot = node('section', 'tag-sec tag-slot-cats'); catSlot.hidden = true;
+    const subSlot = node('div', 'tag-sub-bar-wrap'); subSlot.inert = true;
     const subInner = node('div', 'tag-sub-bar-inner');
     subSlot.append(subInner);
     const gridSlot = node('section', 'tag-sec tag-slot-grid');
-    const inlineHeadSlot = node('div', 'tag-inline-head-slot');
-    inlineHeadSlot.hidden = true;
+    const inlineHeadSlot = node('div', 'tag-inline-head-slot'); inlineHeadSlot.hidden = true;
     const tagListSlot = node('div', 'tag-list-slot');
     gridSlot.append(inlineHeadSlot, tagListSlot);
     paneBody.append(savedSlot, catSlot, subSlot, gridSlot);
@@ -366,49 +340,42 @@
     const multiPill = node('div', 'tag-multi-pill');
     const chipsZone = node('div', 'tag-multi-chips');
     const countLabel = node('span', 'tag-multi-count');
-    const browseBtn = node('button', 'tag-multi-go', '浏览照片');
-    browseBtn.type = 'button';
-    const clearBtn = node('button', 'tag-multi-clear', '取消');
-    clearBtn.type = 'button';
+    const browseBtn = node('button', 'tag-multi-go', '浏览照片'); browseBtn.type = 'button';
+    const clearBtn = node('button', 'tag-multi-clear', '取消'); clearBtn.type = 'button';
     multiPill.append(chipsZone, countLabel, browseBtn, clearBtn);
 
     wrap.append(wsBar, paneBody, multiPill);
     element.replaceChildren(wrap);
 
     const session = { abort: null, key: '', result: { count: null, exact: true, loading: false } };
-    let lastNavKey = '';
-    let lastSavedKey = '';
-    let lastTreeKey = '';
-    let lastSubKey = '';
-    let lastGridKey = '';
+    let lastNavKey = '', lastSavedKey = '', lastTreeKey = '', lastSubKey = '', lastGridKey = '';
 
     clearBtn.addEventListener('click', () => ws.options.onDraftChange?.({ include: [], exclude: [] }));
     browseBtn.addEventListener('click', () => {
-      const curInc = ws.options.draft?.include || [];
-      const curExc = ws.options.draft?.exclude || [];
+      const curInc = ws.options.draft?.include || [], curExc = ws.options.draft?.exclude || [];
       if (curInc.length || curExc.length) ws.options.onApplyTags?.(curInc, curExc);
     });
 
     function toggleSelectTag(tag) {
       if (!ws.options.onDraftChange) { ws.options.onTag?.(tag); return; }
       const d = ws.options.draft || { include: [], exclude: [] };
-      const curInc = d.include || [];
-      const curExc = d.exclude || [];
+      const curInc = d.include || [], curExc = d.exclude || [];
       const wasInc = curInc.some(t => t.id === tag.id);
-      const nextInc = wasInc ? curInc.filter(t => t.id !== tag.id) : [...curInc, tag];
-      const nextExc = curExc.filter(t => t.id !== tag.id);
-      ws.options.onDraftChange({ include: nextInc, exclude: nextExc });
+      ws.options.onDraftChange({
+        include: wasInc ? curInc.filter(t => t.id !== tag.id) : [...curInc, tag],
+        exclude: curExc.filter(t => t.id !== tag.id),
+      });
     }
 
     function toggleExcludeTag(tag) {
       if (!ws.options.onDraftChange) return;
       const d = ws.options.draft || { include: [], exclude: [] };
-      const curInc = d.include || [];
-      const curExc = d.exclude || [];
+      const curInc = d.include || [], curExc = d.exclude || [];
       const wasExc = curExc.some(t => t.id === tag.id);
-      const nextExc = wasExc ? curExc.filter(t => t.id !== tag.id) : [...curExc, tag];
-      const nextInc = curInc.filter(t => t.id !== tag.id);
-      ws.options.onDraftChange({ include: nextInc, exclude: nextExc });
+      ws.options.onDraftChange({
+        include: curInc.filter(t => t.id !== tag.id),
+        exclude: wasExc ? curExc.filter(t => t.id !== tag.id) : [...curExc, tag],
+      });
     }
 
     function openTagContextMenu(card, tag, event) {
@@ -423,40 +390,58 @@
         { label: isExc ? '取消排除' : '排除此标签', icon: 'minus', run: () => toggleExcludeTag(tag) },
       ];
       if (ws.options.onBookmark) {
-        items.push({ separator: true });
-        items.push({
+        items.push({ separator: true }, {
           label: tag.bookmarked ? '取消收藏标签' : '收藏标签',
           icon: 'star',
           run: () => ws.options.onBookmark(tag),
         });
       }
-      window.AlbumPopover.open({
-        anchor: card,
-        point: { x: event.clientX, y: event.clientY },
-        label: tag.name,
-        items,
-      });
+      window.AlbumPopover.open({ anchor: card, point: { x: event.clientX, y: event.clientY }, label: tag.name, items });
     }
+
+    // Delegated card interaction for both saved rail and main tag grid (0 listeners per card!).
+    const activateCard = (row, event) => {
+      const d = ws.options.draft || { include: [], exclude: [] };
+      const multiActive = (d.include?.length || 0) > 0 || (d.exclude?.length || 0) > 0;
+      if (event.ctrlKey || event.metaKey || multiActive) toggleSelectTag(row);
+      else ws.options.onTag?.(row);
+    };
+    paneBody.addEventListener('click', e => {
+      const chk = e.target.closest('.tag-card-check');
+      const card = e.target.closest('.tag-card');
+      if (!card?._tag) return;
+      if (chk) { e.stopPropagation(); toggleSelectTag(card._tag); return; }
+      activateCard(card._tag, e);
+    });
+    paneBody.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const card = e.target;
+      if (!card.classList?.contains('tag-card') || !card._tag) return;
+      e.preventDefault();
+      activateCard(card._tag, e);
+    });
+    paneBody.addEventListener('contextmenu', e => {
+      const card = e.target.closest('.tag-card');
+      if (!card?._tag) return;
+      e.preventDefault();
+      openTagContextMenu(card, card._tag, e);
+    });
 
     function paintCount() {
       const r = session.result;
       countLabel.textContent = r.loading ? '统计中…' : r.count !== null && r.count !== undefined
-        ? `${counts.format(r.count)}${r.exact === false ? '+' : ''} 张`
-        : '';
+        ? `${fmtNum(r.count)}${r.exact === false ? '+' : ''} 张` : '';
       const zero = !r.loading && r.count === 0;
       countLabel.classList.toggle('is-zero', zero);
       browseBtn.disabled = zero;
       browseBtn.textContent = r.count !== null && !r.loading
-        ? `浏览 ${counts.format(r.count)}${r.exact === false ? '+' : ''} 张`
-        : '浏览照片';
+        ? `浏览 ${fmtNum(r.count)}${r.exact === false ? '+' : ''} 张` : '浏览照片';
     }
 
     function syncDraftIndicators() {
       const draft = ws.options.draft || { include: [], exclude: [] };
-      const curInc = draft.include || [];
-      const curExc = draft.exclude || [];
-      const incIds = new Set(curInc.map(t => t.id));
-      const excIds = new Set(curExc.map(t => t.id));
+      const curInc = draft.include || [], curExc = draft.exclude || [];
+      const incIds = new Set(curInc.map(t => t.id)), excIds = new Set(curExc.map(t => t.id));
       const hasSel = curInc.length > 0 || curExc.length > 0;
       multiPill.classList.toggle('is-on', hasSel);
       wrap.classList.toggle('has-multi-pill', hasSel);
@@ -467,25 +452,25 @@
         session.key = '';
       } else {
         renderComposerChips(chipsZone, {
-          include: curInc,
-          exclude: curExc,
+          include: curInc, exclude: curExc,
           onFlip(tag, wasExclude) {
-            const nextInc = wasExclude ? [...curInc, tag] : curInc.filter(t => t.id !== tag.id);
-            const nextExc = wasExclude ? curExc.filter(t => t.id !== tag.id) : [...curExc, tag];
-            ws.options.onDraftChange?.({ include: nextInc, exclude: nextExc });
+            ws.options.onDraftChange?.({
+              include: wasExclude ? [...curInc, tag] : curInc.filter(t => t.id !== tag.id),
+              exclude: wasExclude ? curExc.filter(t => t.id !== tag.id) : [...curExc, tag],
+            });
           },
           onRemove(tag, wasExclude) {
-            const nextInc = wasExclude ? curInc : curInc.filter(t => t.id !== tag.id);
-            const nextExc = wasExclude ? curExc.filter(t => t.id !== tag.id) : curExc;
-            ws.options.onDraftChange?.({ include: nextInc, exclude: nextExc });
+            ws.options.onDraftChange?.({
+              include: wasExclude ? curInc : curInc.filter(t => t.id !== tag.id),
+              exclude: wasExclude ? curExc.filter(t => t.id !== tag.id) : curExc,
+            });
           },
         });
         const countKey = JSON.stringify([ws.options.folder || '', curInc.map(t => t.id).sort(), curExc.map(t => t.id).sort()]);
         if (ws.options.countPhotos && session.key !== countKey) {
           session.abort?.abort();
           const ac = new AbortController();
-          session.abort = ac;
-          session.key = countKey;
+          session.abort = ac; session.key = countKey;
           session.result = { count: null, exact: true, loading: true };
           ws.options.countPhotos(curInc, curExc, ac.signal).then(res => {
             if (session.key !== countKey || ac.signal.aborted) return;
@@ -505,8 +490,7 @@
       }
       for (const card of paneBody.querySelectorAll('.tag-card[data-tag-id]')) {
         const id = card.dataset.tagId;
-        const isInc = incIds.has(id);
-        const isExc = excIds.has(id);
+        const isInc = incIds.has(id), isExc = excIds.has(id);
         card.classList.toggle('is-sel', isInc);
         card.classList.toggle('is-exc', isExc);
         const chk = card.querySelector('.tag-card-check');
@@ -521,16 +505,13 @@
       const isRail = extraClass.includes('is-rail');
       const card = node('article', extraClass ? `tag-card ${extraClass}` : 'tag-card');
       card.dataset.tagId = row.id;
+      card._tag = row;
       card.tabIndex = 0;
       const placeholder = node('span', 'tag-card-ph');
       placeholder.append(icon('tags', 22));
       card.append(placeholder);
-
-      const img = thumbImage(row.coverId, row.thumbnailVersion);
-      if (img) {
-        img.classList.add('tag-card-img');
-        card.append(img);
-      }
+      const img = thumbImage(row.coverId, row.thumbnailVersion, 'tag-card-img');
+      if (img) card.append(img);
       card.append(node('div', 'tag-card-glass-blur'), node('div', 'tag-card-glass-tint'));
 
       if (row.bookmarked) {
@@ -545,25 +526,16 @@
       chk.setAttribute('aria-pressed', 'false');
       window.AlbumTooltip?.set(chk, '加入多标签筛选');
       chk.setAttribute('aria-label', `选择标签「${row.name}」`);
-      chk.innerHTML = window.albumIcon('check', 12) || '✓';
-      chk.addEventListener('click', e => {
-        e.stopPropagation();
-        toggleSelectTag(row);
-      });
+      chk.append(window.albumIconNode('check', 12));
       card.append(chk);
 
       const foot = node('div', 'tag-card-foot');
       const r1 = node('div', 'tag-card-r1');
-      r1.append(
-        node('span', 'tag-card-name', row.name),
-        node('span', 'tag-card-num', `${counts.format(row.count ?? 0)} 张`)
-      );
+      r1.append(node('span', 'tag-card-name', row.name), node('span', 'tag-card-num', `${fmtNum(row.count ?? 0)} 张`));
       foot.append(r1);
-
       if (!isRail) {
         const subText = row.subcategory && row.subcategory !== '未分类'
-          ? row.subcategory
-          : (row.category && row.category !== '其他' ? row.category : '');
+          ? row.subcategory : (row.category && row.category !== '其他' ? row.category : '');
         const enText = row.id && row.id !== row.name ? row.id : '';
         if (subText || enText) {
           const r2 = node('div', 'tag-card-r2');
@@ -573,28 +545,6 @@
         }
       }
       card.append(foot);
-
-      const activate = event => {
-        const d = ws.options.draft || { include: [], exclude: [] };
-        const multiActive = (d.include?.length || 0) > 0 || (d.exclude?.length || 0) > 0;
-        if (event.ctrlKey || event.metaKey || multiActive) {
-          toggleSelectTag(row);
-        } else {
-          ws.options.onTag?.(row);
-        }
-      };
-      card.addEventListener('click', activate);
-      card.addEventListener('keydown', e => {
-        if (e.target !== card) return;
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          activate(e);
-        }
-      });
-      card.addEventListener('contextmenu', e => {
-        e.preventDefault();
-        openTagContextMenu(card, row, e);
-      });
       return card;
     }
 
@@ -607,23 +557,23 @@
         lastSavedKey = savedKey;
         const head = node('div', 'tag-sec-head');
         const title = node('h3', 'tag-sec-title', '已收藏');
-        title.append(node('span', 'tag-sec-num', counts.format(savedRows.length)));
+        title.append(node('span', 'tag-sec-num', fmtNum(savedRows.length)));
         head.append(title);
-
         const railWrap = node('div', 'tag-rail-wrap');
         const rail = node('div', 'tag-rail is-tag-rail');
+        const frag = document.createDocumentFragment();
         for (const [idx, row] of savedRows.entries()) {
           const card = createVisualTagCard(row, 'is-rail');
           if (idx < 14) card.style.setProperty('--stagger', String(idx));
-          rail.append(card);
+          frag.append(card);
         }
+        rail.append(frag);
         railWrap.append(rail);
         attachMomentumRail(railWrap, rail);
         savedSlot.replaceChildren(head, railWrap);
       }
       const activeId = inlinePreview && inlinePreview.include?.length === 1 && !(inlinePreview.exclude?.length)
-        ? inlinePreview.include[0].id
-        : '';
+        ? inlinePreview.include[0].id : '';
       for (const card of savedSlot.querySelectorAll('.tag-card[data-tag-id]')) {
         card.classList.toggle('is-active-preview', Boolean(activeId && card.dataset.tagId === activeId));
       }
@@ -638,46 +588,25 @@
         lastTreeKey = treeKey;
         const head = node('div', 'tag-sec-head');
         const title = node('h3', 'tag-sec-title', '分类');
-        title.append(node('span', 'tag-sec-num', counts.format(tree.length)));
+        title.append(node('span', 'tag-sec-num', fmtNum(tree.length)));
         head.append(title);
-
         const railWrap = node('div', 'tag-rail-wrap');
         const rail = node('div', 'tag-rail');
+        const frag = document.createDocumentFragment();
         for (const [idx, cat] of tree.entries()) {
-          const btn = node('button', 'tag-cat-card');
-          btn.type = 'button';
-          btn.dataset.catId = cat.id;
-          if (idx < 14) btn.style.setProperty('--stagger', String(idx));
-          const ph = node('span', 'tag-card-ph');
-          ph.append(icon('tags', 16));
-          btn.append(ph);
-          const img = thumbImage(cat.coverId, cat.thumbnailVersion);
-          if (img) {
-            img.classList.add('tag-card-img');
-            btn.append(img);
-          }
-          btn.append(node('div', 'tag-card-scrim'));
-          const cap = node('span', 'tag-card-cap');
-          cap.append(
-            node('span', 'tag-card-name', cat.name),
-            node('span', 'tag-card-num', `${counts.format(cat.count ?? 0)} 张`)
-          );
-          btn.append(cap);
-          btn.addEventListener('click', () => {
+          frag.append(buildCatCard(cat, idx, 'catId', () => {
             const cur = ws.options;
             if (!cur.saved && cur.path?.[0] === cat.id && !cur.inlinePreview) cur.onPath?.([], false);
             else cur.onPath?.([cat.id], false);
-          });
-          rail.append(btn);
+          }));
         }
+        rail.append(frag);
         railWrap.append(rail);
         attachMomentumRail(railWrap, rail);
         catSlot.replaceChildren(head, railWrap);
       }
-
       const activeCatId = !saved && path[0] ? path[0] : '';
-      const railEl = catSlot.querySelector('.tag-rail');
-      if (railEl) railEl.classList.toggle('has-active', Boolean(activeCatId));
+      catSlot.querySelector('.tag-rail')?.classList.toggle('has-active', Boolean(activeCatId));
       for (const btn of catSlot.querySelectorAll('.tag-cat-card[data-cat-id]')) {
         const on = btn.dataset.catId === activeCatId;
         btn.classList.toggle('is-on', on);
@@ -698,42 +627,22 @@
         const sec = node('section', 'tag-sec tag-sub-sec');
         const head = node('div', 'tag-sec-head');
         const title = node('h3', 'tag-sec-title', activeCat.name);
-        title.append(node('span', 'tag-sec-num', counts.format(activeCat.subcategories.length)));
+        title.append(node('span', 'tag-sec-num', fmtNum(activeCat.subcategories.length)));
         head.append(title);
-
         const railWrap = node('div', 'tag-rail-wrap');
         const rail = node('div', 'tag-rail is-sub-rail');
+        const frag = document.createDocumentFragment();
         for (const [idx, sub] of activeCat.subcategories.entries()) {
-          const btn = node('button', 'tag-cat-card');
-          btn.type = 'button';
-          btn.dataset.subId = sub.id;
-          if (idx < 14) btn.style.setProperty('--stagger', String(idx));
-          const ph = node('span', 'tag-card-ph');
-          ph.append(icon('tags', 16));
-          btn.append(ph);
-          const img = thumbImage(sub.coverId, sub.thumbnailVersion);
-          if (img) {
-            img.classList.add('tag-card-img');
-            btn.append(img);
-          }
-          btn.append(node('div', 'tag-card-scrim'));
-          const cap = node('span', 'tag-card-cap');
-          cap.append(
-            node('span', 'tag-card-name', sub.name),
-            node('span', 'tag-card-num', `${counts.format(sub.count ?? 0)} 张`)
-          );
-          btn.append(cap);
-          btn.addEventListener('click', () => {
+          frag.append(buildCatCard(sub, idx, 'subId', () => {
             const cur = ws.options;
             const prevSubs = (cur.path || []).slice(1);
             const has = prevSubs.includes(sub.id);
             const nextSubs = (cur.inlinePreview && has)
-              ? prevSubs
-              : (has ? prevSubs.filter(s => s !== sub.id) : [...prevSubs, sub.id]);
+              ? prevSubs : (has ? prevSubs.filter(s => s !== sub.id) : [...prevSubs, sub.id]);
             cur.onPath?.([activeCat.id, ...nextSubs], false);
-          });
-          rail.append(btn);
+          }));
         }
+        rail.append(frag);
         railWrap.append(rail);
         attachMomentumRail(railWrap, rail);
         sec.append(head, railWrap);
@@ -741,14 +650,19 @@
       }
 
       const activeSubs = new Set(path.slice(1));
-      const subRail = subInner.querySelector('.tag-rail.is-sub-rail');
-      if (subRail) subRail.classList.toggle('has-active', activeSubs.size > 0);
+      subInner.querySelector('.tag-rail.is-sub-rail')?.classList.toggle('has-active', activeSubs.size > 0);
       for (const btn of subInner.querySelectorAll('.tag-cat-card[data-sub-id]')) {
         const on = activeSubs.has(btn.dataset.subId);
         btn.classList.toggle('is-on', on);
         btn.setAttribute('aria-pressed', String(on));
       }
     }
+
+    const inlineCountText = ip => typeof ip.totalCount === 'number'
+      ? `${fmtNum(ip.totalCount)} 张`
+      : ip.done ? `${fmtNum(ip.count)} 张`
+      : (ip.loading || ip.totalCountLoading) && !ip.count ? '统计中…'
+      : `已载入 ${fmtNum(ip.count)} 张`;
 
     function syncCrumb(tree, path, saved, query, total, loading, inlinePreview) {
       const items = [];
@@ -769,71 +683,40 @@
         if (saved) {
           items.push(node('span', 'tag-ws-crumb-sep', '›'));
           if (inlinePreview || query) {
-            const savedBtn = node('button', 'tag-ws-crumb-btn', '已收藏');
-            savedBtn.type = 'button';
-            savedBtn.addEventListener('click', () => {
+            items.push(button('已收藏', () => {
               if (ws.options.query && ws.options.onSearchChange) ws.options.onSearchChange('', true);
               ws.options.onPath([], true);
-            });
-            items.push(savedBtn);
-          } else {
-            items.push(node('span', 'tag-ws-crumb-cur', '已收藏'));
-          }
+            }, 'tag-ws-crumb-btn'));
+          } else items.push(node('span', 'tag-ws-crumb-cur', '已收藏'));
         } else if (path.length) {
           const cat = tree.find(c => c.id === path[0]);
-          const subIds = path.slice(1);
-          const subNames = subIds.map(sid => cat?.subcategories?.find(s => s.id === sid)?.name || sid);
+          const subNames = path.slice(1).map(sid => cat?.subcategories?.find(s => s.id === sid)?.name || sid);
           items.push(node('span', 'tag-ws-crumb-sep', '›'));
           if (subNames.length || query || inlinePreview) {
-            const catBtn = node('button', 'tag-ws-crumb-btn', cat?.name || path[0]);
-            catBtn.type = 'button';
-            catBtn.addEventListener('click', () => {
+            items.push(button(cat?.name || path[0], () => {
               if (ws.options.query && ws.options.onSearchChange) ws.options.onSearchChange('', true);
               ws.options.onPath([path[0]], false);
-            });
-            items.push(catBtn);
+            }, 'tag-ws-crumb-btn'));
             if (subNames.length) {
               items.push(node('span', 'tag-ws-crumb-sep', '›'));
               if (query || inlinePreview) {
-                const subBtn = node('button', 'tag-ws-crumb-btn', subNames.join('、'));
-                subBtn.type = 'button';
-                subBtn.addEventListener('click', () => {
+                items.push(button(subNames.join('、'), () => {
                   if (ws.options.query && ws.options.onSearchChange) ws.options.onSearchChange('', true);
                   ws.options.onPath(path, false);
-                });
-                items.push(subBtn);
-              } else {
-                items.push(node('span', 'tag-ws-crumb-cur', subNames.join('、')));
-              }
+                }, 'tag-ws-crumb-btn'));
+              } else items.push(node('span', 'tag-ws-crumb-cur', subNames.join('、')));
             }
-          } else {
-            items.push(node('span', 'tag-ws-crumb-cur', cat?.name || path[0]));
-          }
+          } else items.push(node('span', 'tag-ws-crumb-cur', cat?.name || path[0]));
         }
         if (inlinePreview) {
-          const inc = inlinePreview.include || [];
-          const exc = inlinePreview.exclude || [];
-          const label = tagHeading(inc, exc) || '筛选照片';
-          items.push(node('span', 'tag-ws-crumb-sep', '›'));
-          items.push(node('span', 'tag-ws-crumb-cur', label));
+          items.push(node('span', 'tag-ws-crumb-sep', '›'),
+            node('span', 'tag-ws-crumb-cur', tagHeading(inlinePreview.include || [], inlinePreview.exclude || []) || '筛选照片'));
         } else if (query) {
-          items.push(node('span', 'tag-ws-crumb-sep', '›'));
-          items.push(node('span', 'tag-ws-crumb-cur', '搜索结果'));
+          items.push(node('span', 'tag-ws-crumb-sep', '›'), node('span', 'tag-ws-crumb-cur', '搜索结果'));
         }
       }
-
-      if (inlinePreview) {
-        const badgeText = typeof inlinePreview.totalCount === 'number'
-          ? `${counts.format(inlinePreview.totalCount)} 张`
-          : inlinePreview.done
-            ? `${counts.format(inlinePreview.count)} 张`
-            : (inlinePreview.loading || inlinePreview.totalCountLoading) && !inlinePreview.count
-              ? '统计中…'
-              : `已载入 ${counts.format(inlinePreview.count)} 张`;
-        items.push(node('span', 'tag-ws-total', badgeText));
-      } else if (!loading) {
-        items.push(node('span', 'tag-ws-total', `${counts.format(total)} 个`));
-      }
+      if (inlinePreview) items.push(node('span', 'tag-ws-total', inlineCountText(inlinePreview)));
+      else if (!loading) items.push(node('span', 'tag-ws-total', `${fmtNum(total)} 个`));
       crumbEl.replaceChildren(...items);
     }
 
@@ -844,37 +727,26 @@
     inlineFilterTitle.addEventListener('click', () => ws.options.inlinePreview?.onFilterAnchor?.(inlineFilterTitle));
 
     function renderInlinePreviewHead(inlinePreview) {
-      const inc = inlinePreview.include || [];
-      const exc = inlinePreview.exclude || [];
-      const head = node('div', 'tag-inline-head');
-      const left = node('div', 'tag-inline-left');
-
+      const inc = inlinePreview.include || [], exc = inlinePreview.exclude || [];
+      const head = node('div', 'tag-inline-head'), left = node('div', 'tag-inline-left');
       const backBtn = node('button', 'tag-inline-back');
       backBtn.type = 'button';
-      backBtn.innerHTML = (window.albumIcon('back', 13) || '‹') + '<span>返回标签</span>';
+      backBtn.append(window.albumIconNode('back', 13), node('span', '', '返回标签'));
       backBtn.addEventListener('click', () => ws.options.inlinePreview?.onBack?.());
       left.append(backBtn);
-
-      const countText = typeof inlinePreview.totalCount === 'number'
-        ? `${counts.format(inlinePreview.totalCount)} 张`
-        : inlinePreview.done
-          ? `${counts.format(inlinePreview.count)} 张`
-          : (inlinePreview.loading || inlinePreview.totalCountLoading) && !inlinePreview.count
-            ? '统计中…'
-            : `已载入 ${counts.format(inlinePreview.count)} 张`;
 
       const title = node('h3', 'tag-inline-title');
       inlineFilterTitle.textContent = tagHeading(inc, exc);
       window.AlbumTooltip?.set(inlineFilterTitle, '打开标签浏览 · ' + tagHeading(inc, exc, true));
       title.append(inlineFilterTitle);
-      left.append(title, node('span', 'tag-sec-num', countText));
+      left.append(title, node('span', 'tag-sec-num', inlineCountText(inlinePreview)));
 
       const tools = node('div', 'tag-inline-tools');
-      const sortLabel = { fit: '匹配度', latest: '最新导入', random: '随机排序' }[inlinePreview.sort] || '随机排序';
       const sortBtn = node('button', 'tag-inline-btn');
       sortBtn.type = 'button';
       sortBtn.setAttribute('aria-haspopup', 'menu');
-      sortBtn.innerHTML = `<span>${sortLabel}</span>` + (window.albumIcon('chevron', 12) || '▾');
+      sortBtn.append(node('span', '', { fit: '匹配度', latest: '最新导入', random: '随机排序' }[inlinePreview.sort] || '随机排序'),
+        window.albumIconNode('chevron', 12));
       sortBtn.addEventListener('click', () => ws.options.inlinePreview?.onSortAnchor?.(sortBtn));
       tools.append(sortBtn);
 
@@ -883,7 +755,7 @@
         const starBtn = node('button', 'tag-inline-btn' + (tag.bookmarked ? ' is-starred' : ''));
         starBtn.type = 'button';
         starBtn.setAttribute('aria-pressed', String(Boolean(tag.bookmarked)));
-        starBtn.innerHTML = (window.albumIcon('star', 13) || '★') + `<span>${tag.bookmarked ? '已收藏标签' : '收藏标签'}</span>`;
+        starBtn.append(window.albumIconNode('star', 13), node('span', '', tag.bookmarked ? '已收藏标签' : '收藏标签'));
         starBtn.addEventListener('click', () => ws.options.inlinePreview?.onBookmark?.(tag));
         tools.append(starBtn);
       }
@@ -891,60 +763,44 @@
       const playBtn = node('button', 'tag-inline-btn is-primary');
       playBtn.type = 'button';
       playBtn.disabled = !inlinePreview.count;
-      playBtn.innerHTML = (window.albumIcon('play', 12) || '▶') + '<span>播放</span>';
+      playBtn.append(window.albumIconNode('play', 12), node('span', '', '播放'));
       playBtn.addEventListener('click', () => ws.options.inlinePreview?.onPlay?.());
       tools.append(playBtn);
-
       head.append(left, tools);
       return head;
     }
 
-    let pulseGridTimer = 0;
-    let pulseGridHandler = null;
+    let pulseGridTimer = 0, pulseGridHandler = null;
     function pulseGrid() {
       if (isReduced()) return;
-      if (pulseGridTimer) { clearTimeout(pulseGridTimer); pulseGridTimer = 0; }
+      clearTimeout(pulseGridTimer); pulseGridTimer = 0;
       if (pulseGridHandler) { gridSlot.removeEventListener('animationend', pulseGridHandler); pulseGridHandler = null; }
       gridSlot.classList.remove('is-switching');
       void gridSlot.offsetWidth;
       gridSlot.classList.add('is-switching');
-      pulseGridHandler = e => {
-        if (e.target !== gridSlot) return;
-        gridSlot.classList.remove('is-switching');
-        gridSlot.removeEventListener('animationend', pulseGridHandler);
-        pulseGridHandler = null;
-        if (pulseGridTimer) { clearTimeout(pulseGridTimer); pulseGridTimer = 0; }
-      };
-      gridSlot.addEventListener('animationend', pulseGridHandler);
-      pulseGridTimer = setTimeout(() => {
+      const stopPulse = e => {
+        if (e && e.target !== gridSlot) return;
         gridSlot.classList.remove('is-switching');
         if (pulseGridHandler) { gridSlot.removeEventListener('animationend', pulseGridHandler); pulseGridHandler = null; }
-        pulseGridTimer = 0;
-      }, 560);
+        clearTimeout(pulseGridTimer); pulseGridTimer = 0;
+      };
+      pulseGridHandler = stopPulse;
+      gridSlot.addEventListener('animationend', stopPulse);
+      pulseGridTimer = setTimeout(stopPulse, 560);
     }
 
-    let lastInlineHeadKey = '';
-    let activeTagGridEl = null;
-    let activeTagMoreWrap = null;
-    let activeTagObserver = null;
-    let activeTagList = [];
+    let lastInlineHeadKey = '', activeTagGridEl = null, activeTagMoreWrap = null, activeTagObserver = null, activeTagList = [];
 
     function makeTagMoreNode(total, loaded, onLoadMore) {
       const moreWrap = node('div', 'album-section-more');
       const rem = Math.max(0, total - loaded);
-      const moreBtn = button(`加载更多标签 (剩余 ${counts.format(rem)})`, () => onLoadMore(), 'album-section-action');
-      moreWrap.append(moreBtn);
-      if (typeof IntersectionObserver === 'function') {
-        activeTagObserver?.disconnect();
-        const io = new IntersectionObserver(ents => {
-          if (ents.some(e => e.isIntersecting) && moreWrap.isConnected) {
-            io.disconnect();
-            onLoadMore();
-          }
-        }, { rootMargin: '360px 0px' });
-        io.observe(moreWrap);
-        activeTagObserver = io;
-      }
+      moreWrap.append(button(`加载更多标签 (剩余 ${fmtNum(rem)})`, () => onLoadMore(), 'album-section-action'));
+      activeTagObserver?.disconnect();
+      const io = new IntersectionObserver(ents => {
+        if (ents.some(e => e.isIntersecting) && moreWrap.isConnected) { io.disconnect(); onLoadMore(); }
+      }, { rootMargin: '360px 0px' });
+      io.observe(moreWrap);
+      activeTagObserver = io;
       return moreWrap;
     }
 
@@ -958,52 +814,32 @@
       sync(nextOptions) {
         ws.options = nextOptions;
         const {
-          catalog,
-          loading = false,
-          path = [],
-          query = '',
-          saved = false,
-          sort = 'count',
-          inlinePreview = null,
-          forcePulse = false,
-          onLoadMore,
-          onClearSearch,
+          catalog, loading = false, path = [], query = '', saved = false, sort = 'count',
+          inlinePreview = null, forcePulse = false, onLoadMore, onClearSearch,
         } = nextOptions;
-
-        const entries = catalog?.items || [];
-        const savedRows = catalog?.bookmarks || [];
-        const tree = catalog?.tree || [];
+        const entries = catalog?.items || [], savedRows = catalog?.bookmarks || [], tree = catalog?.tree || [];
         const total = catalog?.total ?? entries.length;
 
         syncCrumb(tree, path, saved, query, total, loading, inlinePreview);
-
-        if (document.activeElement !== searchInput && searchInput.value !== query) {
-          searchInput.value = query;
-        }
+        if (document.activeElement !== searchInput && searchInput.value !== query) searchInput.value = query;
         clearX.hidden = !query;
         sortSeg.hidden = Boolean(inlinePreview);
-        for (const [val, btn] of Object.entries(sortButtons)) {
-          btn.setAttribute('aria-pressed', String(sort === val));
-        }
+        for (const [val, btn] of Object.entries(sortButtons)) btn.setAttribute('aria-pressed', String(sort === val));
 
         syncSavedSlot(savedRows, inlinePreview);
         syncCategoryRail(tree, path, saved);
         syncSubBar(tree, path, saved);
 
         if (inlinePreview) {
-          // 保留 tagListSlot DOM 不销毁，退出内联预览时可零闪烁原样回归并精准恢复滚动位置
           tagListSlot.hidden = true;
           inlineHeadSlot.hidden = false;
           gridSlot.classList.remove('is-loading');
-          const inc = inlinePreview.include || [];
-          const exc = inlinePreview.exclude || [];
+          const inc = inlinePreview.include || [], exc = inlinePreview.exclude || [];
           const inlineKey = JSON.stringify([
             inc.map(t => `${t.id}:${t.name}:${Boolean(t.bookmarked)}`),
             exc.map(t => `${t.id}:${t.name}`),
-            inlinePreview.sort,
-            inlinePreview.count,
-            Boolean(inlinePreview.done),
-            Boolean(inlinePreview.loading),
+            inlinePreview.sort, inlinePreview.count, inlinePreview.totalCount,
+            Boolean(inlinePreview.done), Boolean(inlinePreview.loading),
           ]);
           if (inlineKey !== lastInlineHeadKey || !inlineHeadSlot.childElementCount) {
             lastInlineHeadKey = inlineKey;
@@ -1019,31 +855,16 @@
         const exitedInline = !inlineHeadSlot.hidden;
         inlineHeadSlot.hidden = true;
         tagListSlot.hidden = false;
-
         gridSlot.classList.toggle('is-loading', Boolean(loading));
-        if (loading && tagListSlot.childElementCount > 0) {
-          syncDraftIndicators();
-          return;
-        }
+        if (loading && tagListSlot.childElementCount > 0) { syncDraftIndicators(); return; }
 
         const navKey = JSON.stringify([path, saved, sort, query]);
         const sampleHead = entries.slice(0, 32).map(e => `${e.id}:${Boolean(e.bookmarked)}:${e.count}:${e.coverId}:${e.thumbnailVersion}`).join(',');
         const sampleTail = entries.length > 32 ? entries.slice(-8).map(e => `${e.id}:${Boolean(e.bookmarked)}:${e.count}:${e.coverId}:${e.thumbnailVersion}`).join(',') : '';
-        const gridKey = JSON.stringify([
-          navKey,
-          total,
-          entries.length,
-          Boolean(catalog?.hasMore),
-          sampleHead,
-          sampleTail,
-        ]);
+        const gridKey = JSON.stringify([navKey, total, entries.length, Boolean(catalog?.hasMore), sampleHead, sampleTail]);
 
-        const canAppendMore =
-          lastNavKey === navKey &&
-          activeTagGridEl &&
-          activeTagGridEl.isConnected &&
-          entries.length > activeTagList.length &&
-          activeTagList.length > 0 &&
+        const canAppendMore = lastNavKey === navKey && activeTagGridEl?.isConnected &&
+          entries.length > activeTagList.length && activeTagList.length > 0 &&
           activeTagList[0].id === entries[0]?.id &&
           activeTagList[activeTagList.length - 1].id === entries[activeTagList.length - 1]?.id &&
           !forcePulse;
@@ -1058,22 +879,17 @@
           activeTagGridEl.append(frag);
           activeTagList = entries.slice();
           lastGridKey = gridKey;
-          activeTagMoreWrap?.remove();
-          activeTagMoreWrap = null;
-          activeTagObserver?.disconnect();
-          activeTagObserver = null;
+          activeTagMoreWrap?.remove(); activeTagMoreWrap = null;
+          activeTagObserver?.disconnect(); activeTagObserver = null;
           if (catalog?.hasMore && onLoadMore) {
             activeTagMoreWrap = makeTagMoreNode(total, entries.length, onLoadMore);
             tagListSlot.append(activeTagMoreWrap);
           }
         } else if (gridKey !== lastGridKey) {
           const isSwitch = lastNavKey !== '' && lastNavKey !== navKey;
-          lastNavKey = navKey;
-          lastGridKey = gridKey;
-          activeTagGridEl = null;
-          activeTagMoreWrap = null;
-          activeTagObserver?.disconnect();
-          activeTagObserver = null;
+          lastNavKey = navKey; lastGridKey = gridKey;
+          activeTagGridEl = null; activeTagMoreWrap = null;
+          activeTagObserver?.disconnect(); activeTagObserver = null;
           activeTagList = entries.slice();
 
           const gridNodes = [];
@@ -1083,16 +899,18 @@
             const secTitle = query ? '搜索结果' : saved ? '已收藏标签' : subNames.length ? subNames.join(' · ') : cat ? cat.name : '全部标签';
             const gridHead = node('div', 'tag-sec-head');
             const h3 = node('h3', 'tag-sec-title', secTitle);
-            h3.append(node('span', 'tag-sec-num', counts.format(total)));
+            h3.append(node('span', 'tag-sec-num', fmtNum(total)));
             gridHead.append(h3);
             gridNodes.push(gridHead);
 
             const gridEl = node('div', 'tag-card-grid');
+            const frag = document.createDocumentFragment();
             for (const [idx, row] of entries.entries()) {
               const card = createVisualTagCard(row);
               if (idx < 20) card.style.setProperty('--stagger', String(idx));
-              gridEl.append(card);
+              frag.append(card);
             }
+            gridEl.append(frag);
             activeTagGridEl = gridEl;
             gridNodes.push(gridEl);
 
@@ -1108,13 +926,11 @@
           } else {
             gridNodes.push(empty('这里还没有标签', '导入并完成自动打标后，标签会按分类汇总在此。', 'tags'));
           }
-
           tagListSlot.replaceChildren(...gridNodes);
           if (isSwitch || forcePulse || exitedInline) pulseGrid();
         } else if (exitedInline || forcePulse) {
           pulseGrid();
         }
-
         syncDraftIndicators();
       },
     };
@@ -1124,32 +940,24 @@
   const hostFolderSessions = new WeakMap();
 
   function renderHost(options) {
-    const {element, page, catalog, query = '', forcePulse = false} = options;
-    if(page==='folders') {
-      const entries=catalog.items || [];
-      const needle=normalize(query);
-      const folders=entries.filter(row=>normalize(row.name).includes(needle));
-      const foldersKey = JSON.stringify([
-        query || '',
-        folders.map(row => `${row.id}:${row.label}:${row.name}:${row.count}:${row.coverId}:${row.thumbnailVersion}`),
-      ]);
+    const { element, page, catalog, query = '', forcePulse = false } = options;
+    if (page === 'folders') {
+      const entries = catalog.items || [];
+      const needle = normalize(query);
+      const folders = entries.filter(row => normalize(row.name).includes(needle));
+      const foldersKey = JSON.stringify([query || '', folders.map(row => `${row.id}:${row.label}:${row.name}:${row.count}:${row.coverId}:${row.thumbnailVersion}`)]);
       const prev = hostFolderSessions.get(element);
-      if (prev && prev.wrap.isConnected && prev.key === foldersKey && !forcePulse) {
-        return;
-      }
-      const wrap = node('div','album-sections');
-      const toCard = row => ({
-        key:row.id, name:row.name, count:row.count,
-        cover:row.coverId ? {src:(HostLibrary.preview||HostLibrary.thumbnail)(row.coverId,row.thumbnailVersion)} : null
-      });
-      const cards=folders.map(row=>{
-        const card=toCard(row);card.name=row.label;
-        card.path=row.name.includes('/')?row.name.slice(0,row.name.lastIndexOf('/')):'';
-        return card;
-      });
-      if(cards.length)wrap.append(grid(cards,{open:id=>options.onFolder(folders.find(f=>f.id===id)),wide:true,coverIcon:'folder'},'album-section-folders'));
-      else wrap.append(query?empty('没有匹配的文件夹','试试文件夹名称或上级路径。','folder',button('清除搜索',options.onClearSearch)):
-        empty('还没有导入文件夹','在导入设置中选择存放照片的文件夹。','folder',button('打开导入设置',options.onImport)));
+      if (prev && prev.wrap.isConnected && prev.key === foldersKey && !forcePulse) return;
+      const wrap = node('div', 'album-sections');
+      const cards = folders.map(row => ({
+        key: row.id, name: row.label, count: row.count,
+        path: row.name.includes('/') ? row.name.slice(0, row.name.lastIndexOf('/')) : '',
+        cover: row.coverId ? { src: (HostLibrary.preview || HostLibrary.thumbnail)(row.coverId, row.thumbnailVersion) } : null,
+      }));
+      if (cards.length) wrap.append(grid(cards, { open: id => options.onFolder(folders.find(f => f.id === id)), wide: true, coverIcon: 'folder' }, 'album-section-folders'));
+      else wrap.append(query
+        ? empty('没有匹配的文件夹', '试试文件夹名称或上级路径。', 'folder', button('清除搜索', options.onClearSearch))
+        : empty('还没有导入文件夹', '在导入设置中选择存放照片的文件夹。', 'folder', button('打开导入设置', options.onImport)));
       element.replaceChildren(wrap);
       hostFolderSessions.set(element, { key: foldersKey, wrap });
     } else {
@@ -1157,58 +965,53 @@
     }
   }
 
-  function closeDialog(dialog) {
-    if (!dialog.open || dialog.classList.contains('dialog-closing')) return;
-    dialog.inert = true;
-    const reduced = window.albumReducedMotion();
-    if (reduced) { dialog.close(); return; }
-    dialog.classList.add('dialog-closing');
-    setTimeout(() => { if (dialog.open) dialog.close(); }, 155);
-  }
-
-  async function choose({title, load, selected=[], multiple=false, allLabel}) {
-    const dialog=node('dialog','album-filter-dialog'), form=node('div','album-filter-panel');
-    const head=node('div','album-filter-head'), label=heading(title);
-    dialog.setAttribute('aria-label',title);
-    head.append(label,button('关闭',()=>closeDialog(dialog),'album-dialog-btn'));
-    const input=node('input','album-filter-input');input.type='search';input.placeholder='搜索';input.setAttribute('aria-label',title+'搜索');
-    const list=node('div','album-filter-list'), footer=node('div','album-filter-footer');
-    const picked=new Map(selected.map(item=>[item.id,item]));
-    let value, generation=0;
-    function updateButton(btn,id){btn.setAttribute('aria-pressed',String(picked.has(id)));}
-    async function search(){
-      const token=++generation;
-      try{
-        const entries=await load(input.value.trim());
-        if(token!==generation || !dialog.open)return;
+  async function choose({ title, load, selected = [], allLabel }) {
+    const dialog = node('dialog', 'album-filter-dialog'), form = node('div', 'album-filter-panel');
+    const head = node('div', 'album-filter-head');
+    dialog.setAttribute('aria-label', title);
+    head.append(heading(title), button('关闭', () => closeDialog(dialog), 'album-dialog-btn'));
+    const input = node('input', 'album-filter-input');
+    input.type = 'search'; input.placeholder = '搜索'; input.setAttribute('aria-label', title + '搜索');
+    const list = node('div', 'album-filter-list');
+    const picked = new Set(selected.map(item => item.id));
+    let value, generation = 0;
+    async function search() {
+      const token = ++generation;
+      try {
+        const entries = await load(input.value.trim());
+        if (token !== generation || !dialog.open) return;
         list.replaceChildren();
-        const options=allLabel&&!input.value?[{id:'',name:allLabel},...entries]:entries;
-        const draw=(start)=>{
-          for(const item of options.slice(start,start+100)){
-            const btn=button(item.name,()=>{
-              if(multiple){if(picked.has(item.id))picked.delete(item.id);else picked.set(item.id,item);updateButton(btn,item.id);}
-              else {value=item;closeDialog(dialog);}
-            },'album-filter-option');
-            updateButton(btn,item.id);list.append(btn);
+        const options = allLabel && !input.value ? [{ id: '', name: allLabel }, ...entries] : entries;
+        const draw = start => {
+          const frag = document.createDocumentFragment();
+          for (const item of options.slice(start, start + 100)) {
+            const btn = button(item.name, () => { value = item; closeDialog(dialog); }, 'album-filter-option');
+            btn.setAttribute('aria-pressed', String(picked.has(item.id)));
+            frag.append(btn);
           }
-          if(start+100<options.length){const more=button('显示更多',()=>{more.remove();draw(start+100);},'album-section-link');list.append(more);}
+          list.append(frag);
+          if (start + 100 < options.length) {
+            const more = button('显示更多', () => { more.remove(); draw(start + 100); }, 'album-section-link');
+            list.append(more);
+          }
         };
         draw(0);
-        if(!options.length)list.append(node('p','','没有匹配项'));
-      }catch(error){if(token===generation)list.replaceChildren(node('p','',error.message));}
+        if (!options.length) list.append(node('p', '', '没有匹配项'));
+      } catch (error) {
+        if (token === generation) list.replaceChildren(node('p', '', error.message));
+      }
     }
-    if(multiple)footer.append(button('清除',()=>{picked.clear();for(const b of list.querySelectorAll('[aria-pressed]'))b.setAttribute('aria-pressed','false');},'album-dialog-btn'),
-      button('应用',()=>{value=[...picked.values()];closeDialog(dialog);},'album-dialog-btn album-dialog-primary'));
-    form.append(head,input,list);if(multiple)form.append(footer);
-    dialog.append(form);document.body.append(dialog);
-    let backdropDown=false;
-    dialog.addEventListener('pointerdown',e=>{backdropDown=e.target===dialog;});
-    dialog.addEventListener('click',e=>{if(backdropDown&&e.target===dialog)closeDialog(dialog);backdropDown=false;});
-    dialog.addEventListener('cancel',e=>{e.preventDefault();closeDialog(dialog);});
-    const closed=new Promise(resolve=>dialog.addEventListener('close',()=>{++generation;dialog.remove();resolve(value);},{once:true}));
+    form.append(head, input, list);
+    dialog.append(form);
+    document.body.append(dialog);
+    let backdropDown = false;
+    dialog.addEventListener('pointerdown', e => { backdropDown = e.target === dialog; });
+    dialog.addEventListener('click', e => { if (backdropDown && e.target === dialog) closeDialog(dialog); backdropDown = false; });
+    dialog.addEventListener('cancel', e => { e.preventDefault(); closeDialog(dialog); });
+    const closed = new Promise(resolve => dialog.addEventListener('close', () => { ++generation; dialog.remove(); resolve(value); }, { once: true }));
     let timer;
-    input.oninput=()=>{++generation;clearTimeout(timer);timer=setTimeout(search,130);};
-    dialog.showModal();input.focus();search();
+    input.oninput = () => { ++generation; clearTimeout(timer); timer = setTimeout(search, 130); };
+    dialog.showModal(); input.focus(); search();
     return closed;
   }
 
@@ -1222,8 +1025,6 @@
   function openQuickFilter({ anchor, align = 'end', include = [], exclude = [], countText = '', loadTags, onChange, onClose }) {
     activeDrawer?.close?.(true);
 
-    const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
-    const snap = v => Math.round(v * devicePixelRatio) / devicePixelRatio;
     const isReduced = () => window.albumReducedMotion();
     const getAnchor = () => (anchor?.isConnected ? anchor : document.getElementById('more'));
 
@@ -1241,56 +1042,39 @@
     const inputClear = node('button', 'tag-ws-search-clear');
     inputClear.type = 'button';
     inputClear.setAttribute('aria-label', '清除关键词');
-    inputClear.innerHTML = window.albumIcon('x', 11) || '×';
+    inputClear.append(window.albumIconNode('x', 11));
     inputClear.hidden = true;
     inputWrap.append(icon('search', 14), input, inputClear);
 
     const liveBadge = node('span', 'tag-qf-stat', countText || '');
     liveBadge.hidden = !countText;
-
     const clearBtn = node('button', 'tag-qf-clear', '清空');
-    clearBtn.type = 'button';
-    clearBtn.hidden = true;
-
+    clearBtn.type = 'button'; clearBtn.hidden = true;
     const closeBtn = node('button', 'tag-qf-close');
     closeBtn.type = 'button';
     window.AlbumTooltip?.set(closeBtn, '关闭', 'Esc', { place: 'bottom' });
     closeBtn.setAttribute('aria-label', '关闭标签筛选');
-    closeBtn.innerHTML = window.albumIcon('x', 14) || '×';
+    closeBtn.append(window.albumIconNode('x', 14));
     head.append(inputWrap, liveBadge, clearBtn, closeBtn);
 
-    const pickedStrip = node('div', 'tag-qf-picked');
-    pickedStrip.hidden = true;
-
+    const pickedStrip = node('div', 'tag-qf-picked'); pickedStrip.hidden = true;
     const body = node('div', 'tag-qf-body');
     const catsCol = node('div', 'tag-qf-cats');
     catsCol.setAttribute('role', 'navigation');
     catsCol.setAttribute('aria-label', '标签分类');
     const gridScroll = node('div', 'tag-qf-grid-scroll');
     body.append(catsCol, gridScroll);
-
     pop.append(head, pickedStrip, body);
     document.body.append(pop);
 
     let incMap = new Map(include.map(t => [t.id, t]));
     let excMap = new Map(exclude.map(t => [t.id, t]));
-    let activePath = [];
-    let savedOnly = false;
-    let cachedTree = [];
-    let cachedTotalTags = 0;
-    let cachedBookmarkCount = 0;
-    let lastTreeKey = '';
-    let loadedItems = [];
-    let totalMatched = 0;
-    let hasMore = false;
-    let loadingMore = false;
-    let generation = 0;
-    let focusIndex = -1;
-    let closed = false;
-    let searchTimer = 0;
-    let posRaf = 0;
-    let openAnim = null;
-    let needsSwitchPulse = false;
+    let activePath = [], savedOnly = false;
+    let cachedTree = [], cachedTotalTags = 0, cachedBookmarkCount = 0, lastTreeKey = '';
+    let loadedItems = [], totalMatched = 0, hasMore = false, loadingMore = false;
+    let activeQfGrid = null, activeQfMore = null, activeQfObserver = null;
+    let generation = 0, focusIndex = -1, closed = false;
+    let searchTimer = 0, posRaf = 0, openAnim = null, needsSwitchPulse = false;
     const events = new AbortController();
 
     function positionPopover() {
@@ -1299,30 +1083,17 @@
       const winBarH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--win-bar-h')) || 0;
       const dockEl = document.getElementById('dock');
       const dockTop = dockEl ? dockEl.getBoundingClientRect().top : innerHeight - 96;
-      const minTop = winBarH + 8;
-      const maxBottom = Math.min(innerHeight - 14, dockTop - 14);
+      const minTop = winBarH + 8, maxBottom = Math.min(innerHeight - 14, dockTop - 14);
       const popW = Math.min(620, innerWidth - 28);
-
-      let left = innerWidth - popW - 14;
-      let top = minTop;
-      let originX = popW - 36;
-      let popH = Math.min(432, maxBottom - minTop);
-      let originY = 'top';
+      let left = innerWidth - popW - 14, top = minTop, originX = popW - 36, popH = Math.min(432, maxBottom - minTop), originY = 'top';
       if (anchorEl) {
         const rect = (anchorEl.hidden && align === 'start' ? document.getElementById('heading') : anchorEl).getBoundingClientRect();
         left = clamp(align === 'start' ? rect.left : rect.right - popW, 14, innerWidth - popW - 14);
         const belowStart = clamp(rect.bottom + 6, minTop, maxBottom);
         const aboveEnd = clamp(rect.top - 6, minTop, maxBottom);
-        const below = maxBottom - belowStart;
-        const above = aboveEnd - minTop;
-        if (below < 260 && above > below) {
-          popH = Math.min(popH, above);
-          top = aboveEnd - popH;
-          originY = 'bottom';
-        } else {
-          popH = Math.min(popH, below);
-          top = belowStart;
-        }
+        const below = maxBottom - belowStart, above = aboveEnd - minTop;
+        if (below < 260 && above > below) { popH = Math.min(popH, above); top = aboveEnd - popH; originY = 'bottom'; }
+        else { popH = Math.min(popH, below); top = belowStart; }
         originX = clamp(rect.left + rect.width / 2 - left, 24, popW - 24);
       }
       pop.style.left = snap(left) + 'px';
@@ -1334,10 +1105,7 @@
 
     function schedulePosition() {
       if (posRaf || closed) return;
-      posRaf = requestAnimationFrame(() => {
-        posRaf = 0;
-        positionPopover();
-      });
+      posRaf = requestAnimationFrame(() => { posRaf = 0; positionPopover(); });
     }
 
     function notifyChange() {
@@ -1347,57 +1115,41 @@
     }
 
     function toggleTag(tag) {
-      if (incMap.has(tag.id)) {
-        incMap.delete(tag.id);
-      } else {
-        incMap.set(tag.id, tag);
-        excMap.delete(tag.id);
-      }
+      if (incMap.has(tag.id)) incMap.delete(tag.id);
+      else { incMap.set(tag.id, tag); excMap.delete(tag.id); }
       notifyChange();
     }
 
     function removeChip(tag, isExclude, chipBtn) {
       const apply = () => {
         if (closed) return;
-        if (isExclude) excMap.delete(tag.id);
-        else incMap.delete(tag.id);
+        if (isExclude) excMap.delete(tag.id); else incMap.delete(tag.id);
         notifyChange();
       };
-      if (isReduced() || !chipBtn?.isConnected) {
-        apply();
-        return;
-      }
+      if (isReduced() || !chipBtn?.isConnected) { apply(); return; }
       chipBtn.classList.add('is-leaving');
       setTimeout(apply, 110);
     }
 
     function syncChips() {
-      const incArr = [...incMap.values()];
-      const excArr = [...excMap.values()];
+      const incArr = [...incMap.values()], excArr = [...excMap.values()];
       const hasAny = incArr.length > 0 || excArr.length > 0;
       clearBtn.hidden = !hasAny;
       pickedStrip.hidden = !hasAny;
-      if (!hasAny) {
-        pickedStrip.replaceChildren();
-        return;
-      }
+      if (!hasAny) { pickedStrip.replaceChildren(); return; }
       const existing = new Map();
-      for (const el of [...pickedStrip.children]) {
-        if (el.dataset.chipKey) existing.set(el.dataset.chipKey, el);
-      }
+      for (const el of [...pickedStrip.children]) { if (el.dataset.chipKey) existing.set(el.dataset.chipKey, el); }
       const nextNodes = [];
       const addChip = (tag, isExclude) => {
         const key = (isExclude ? 'exc:' : 'inc:') + tag.id;
         let btn = existing.get(key);
         if (!btn) {
           btn = node('button', isExclude ? 'tag-qf-chip is-exclude' : 'tag-qf-chip');
-          btn.type = 'button';
-          btn.dataset.chipKey = key;
+          btn.type = 'button'; btn.dataset.chipKey = key;
           window.AlbumTooltip?.set(btn, isExclude ? `取消排除「${tag.name}」` : `移除标签「${tag.name}」`);
-          const text = node('span', '', (isExclude ? '排除 ' : '') + tag.name);
           const xEl = node('span', 'tag-qf-chip-x');
-          xEl.innerHTML = window.albumIcon('x', 11) || '×';
-          btn.append(text, xEl);
+          xEl.append(window.albumIconNode('x', 11));
+          btn.append(node('span', '', (isExclude ? '排除 ' : '') + tag.name), xEl);
           btn.addEventListener('click', () => removeChip(tag, isExclude, btn));
         }
         nextNodes.push(btn);
@@ -1418,13 +1170,11 @@
     function syncCatTreeState() {
       const q = input.value.trim();
       for (const btn of catsCol.querySelectorAll('.tag-qf-cat-btn[data-cat]')) {
-        const cat = btn.dataset.cat;
-        const sub = btn.dataset.sub || '';
-        let on = false;
-        if (cat === '__all') on = !savedOnly && !activePath.length && !q;
-        else if (cat === '__saved') on = savedOnly && !q;
-        else if (sub) on = !savedOnly && !q && activePath[0] === cat && activePath[1] === sub;
-        else on = !savedOnly && !q && activePath[0] === cat && !activePath[1];
+        const cat = btn.dataset.cat, sub = btn.dataset.sub || '';
+        const on = cat === '__all' ? (!savedOnly && !activePath.length && !q)
+          : cat === '__saved' ? (savedOnly && !q)
+          : sub ? (!savedOnly && !q && activePath[0] === cat && activePath[1] === sub)
+          : (!savedOnly && !q && activePath[0] === cat && !activePath[1]);
         btn.classList.toggle('is-on', on);
         btn.setAttribute('aria-pressed', String(on));
       }
@@ -1436,68 +1186,43 @@
     }
 
     function ensureCatTree() {
-      const treeKey = JSON.stringify([
-        cachedTotalTags,
-        cachedBookmarkCount,
-        cachedTree.map(c => [c.id, c.name, c.tagCount ?? c.count ?? 0, c.subcategories?.map(s => [s.id, s.name])]),
-      ]);
-      if (treeKey === lastTreeKey && catsCol.childElementCount) {
-        syncCatTreeState();
-        return;
-      }
+      const treeKey = JSON.stringify([cachedTotalTags, cachedBookmarkCount,
+        cachedTree.map(c => [c.id, c.name, c.tagCount ?? c.count ?? 0, c.subcategories?.map(s => [s.id, s.name])])]);
+      if (treeKey === lastTreeKey && catsCol.childElementCount) { syncCatTreeState(); return; }
       lastTreeKey = treeKey;
-
       const mkBtn = (label, countNum, className, attrs, onClick) => {
         const b = node('button', className);
         b.type = 'button';
         for (const [k, v] of Object.entries(attrs)) b.dataset[k] = v;
         b.append(node('span', 'tag-qf-cat-name', label));
-        if (countNum !== null && countNum !== undefined) {
-          b.append(node('span', 'tag-qf-cat-num', counts.format(countNum)));
-        }
+        if (countNum !== null && countNum !== undefined) b.append(node('span', 'tag-qf-cat-num', fmtNum(countNum)));
         b.addEventListener('click', onClick);
         return b;
       };
-
+      const switchBranch = (path, saved) => {
+        activePath = path; savedOnly = saved; needsSwitchPulse = true;
+        if (input.value) { input.value = ''; inputClear.hidden = true; }
+        gridScroll.scrollTop = 0;
+        fetchTags(false);
+      };
       const nodes = [
         mkBtn('全部标签', cachedTotalTags || null, 'tag-qf-cat-btn', { cat: '__all' }, () => {
-          if (!savedOnly && !activePath.length && !input.value) return;
-          activePath = []; savedOnly = false; needsSwitchPulse = true;
-          if (input.value) { input.value = ''; inputClear.hidden = true; }
-          gridScroll.scrollTop = 0;
-          fetchTags(false);
+          if (savedOnly || activePath.length || input.value) switchBranch([], false);
         }),
         mkBtn('已收藏', cachedBookmarkCount, 'tag-qf-cat-btn', { cat: '__saved' }, () => {
-          if (savedOnly && !input.value) return;
-          activePath = []; savedOnly = true; needsSwitchPulse = true;
-          if (input.value) { input.value = ''; inputClear.hidden = true; }
-          gridScroll.scrollTop = 0;
-          fetchTags(false);
+          if (!savedOnly || input.value) switchBranch([], true);
         }),
       ];
-
       if (cachedTree.length) nodes.push(node('div', 'tag-qf-cat-sep'));
-
       for (const cat of cachedTree) {
         const branch = node('div', 'tag-qf-cat-branch');
-        branch.append(mkBtn(cat.name, cat.tagCount ?? cat.count ?? 0, 'tag-qf-cat-btn', { cat: cat.id }, () => {
-          activePath = [cat.id]; savedOnly = false; needsSwitchPulse = true;
-          if (input.value) { input.value = ''; inputClear.hidden = true; }
-          gridScroll.scrollTop = 0;
-          fetchTags(false);
-        }));
-
+        branch.append(mkBtn(cat.name, cat.tagCount ?? cat.count ?? 0, 'tag-qf-cat-btn', { cat: cat.id }, () => switchBranch([cat.id], false)));
         if (cat.subcategories?.length > 1) {
-          const subWrap = node('div', 'tag-qf-sub-wrap');
-          subWrap.dataset.parentCat = cat.id;
+          const subWrap = node('div', 'tag-qf-sub-wrap'); subWrap.dataset.parentCat = cat.id;
           const subList = node('div', 'tag-qf-sub-list');
           for (const sub of cat.subcategories) {
             subList.append(mkBtn(sub.name, null, 'tag-qf-cat-btn is-sub', { cat: cat.id, sub: sub.id }, () => {
-              activePath = activePath[0] === cat.id && activePath[1] === sub.id ? [cat.id] : [cat.id, sub.id];
-              savedOnly = false; needsSwitchPulse = true;
-              if (input.value) { input.value = ''; inputClear.hidden = true; }
-              gridScroll.scrollTop = 0;
-              fetchTags(false);
+              switchBranch(activePath[0] === cat.id && activePath[1] === sub.id ? [cat.id] : [cat.id, sub.id], false);
             }));
           }
           subWrap.append(subList);
@@ -1505,7 +1230,6 @@
         }
         nodes.push(branch);
       }
-
       catsCol.replaceChildren(...nodes);
       syncCatTreeState();
     }
@@ -1519,79 +1243,91 @@
     }
 
     function gridColumnsCount() {
-      const grid = gridScroll.querySelector('.tag-qf-grid');
-      if (!grid) return 3;
-      const cols = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
-      return cols || (innerWidth <= 540 ? 2 : 3);
+      const g = gridScroll.querySelector('.tag-qf-grid');
+      if (!g) return 3;
+      return getComputedStyle(g).gridTemplateColumns.split(' ').filter(Boolean).length || (innerWidth <= 540 ? 2 : 3);
     }
 
-    function renderGrid(pulse = false) {
+    function createQfCard(item, staggerIdx) {
+      const inc = incMap.has(item.id);
+      const card = node('button', inc ? 'tag-qf-card is-sel' : 'tag-qf-card');
+      card.type = 'button';
+      card.dataset.tagId = item.id;
+      card._tag = item;
+      card.setAttribute('aria-pressed', String(inc));
+      window.AlbumTooltip?.set(card, item.name);
+      if (staggerIdx >= 0 && staggerIdx < 15) card.style.setProperty('--stagger', String(staggerIdx));
+      const ph = node('span', 'tag-qf-ph');
+      ph.append(icon('tags', 16));
+      card.append(ph);
+      const img = thumbImage(item.coverId, item.thumbnailVersion, 'tag-qf-img');
+      if (img) card.append(img);
+      card.append(node('div', 'tag-qf-scrim'));
+      const dot = node('span', 'tag-qf-dot');
+      dot.append(window.albumIconNode('check', 11));
+      card.append(dot);
+      const cap = node('div', 'tag-qf-cap');
+      cap.append(node('span', 'tag-qf-name', item.name), node('span', 'tag-qf-num', fmtNum(item.count ?? 0)));
+      card.append(cap);
+      return card;
+    }
+
+    gridScroll.addEventListener('click', e => {
+      const card = e.target.closest('.tag-qf-card');
+      if (card?._tag) toggleTag(card._tag);
+    });
+
+    function syncQfMore() {
+      activeQfMore?.remove(); activeQfMore = null;
+      activeQfObserver?.disconnect(); activeQfObserver = null;
+      if (!hasMore || loadingMore) return;
+      const moreWrap = node('div', 'album-section-more tag-qf-more');
+      const rem = Math.max(0, totalMatched - loadedItems.length);
+      moreWrap.append(button(`显示更多 (${fmtNum(rem)})`, () => fetchTags(true), 'album-section-link'));
+      gridScroll.append(moreWrap);
+      activeQfMore = moreWrap;
+      const io = new IntersectionObserver(ents => {
+        if (ents.some(e => e.isIntersecting) && moreWrap.isConnected) { io.disconnect(); fetchTags(true); }
+      }, { root: gridScroll, rootMargin: '180px 0px' });
+      io.observe(moreWrap);
+      activeQfObserver = io;
+    }
+
+    function renderGrid(pulse = false, appendStart = -1) {
+      if (appendStart >= 0 && activeQfGrid?.isConnected) {
+        const frag = document.createDocumentFragment();
+        for (let i = appendStart; i < loadedItems.length; i++) {
+          frag.append(createQfCard(loadedItems[i], i - appendStart));
+        }
+        activeQfGrid.append(frag);
+        syncQfMore();
+        return;
+      }
       focusIndex = -1;
+      activeQfGrid = null;
+      activeQfMore = null;
+      activeQfObserver?.disconnect(); activeQfObserver = null;
       const q = input.value.trim();
       if (!loadedItems.length) {
         gridScroll.replaceChildren(node('p', 'tag-picker-empty', q ? '没有匹配的标签' : '当前分类暂无标签'));
         return;
       }
-      const grid = node('div', pulse && !isReduced() ? 'tag-qf-grid is-switching' : 'tag-qf-grid');
-      for (const [idx, item] of loadedItems.entries()) {
-        const inc = incMap.has(item.id);
-        const card = node('button', inc ? 'tag-qf-card is-sel' : 'tag-qf-card');
-        card.type = 'button';
-        card.dataset.tagId = item.id;
-        card.setAttribute('aria-pressed', String(inc));
-        window.AlbumTooltip?.set(card, item.name);
-        if (pulse && idx < 15) card.style.setProperty('--stagger', String(idx));
-
-        const ph = node('span', 'tag-qf-ph');
-        ph.append(icon('tags', 16));
-        card.append(ph);
-
-        const img = thumbImage(item.coverId, item.thumbnailVersion);
-        if (img) {
-          img.classList.add('tag-qf-img');
-          card.append(img);
-        }
-
-        card.append(node('div', 'tag-qf-scrim'));
-
-        const dot = node('span', 'tag-qf-dot');
-        dot.innerHTML = window.albumIcon('check', 11) || '✓';
-        card.append(dot);
-
-        const cap = node('div', 'tag-qf-cap');
-        cap.append(
-          node('span', 'tag-qf-name', item.name),
-          node('span', 'tag-qf-num', counts.format(item.count ?? 0))
-        );
-        card.append(cap);
-
-        card.addEventListener('click', () => toggleTag(item));
-        grid.append(card);
-      }
-
-      const children = [grid];
-      if (hasMore && !loadingMore) {
-        const moreWrap = node('div', 'album-section-more tag-qf-more');
-        const rem = Math.max(0, totalMatched - loadedItems.length);
-        moreWrap.append(button(`显示更多 (${counts.format(rem)})`, () => fetchTags(true), 'album-section-link'));
-        children.push(moreWrap);
-        if (typeof IntersectionObserver === 'function') {
-          const io = new IntersectionObserver(ents => {
-            if (ents.some(e => e.isIntersecting) && moreWrap.isConnected) {
-              io.disconnect();
-              fetchTags(true);
-            }
-          }, { root: gridScroll, rootMargin: '180px 0px' });
-          io.observe(moreWrap);
-        }
-      }
-      gridScroll.replaceChildren(...children);
+      const g = node('div', pulse && !isReduced() ? 'tag-qf-grid is-switching' : 'tag-qf-grid');
+      const frag = document.createDocumentFragment();
+      for (const [idx, item] of loadedItems.entries()) frag.append(createQfCard(item, pulse ? idx : -1));
+      g.append(frag);
+      activeQfGrid = g;
+      gridScroll.replaceChildren(g);
+      syncQfMore();
     }
 
     async function fetchTags(append = false) {
       const token = ++generation;
       if (append) loadingMore = true;
-      else gridScroll.replaceChildren(node('p', 'tag-picker-empty', '正在读取标签…'));
+      else {
+        activeQfGrid = null;
+        gridScroll.replaceChildren(node('p', 'tag-picker-empty', '正在读取标签…'));
+      }
       const q = input.value.trim();
       syncCatTreeState();
       try {
@@ -1600,15 +1336,16 @@
           category: !q && !savedOnly ? (activePath[0] || '') : '',
           subcategory: !q && !savedOnly ? (activePath[1] || '') : '',
           bookmarked: savedOnly && !q,
-          sort: 'count',
-          limit: 120,
+          sort: 'count', limit: 120,
           offset: append ? loadedItems.length : 0,
         });
         if (token !== generation || closed) return;
         if (res.tree?.length) cachedTree = res.tree;
         if (typeof res.totalTags === 'number') cachedTotalTags = res.totalTags;
         if (Array.isArray(res.bookmarks)) cachedBookmarkCount = res.bookmarks.length;
+        let appendStart = -1;
         if (append) {
+          appendStart = loadedItems.length;
           const seen = new Set(loadedItems.map(t => t.id));
           loadedItems.push(...(res.items || []).filter(t => !seen.has(t.id)));
         } else {
@@ -1620,7 +1357,7 @@
         ensureCatTree();
         const shouldPulse = !append && (needsSwitchPulse || !loadedItems.length || !lastTreeKey);
         needsSwitchPulse = false;
-        renderGrid(shouldPulse);
+        renderGrid(shouldPulse, appendStart);
       } catch (err) {
         loadingMore = false;
         if (token === generation && !closed) {
@@ -1631,39 +1368,25 @@
 
     clearBtn.onclick = () => {
       if (!incMap.size && !excMap.size) return;
-      incMap.clear();
-      excMap.clear();
-      notifyChange();
+      incMap.clear(); excMap.clear(); notifyChange();
     };
     closeBtn.onclick = e => close(false, e.detail === 0);
     inputClear.onclick = () => {
-      input.value = '';
-      inputClear.hidden = true;
-      input.focus({ preventScroll: true });
-      needsSwitchPulse = true;
-      fetchTags(false);
+      input.value = ''; inputClear.hidden = true; input.focus({ preventScroll: true });
+      needsSwitchPulse = true; fetchTags(false);
     };
     input.oninput = () => {
       inputClear.hidden = !input.value;
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => {
-        gridScroll.scrollTop = 0;
-        fetchTags(false);
-      }, 110);
+      searchTimer = setTimeout(() => { gridScroll.scrollTop = 0; fetchTags(false); }, 110);
     };
 
     pop.addEventListener('keydown', e => {
       if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
+        e.preventDefault(); e.stopPropagation();
         if (document.activeElement === input && input.value) {
-          input.value = '';
-          inputClear.hidden = true;
-          needsSwitchPulse = true;
-          fetchTags(false);
-        } else {
-          close(false, true);
-        }
+          input.value = ''; inputClear.hidden = true; needsSwitchPulse = true; fetchTags(false);
+        } else close(false, true);
         return;
       }
       const cols = gridColumnsCount();
@@ -1672,17 +1395,13 @@
         const cards = [...gridScroll.querySelectorAll('.tag-qf-card')];
         if (!cards.length) return;
         e.preventDefault();
-        const startIdx = focusIndex < 0 ? (step > 0 ? 0 : cards.length - 1) : focusIndex + step;
-        updateKeyboardHighlight(startIdx);
+        updateKeyboardHighlight(focusIndex < 0 ? (step > 0 ? 0 : cards.length - 1) : focusIndex + step);
         return;
       }
       if (e.key === 'Enter' && document.activeElement === input && !e.isComposing) {
         const cards = [...gridScroll.querySelectorAll('.tag-qf-card')];
         const targetIdx = focusIndex >= 0 ? focusIndex : (input.value.trim() && cards.length ? 0 : -1);
-        if (targetIdx >= 0 && loadedItems[targetIdx]) {
-          e.preventDefault();
-          toggleTag(loadedItems[targetIdx]);
-        }
+        if (targetIdx >= 0 && loadedItems[targetIdx]) { e.preventDefault(); toggleTag(loadedItems[targetIdx]); }
       }
     }, { signal: events.signal });
 
@@ -1701,29 +1420,21 @@
       closed = true;
       if (activeDrawer === handle) activeDrawer = null;
       ++generation;
-      clearTimeout(searchTimer);
-      cancelAnimationFrame(posRaf);
+      clearTimeout(searchTimer); cancelAnimationFrame(posRaf);
+      activeQfObserver?.disconnect();
       events.abort();
       onClose?.();
       const anchorEl = getAnchor();
       if (restoreFocus && window.albumKeyboardModality?.()) (anchorEl?.offsetWidth ? anchorEl : document.getElementById('more'))?.focus({ preventScroll: true });
-      if (immediate || isReduced() || !pop.animate) {
-        openAnim?.cancel();
-        pop.remove();
-        return;
-      }
+      if (immediate || isReduced() || !pop.animate) { openAnim?.cancel(); pop.remove(); return; }
       const cs = getComputedStyle(pop);
       const rawAlpha = parseFloat(cs.getPropertyValue('--ap-a'));
       const fromAlpha = Number.isFinite(rawAlpha) ? rawAlpha : 1;
-      const fromTransform = cs.transform === 'none' ? 'none' : cs.transform;
       openAnim?.cancel();
-      pop.inert = true;
-      pop.style.pointerEvents = 'none';
+      pop.inert = true; pop.style.pointerEvents = 'none';
       pop.animate(
-        [
-          { '--ap-a': fromAlpha, transform: fromTransform },
-          { '--ap-a': 0, transform: 'translateY(-6px) scale(.94)' },
-        ],
+        [{ '--ap-a': fromAlpha, transform: cs.transform === 'none' ? 'none' : cs.transform },
+         { '--ap-a': 0, transform: 'translateY(-6px) scale(.94)' }],
         { duration: 135, easing: 'cubic-bezier(.4, 0, 1, 1)', fill: 'forwards' }
       ).finished.then(() => pop.remove(), () => pop.remove());
     }
@@ -1733,13 +1444,8 @@
         if (closed) return;
         if (next.include) incMap = new Map(next.include.map(t => [t.id, t]));
         if (next.exclude) excMap = new Map(next.exclude.map(t => [t.id, t]));
-        if (next.loading !== undefined) {
-          liveBadge.classList.toggle('is-loading', Boolean(next.loading));
-        }
-        if (next.countText !== undefined) {
-          liveBadge.textContent = next.countText;
-          liveBadge.hidden = !next.countText;
-        }
+        if (next.loading !== undefined) liveBadge.classList.toggle('is-loading', Boolean(next.loading));
+        if (next.countText !== undefined) { liveBadge.textContent = next.countText; liveBadge.hidden = !next.countText; }
         syncChips();
         syncCardsState();
         schedulePosition();
@@ -1753,16 +1459,11 @@
     syncChips();
     if (!isReduced() && pop.animate) {
       openAnim = pop.animate(
-        [
-          { '--ap-a': 0, transform: 'translateY(-7px) scale(.94)' },
-          { '--ap-a': 1, transform: 'none' },
-        ],
+        [{ '--ap-a': 0, transform: 'translateY(-7px) scale(.94)' }, { '--ap-a': 1, transform: 'none' }],
         { duration: 210, easing: 'cubic-bezier(.2, .92, .24, 1)' }
       );
     }
-    requestAnimationFrame(() => {
-      if (!closed) input.focus({ preventScroll: true });
-    });
+    requestAnimationFrame(() => { if (!closed) input.focus({ preventScroll: true }); });
     fetchTags(false);
     return handle;
   }

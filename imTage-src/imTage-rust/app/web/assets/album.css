@@ -10,61 +10,12 @@
   --motion-spring: cubic-bezier(.34, 1.32, .64, 1);
   --chrome-time: 260ms;
   --accent: #007aff;
-
-  /* motion scale */
-  --t-press: 130ms;
-  --t-fast: 140ms;
-  --t-base: 220ms;
-  --t-chrome: var(--chrome-time);
-  --t-slow: 410ms;
-  --t-hud: 520ms;
-  --ease-out: var(--motion);
-  --ease-spring: var(--motion-spring);
-  --ease-in: cubic-bezier(.4, 0, 1, 1);
-  --ease-pop: cubic-bezier(.2, .92, .24, 1);
-  --ease-shared: cubic-bezier(.2, .75, .25, 1);
-  --ease-return: cubic-bezier(.22, .72, .21, 1);
-
-  /* radius scale */
-  --r-tile: 5px;
-  --r-ctl: 12px;
-  --r-row: 14px;
-  --r-menu: 18px;
-  --r-dialog: 23px;
-  --r-panel: 25px;
   --r-pill: 999px;
-
-  /* semantic color */
-  --ink-1: #171719;
-  --ink-2: #4a4b52;
-  --ink-3: #65656d;
-  --canvas: #fff;
-  --placeholder: #f1f1f2;
-  --divider: rgb(15 23 42 / .07);
   --fill-hover: rgb(15 23 42 / .055);
   --fill-active: rgb(15 23 42 / .10);
-  --focus-light: #0074e9;
-  --focus-dark: #5b9bff;
   --focus-ring: rgb(0 122 255 / .72);
-
-  /* press feedback */
   --press-icon: .93;
   --press-btn: .95;
-  --press-row: .985;
-
-  /* z layers */
-  --z-head: 4;
-  --z-sb: 6;
-  --z-dock: 7;
-  --z-flash: 9;
-  --z-titlebar: 10;
-  --z-qf: 12;
-  --z-resize: 30;
-  --z-menu: 100;
-
-  /* overlay scrollbar */
-  --sb-thumb: rgb(26 29 36 / .40);
-  --sb-thumb-hover: rgb(22 25 32 / .64);
 }
 html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
 [hidden] { display: none !important; }
@@ -120,9 +71,7 @@ button svg, [data-icon] svg { display: block; stroke-width: 1.8; }
   top: 0; left: 0; right: 0; margin-inline: auto;
   width: 6px; min-height: 36px;
   border-radius: 999px;
-  background: rgb(26 29 36 / .40);
-  -webkit-backdrop-filter: blur(10px) saturate(1.5);
-  backdrop-filter: blur(10px) saturate(1.5);
+  background: rgb(26 29 36 / .44);
   box-shadow:
     0 0 0 1px rgb(255 255 255 / .62),
     0 2px 8px rgb(0 0 0 / .16),
@@ -143,11 +92,9 @@ body.settings-visible #wall-scrollbar {
   --dock-item: 64px;
   --dock-gap: 12px;
   --dock-padding: 8px;
-  --dock-bottom: max(20px, env(safe-area-inset-bottom));
+  --dock-bottom: 20px;
   --dock-width: calc(5 * var(--dock-item) + 2 * var(--dock-padding) + var(--dock-gap) + var(--dock-size));
   position: fixed; z-index: 7;
-  left: calc((100% - var(--dock-width)) / 2);
-  top: calc(100% - var(--dock-bottom) - var(--dock-size));
   left: round(nearest, calc((100% - var(--dock-width)) / 2), var(--ui-pixel, 1px));
   top: round(nearest, calc(100% - var(--dock-bottom) - var(--dock-size)), var(--ui-pixel, 1px));
   display: grid; grid-template-areas: 'navigation settings';
@@ -296,6 +243,7 @@ html[data-focus-modality="keyboard"] #settings-button:focus-visible {
 .tile {
   position: absolute; display: block; border-radius: 5px; background: #f1f1f2;
   overflow: clip; overflow-anchor: none; transform-origin: 0 0;
+  contain: layout style paint;
 }
 .tile.tile-wave-in {
   animation: tile-wave-in 460ms var(--motion-wall) backwards;
@@ -307,7 +255,11 @@ html[data-focus-modality="keyboard"] #settings-button:focus-visible {
 }
 .tile img {
   width: 100%; height: 100%; display: block; object-fit: cover;
-  opacity: 0; clip-path: inset(0 round 5px);
+  opacity: 0;
+  transition: opacity 320ms ease, transform 300ms var(--motion-wall);
+}
+#app[data-selecting=true] .tile img {
+  clip-path: inset(0 round 5px);
   transition: opacity 320ms ease, clip-path 220ms var(--motion-wall), transform 300ms var(--motion-wall);
 }
 .tile img.is-loaded { opacity: 1; }
@@ -402,7 +354,7 @@ html[data-focus-modality="keyboard"] .tile:focus-visible::after { box-shadow: in
 #section-body :is(.album-section-card-details,.album-section-path,.album-section-empty,.album-section-cover > .album-section-icon) {
   transition: opacity var(--chrome-time) var(--motion);
 }
-#dock, #flash, #empty { transition: opacity var(--chrome-time) var(--motion); }
+#flash, #empty { transition: opacity var(--chrome-time) var(--motion); }
 #batch { pointer-events: auto; }
 #batch button {
   min-height: var(--gh-button-size, 44px); border-radius: 999px; padding: 0 18px;
@@ -427,7 +379,6 @@ html[data-focus-modality="keyboard"] .tile:focus-visible::after { box-shadow: in
   display: inline-flex; align-items: center; gap: 7px;
   height: 32px; padding: 0 14px; border-radius: 999px;
   background: rgb(24 25 30 / .84);
-  -webkit-backdrop-filter: blur(18px) saturate(1.5);
   backdrop-filter: blur(18px) saturate(1.5);
   border: 1px solid rgb(255 255 255 / .14);
   box-shadow: 0 8px 24px -6px rgb(0 0 0 / .30);
@@ -450,13 +401,10 @@ body.settings-visible #section-body :is(.album-section-card-details,.album-secti
   #app { --wall-inset: 7px; --pad: round(nearest, 17px, var(--ui-pixel, 1px)); }
   .wall-sb-thumb { width: 4px; }
   #wall-scrollbar:is(:hover, .is-dragging) .wall-sb-thumb { width: 5px; }
-  #dock { --dock-size: 60px; --dock-item: round(nearest, clamp(46px, 9vw, 58px), var(--ui-pixel, 1px)); --dock-padding: round(nearest, 6px, var(--ui-pixel, 1px)); --dock-gap: 8px; --dock-bottom: max(12px, env(safe-area-inset-bottom)); }
+  #dock { --dock-size: 60px; --dock-item: round(nearest, clamp(46px, 9vw, 58px), var(--ui-pixel, 1px)); --dock-padding: round(nearest, 6px, var(--ui-pixel, 1px)); --dock-gap: 8px; --dock-bottom: 12px; }
   #navigation { --dock-row-icon: 22px; --dock-row-label: 15px; }
   .dock-label { font-size: 12px; line-height: 15px; }
   #batch button { padding: 0 12px; font-size: 13px; }
-}
-@media (max-width: 380px) {
-  #dock { --dock-item: round(nearest, min(43px, calc((100vw - 90px) / 5)), var(--ui-pixel, 1px)); --dock-padding: round(nearest, 4px, var(--ui-pixel, 1px)); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

@@ -1,11 +1,13 @@
 use crate::store::Shared;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     time::Duration,
 };
+
+const BIN_MAGIC: &[u8; 5] = b"IMFS\x01";
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Tally {
@@ -31,6 +33,58 @@ impl Tally {
         self.count += other.count;
         self.cover = self.cover.max(other.cover);
     }
+
+    fn write_bin(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.count as u32).to_le_bytes());
+        match self.cover {
+            Some((w, imp, pid, tv)) => {
+                out.push(1);
+                out.extend_from_slice(&w.to_le_bytes());
+                out.extend_from_slice(&imp.to_le_bytes());
+                out.extend_from_slice(&pid.to_le_bytes());
+                out.extend_from_slice(&tv.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+    }
+
+    fn read_bin(cur: &mut &[u8]) -> Result<Self> {
+        let count = read_u32(cur)? as usize;
+        let has = read_u8(cur)?;
+        let cover = if has != 0 {
+            Some((read_i64(cur)?, read_i64(cur)?, read_i64(cur)?, read_i64(cur)?))
+        } else {
+            None
+        };
+        Ok(Self { count, cover, last: None })
+    }
+}
+
+fn read_u8(cur: &mut &[u8]) -> Result<u8> {
+    let (&b, rest) = cur.split_first().context("truncated summary")?;
+    *cur = rest;
+    Ok(b)
+}
+fn read_u16(cur: &mut &[u8]) -> Result<u16> {
+    let (h, rest) = cur.split_at_checked(2).context("truncated summary")?;
+    *cur = rest;
+    Ok(u16::from_le_bytes([h[0], h[1]]))
+}
+fn read_u32(cur: &mut &[u8]) -> Result<u32> {
+    let (h, rest) = cur.split_at_checked(4).context("truncated summary")?;
+    *cur = rest;
+    Ok(u32::from_le_bytes([h[0], h[1], h[2], h[3]]))
+}
+fn read_i64(cur: &mut &[u8]) -> Result<i64> {
+    let (h, rest) = cur.split_at_checked(8).context("truncated summary")?;
+    *cur = rest;
+    Ok(i64::from_le_bytes(h.try_into().unwrap()))
+}
+fn read_str(cur: &mut &[u8]) -> Result<String> {
+    let len = read_u16(cur)? as usize;
+    let (h, rest) = cur.split_at_checked(len).context("truncated summary")?;
+    *cur = rest;
+    Ok(std::str::from_utf8(h)?.to_owned())
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -40,6 +94,59 @@ pub struct Summary {
 }
 
 impl Summary {
+    pub fn to_blob(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.tags.len() * 44 + self.categories.len() * 128);
+        out.extend_from_slice(BIN_MAGIC);
+        out.extend_from_slice(&(self.tags.len() as u32).to_le_bytes());
+        for (&tid, tally) in &self.tags {
+            out.extend_from_slice(&tid.to_le_bytes());
+            tally.write_bin(&mut out);
+        }
+        out.extend_from_slice(&(self.categories.len() as u32).to_le_bytes());
+        for (cat, subs) in &self.categories {
+            let cb = cat.as_bytes();
+            out.extend_from_slice(&(cb.len() as u16).to_le_bytes());
+            out.extend_from_slice(cb);
+            out.extend_from_slice(&(subs.len() as u32).to_le_bytes());
+            for (sub, tally) in subs {
+                let sb = sub.as_bytes();
+                out.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+                out.extend_from_slice(sb);
+                tally.write_bin(&mut out);
+            }
+        }
+        out
+    }
+
+    pub fn from_blob(bytes: &[u8]) -> Result<Self> {
+        if !bytes.starts_with(BIN_MAGIC) {
+            return Ok(serde_json::from_slice(bytes)?);
+        }
+        let mut cur = &bytes[BIN_MAGIC.len()..];
+        let tag_len = read_u32(&mut cur)? as usize;
+        if tag_len > 2_000_000 {
+            bail!("invalid summary tag count");
+        }
+        let mut tags = HashMap::with_capacity(tag_len);
+        for _ in 0..tag_len {
+            let tid = read_i64(&mut cur)?;
+            tags.insert(tid, Tally::read_bin(&mut cur)?);
+        }
+        let cat_len = read_u32(&mut cur)? as usize;
+        let mut categories = BTreeMap::new();
+        for _ in 0..cat_len {
+            let cat = read_str(&mut cur)?;
+            let sub_len = read_u32(&mut cur)? as usize;
+            let mut subs = BTreeMap::new();
+            for _ in 0..sub_len {
+                let sub = read_str(&mut cur)?;
+                subs.insert(sub, Tally::read_bin(&mut cur)?);
+            }
+            categories.insert(cat, subs);
+        }
+        Ok(Self { tags, categories })
+    }
+
     fn merge(&mut self, other: Summary) {
         for (tid, tally) in other.tags {
             self.tags.entry(tid).or_default().merge(tally);
@@ -60,7 +167,7 @@ impl Summary {
         for folder in folders {
             let bytes: Option<Vec<u8>> = lookup.query_row([folder], |r| r.get(0)).optional()?;
             let summary = match bytes {
-                Some(bytes) => serde_json::from_slice(&bytes)?,
+                Some(bytes) => Self::from_blob(&bytes)?,
                 None => build(db, *folder, |_, _| Ok(()))?,
             };
             result.merge(summary);
@@ -75,10 +182,9 @@ struct Groups {
 }
 
 fn load_groups(db: &Connection) -> Result<Groups> {
-    // Intern branch names once. Keep only one counter/cover per tag or branch.
     let mut groups = BTreeMap::new();
     let mut memberships: HashMap<i64, Vec<usize>> = HashMap::new();
-    let mut stmt = db.prepare(
+    let mut stmt = db.prepare_cached(
         "select t.tid, coalesce(c.cat,'其他'), coalesce(c.sub,'未分类')
         from tags t left join categories c on c.tid=t.tid where t.hidden=0",
     )?;
@@ -95,16 +201,12 @@ fn load_groups(db: &Connection) -> Result<Groups> {
             }
         }
     }
-    Ok(Groups {
-        names: groups,
-        memberships,
-    })
+    Ok(Groups { names: groups, memberships })
 }
 
 fn build_part(db: &Connection, folder: i64, block: i64, groups: &Groups) -> Result<Summary> {
     let mut totals = vec![Tally::default(); groups.names.len()];
     let mut result = Summary::default();
-    // The outer ordered scan visits each photo once, then its assignments together.
     let mut stmt = db.prepare_cached(
         "select p.id,p.imported,p.thumb_version,a.tid,a.weight_q
         from photos p not indexed cross join assignments a on a.photo=p.id
@@ -119,22 +221,14 @@ fn build_part(db: &Connection, folder: i64, block: i64, groups: &Groups) -> Resu
             continue;
         };
         let (photo, imported, thumb, weight) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(4)?);
-        result
-            .tags
-            .entry(tid)
-            .or_default()
-            .observe(photo, weight, imported, thumb);
+        result.tags.entry(tid).or_default().observe(photo, weight, imported, thumb);
         for &i in branches {
             totals[i].observe(photo, weight, imported, thumb);
         }
     }
     for ((cat, sub), &i) in &groups.names {
         if totals[i].count > 0 {
-            result
-                .categories
-                .entry(cat.clone())
-                .or_default()
-                .insert(sub.clone(), totals[i]);
+            result.categories.entry(cat.clone()).or_default().insert(sub.clone(), totals[i]);
         }
     }
     Ok(result)
@@ -157,7 +251,7 @@ fn build(
         let block = block?;
         let cached: Option<Vec<u8>> = lookup.query_row([folder, block], |r| r.get(0)).optional()?;
         let part = match cached {
-            Some(bytes) => serde_json::from_slice(&bytes)?,
+            Some(bytes) => Summary::from_blob(&bytes)?,
             None => {
                 if groups.is_none() {
                     groups = Some(load_groups(db)?);
@@ -176,35 +270,33 @@ fn prepare_next(host: &Shared) -> Result<bool> {
     if host.tagger.is_running() || crate::import::active(host)? {
         return Ok(false);
     }
-    let folder: Option<i64> = host.read_db()?.query_row(
+    let folder: Option<i64> = host.read_db()?.prepare_cached(
         "select fs.folder from folder_stats fs left join folder_tag_summaries s on s.folder=fs.folder
          where fs.active_count>0 and (s.payload is null or not exists(select 1 from folder_tag_parts p where p.folder=fs.folder))
          order by fs.active_count desc limit 1",
-        [], |r| r.get(0)).optional()?;
+    )?.query_row([], |r| r.get(0)).optional()?;
     let Some(folder) = folder else {
         return Ok(false);
     };
     let token = crate::store::secret();
-    host.db()?.execute(
+    host.db()?.prepare_cached(
         "insert into folder_tag_summaries(folder,token) values(?,?) on conflict(folder) do update set token=excluded.token",
-        params![folder, token],
-    )?;
+    )?.execute(params![folder, token])?;
     let mut parts = Vec::new();
     let bytes = {
         let db = host.read_db()?;
         let snapshot = db.unchecked_transaction()?;
-        serde_json::to_vec(&build(&snapshot, folder, |block, summary| {
-            parts.push((block, serde_json::to_vec(summary)?));
+        build(&snapshot, folder, |block, summary| {
+            parts.push((block, summary.to_blob()));
             Ok(())
-        })?)?
+        })?
+        .to_blob()
     };
-    // A concurrent edit deletes the reservation, so an older result cannot replace it.
     let mut db = host.db()?;
     let tx = db.transaction()?;
-    let published = tx.execute(
+    let published = tx.prepare_cached(
         "update folder_tag_summaries set payload=? where folder=? and token=?",
-        params![bytes, folder, token],
-    )?;
+    )?.execute(params![bytes, folder, token])?;
     if published != 0 {
         let mut insert = tx.prepare_cached(
             "insert or replace into folder_tag_parts(folder,block,payload) values(?,?,?)",

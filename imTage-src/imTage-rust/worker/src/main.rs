@@ -7,12 +7,16 @@ mod tags;
 
 use anyhow::{Context, Result, bail, ensure};
 use ort::{
-    environment::Environment, ep::CUDA, logging::LogLevel, session::Session, value::TensorRef,
+    environment::Environment,
+    ep::{CUDA, cuda::ConvAlgorithmSearch},
+    logging::LogLevel,
+    session::Session,
+    value::TensorRef,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, BufWriter, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -111,21 +115,24 @@ fn arguments() -> Result<Args> {
 #[cfg(windows)]
 fn configure_dll_search(runtime: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{
-        AddDllDirectory, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-        LOAD_LIBRARY_SEARCH_USER_DIRS, SetDefaultDllDirectories,
+    use windows::{
+        Win32::System::LibraryLoader::{
+            AddDllDirectory, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            LOAD_LIBRARY_SEARCH_USER_DIRS, SetDefaultDllDirectories,
+        },
+        core::PCWSTR,
     };
     let dir: Vec<u16> = runtime.as_os_str().encode_wide().chain(Some(0)).collect();
     // This worker owns the process. Its private runtime is registered before ORT
     // loads providers and cuDNN resolves its own delay-loaded dependencies.
     unsafe {
-        if SetDefaultDllDirectories(
+        SetDefaultDllDirectories(
             LOAD_LIBRARY_SEARCH_SYSTEM32
                 | LOAD_LIBRARY_SEARCH_USER_DIRS
                 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
-        ) == 0
-            || AddDllDirectory(dir.as_ptr()).is_null()
-        {
+        )
+        .context("SetDefaultDllDirectories failed")?;
+        if AddDllDirectory(PCWSTR(dir.as_ptr())).is_null() {
             return Err(io::Error::last_os_error().into());
         }
     }
@@ -162,16 +169,10 @@ struct BatchOutput<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum Request {
-    Batch {
-        images: Vec<PathBuf>,
-        #[serde(default, rename = "selectedOnly")]
-        selected_only: bool,
-    },
-    Single {
-        image: PathBuf,
-    },
+struct Request {
+    images: Vec<PathBuf>,
+    #[serde(default, rename = "selectedOnly")]
+    selected_only: bool,
 }
 
 #[derive(Serialize)]
@@ -179,17 +180,24 @@ struct ErrorResponse {
     error: String,
 }
 
+#[inline]
+fn ort_ok<T, R>(r: std::result::Result<T, ort::Error<R>>) -> Result<T>
+where
+    ort::Error: From<ort::Error<R>>,
+{
+    r.map_err(|e| anyhow::Error::from(ort::Error::from(e)))
+}
+
 struct Inference<'a> {
     args: &'a Args,
     environment: Environment,
     session: Option<(usize, Session)>,
-    backend: Backend,
     directml_adapter: Option<i32>,
     optimized_graph: Option<Vec<u8>>,
 }
 
 impl<'a> Inference<'a> {
-    fn new(args: &'a Args) -> Result<Self> {
+    fn new(args: &'a Args, model_bytes: &[u8]) -> Result<Self> {
         let runtime = fs::canonicalize(&args.runtime).context("runtime directory unavailable")?;
         configure_dll_search(&runtime)?;
         let env = ort::init_from(runtime.join("onnxruntime.dll"))?
@@ -208,7 +216,7 @@ impl<'a> Inference<'a> {
         };
         #[cfg(windows)]
         let optimized_graph = if directml_adapter.is_some() {
-            match directml_graph::optimize(&args.model_root.join("model.onnx")) {
+            match directml_graph::optimize(model_bytes) {
                 Ok(graph) => Some(graph),
                 Err(error) => {
                     eprintln!("imtage-worker: using original DirectML graph: {error:#}");
@@ -219,12 +227,13 @@ impl<'a> Inference<'a> {
             None
         };
         #[cfg(not(windows))]
+        let _ = model_bytes;
+        #[cfg(not(windows))]
         let optimized_graph = None;
         Ok(Self {
             args,
             environment: env,
             session: None,
-            backend: args.backend,
             directml_adapter,
             optimized_graph,
         })
@@ -249,53 +258,52 @@ impl<'a> Inference<'a> {
     }
 
     fn open_session(&self, batch: usize) -> Result<Session> {
-        let mut options = Session::builder(&self.environment)?
-            .with_log_level(LogLevel::Error)
-            .map_err(ort::Error::<()>::from)?
-            .with_intra_threads(2)
-            .map_err(ort::Error::<()>::from)?
-            .with_inter_threads(1)
-            .map_err(ort::Error::<()>::from)?;
-        options = match self.backend {
-            Backend::Cuda => options
-                .with_execution_providers([CUDA::default().build().error_on_failure()])
-                .map_err(ort::Error::<()>::from)?,
-            #[cfg(windows)]
-            Backend::DirectMl | Backend::NvidiaDirectMl | Backend::AutoDirectMl => options
-                .with_parallel_execution(false)
-                .map_err(ort::Error::<()>::from)?
-                .with_memory_pattern(false)
-                .map_err(ort::Error::<()>::from)?
-                // A fixed batch allows DirectML to fuse the model into a GPU graph.
-                .with_dimension_override("batch_size", batch as i64)
-                .map_err(ort::Error::<()>::from)?
-                .with_execution_providers([ort::ep::DirectML::default()
-                    .with_device_id(self.directml_adapter.context("missing DirectML adapter")?)
+        let mut options = ort_ok(Session::builder(&self.environment))?;
+        options = ort_ok(options.with_log_level(LogLevel::Error))?;
+        options = ort_ok(options.with_intra_threads(1))?;
+        options = ort_ok(options.with_inter_threads(1))?;
+        options = ort_ok(options.with_config_entry("session.intra_op.allow_spinning", "0"))?;
+        options = ort_ok(options.with_config_entry("session.inter_op.allow_spinning", "0"))?;
+        options = match self.args.backend {
+            Backend::Cuda => ort_ok(
+                options.with_execution_providers([CUDA::default()
+                    .with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic)
                     .build()
-                    .error_on_failure()])
-                .map_err(ort::Error::<()>::from)?,
+                    .error_on_failure()]),
+            )?,
+            #[cfg(windows)]
+            Backend::DirectMl | Backend::NvidiaDirectMl | Backend::AutoDirectMl => {
+                let device_id = self.directml_adapter.context("missing DirectML adapter")?;
+                options = ort_ok(options.with_parallel_execution(false))?;
+                options = ort_ok(options.with_memory_pattern(false))?;
+                // A fixed batch allows DirectML to fuse the model into a GPU graph.
+                options = ort_ok(options.with_dimension_override("batch_size", batch as i64))?;
+                ort_ok(
+                    options.with_execution_providers([ort::ep::DirectML::default()
+                        .with_device_id(device_id)
+                        .build()
+                        .error_on_failure()]),
+                )?
+            }
             #[cfg(not(windows))]
             Backend::DirectMl | Backend::NvidiaDirectMl | Backend::AutoDirectMl => {
                 bail!("DirectML requires Windows")
             }
         };
         if let Some(prefix) = &self.args.profile {
-            options = options
-                .with_profiling(prefix)
-                .map_err(ort::Error::<()>::from)?;
+            options = ort_ok(options.with_profiling(prefix))?;
         }
         let session = if let Some(graph) = &self.optimized_graph {
             let folder = std::path::absolute(&self.args.model_root)?;
             let folder = folder.to_str().context("invalid model directory")?;
-            options
-                .with_config_entry(
+            options = ort_ok(
+                options.with_config_entry(
                     "session.model_external_initializers_file_folder_path",
                     folder,
-                )
-                .map_err(ort::Error::<()>::from)?
-                .with_config_entry("session.disable_cpu_ep_fallback", "1")
-                .map_err(ort::Error::<()>::from)?
-                .commit_from_memory(graph)?
+                ),
+            )?;
+            options = ort_ok(options.with_config_entry("session.disable_cpu_ep_fallback", "1"))?;
+            options.commit_from_memory(graph)?
         } else {
             options.commit_from_file(self.args.model_root.join("model.onnx"))?
         };
@@ -317,7 +325,8 @@ impl<'a> Inference<'a> {
     fn predict<'v>(
         &mut self,
         input: &[f32],
-        batch: usize,
+        tensor_batch: usize,
+        valid_rows: usize,
         vocab: &'v tags::Vocabulary,
         selected_only: bool,
     ) -> Result<Vec<Result<Vec<tags::Tag<'v>>>>> {
@@ -325,19 +334,20 @@ impl<'a> Inference<'a> {
         // Retry the same inputs once with the original graph on that same adapter.
         loop {
             let result = (|| {
-                let session = self.session_for(batch)?;
+                let session = self.session_for(tensor_batch)?;
                 let tensor = TensorRef::from_array_view((
-                    [batch, 3, preprocess::SIDE, preprocess::SIDE],
-                    input,
+                    [tensor_batch, 3, preprocess::SIDE, preprocess::SIDE],
+                    &input[..tensor_batch * preprocess::ELEMENTS],
                 ))?;
                 let output = session.run(ort::inputs![tensor])?;
                 let (shape, logits) = output[0].try_extract_tensor::<f32>()?;
                 ensure!(
-                    **shape == [batch as i64, tags::COUNT as i64],
+                    **shape == [tensor_batch as i64, tags::COUNT as i64],
                     "model_shape_mismatch"
                 );
                 Ok(logits
                     .chunks_exact(tags::COUNT)
+                    .take(valid_rows)
                     .map(|row| tags::select_filtered(vocab, row, selected_only))
                     .collect())
             })();
@@ -356,13 +366,13 @@ impl<'a> Inference<'a> {
 fn infer<'a>(
     inference: &mut Inference<'_>,
     vocab: &'a tags::Vocabulary,
-    input: Vec<f32>,
+    input: &[f32],
     selected_only: bool,
 ) -> Result<Output<'a>> {
-    let mut rows = inference.predict(&input, 1, vocab, selected_only)?;
+    let mut rows = inference.predict(input, 1, 1, vocab, selected_only)?;
     Ok(Output {
         model: "cl",
-        provider: inference.backend.provider(),
+        provider: inference.args.backend.provider(),
         cuda_kernel_events: None,
         directml_kernel_events: None,
         tags: rows.pop().context("model_shape_mismatch")??,
@@ -375,8 +385,9 @@ struct PreparedBatch {
     valid: usize,
 }
 
-fn prepare(paths: &[PathBuf]) -> PreparedBatch {
-    let mut tensor = vec![0.0; paths.len() * preprocess::ELEMENTS];
+fn prepare_into(paths: &[PathBuf], mut tensor: Vec<f32>) -> PreparedBatch {
+    let need = paths.len() * preprocess::ELEMENTS;
+    tensor.resize(need, 0.0);
     let mut slots: Vec<_> = paths.iter().map(|_| Ok(())).collect();
     let jobs = paths
         .iter()
@@ -418,7 +429,6 @@ fn prepare(paths: &[PathBuf]) -> PreparedBatch {
             valid += 1;
         }
     }
-    tensor.truncate(valid * preprocess::ELEMENTS);
     PreparedBatch {
         slots,
         tensor,
@@ -429,15 +439,29 @@ fn prepare(paths: &[PathBuf]) -> PreparedBatch {
 fn append_batch<'a>(
     inference: &mut Inference<'_>,
     vocab: &'a tags::Vocabulary,
-    prepared: PreparedBatch,
+    mut prepared: PreparedBatch,
+    tensor_batch: usize,
     selected_only: bool,
     results: &mut Vec<BatchItem<'a>>,
-) -> Result<()> {
-    let batch = prepared.valid;
-    let mut rows = if batch == 0 {
+) -> Result<Vec<f32>> {
+    let valid = prepared.valid;
+    let mut rows = if valid == 0 {
         Vec::new()
     } else {
-        inference.predict(&prepared.tensor, batch, vocab, selected_only)?
+        let pad_len = tensor_batch * preprocess::ELEMENTS;
+        if prepared.tensor.len() < pad_len {
+            prepared.tensor.resize(pad_len, 0.0);
+        } else {
+            // Zero any trailing padded rows beyond `valid`.
+            prepared.tensor[valid * preprocess::ELEMENTS..pad_len].fill(0.0);
+        }
+        inference.predict(
+            &prepared.tensor,
+            tensor_batch,
+            valid,
+            vocab,
+            selected_only,
+        )?
     }
     .into_iter();
     for slot in prepared.slots {
@@ -445,7 +469,7 @@ fn append_batch<'a>(
         results.push(match tags {
             Ok(tags) => BatchItem::Ok(Output {
                 model: "cl",
-                provider: inference.backend.provider(),
+                provider: inference.args.backend.provider(),
                 cuda_kernel_events: None,
                 directml_kernel_events: None,
                 tags,
@@ -455,7 +479,7 @@ fn append_batch<'a>(
             },
         });
     }
-    Ok(())
+    Ok(prepared.tensor)
 }
 
 fn infer_batch<'a>(
@@ -463,53 +487,60 @@ fn infer_batch<'a>(
     vocab: &'a tags::Vocabulary,
     paths: &[PathBuf],
     selected_only: bool,
+    tensor_buf: &mut Vec<f32>,
 ) -> Result<BatchOutput<'a>> {
     let mut results = Vec::with_capacity(paths.len());
-    if inference.directml_adapter.is_some() && paths.len() > 1 {
-        // One fixed FP32 graph handles every request length. Decode ahead on at most
-        // two CPU lanes. Receive in input order; only this thread touches the GPU.
-        let lanes = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(2);
-        std::thread::scope(|scope| -> Result<()> {
-            let mut receivers = Vec::with_capacity(lanes);
-            for lane in 0..lanes {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                receivers.push(rx);
+    if inference.directml_adapter.is_some() {
+        // DirectML fused graph runs fastest and uses minimal VRAM at fixed batch 1; overlap CPU
+        // decode of the next image with GPU inference of the current image.
+        if paths.len() <= 1 {
+            let prepared = prepare_into(paths, std::mem::take(tensor_buf));
+            *tensor_buf = append_batch(inference, vocab, prepared, 1, selected_only, &mut results)?;
+        } else {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<PreparedBatch>(2);
+            let mut returned_buf = Vec::new();
+            std::thread::scope(|scope| -> Result<()> {
+                let first_buf = std::mem::take(tensor_buf);
                 scope.spawn(move || {
-                    for path in paths.iter().skip(lane).step_by(lanes) {
-                        if tx.send(prepare(std::slice::from_ref(path))).is_err() {
+                    let mut buf = first_buf;
+                    for chunk in paths.chunks(1) {
+                        let prepared = prepare_into(chunk, buf);
+                        if tx.send(prepared).is_err() {
                             break;
                         }
+                        buf = Vec::with_capacity(preprocess::ELEMENTS);
                     }
                 });
-            }
-            for i in 0..paths.len() {
-                let prepared = receivers[i % lanes]
-                    .recv()
-                    .context("image decoder stopped")?;
-                append_batch(inference, vocab, prepared, selected_only, &mut results)?;
-            }
-            Ok(())
-        })?;
+                for prepared in rx {
+                    returned_buf =
+                        append_batch(inference, vocab, prepared, 1, selected_only, &mut results)?;
+                }
+                Ok(())
+            })?;
+            *tensor_buf = returned_buf;
+        }
     } else {
-        append_batch(
-            inference,
-            vocab,
-            prepare(paths),
-            selected_only,
-            &mut results,
-        )?;
+        let prepared = prepare_into(paths, std::mem::take(tensor_buf));
+        let valid = prepared.valid;
+        *tensor_buf = append_batch(inference, vocab, prepared, valid, selected_only, &mut results)?;
     }
     Ok(BatchOutput { results })
 }
 
 fn write_response(stdout: &mut impl Write, response: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *stdout, response)?;
-    writeln!(stdout)?;
+    stdout.write_all(b"\n")?;
     stdout.flush()?;
     Ok(())
+}
+
+fn write_error(stdout: &mut impl Write, error: &anyhow::Error) -> Result<()> {
+    write_response(
+        stdout,
+        &ErrorResponse {
+            error: format!("{error:#}"),
+        },
+    )
 }
 
 fn serve(
@@ -517,46 +548,26 @@ fn serve(
     vocab: &tags::Vocabulary,
     stdout: &mut impl Write,
 ) -> Result<()> {
+    let mut tensor_buf = Vec::new();
     for line in io::stdin().lock().split(b'\n') {
-        let req =
-            match serde_json::from_slice::<Request>(&line?).context("invalid inference request") {
-                Ok(r) => r,
-                Err(error) => {
-                    write_response(
-                        stdout,
-                        &ErrorResponse {
-                            error: format!("{error:#}"),
-                        },
-                    )?;
-                    continue;
-                }
-            };
-        match req {
-            Request::Single { image } => {
-                let res = preprocess::tensor(&image)
-                    .and_then(|input| infer(inference, vocab, input, false));
-                match res {
-                    Ok(output) => write_response(stdout, &output)?,
-                    Err(error) => write_response(
-                        stdout,
-                        &ErrorResponse {
-                            error: format!("{error:#}"),
-                        },
-                    )?,
-                }
+        let req = match serde_json::from_slice::<Request>(&line?)
+            .context("invalid inference request")
+        {
+            Ok(r) => r,
+            Err(error) => {
+                write_error(stdout, &error)?;
+                continue;
             }
-            Request::Batch {
-                images,
-                selected_only,
-            } => match infer_batch(inference, vocab, &images, selected_only) {
-                Ok(output) => write_response(stdout, &output)?,
-                Err(error) => write_response(
-                    stdout,
-                    &ErrorResponse {
-                        error: format!("{error:#}"),
-                    },
-                )?,
-            },
+        };
+        match infer_batch(
+            inference,
+            vocab,
+            &req.images,
+            req.selected_only,
+            &mut tensor_buf,
+        ) {
+            Ok(output) => write_response(stdout, &output)?,
+            Err(error) => write_error(stdout, &error)?,
         }
     }
     if inference.args.profile.is_some() {
@@ -584,30 +595,25 @@ fn require_model_consent() -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    #[cfg(windows)]
-    if env::args_os()
-        .skip(1)
-        .eq([std::ffi::OsString::from("--recommend-backend")])
-    {
-        return directml::recommend_backend();
-    }
     let args = arguments()?;
     #[cfg(feature = "model-consent")]
     require_model_consent()?;
     let input = if args.check_backend {
-        Some(vec![0.0; 3 * preprocess::SIDE * preprocess::SIDE])
+        Some(vec![0.0; preprocess::ELEMENTS])
     } else {
         args.image.as_deref().map(preprocess::tensor).transpose()?
     };
-    tags::verify(&args.model_root, args.skip_data_hash)?;
-    let vocab = tags::Vocabulary::load(&args.model_root)?;
-    let mut inference = Inference::new(&args)?;
-    let mut stdout = io::stdout().lock();
+    let (model_bytes, vocab_bytes) = tags::verify(&args.model_root, args.skip_data_hash)?;
+    let vocab = tags::Vocabulary::load(&vocab_bytes)?;
+    drop(vocab_bytes);
+    let mut inference = Inference::new(&args, &model_bytes)?;
+    drop(model_bytes);
+    let mut stdout = BufWriter::new(io::stdout().lock());
     let Some(input) = input else {
         return serve(&mut inference, &vocab, &mut stdout);
     };
 
-    let mut output = infer(&mut inference, &vocab, input, args.check_backend)?;
+    let mut output = infer(&mut inference, &vocab, &input, args.check_backend)?;
     if args.profile.is_some() {
         let events: Vec<serde_json::Value> =
             serde_json::from_reader(fs::File::open(inference.session_for(1)?.end_profiling()?)?)?;

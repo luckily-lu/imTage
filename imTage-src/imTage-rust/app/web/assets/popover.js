@@ -1,13 +1,10 @@
 (() => {
   'use strict';
 
-  let active;
-  let departing;
-  let sequence = 0;
+  const { el, clamp, snap } = window.AlbumUI;
+  let active, departing, sequence = 0;
   const reduce = () => window.albumReducedMotion();
   const stop = event => { event.preventDefault(); event.stopPropagation(); };
-  const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
-  const snap = value => Math.round(value * devicePixelRatio) / devicePixelRatio;
   const motionMs = (node, name, fallback) => {
     const value = parseFloat(getComputedStyle(node).getPropertyValue(name));
     return Number.isFinite(value) && value > 0 ? value : fallback;
@@ -74,43 +71,38 @@
     const clampedHeight = Math.max(32, Math.min(bottom - top, room));
     panel.style.maxHeight = clampedHeight + 'px';
     if (menu.list) {
-      const needsScroll = fullHeight > clampedHeight + 0.5;
-      menu.list.style.overflowY = needsScroll ? 'auto' : 'hidden';
+      menu.list.style.overflowY = fullHeight > clampedHeight + 0.5 ? 'auto' : 'hidden';
       menu.list.style.overflowX = 'hidden';
     }
-    let x = point ? point.x : (menu.align === 'start' ? rect.left : rect.right - panel.offsetWidth);
-    if (point && x + panel.offsetWidth > right) x = point.x - panel.offsetWidth;
-    panel.style.left = snap(clamp(x, left, right - panel.offsetWidth)) + 'px';
-    panel.style.top = snap(clamp(alignAbove ? above - panel.offsetHeight : below, top, bottom - panel.offsetHeight)) + 'px';
+    const pw = panel.offsetWidth, ph = panel.offsetHeight;
+    let x = point ? point.x : (menu.align === 'start' ? rect.left : rect.right - pw);
+    if (point && x + pw > right) x = point.x - pw;
+    const snappedLeft = snap(clamp(x, left, right - pw));
+    panel.style.left = snappedLeft + 'px';
+    panel.style.top = snap(clamp(alignAbove ? above - ph : below, top, bottom - ph)) + 'px';
     const origin = point ? point.x : (menu.align === 'start' ? rect.left + Math.min(rect.width / 2, 26) : rect.right - Math.min(rect.width / 2, 26));
-    panel.style.transformOrigin = clamp(origin - parseFloat(panel.style.left), 12, panel.offsetWidth - 12)
-      + 'px ' + (alignAbove ? 'bottom' : 'top');
+    panel.style.transformOrigin = clamp(origin - snappedLeft, 12, pw - 12) + 'px ' + (alignAbove ? 'bottom' : 'top');
     panel.style.setProperty('--ap-lift', alignAbove ? '4px' : '-4px');
   }
 
   function option(item, hasIcons) {
-    const row = document.createElement('button');
+    const row = el('button', 'album-menu-option');
     row.type = 'button';
     row.tabIndex = -1;
-    row.className = 'album-menu-option';
     row.setAttribute('role', item.checked === undefined ? 'menuitem' : 'menuitemradio');
     if (item.checked !== undefined) row.setAttribute('aria-checked', String(item.checked));
-    if (item.icon) row.innerHTML = window.albumIcon(item.icon, 18);
+    if (item.icon) row.append(window.albumIconNode(item.icon, 18));
     else if (hasIcons) {
-      const gap = document.createElement('span');
-      gap.className = 'album-menu-icon-gap';
+      const gap = el('span', 'album-menu-icon-gap');
       gap.setAttribute('aria-hidden', 'true');
       row.append(gap);
     }
-    const name = document.createElement('span');
-    name.textContent = item.label;
-    row.append(name);
+    row.append(el('span', '', item.label));
     if (item.checked || item.key || item.submenu) {
-      const end = document.createElement('span');
-      end.className = 'album-menu-mark';
+      const end = el('span', 'album-menu-mark');
       end.setAttribute('aria-hidden', 'true');
-      if (item.checked) end.innerHTML = window.albumIcon('check', 18);
-      else if (item.submenu) end.innerHTML = window.albumIcon('right', 16);
+      if (item.checked) end.append(window.albumIconNode('check', 18));
+      else if (item.submenu) end.append(window.albumIconNode('right', 16));
       else end.textContent = item.key;
       row.append(end);
     }
@@ -130,28 +122,23 @@
     if (sameTrigger) return;
     if (departing) dispose(departing);
     const dialog = container ?? anchor.closest('dialog[open]');
-    const layer = document.createElement('div');
-    layer.className = 'album-menu-layer';
+    const layer = el('div', 'album-menu-layer');
     layer.setAttribute('popover', 'manual');
-    const panel = document.createElement('div');
-    panel.className = 'album-menu-list liquid-glass';
+    const panel = el('div', 'album-menu-list liquid-glass');
     panel.id = 'album-menu-' + ++sequence;
     panel.tabIndex = -1;
     panel.setAttribute('role', 'menu');
     panel.setAttribute('aria-label', label);
-    const list = document.createElement('div');
-    list.className = 'album-menu-options';
+    const list = el('div', 'album-menu-options');
     list.setAttribute('role', 'presentation');
-    const hoverPill = document.createElement('div');
-    hoverPill.className = 'album-menu-hover';
+    const hoverPill = el('div', 'album-menu-hover');
     hoverPill.setAttribute('aria-hidden', 'true');
     list.append(hoverPill);
     const hasIcons = items.some(item => !item.separator && item.icon);
     const rows = [];
     for (const item of items) {
       if (item.separator) {
-        const sep = document.createElement('div');
-        sep.className = 'album-menu-sep';
+        const sep = el('div', 'album-menu-sep');
         sep.setAttribute('role', 'separator');
         list.append(sep);
       } else {
@@ -163,10 +150,11 @@
     }
     const moveHover = row => {
       if (!row) { hoverPill.style.opacity = '0'; return; }
+      const top = row.offsetTop, height = row.offsetHeight;
       const reveal = hoverPill.style.opacity !== '1';
       if (reveal) hoverPill.style.transition = 'none';
-      hoverPill.style.setProperty('--hover-y', row.offsetTop + 'px');
-      hoverPill.style.setProperty('--hover-h', row.offsetHeight + 'px');
+      hoverPill.style.setProperty('--hover-y', top + 'px');
+      hoverPill.style.setProperty('--hover-h', height + 'px');
       if (reveal) { void hoverPill.offsetWidth; hoverPill.style.transition = ''; }
       hoverPill.style.opacity = '1';
     };
@@ -242,7 +230,6 @@
     if (!trigger) return;
     stop(event);
     trigger.click();
-    const row = event.key === 'ArrowUp' ? active?.rows.at(-1) : active?.rows[0];
-    focusRow(row);
+    focusRow(event.key === 'ArrowUp' ? active?.rows.at(-1) : active?.rows[0]);
   }, true);
 })();

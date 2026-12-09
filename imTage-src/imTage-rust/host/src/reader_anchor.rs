@@ -25,25 +25,16 @@ pub(super) fn page(
         fetch_photos_by_ids(db, spec, &[id])?.remove(&id)
     };
     let Some(current) = current else {
-        return Ok(json!({"anchored":false,"revision":rev,"items":[]}));
+        return Ok(json!({"anchored": false, "revision": rev, "items": []}));
     };
-    let time_col = if spec.trash {
-        "p.recycled"
-    } else {
-        "p.imported"
-    };
-    let time: i64 = db.query_row(
-        &format!("select {time_col} from photos p where id=?"),
-        [id],
-        |r| r.get(0),
-    )?;
+    let time_col = if spec.trash { "p.recycled" } else { "p.imported" };
+    let time: i64 = db
+        .prepare_cached(&format!("select {time_col} from photos p where id=?"))?
+        .query_row([id], |r| r.get(0))?;
     let fit = !spec.include.is_empty() && !matches!(field(q, "sort"), "latest" | "recycled");
-    // Manual tags have weight 10001, just above the model's maximum of 10000.
     let weight = (current["score"].as_f64().unwrap_or(0.0) * 10000.0).round() as i64;
-    let cursor = json!({"time":time,"id":id,"wq":weight,"revision":rev,"scope":sig});
+    let cursor = json!({"time": time, "id": id, "wq": weight, "revision": rev, "scope": sig});
 
-    // The unfiltered single-tag fit query orders ties by photo ID. Other fit queries
-    // also use import time. Match the forward path exactly when walking backwards.
     let pure_tag = fit
         && spec.include.len() == 1
         && !spec.trash
@@ -77,11 +68,7 @@ pub(super) fn page(
     };
     score_args.extend(args);
     score_args.extend(values.into_iter().map(Sql::Integer));
-    let width = if previous {
-        limit
-    } else {
-        limit.saturating_sub(1) / 2
-    };
+    let width = if previous { limit } else { limit.saturating_sub(1) / 2 };
     score_args.push(Sql::Integer(width as i64 + 1));
     let sql = format!(
         "select id from (select p.id,{time_col} as stamp,{score} as score_q from {from}
@@ -89,7 +76,7 @@ pub(super) fn page(
         where_sql.join(" and ")
     );
     let mut ids = db
-        .prepare(&sql)?
+        .prepare_cached(&sql)?
         .query_map(params_from_iter(score_args), |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let has_previous = ids.len() > width;
@@ -108,17 +95,17 @@ pub(super) fn page(
             query_ordered_photos(db, spec, fit, remaining.max(1), &cursor, true, sig, rev)?;
         if more.len() > remaining {
             more.truncate(remaining);
-            next = Some(
-                URL_SAFE_NO_PAD.encode(serde_json::to_vec(if remaining == 0 {
-                    &cursor
-                } else {
-                    &last
-                })?),
-            );
+            next = Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(
+                if remaining == 0 { &cursor } else { &last },
+            )?));
         }
         items.extend(more);
     }
-    Ok(
-        json!({"anchored":true,"items":items,"hasPrevious":has_previous,"nextCursor":next,"revision":rev}),
-    )
+    Ok(json!({
+        "anchored": true,
+        "items": items,
+        "hasPrevious": has_previous,
+        "nextCursor": next,
+        "revision": rev,
+    }))
 }

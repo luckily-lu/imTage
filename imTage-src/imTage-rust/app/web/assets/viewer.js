@@ -1,18 +1,12 @@
 (() => {
   "use strict";
 
+  const { el: element, clamp: bound, fmtNum: fmtCount, confirmDialog } = window.AlbumUI;
   const icon = (name, size = 18) => window.albumIcon(name, size);
-  const bound = (value, min, max) => Math.max(min, Math.min(max, value));
+  const iconNode = (name, size = 18) => window.albumIconNode(name, size);
   const reducedMotion = () => window.albumReducedMotion();
   let currentSession;
   let rememberedPanelOpen = true;
-
-  function element(tag, className, value) {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (value !== undefined) node.textContent = value;
-    return node;
-  }
 
   function open(options) {
     const dialog = document.getElementById("viewer");
@@ -20,37 +14,35 @@
     currentSession?.dismiss(false);
     const events = new AbortController();
     const listen = (target, type, fn, opts = {}) => target.addEventListener(type, fn, {...opts, signal: events.signal});
-    const start = options.startState;
     let items = [...options.items];
     let totalCount = typeof options.totalCount === "number" ? options.totalCount : (!options.loadMore ? items.length : null);
     let countRequest;
-    const numFmt = new Intl.NumberFormat("zh-CN");
-    const fmtCount = n => numFmt.format(Number(n) || 0);
-    const savedIndex = start && items.findIndex(p => p.id === start.id);
-    let index = savedIndex >= 0 && start ? savedIndex : bound(options.index ?? 0, 0, items.length - 1);
-    const entryId = start?.entryId ?? items[index].id;
+    let index = bound(options.index ?? 0, 0, items.length - 1);
+    const entryId = items[index].id;
     let currentPhoto = items[index];
     let seconds = [3, 5, 10].includes(options.seconds) ? options.seconds : 5;
     let playMode = Boolean(options.play), running = playMode && (items.length > 1 || Boolean(options.loadMore));
-    let playOrigin = null, ended = false;
-    let controls = Boolean(start?.controls);
-    let panelVisible = playMode ? false : (start?.panel !== undefined ? Boolean(start.panel) : rememberedPanelOpen);
-    let filmOpen = Boolean(start?.film);
+    let playOrigin = null;
+    let controls = false;
+    let panelVisible = playMode ? false : rememberedPanelOpen;
+    let filmOpen = false;
     let scale = 1, offsetX = 0, offsetY = 0, fit = 1, imageWidth = 0, imageHeight = 0;
+    let stageW = 0, stageH = 0, panRaf = 0, panPendingFull = false;
     let frame = null, request = 0, ready = false, failed = false, fullscreenOwned = false;
-    let timer, hideTimer, clickTimer, draftTimer, preloadTimer, drag = null, selectedTag = null, animation, outgoingFrame = null;
+    let timer, hideTimer, clickTimer, draftTimer, preloadTimer, drag = null, animation, outgoingFrame = null;
     let progressAnim = null, playCycleStart = 0, playCycleMs = 0, consecutivePlayErrors = 0;
     let pendingTarget = null, navDir = 0, confirmDialogOpen = false, panelConfirmClose = null;
     let sessionZoom = { mode: "fit", scale: 1 };
     let loadMore = options.loadMore, moreRequest, busy = false;
     let loadPrevious, previousRequest;
     let sequence = new AbortController(), refreshing, refreshFailed = false, tagWrite;
+    let lastTagsKey = "";
     const details = new WeakMap();
     const IMAGE_CACHE_MAX = 10;
     const imageCache = new Map();
     const inflightOriginals = new Map();
     const deferredRevokeUrls = new Set();
-    const prefetchControllers = new Set();
+    const prefetchControllers = new Map();
     let originalRequest;
 
     function isUrlInStage(url) {
@@ -62,19 +54,13 @@
     }
     function safeRevokeUrl(url) {
       if (!url) return;
-      if (isUrlInStage(url)) {
-        deferredRevokeUrls.add(url);
-        return;
-      }
+      if (isUrlInStage(url)) { deferredRevokeUrls.add(url); return; }
       URL.revokeObjectURL(url);
       deferredRevokeUrls.delete(url);
     }
     function flushDeferredRevokes() {
       for (const url of [...deferredRevokeUrls]) {
-        if (!isUrlInStage(url)) {
-          URL.revokeObjectURL(url);
-          deferredRevokeUrls.delete(url);
-        }
+        if (!isUrlInStage(url)) { URL.revokeObjectURL(url); deferredRevokeUrls.delete(url); }
       }
     }
     function decodeImageElement(img) {
@@ -111,7 +97,7 @@
         const probe = new Image();
         probe.src = item.src;
         return decodeImageElement(probe).then(() => {
-          const entry = { key, blobUrl: null, src: item.src, w: item.w || probe.naturalWidth, h: item.h || probe.naturalHeight };
+          const entry = { key, blobUrl: null, src: item.src, img: probe, w: item.w || probe.naturalWidth, h: item.h || probe.naturalHeight };
           touchImageCache(key, entry);
           return entry;
         });
@@ -140,7 +126,8 @@
         try {
           const response = await fetch(item.originalSrc, { signal: ctrl.signal, priority });
           if (!response.ok) {
-            throw Object.assign(new Error(response.status === 404 ? "原图丢失" : "暂时无法读取原图"), { problem: response.status === 404 ? "原图丢失" : "暂时无法读取原图" });
+            const problem = response.status === 404 ? "原图丢失" : "暂时无法读取原图";
+            throw Object.assign(new Error(problem), { problem });
           }
           const bytes = await response.blob();
           if (ctrl.signal.aborted || currentSession !== session) {
@@ -154,13 +141,13 @@
             URL.revokeObjectURL(blobUrl);
             throw Object.assign(new Error("Aborted"), { name: "AbortError" });
           }
-          const entry = { key, blobUrl, src: blobUrl, w: item.w || probe.naturalWidth, h: item.h || probe.naturalHeight };
+          // Retain the already-decoded HTMLImageElement so mounting onto stage skips a duplicate full-res decode.
+          const entry = { key, blobUrl, src: blobUrl, img: probe, w: item.w || probe.naturalWidth, h: item.h || probe.naturalHeight };
           touchImageCache(key, entry);
           return entry;
         } catch (err) {
           if (blobUrl) URL.revokeObjectURL(blobUrl);
-          if (err.name === "AbortError") throw err;
-          if (err.problem) throw err;
+          if (err.name === "AbortError" || err.problem) throw err;
           throw Object.assign(err, { problem: err.message === "decode_error" ? "无法解码原图" : "无法连接图库主机" });
         } finally {
           if (signal) signal.removeEventListener("abort", onCallerAbort);
@@ -179,13 +166,21 @@
         if (centerIndex + 1 < items.length) targets.push(items[centerIndex + 1]);
         else if (playMode && items.length > 1 && !loadMore) targets.push(items[0]);
         if (!playMode && centerIndex - 1 >= 0) targets.push(items[centerIndex - 1]);
+        const keepKeys = new Set(targets.map(n => n.originalSrc || n.src));
+        const cur = items[centerIndex];
+        if (cur) keepKeys.add(cur.originalSrc || cur.src);
+        // Cancel stale out-of-window prefetches so rapid flipping never clogs decode/IO.
+        for (const [k, ctrl] of prefetchControllers) {
+          if (!keepKeys.has(k)) { ctrl.abort(); prefetchControllers.delete(k); }
+        }
         for (const neighbor of targets) {
-          if (!neighbor) continue;
           const key = neighbor.originalSrc || neighbor.src;
           if (imageCache.has(key) || inflightOriginals.has(key)) continue;
           const ctrl = new AbortController();
-          prefetchControllers.add(ctrl);
-          fetchOriginalCached(neighbor, ctrl.signal, "low").catch(() => {}).finally(() => prefetchControllers.delete(ctrl));
+          prefetchControllers.set(key, ctrl);
+          fetchOriginalCached(neighbor, ctrl.signal, "low").catch(() => {}).finally(() => {
+            if (prefetchControllers.get(key) === ctrl) prefetchControllers.delete(key);
+          });
         }
       }, 60);
     }
@@ -195,11 +190,9 @@
       originalRequest = undefined;
       if (all) {
         clearTimeout(preloadTimer);
-        for (const ctrl of prefetchControllers) ctrl.abort();
+        for (const ctrl of prefetchControllers.values()) ctrl.abort();
         prefetchControllers.clear();
-        for (const entry of imageCache.values()) {
-          if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl);
-        }
+        for (const entry of imageCache.values()) { if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl); }
         imageCache.clear();
         inflightOriginals.clear();
         for (const url of deferredRevokeUrls) URL.revokeObjectURL(url);
@@ -244,12 +237,12 @@
     const workspace = get("workspace"), stage = get("stage"), topVeil = get("top-veil"), topBar = get("topbar"), bottomVeil = get("bottom-veil"), bottom = get("bottom");
     const filmWrap = get("film-wrap"), film = get("film"), dock = get("dock");
     const progressTrack = get("play-progress-track"), progressBar = get("play-progress");
-    const panel = get("panel"), panelScroll = get("panel-scroll"), searchRow = get("search-row"), search = get("search").querySelector("input");
+    const panel = get("panel"), panelScroll = get("panel-scroll"), groupsEl = get("groups"), searchRow = get("search-row"), search = get("search").querySelector("input");
     const filterBar = get("filter-bar"), filterBarChips = get("filter-bar-chips"), fbarClear = get("fbar-clear");
     const panelConfirm = get("panel-confirm"), pconfTitle = get("pconf-title"), pconfDesc = get("pconf-desc");
     const pconfCancel = get("pconf-cancel"), pconfDanger = get("pconf-danger");
     panel.inert = !panelVisible || playMode;
-    const meta = get("meta"), metaBrief = get("meta-brief"), error = get("error");
+    const meta = get("meta"), metaBrief = get("meta-brief"), metaDl = meta.querySelector("dl"), error = get("error");
     const photo = () => currentPhoto;
     const message = element("p", "av-feedback");
     message.setAttribute("role", "status");
@@ -265,14 +258,11 @@
       message.hidden = false;
       clearTimeout(feedbackTimer);
       feedbackTimer = setTimeout(() => {
-        if (reducedMotion() || !message.animate) {message.hidden = true; return;}
+        if (reducedMotion() || !message.animate) { message.hidden = true; return; }
         message.animate(
           [{opacity: 1, transform: "translate(-50%, 0)"}, {opacity: 0, transform: "translate(-50%, 6px)"}],
           {duration: 160, easing: "ease-in"}
-        ).finished.then(
-          () => {if (currentSession === session) message.hidden = true;},
-          () => {message.hidden = true;}
-        );
+        ).finished.then(() => { if (currentSession === session) message.hidden = true; }, () => { message.hidden = true; });
       }, 4000);
     }
 
@@ -305,10 +295,7 @@
         syncTagCountBadge();
         if (panelVisible) {
           renderTags();
-          if (saved) {
-            panelScroll.scrollTop = saved.scroll || 0;
-            if (document.activeElement === dialog && saved.selectedTag) focusTag(saved.selectedTag);
-          }
+          if (saved) panelScroll.scrollTop = saved.scroll || 0;
         }
       }).catch(err => {
         if (currentSession === session && !quiet && panelVisible) report(err.message);
@@ -326,7 +313,7 @@
         if (!rows.length) loadMore = undefined;
         renderTitle();
         renderFilm();
-      })().finally(() => {if (!signal.aborted) moreRequest = undefined;});
+      })().finally(() => { if (!signal.aborted) moreRequest = undefined; });
       return moreRequest;
     }
 
@@ -338,10 +325,7 @@
       options.countFilter(activeInclude, activeExclude, ctrl.signal).then(res => {
         if (ctrl.signal.aborted || currentSession !== session) return;
         const n = Number(res?.count);
-        if (Number.isFinite(n)) {
-          totalCount = n;
-          renderTitle();
-        }
+        if (Number.isFinite(n)) { totalCount = n; renderTitle(); }
       }).catch(() => {});
     }
 
@@ -352,16 +336,11 @@
       const {signal} = sequence;
       const current = photo();
       const prevItems = items, prevIndex = index, prevLoadMore = loadMore, prevLoadPrevious = loadPrevious, prevTotal = totalCount;
-      // A draft for the displayed photo can still receive its full-resolution original.
       if (pendingTarget !== null && pendingTarget !== index) {
-        request++;
-        pendingTarget = null;
-        releaseOriginals();
+        request++; pendingTarget = null; releaseOriginals();
       }
       if (pendingTarget !== null) pendingTarget = -1;
-      items = [];
-      index = -1;
-      totalCount = null;
+      items = []; index = -1; totalCount = null;
       loadMore = moreRequest = undefined;
       loadPrevious = previousRequest = undefined;
       refreshFailed = false;
@@ -379,11 +358,7 @@
       }).catch(err => {
         if (signal.aborted) return;
         refreshFailed = true;
-        items = prevItems;
-        index = prevIndex;
-        loadMore = prevLoadMore;
-        loadPrevious = prevLoadPrevious;
-        totalCount = prevTotal;
+        items = prevItems; index = prevIndex; loadMore = prevLoadMore; loadPrevious = prevLoadPrevious; totalCount = prevTotal;
         report(err.message);
       }).finally(() => {
         if (signal.aborted) return;
@@ -395,11 +370,7 @@
       return refreshing;
     }
 
-    function renderSequence() {
-      renderTitle();
-      renderFilm();
-      renderDock();
-    }
+    function renderSequence() { renderTitle(); renderFilm(); renderDock(); }
 
     function editTag(item, tag, action) {
       tagWrite = options.onTagEdit(item, tag, action).then(saved => {
@@ -408,14 +379,11 @@
           if (activeInclude.length || activeExclude.length || options.hasSearchQuery) refreshSequence();
         }
         return saved;
-      }).finally(() => {tagWrite = undefined;});
+      }).finally(() => { tagWrite = undefined; });
       return tagWrite;
     }
 
-    const setTip = (el, label, shortcut = "", opts = null) => {
-      if (window.AlbumTooltip) window.AlbumTooltip.set(el, label, shortcut, opts);
-      else if (el) el.removeAttribute("title");
-    };
+    const setTip = (el, label, shortcut = "", opts = null) => window.AlbumTooltip?.set(el, label, shortcut, opts);
 
     function button(label, symbol, action, className = "", showText = false, iconSize = 17, shortcut = "") {
       const node = element("button", "av-btn" + (className ? " " + className : ""));
@@ -423,12 +391,9 @@
       setTip(node, label, shortcut);
       node.dataset.tool = symbol;
       node.setAttribute("aria-label", label);
-      node.innerHTML = icon(symbol, iconSize);
+      node.append(iconNode(symbol, iconSize));
       if (showText) node.append(element("span", "", label));
-      node.onclick = e => {
-        if (e.detail > 0) dialog.focus({preventScroll: true});
-        action(e);
-      };
+      node.onclick = e => { if (e.detail > 0) dialog.focus({preventScroll: true}); action(e); };
       return node;
     }
 
@@ -437,11 +402,8 @@
       node.type = "button";
       setTip(node, label);
       node.setAttribute("aria-label", label);
-      node.innerHTML = icon(symbol, 12);
-      node.onclick = e => {
-        if (e.detail > 0) dialog.focus({preventScroll: true});
-        action(e);
-      };
+      node.append(iconNode(symbol, 12));
+      node.onclick = e => { if (e.detail > 0) dialog.focus({preventScroll: true}); action(e); };
       return node;
     }
 
@@ -465,12 +427,9 @@
       setTip(btn, label, shortcut);
       btn.setAttribute("aria-label", label);
       const chevron = element("span", "av-edge-chevron");
-      chevron.innerHTML = icon(symbol, 22);
+      chevron.append(iconNode(symbol, 22));
       btn.append(chevron);
-      btn.onclick = e => {
-        if (e.detail > 0) dialog.focus({preventScroll: true});
-        step(delta);
-      };
+      btn.onclick = e => { if (e.detail > 0) dialog.focus({preventScroll: true}); step(delta); };
       return btn;
     }
     const prev = edgeButton("上一张", "back", "av-prev", -1, "←");
@@ -485,18 +444,17 @@
       addToggle.type = "button";
       addToggle.setAttribute("aria-label", "添加人工标签");
       addToggle.setAttribute("aria-expanded", "false");
-      addToggle.innerHTML = icon("plus", 13);
+      addToggle.append(iconNode("plus", 13));
       searchRow.append(addToggle);
 
-      editor = element("form", "av-tag-editor");
-      editor.hidden = true;
+      editor = element("form", "av-tag-editor"); editor.hidden = true;
       addInput = element("input");
       addInput.placeholder = "输入人工标签，回车确认";
       addInput.setAttribute("aria-label", "添加人工标签");
       const addCancel = element("button", "av-add-cancel");
       addCancel.type = "button";
       addCancel.setAttribute("aria-label", "收起添加人工标签");
-      addCancel.innerHTML = icon("x", 12);
+      addCancel.append(iconNode("x", 12));
 
       setAddOpen = openState => {
         const show = Boolean(openState);
@@ -507,33 +465,23 @@
         else addInput.value = "";
       };
 
-      addToggle.onclick = e => {
-        if (e.detail > 0) dialog.focus({preventScroll: true});
-        setAddOpen(editor.hidden);
-      };
+      addToggle.onclick = e => { if (e.detail > 0) dialog.focus({preventScroll: true}); setAddOpen(editor.hidden); };
       addCancel.onclick = () => setAddOpen(false);
       addInput.addEventListener("keydown", e => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          setAddOpen(false);
-          addToggle.focus({preventScroll: true});
-        }
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setAddOpen(false); addToggle.focus({preventScroll: true}); }
       });
       editor.addEventListener("submit", async e => {
         e.preventDefault();
         const tag = addInput.value.trim(), item = photo();
-        if (!tag || busy) {if (!tag) addInput.focus(); return;}
+        if (!tag || busy) { if (!tag) addInput.focus(); return; }
         busy = true; addInput.disabled = true;
         try {
-          if (await editTag(item, tag, "tag_add") === false) {report("标签添加未能保存"); return;}
+          if (await editTag(item, tag, "tag_add") === false) { report("标签添加未能保存"); return; }
           if (currentSession === session && photo() === item) {
-            setAddOpen(false);
-            updateDetails(undefined, true);
-            report("已添加标签");
+            setAddOpen(false); updateDetails(undefined, true); report("已添加标签");
           }
-        } catch (err) {report(err.message);}
-        finally {busy = false; addInput.disabled = false;}
+        } catch (err) { report(err.message); }
+        finally { busy = false; addInput.disabled = false; }
       });
       editor.append(addInput, addCancel);
       get("search-wrap").append(editor);
@@ -542,7 +490,7 @@
     function confirmPanelTagDelete(record) {
       panelConfirmClose?.();
       return new Promise(resolve => {
-        if (!panelVisible || !dialog.open) {resolve(false); return;}
+        if (!panelVisible || !dialog.open) { resolve(false); return; }
         let settled = false;
         const isManual = record.source === "manual";
         pconfTitle.textContent = isManual ? "移除人工标签？" : "屏蔽自动标签？";
@@ -552,21 +500,16 @@
         pconfDanger.textContent = isManual ? "移除" : "屏蔽";
         const closeBox = result => {
           if (settled) return;
-          settled = true;
-          panelConfirmClose = null;
-          panelConfirm.hidden = true;
-          panelConfirm.setAttribute("aria-hidden", "true");
-          pconfCancel.onclick = null;
-          pconfDanger.onclick = null;
-          panelConfirm.onclick = null;
+          settled = true; panelConfirmClose = null;
+          panelConfirm.hidden = true; panelConfirm.setAttribute("aria-hidden", "true");
+          pconfCancel.onclick = pconfDanger.onclick = panelConfirm.onclick = null;
           resolve(result);
         };
         panelConfirmClose = () => closeBox(false);
         pconfCancel.onclick = () => closeBox(false);
         pconfDanger.onclick = () => closeBox(true);
-        panelConfirm.onclick = e => {if (e.target === panelConfirm) closeBox(false);};
-        panelConfirm.hidden = false;
-        panelConfirm.setAttribute("aria-hidden", "false");
+        panelConfirm.onclick = e => { if (e.target === panelConfirm) closeBox(false); };
+        panelConfirm.hidden = false; panelConfirm.setAttribute("aria-hidden", "false");
         pconfCancel.focus({preventScroll: true});
       });
     }
@@ -574,26 +517,6 @@
     let activeInclude = [...(options.activeFilter?.include || [])];
     let activeExclude = [...(options.activeFilter?.exclude || [])];
     const tagKey = t => t.id || t.name;
-
-    function leaveForFilter(applyFn) {
-      if (leaving) return;
-      leaving = true;
-      clearTimeout(timer);
-      clearTimeout(clickTimer);
-      clearTimeout(hideTimer);
-      applyFn();
-      if (reducedMotion() || !dialog.animate) {
-        dismiss(false);
-        return;
-      }
-      dialog.classList.add("av-returning");
-      dialog.animate(
-        [{opacity: 1}, {opacity: 0}],
-        {duration: 165, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "forwards"}
-      ).finished.catch(() => {}).then(() => {
-        if (currentSession === session) dismiss(false);
-      });
-    }
 
     function updateFilter(nextInc, nextExc) {
       if (!options.onApplyFilter) return;
@@ -609,24 +532,23 @@
       const hasAny = activeInclude.length > 0 || activeExclude.length > 0;
       filterBar.hidden = !options.onApplyFilter || !hasAny;
       if (filterBar.hidden) return;
-      filterBarChips.replaceChildren();
+      const frag = document.createDocumentFragment();
       const mkChip = (t, isExclude) => {
         const chip = element("span", "av-fbar-chip" + (isExclude ? " is-exclude" : ""));
-        const label = element("span", "", (isExclude ? "− " : "") + t.name);
         const rem = element("button", "av-fbar-rem");
         rem.type = "button";
         rem.setAttribute("aria-label", "移除筛选「" + t.name + "」");
-        rem.innerHTML = icon("x", 10);
-        rem.onclick = () => {
-          const nextInc = isExclude ? activeInclude : activeInclude.filter(x => tagKey(x) !== tagKey(t));
-          const nextExc = isExclude ? activeExclude.filter(x => tagKey(x) !== tagKey(t)) : activeExclude;
-          updateFilter(nextInc, nextExc);
-        };
-        chip.append(label, rem);
+        rem.append(iconNode("x", 10));
+        rem.onclick = () => updateFilter(
+          isExclude ? activeInclude : activeInclude.filter(x => tagKey(x) !== tagKey(t)),
+          isExclude ? activeExclude.filter(x => tagKey(x) !== tagKey(t)) : activeExclude
+        );
+        chip.append(element("span", "", (isExclude ? "− " : "") + t.name), rem);
         return chip;
       };
-      activeInclude.forEach(t => filterBarChips.append(mkChip(t, false)));
-      activeExclude.forEach(t => filterBarChips.append(mkChip(t, true)));
+      activeInclude.forEach(t => frag.append(mkChip(t, false)));
+      activeExclude.forEach(t => frag.append(mkChip(t, true)));
+      filterBarChips.replaceChildren(frag);
     }
 
     fbarClear.onclick = () => updateFilter([], []);
@@ -634,55 +556,50 @@
     function applyImmediateFilterToggle(record, isExclude) {
       const key = tagKey(record);
       const itemObj = {id: record.id || record.name, name: record.name, bookmarked: Boolean(record.bookmarked)};
-      let nextInc = activeInclude;
-      let nextExc = activeExclude;
       if (isExclude) {
         const has = activeExclude.some(t => tagKey(t) === key);
-        nextExc = has ? activeExclude.filter(t => tagKey(t) !== key) : [...activeExclude, itemObj];
-        nextInc = activeInclude.filter(t => tagKey(t) !== key);
+        updateFilter(
+          activeInclude.filter(t => tagKey(t) !== key),
+          has ? activeExclude.filter(t => tagKey(t) !== key) : [...activeExclude, itemObj]
+        );
       } else {
         const has = activeInclude.some(t => tagKey(t) === key);
-        nextInc = has ? activeInclude.filter(t => tagKey(t) !== key) : [...activeInclude, itemObj];
-        nextExc = activeExclude.filter(t => tagKey(t) !== key);
+        updateFilter(
+          has ? activeInclude.filter(t => tagKey(t) !== key) : [...activeInclude, itemObj],
+          activeExclude.filter(t => tagKey(t) !== key)
+        );
       }
-      updateFilter(nextInc, nextExc);
     }
 
     function snapshot() {
       return {
         id: photo().id, entryId, index, scale, offsetX, offsetY,
         controls, panel: panelVisible, film: filmOpen,
-        query: search.value, scroll: panelScroll.scrollTop, metaOpen: meta.open, selectedTag
+        query: search.value, scroll: panelScroll.scrollTop, metaOpen: meta.open,
       };
     }
 
-    const resizeObserver = typeof ResizeObserver === "function"
-      ? new ResizeObserver(() => {if (currentSession === session && !leaving) position();})
-      : null;
-    resizeObserver?.observe(stage);
+    const resizeObserver = new ResizeObserver(() => { if (currentSession === session && !leaving) position(); });
+    resizeObserver.observe(stage);
 
     function dismiss(notify = true) {
       if (currentSession !== session) return;
       currentSession = undefined;
       sequence.abort();
       countRequest?.abort();
-      resizeObserver?.disconnect();
+      resizeObserver.disconnect();
       releaseOriginals(true);
       if (window.AlbumPopover.isOpen(dialog)) window.AlbumPopover.close(false);
       panelConfirmClose?.();
       request++;
-      clearTimeout(timer);
-      clearTimeout(hideTimer);
-      clearTimeout(clickTimer);
-      clearTimeout(draftTimer);
-      clearTimeout(preloadTimer);
-      clearTimeout(feedbackTimer);
-      progressAnim?.cancel();
-      progressAnim = null;
+      cancelAnimationFrame(panRaf); panRaf = 0;
+      clearTimeout(timer); clearTimeout(hideTimer); clearTimeout(clickTimer);
+      clearTimeout(draftTimer); clearTimeout(preloadTimer); clearTimeout(feedbackTimer);
+      clearTimeout(tagSearchTimer);
+      progressAnim?.cancel(); progressAnim = null;
       animation?.cancel();
       for (const el of stage.querySelectorAll("img.av-frame")) el.remove();
-      frame = null;
-      outgoingFrame = null;
+      frame = null; outgoingFrame = null;
       events.abort();
       if (fullscreenOwned && document.fullscreenElement) document.exitFullscreen().catch(() => {});
       if (dialog.open) dialog.close();
@@ -691,7 +608,7 @@
       if (notify) options.onClose?.();
     }
 
-    const session = {snapshot, dismiss};
+    const session = { dismiss };
     currentSession = session;
 
     async function toggleFavorite() {
@@ -705,22 +622,15 @@
         const ok = await options.onFavorite(item);
         if (ok === false) report("收藏状态未能保存");
         else if (!controls) report(options.isFavorite?.(item) ? "已收藏" : "已取消收藏");
-      } catch (err) {
-        report(err.message);
-      } finally {
-        busy = false;
-        if (currentSession === activeSession) renderDock();
-      }
+      } catch (err) { report(err.message); }
+      finally { busy = false; if (currentSession === activeSession) renderDock(); }
     }
 
     function setControls(show) {
       controls = show;
       dialog.classList.toggle("av-hud-hidden", !show);
       const hidden = !show;
-      topBar.inert = hidden;
-      bottom.inert = hidden;
-      prev.inert = hidden;
-      next.inert = hidden;
+      topBar.inert = bottom.inert = prev.inert = next.inert = hidden;
       panel.inert = !panelVisible || playMode;
       if (!show && dialog.open) stage.focus({preventScroll: true});
     }
@@ -742,19 +652,18 @@
         window.AlbumPopover.open({
           anchor: trigger, container: dialog, label,
           items: choices.map(([key, name]) => ({label: name, checked: key === activeKey, run: () => choose(key)})),
-          onClose: () => {if (currentSession === session && running) activity();}
+          onClose: () => { if (currentSession === session && running) activity(); }
         });
       }, "", true, 15);
       if (!showIcon) trigger.querySelector("svg")?.remove();
-      trigger.insertAdjacentHTML("beforeend", icon("chevron", 13));
+      trigger.append(iconNode("chevron", 13));
       trigger.setAttribute("aria-haspopup", "menu");
       trigger.setAttribute("aria-expanded", "false");
       return trigger;
     }
 
     function currentZoomChoice() {
-      const nativeScale = rawScale();
-      const pct = Math.round(scale * 100);
+      const nativeScale = rawScale(), pct = Math.round(scale * 100);
       if (Math.abs(scale - 1) < .001) return {selected: "fit", label: "适屏"};
       if (Math.abs(scale - widthScale()) < .001) return {selected: "width", label: "适宽"};
       if (Math.abs(scale - nativeScale) < .001) return {selected: "raw", label: "原始像素"};
@@ -762,23 +671,17 @@
       return {selected: matchPct ? String(matchPct) : "", label: pct + "%"};
     }
     function applySessionZoom() {
-      if (!imageWidth || !imageHeight || !stage.clientWidth || !stage.clientHeight) {
-        fitFrame();
-        return;
-      }
-      fit = Math.min(stage.clientWidth / imageWidth, stage.clientHeight / imageHeight);
+      if (!imageWidth || !imageHeight || !stage.clientWidth || !stage.clientHeight) { fitFrame(); return; }
+      stageW = stage.clientWidth; stageH = stage.clientHeight;
+      fit = Math.min(stageW / imageWidth, stageH / imageHeight);
       offsetX = 0; offsetY = 0;
       if (sessionZoom.mode === "fit") scale = 1;
       else if (sessionZoom.mode === "width") {
         scale = widthScale();
-        offsetY = Math.max(0, (imageHeight * fit * scale - stage.clientHeight) / 2);
-      } else if (sessionZoom.mode === "raw") {
-        scale = rawScale();
-      } else if (sessionZoom.mode === "pct") {
-        scale = bound(sessionZoom.pct / 100, Math.min(.25, rawScale()), Math.max(8, rawScale()));
-      } else {
-        scale = bound(sessionZoom.scale || 1, Math.min(.25, rawScale()), Math.max(8, rawScale()));
-      }
+        offsetY = Math.max(0, (imageHeight * fit * scale - stageH) / 2);
+      } else if (sessionZoom.mode === "raw") scale = rawScale();
+      else if (sessionZoom.mode === "pct") scale = bound(sessionZoom.pct / 100, Math.min(.25, rawScale()), Math.max(8, rawScale()));
+      else scale = bound(sessionZoom.scale || 1, Math.min(.25, rawScale()), Math.max(8, rawScale()));
       position();
     }
     function syncZoomUI() {
@@ -791,30 +694,23 @@
       btn.setAttribute("aria-label", "缩放：" + zc.label);
     }
     function syncProgress(restart = false) {
-      progressBar.classList.remove("av-progress-active");
       if (!playMode) {
-        progressAnim?.cancel();
-        progressAnim = null;
-        progressTrack.hidden = true;
-        return;
+        progressAnim?.cancel(); progressAnim = null; progressTrack.hidden = true; return;
       }
       progressTrack.hidden = false;
       if (!running || !ready || pendingTarget !== null || refreshing || reducedMotion()) {
         if (!running || reducedMotion()) {
-          progressAnim?.cancel();
-          progressAnim = null;
-          progressBar.style.transform = "scaleX(0)";
+          progressAnim?.cancel(); progressAnim = null; progressBar.style.transform = "scaleX(0)";
         }
         return;
       }
       if (!restart && progressAnim && progressAnim.playState === "running") return;
       progressAnim?.cancel();
       const duration = Math.max(100, playCycleMs || seconds * 1000);
-      const elapsed = restart ? 0 : Math.max(0, Math.min(duration, performance.now() - playCycleStart));
-      const fromScale = elapsed / duration;
+      const elapsed = restart ? 0 : bound(performance.now() - playCycleStart, 0, duration);
       if (progressBar.animate) {
         progressAnim = progressBar.animate(
-          [{ transform: `scaleX(${fromScale})` }, { transform: "scaleX(1)" }],
+          [{ transform: `scaleX(${elapsed / duration})` }, { transform: "scaleX(1)" }],
           { duration: Math.max(50, duration - elapsed), easing: "linear", fill: "forwards" }
         );
       }
@@ -828,46 +724,37 @@
       const getZoomSelected = () => currentZoomChoice().selected;
       const zoomChoices = [["fit","适屏"],["width","适宽"],["raw","原始像素"],["125","125%"],["150","150%"],["200","200%"]];
       const showFilmToggle = items.length > 1;
-      const nextStructKey = playMode
-        ? "play"
+      const nextStructKey = playMode ? "play"
         : [Boolean(options.onFavorite), showFilmToggle, Boolean(options.onRecycle), Boolean(options.onSystemRecycle), options.recycleLabel || ""].join(":");
 
       const patchInPlace = () => {
         if (playMode) {
-          const playState = items.length === 1 && !loadMore ? "仅一张" : running ? "播放中" : "已暂停";
-          dockRefs.playStateEl.textContent = playState;
+          dockRefs.playStateEl.textContent = items.length === 1 && !loadMore ? "仅一张" : running ? "播放中" : "已暂停";
           dockRefs.playStateEl.classList.toggle("av-running", running);
-          const toggleLabel = running ? "暂停" : "继续";
-          const toggleIcon = running ? "pause" : "play";
+          const toggleLabel = running ? "暂停" : "继续", toggleIcon = running ? "pause" : "play";
           if (dockRefs.toggleBtn.dataset.tool !== toggleIcon) {
             dockRefs.toggleBtn.dataset.tool = toggleIcon;
-            dockRefs.toggleBtn.innerHTML = icon(toggleIcon, 14);
-            dockRefs.toggleBtn.append(element("span", "", toggleLabel));
+            dockRefs.toggleBtn.replaceChildren(iconNode(toggleIcon, 14), element("span", "", toggleLabel));
           } else {
-            const sp = dockRefs.toggleBtn.querySelector("span");
-            if (sp) sp.textContent = toggleLabel;
+            const sp = dockRefs.toggleBtn.querySelector("span"); if (sp) sp.textContent = toggleLabel;
           }
           setTip(dockRefs.toggleBtn, toggleLabel, "Space", { place: "top" });
           dockRefs.toggleBtn.setAttribute("aria-label", toggleLabel);
           dockRefs.toggleBtn.disabled = items.length <= 1 && !loadMore;
           const secLabel = seconds + " 秒";
-          const secSpan = dockRefs.secBtn.querySelector("span");
-          if (secSpan) secSpan.textContent = secLabel;
+          const secSpan = dockRefs.secBtn.querySelector("span"); if (secSpan) secSpan.textContent = secLabel;
           setTip(dockRefs.secBtn, "切换间隔：" + secLabel, "", { place: "top" });
           dockRefs.secBtn.setAttribute("aria-label", "切换间隔：" + secLabel);
-          syncZoomUI();
-          syncProgress(false);
+          syncZoomUI(); syncProgress(false);
           return;
         }
         if (dockRefs.favBtn) {
-          const liked = Boolean(options.isFavorite?.(photo()));
-          const favLabel = liked ? "已收藏" : "收藏";
+          const liked = Boolean(options.isFavorite?.(photo())), favLabel = liked ? "已收藏" : "收藏";
           dockRefs.favBtn.classList.toggle("av-liked", liked);
           dockRefs.favBtn.setAttribute("aria-pressed", String(liked));
           setTip(dockRefs.favBtn, liked ? "取消收藏" : "收藏", "N", { place: "top" });
           dockRefs.favBtn.setAttribute("aria-label", favLabel);
-          const sp = dockRefs.favBtn.querySelector("span");
-          if (sp) sp.textContent = favLabel;
+          const sp = dockRefs.favBtn.querySelector("span"); if (sp) sp.textContent = favLabel;
           dockRefs.favBtn.disabled = busy;
         }
         dockRefs.tagsBtn.classList.toggle("is-active", panelVisible);
@@ -877,16 +764,10 @@
           dockRefs.filmBtn.classList.toggle("is-active", filmOpen);
           dockRefs.filmBtn.setAttribute("aria-pressed", String(filmOpen));
         }
-        syncZoomUI();
-        syncTagCountBadge();
-        syncProgress(false);
+        syncZoomUI(); syncTagCountBadge(); syncProgress(false);
       };
 
-      if (dockStructKey === nextStructKey && dock.childElementCount > 0) {
-        patchInPlace();
-        return;
-      }
-
+      if (dockStructKey === nextStructKey && dock.childElementCount > 0) { patchInPlace(); return; }
       if (window.AlbumPopover.isOpen(dialog)) window.AlbumPopover.close(false);
       const focusedTool = dock.contains(document.activeElement) && document.activeElement.matches(":focus-visible") && document.activeElement.dataset.tool;
       if (focusedTool) queueMicrotask(() => {
@@ -901,51 +782,27 @@
         const playStateEl = element("span", "av-play-state", "");
         const toggleBtn = button("暂停", "pause", togglePlay, "", true, 14, "Space");
         const secBtn = popup(seconds + " 秒", "clock", [[3,"3 秒"],[5,"5 秒"],[10,"10 秒"]], () => seconds, value => {
-          seconds = value;
-          options.onSeconds?.(value);
-          if (running) schedule();
-          renderDock();
+          seconds = value; options.onSeconds?.(value); if (running) schedule(); renderDock();
         }, false);
         const zoomBtn = popup(zc.label, "zoom", zoomChoices, getZoomSelected, changeView, false);
-        bar.append(
-          playStateEl,
-          toggleBtn,
-          element("span", "av-divider"),
-          secBtn,
-          element("span", "av-divider"),
-          zoomBtn,
-          element("span", "av-divider"),
-          button("退出播放", "x", goBack, "", true, 13, "Esc")
-        );
+        bar.append(playStateEl, toggleBtn, element("span", "av-divider"), secBtn, element("span", "av-divider"),
+          zoomBtn, element("span", "av-divider"), button("退出播放", "x", goBack, "", true, 13, "Esc"));
         dock.append(bar);
-        dockRefs.playStateEl = playStateEl;
-        dockRefs.toggleBtn = toggleBtn;
-        dockRefs.secBtn = secBtn;
-        dockRefs.favBtn = null;
-        dockRefs.filmBtn = null;
+        Object.assign(dockRefs, { playStateEl, toggleBtn, secBtn, favBtn: null, filmBtn: null });
         patchInPlace();
         return;
       }
 
       const grid = element("div", "av-footer-grid");
-      const leftSpacer = element("div", "av-dock-left");
-      leftSpacer.setAttribute("aria-hidden", "true");
-
+      const leftSpacer = element("div", "av-dock-left"); leftSpacer.setAttribute("aria-hidden", "true");
       const center = element("div", "av-dock-center");
       let favBtn = null;
-      if (options.onFavorite) {
-        favBtn = button("收藏", "heart", toggleFavorite, "", true, 15, "N");
-        center.append(favBtn);
-      }
-
+      if (options.onFavorite) { favBtn = button("收藏", "heart", toggleFavorite, "", true, 15, "N"); center.append(favBtn); }
       const tagsBtn = button("标签", "tags", e => setPanel(!panelVisible, e.detail === 0, true), panelVisible ? "is-active" : "", true, 15, "M");
       tagsBtn.setAttribute("aria-expanded", String(panelVisible));
-      const countBadge = element("span", "av-tag-count");
-      tagsBtn.append(countBadge);
+      tagsBtn.append(element("span", "av-tag-count"));
       center.append(tagsBtn, element("span", "av-divider"));
-
-      const zoomBtn = popup(zc.label, "zoom", zoomChoices, getZoomSelected, changeView, false);
-      center.append(zoomBtn);
+      center.append(popup(zc.label, "zoom", zoomChoices, getZoomSelected, changeView, false));
       const playButton = button("播放", "play", beginPlay, "", true, 14, "F5");
       setTip(playButton, "幻灯片播放", "F5", { place: "top" });
       center.append(playButton);
@@ -953,47 +810,24 @@
       const right = element("div", "av-dock-right");
       let filmBtn = null;
       if (showFilmToggle) {
-        filmBtn = button("缩略胶片条", "film", () => {
-          filmOpen = !filmOpen;
-          renderFilm();
-          renderDock();
-        }, "av-btn-icon" + (filmOpen ? " is-active" : ""), false, 15);
+        filmBtn = button("缩略胶片条", "film", () => { filmOpen = !filmOpen; renderFilm(); renderDock(); },
+          "av-btn-icon" + (filmOpen ? " is-active" : ""), false, 15);
         right.append(filmBtn);
       }
       if (options.onRecycle || options.onSystemRecycle) {
         if (showFilmToggle) right.append(element("span", "av-divider"));
         const isRestore = options.recycleLabel === "恢复";
         if (options.onRecycle) {
-          const trashBtn = button(
-            isRestore ? "恢复照片" : "移入回收站",
-            isRestore ? "replay" : "trash",
-            recycle,
-            "av-btn-icon" + (isRestore ? "" : " av-danger"),
-            false,
-            15,
-            options.onSystemRecycle ? "" : "Del"
-          );
-          right.append(trashBtn);
+          right.append(button(isRestore ? "恢复照片" : "移入回收站", isRestore ? "replay" : "trash", recycle,
+            "av-btn-icon" + (isRestore ? "" : " av-danger"), false, 15, options.onSystemRecycle ? "" : "Del"));
         }
         if (options.onSystemRecycle) {
-          right.append(button(
-            "移至系统回收站",
-            "trash",
-            systemRecycle,
-            "av-btn-icon av-danger",
-            false,
-            15,
-            "Del"
-          ));
+          right.append(button("移至系统回收站", "trash", systemRecycle, "av-btn-icon av-danger", false, 15, "Del"));
         }
       }
-
       grid.append(leftSpacer, center, right);
       dock.append(grid);
-      dockRefs.favBtn = favBtn;
-      dockRefs.tagsBtn = tagsBtn;
-      dockRefs.playButton = playButton;
-      dockRefs.filmBtn = filmBtn;
+      Object.assign(dockRefs, { favBtn, tagsBtn, playButton, filmBtn });
       patchInPlace();
     }
 
@@ -1002,32 +836,18 @@
       const show = filmOpen && !playMode && items.length > 1;
       filmWrap.hidden = !show;
       dialog.classList.toggle("av-film-open", show);
-      if (!show) {
-        film.replaceChildren();
-        filmNodes.clear();
-        return;
-      }
+      if (!show) { film.replaceChildren(); filmNodes.clear(); return; }
       const first = Math.max(0, Math.min(index - 4, items.length - 9));
       const slice = items.slice(first, first + 9);
       const wantIds = new Set(slice.map(item => item.id));
-      for (const [id, btn] of filmNodes) {
-        if (!wantIds.has(id)) {
-          btn.remove();
-          filmNodes.delete(id);
-        }
-      }
+      for (const [id, btn] of filmNodes) { if (!wantIds.has(id)) { btn.remove(); filmNodes.delete(id); } }
       const ordered = [];
       for (let i = 0; i < slice.length; i++) {
-        const item = slice[i];
-        const position = first + i;
+        const item = slice[i], position = first + i;
         let thumb = filmNodes.get(item.id);
         if (!thumb) {
-          thumb = element("button");
-          thumb.type = "button";
-          const img = element("img");
-          img.alt = "";
-          img.draggable = false;
-          img.src = item.thumb || item.src;
+          thumb = element("button"); thumb.type = "button";
+          const img = element("img"); img.alt = ""; img.draggable = false; img.src = item.thumb || item.src;
           thumb.append(img);
           thumb.onclick = async e => {
             if (e.detail > 0) dialog.focus({preventScroll: true});
@@ -1035,14 +855,12 @@
             const {signal} = sequence;
             if (refreshing) await refreshing;
             if (signal.aborted || leaving) return;
-            const clicked = thumb._item;
-            const target = items.findIndex(row => row.id === clicked.id);
-            if (target >= 0 && index !== target) {navDir = target > index ? 1 : -1; load(target);}
+            const target = items.findIndex(row => row.id === thumb._item.id);
+            if (target >= 0 && index !== target) { navDir = target > index ? 1 : -1; load(target); }
           };
           filmNodes.set(item.id, thumb);
         } else {
-          const img = thumb.firstElementChild;
-          const desiredSrc = item.thumb || item.src;
+          const img = thumb.firstElementChild, desiredSrc = item.thumb || item.src;
           if (img && img.getAttribute("src") !== desiredSrc) img.src = desiredSrc;
         }
         thumb._item = item;
@@ -1054,8 +872,7 @@
       const sameOrder = film.children.length === ordered.length && ordered.every((n, i) => film.children[i] === n);
       if (!sameOrder) {
         for (let i = 0; i < ordered.length; i++) {
-          const node = ordered[i];
-          if (film.children[i] !== node) film.insertBefore(node, film.children[i] || null);
+          if (film.children[i] !== ordered[i]) film.insertBefore(ordered[i], film.children[i] || null);
         }
       }
       const active = film.querySelector('[aria-current="true"]');
@@ -1074,198 +891,166 @@
         count.textContent = loadPrevious
           ? (typeof totalCount === "number" ? "共 " + fmtCount(effectiveTotal) + " 张" : "附近已载入 " + fmtCount(items.length) + " 张")
           : fmtCount(index + 1) + " / " + fmtCount(effectiveTotal);
-      }
-      else count.textContent = items.length ? "当前照片不在筛选结果中" : "无匹配照片";
+      } else count.textContent = items.length ? "当前照片不在筛选结果中" : "无匹配照片";
       const backLabel = playMode ? "退出播放" : "返回相册";
       setTip(back, backLabel, "Esc", { place: "bottom" });
       back.setAttribute("aria-label", backLabel);
       fullscreen.hidden = !document.fullscreenEnabled;
-      const isFull = Boolean(document.fullscreenElement);
-      const fsLabel = isFull ? "退出全屏" : "全屏";
+      const isFull = Boolean(document.fullscreenElement), fsLabel = isFull ? "退出全屏" : "全屏";
       setTip(fullscreen, fsLabel, isFull ? "Esc" : "", { place: "bottom" });
       fullscreen.setAttribute("aria-label", fsLabel);
-      fullscreen.innerHTML = icon(isFull ? "shrink" : "screen", 15);
+      fullscreen.replaceChildren(iconNode(isFull ? "shrink" : "screen", 15));
       const empty = !items.length && !refreshing && !refreshFailed;
       prev.disabled = empty || (playMode ? (items.length <= 1 && !loadPrevious) : (index === 0 && !loadPrevious));
       next.disabled = empty || (playMode ? (items.length <= 1 && !loadMore) : (index >= 0 && index === items.length - 1 && !loadMore));
     }
 
-    function focusTag(name) {
-      [...get("groups").querySelectorAll("button.av-tag-main")].find(btn => btn.dataset.tagName === name)?.focus({preventScroll: true});
-    }
+    // Delegated click handler for all tag rows in the side inspector (0 per-row listeners).
+    groupsEl.addEventListener("click", async e => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      const row = btn.closest(".av-tag-row");
+      const record = row?._record;
+      if (!record) return;
+      if (btn.classList.contains("av-tag-main")) {
+        if (options.onApplyFilter) applyImmediateFilterToggle(record, false);
+        return;
+      }
+      const act = btn.dataset.act;
+      if (!act) return;
+      e.stopPropagation();
+      if (e.detail > 0) dialog.focus({preventScroll: true});
+      const item = photo();
+      if (act === "inc") { applyImmediateFilterToggle(record, false); return; }
+      if (act === "exc") { applyImmediateFilterToggle(record, true); return; }
+      if (act === "star") {
+        if (busy) return;
+        busy = true; btn.disabled = true;
+        try {
+          if (await options.onTagBookmark(item, record) === false) { report("标签收藏未能保存"); return; }
+          details.delete(item);
+          if (currentSession === session && photo() === item) {
+            const msg = record.bookmarked ? "已取消收藏标签" : "已收藏标签";
+            updateDetails(undefined, true);
+            report(msg);
+          }
+        } catch (err) { report(err.message); }
+        finally { busy = false; btn.disabled = false; }
+      } else if (act === "del") {
+        if (busy || panelConfirmClose) return;
+        const confirmed = await confirmPanelTagDelete(record);
+        if (!confirmed || currentSession !== session || photo() !== item) return;
+        busy = true; btn.disabled = true;
+        try {
+          const action = record.source === "manual" ? "tag_clear" : "tag_block";
+          if (await editTag(item, record.id || record.name, action) === false) { report("标签修改未能保存"); return; }
+          if (currentSession === session && photo() === item) {
+            updateDetails(undefined, true);
+            report(record.source === "manual" ? "已移除人工标签" : "已在该图屏蔽此标签");
+          }
+        } catch (err) { report(err.message); }
+        finally { busy = false; btn.disabled = false; }
+      }
+    });
+
+    const fallbackOrder = [
+      "裸露", "性行为", "性交体位", "调教与束缚", "配对与关系", "性癖与题材",
+      "贴身与制服", "日常服装", "身体部位", "人物属性", "外貌与神态", "姿态与动作",
+      "构图与画面", "场景与物品", "元信息", "角色与作品", "其他"
+    ];
 
     function renderTags() {
-      const item = photo(), groups = get("groups");
-      const priorFocus = groups.contains(document.activeElement) && document.activeElement.dataset.tagName;
+      const item = photo();
       const needle = search.value.trim().toLocaleLowerCase();
-      const tags = item.tagRecords || Array.from(new Set(item.tags || []), name => ({name}));
-      groups.replaceChildren();
+      const incKeys = new Set(activeInclude.map(tagKey));
+      const excKeys = new Set(activeExclude.map(tagKey));
+      const tagsKey = JSON.stringify([item.id, item.detailsVersion ?? -1, item.tagRecords?.length ?? 0, needle, [...incKeys], [...excKeys]]);
+      if (tagsKey === lastTagsKey) return;
+      lastTagsKey = tagsKey;
 
-      const fallbackOrder = [
-        "裸露", "性行为", "性交体位", "调教与束缚", "配对与关系", "性癖与题材",
-        "贴身与制服", "日常服装", "身体部位", "人物属性", "外貌与神态", "姿态与动作",
-        "构图与画面", "场景与物品", "元信息", "角色与作品", "其他"
-      ];
-      const baseOrder = Array.isArray(item.categoryOrder) && item.categoryOrder.length
-        ? item.categoryOrder
-        : fallbackOrder;
-      const visible = tags.filter(tag => (tag.name + " " + (tag.id || "")).toLocaleLowerCase().includes(needle));
+      const priorFocus = groupsEl.contains(document.activeElement) && document.activeElement.dataset.tagName;
+      const tags = item.tagRecords || Array.from(new Set(item.tags || []), name => ({name}));
+      const baseOrder = Array.isArray(item.categoryOrder) && item.categoryOrder.length ? item.categoryOrder : fallbackOrder;
+      const orderRank = new Map(baseOrder.map((c, i) => [c, i]));
+      const visible = needle ? tags.filter(tag => (tag.name + " " + (tag.id || "")).toLocaleLowerCase().includes(needle)) : tags;
       const sections = new Map();
       for (const tag of visible) {
         const label = tag.category || "其他";
-        if (!sections.has(label)) sections.set(label, []);
-        sections.get(label).push(tag);
+        let arr = sections.get(label);
+        if (!arr) { arr = []; sections.set(label, arr); }
+        arr.push(tag);
       }
-      const rankOf = cat => {
-        const idx = baseOrder.indexOf(cat);
-        if (idx >= 0) return idx;
-        return cat === "其他" ? Number.MAX_SAFE_INTEGER : baseOrder.length;
-      };
+      const rankOf = cat => orderRank.get(cat) ?? (cat === "其他" ? Number.MAX_SAFE_INTEGER : baseOrder.length);
       const order = [...sections.keys()].sort((a, b) => rankOf(a) - rankOf(b) || a.localeCompare(b, "zh-Hans"));
+      const hasFilterCtrl = Boolean(options.onApplyFilter);
+      const hasRemove = Boolean(options.onTagEdit);
+      const frag = document.createDocumentFragment();
+
       for (const label of order) {
         const records = sections.get(label);
         if (!records?.length) continue;
         const group = element("section", "av-group"), heading = element("h3");
         heading.append(element("span", "", label), element("span", "av-group-count", String(records.length)));
         const list = element("div", "av-tag-list");
-        records.forEach(record => {
-          const tag = record.name;
-          const rKey = tagKey(record);
-          const inInc = activeInclude.some(t => tagKey(t) === rKey);
-          const inExc = activeExclude.some(t => tagKey(t) === rKey);
+        for (const record of records) {
+          const tag = record.name, rKey = tagKey(record);
+          const inInc = incKeys.has(rKey), inExc = excKeys.has(rKey);
           const pct = typeof record.score === "number" ? Math.round(record.score * 100) : null;
-          const tier = record.source === "manual" || record.bookmarked || (pct !== null && pct >= 85)
-            ? "is-high"
-            : pct === null || pct >= 65
-              ? "is-mid"
-              : "is-low";
+          const tier = record.source === "manual" || record.bookmarked || (pct !== null && pct >= 85) ? "is-high"
+            : pct === null || pct >= 65 ? "is-mid" : "is-low";
           const row = element("div", "av-tag-row " + tier + (inInc ? " is-inc" : inExc ? " is-exc" : ""));
+          row._record = record;
           const main = element("button", "av-tag-main", tag);
-          main.type = "button";
-          main.dataset.tagName = tag;
-          main.disabled = !options.onTag && !options.onApplyFilter;
-          main.onclick = () => {
-            if (options.onApplyFilter) {
-              applyImmediateFilterToggle(record, false);
-              return;
-            }
-            if (!options.onTag) return;
-            selectedTag = tag;
-            const state = snapshot(), cur = photo();
-            leaveForFilter(() => options.onTag(tag, cur, state, record));
-          };
+          main.type = "button"; main.dataset.tagName = tag; main.disabled = !hasFilterCtrl;
           row.append(main);
 
           const trail = element("div", "av-tag-trail");
-          if (inInc || inExc) {
-            trail.append(element("span", "av-tag-mark " + (inInc ? "is-inc" : "is-exc"), inInc ? "+" : "−"));
-          }
-          if (record.source === "manual") {
-            trail.append(element("span", "av-tag-manual", "人工"));
-          } else if (pct !== null) {
-            trail.append(element("span", "av-tag-score", pct + "%"));
-          }
+          if (inInc || inExc) trail.append(element("span", "av-tag-mark " + (inInc ? "is-inc" : "is-exc"), inInc ? "+" : "−"));
+          if (record.source === "manual") trail.append(element("span", "av-tag-manual", "人工"));
+          else if (pct !== null) trail.append(element("span", "av-tag-score", pct + "%"));
 
-          const hasFilterCtrl = Boolean(options.onApplyFilter);
           const hasBookmark = Boolean(options.onTagBookmark && record.id);
-          const hasRemove = Boolean(options.onTagEdit);
           if (hasFilterCtrl || hasBookmark || hasRemove) {
             const acts = element("span", "av-tag-actions");
+            const mkAct = (cls, sym, sz, actName, aria, pressed) => {
+              const b = element("button", "av-tag-act" + (cls ? " " + cls : ""));
+              b.type = "button"; b.dataset.act = actName; b.setAttribute("aria-label", aria);
+              if (pressed !== undefined) b.setAttribute("aria-pressed", String(pressed));
+              b.append(iconNode(sym, sz));
+              return b;
+            };
             if (hasFilterCtrl) {
-              const incBtn = element("button", "av-tag-act" + (inInc ? " is-filter-on" : ""));
-              incBtn.type = "button";
-              incBtn.innerHTML = icon("plus", 12);
-              incBtn.setAttribute("aria-pressed", String(inInc));
-              incBtn.setAttribute("aria-label", inInc ? "取消叠加筛选" : "叠加筛选");
-              incBtn.onclick = e => {
-                e.stopPropagation();
-                if (e.detail > 0) dialog.focus({preventScroll: true});
-                applyImmediateFilterToggle(record, false);
-              };
-              const excBtn = element("button", "av-tag-act" + (inExc ? " is-filter-exc" : ""));
-              excBtn.type = "button";
-              excBtn.innerHTML = icon("minus", 12);
-              excBtn.setAttribute("aria-pressed", String(inExc));
-              excBtn.setAttribute("aria-label", inExc ? "取消排除" : "排除此标签");
-              excBtn.onclick = e => {
-                e.stopPropagation();
-                if (e.detail > 0) dialog.focus({preventScroll: true});
-                applyImmediateFilterToggle(record, true);
-              };
-              acts.append(incBtn, excBtn);
+              acts.append(
+                mkAct(inInc ? "is-filter-on" : "", "plus", 12, "inc", inInc ? "取消叠加筛选" : "叠加筛选", inInc),
+                mkAct(inExc ? "is-filter-exc" : "", "minus", 12, "exc", inExc ? "取消排除" : "排除此标签", inExc)
+              );
             }
-            if (hasBookmark) {
-              const star = element("button", "av-tag-act" + (record.bookmarked ? " is-bookmarked" : ""));
-              star.type = "button";
-              star.innerHTML = icon("star", 13);
-              star.setAttribute("aria-label", record.bookmarked ? "取消收藏此标签" : "收藏此标签");
-              star.onclick = async e => {
-                e.stopPropagation();
-                if (e.detail > 0) dialog.focus({preventScroll: true});
-                if (busy) return;
-                busy = true; star.disabled = true;
-                try {
-                  if (await options.onTagBookmark(item, record) === false) {report("标签收藏未能保存"); return;}
-                  details.delete(item);
-                  if (currentSession === session && photo() === item) {
-                    const msg = record.bookmarked ? "已取消收藏标签" : "已收藏标签";
-                    updateDetails(undefined, true);
-                    report(msg);
-                  }
-                } catch (err) {report(err.message);}
-                finally {busy = false; star.disabled = false;}
-              };
-              acts.append(star);
-            }
-            if (hasRemove) {
-              const del = element("button", "av-tag-act is-remove");
-              del.type = "button";
-              del.innerHTML = icon("trash", 13);
-              const action = record.source === "manual" ? "tag_clear" : "tag_block";
-              del.setAttribute("aria-label", record.source === "manual" ? "移除此人工标签" : "在这张图屏蔽此标签");
-              del.onclick = async e => {
-                e.stopPropagation();
-                if (e.detail > 0) dialog.focus({preventScroll: true});
-                if (busy || panelConfirmClose) return;
-                const confirmed = await confirmPanelTagDelete(record);
-                if (!confirmed || currentSession !== session || photo() !== item) return;
-                busy = true; del.disabled = true;
-                try {
-                  if (await editTag(item, record.id || tag, action) === false) {report("标签修改未能保存"); return;}
-                  if (currentSession === session && photo() === item) {
-                    updateDetails(undefined, true);
-                    report(record.source === "manual" ? "已移除人工标签" : "已在该图屏蔽此标签");
-                  }
-                } catch (err) {report(err.message);}
-                finally {busy = false; del.disabled = false;}
-              };
-              acts.append(del);
-            }
+            if (hasBookmark) acts.append(mkAct(record.bookmarked ? "is-bookmarked" : "", "star", 13, "star", record.bookmarked ? "取消收藏此标签" : "收藏此标签"));
+            if (hasRemove) acts.append(mkAct("is-remove", "trash", 13, "del", record.source === "manual" ? "移除此人工标签" : "在这张图屏蔽此标签"));
             trail.append(acts);
           }
-
           row.append(trail);
           list.append(row);
-        });
+        }
         group.append(heading, list);
-        groups.append(group);
+        frag.append(group);
       }
       if (!sections.size) {
         const loading = Boolean(options.loadDetails && !item.detailsVersion && !item.tagRecords);
-        groups.append(element("p", "av-empty", needle ? "没有匹配的标签" : loading ? "正在读取标签…" : "这张照片还没有标签"));
+        frag.append(element("p", "av-empty", needle ? "没有匹配的标签" : loading ? "正在读取标签…" : "这张照片还没有标签"));
       }
-      if (priorFocus) focusTag(priorFocus);
-      const info = meta.querySelector("dl");
-      info.replaceChildren();
+      groupsEl.replaceChildren(frag);
+      if (priorFocus) [...groupsEl.querySelectorAll("button.av-tag-main")].find(btn => btn.dataset.tagName === priorFocus)?.focus({preventScroll: true});
+
       const ext = (item.title.match(/\.([A-Za-z0-9]+)$/) || [])[1];
       const format = (item.format || ext || "").toUpperCase();
       const dims = item.w && item.h ? item.w + " × " + item.h : "";
       metaBrief.textContent = [format, dims, item.sizeLabel].filter(Boolean).join(" · ") || "文件信息";
-      const fields = [["文件名", item.title], ["文件夹", item.folder],
-        ["尺寸", dims ? dims + " px" : ""], ["格式", format], ["大小", item.sizeLabel]];
-      for (const [key, value] of fields) {
-        if (value) info.append(element("dt", "", key), element("dd", "", value));
+      const metaFrag = document.createDocumentFragment();
+      for (const [k, v] of [["文件名", item.title], ["文件夹", item.folder], ["尺寸", dims ? dims + " px" : ""], ["格式", format], ["大小", item.sizeLabel]]) {
+        if (v) metaFrag.append(element("dt", "", k), element("dd", "", v));
       }
+      metaDl.replaceChildren(metaFrag);
     }
 
     function setPanel(visible, focusSearch = false, persist = true) {
@@ -1273,18 +1058,14 @@
       if (persist && !playMode) rememberedPanelOpen = visible;
       panel.inert = !visible || playMode;
       dialog.classList.toggle("av-panel-open", visible);
-      if (visible) {syncFilterBar(); renderTags(); updateDetails();}
+      if (visible) { syncFilterBar(); renderTags(); updateDetails(); }
       else {
-        panelConfirmClose?.();
-        setAddOpen(false);
+        panelConfirmClose?.(); setAddOpen(false);
         if (panel.contains(document.activeElement)) dialog.focus({preventScroll: true});
       }
       renderDock();
-      requestAnimationFrame(() => {if (currentSession === session && !leaving) position();});
-      if (focusSearch) {
-        const target = visible ? search : dock.querySelector('[aria-label="标签"]');
-        target?.focus({preventScroll: true});
-      }
+      requestAnimationFrame(() => { if (currentSession === session && !leaving) position(); });
+      if (focusSearch) (visible ? search : dock.querySelector('[aria-label="标签"]'))?.focus({preventScroll: true});
     }
 
     function resetDetails() {
@@ -1293,50 +1074,62 @@
       setAddOpen(false);
       meta.open = false;
       panelScroll.scrollTop = 0;
-      selectedTag = null;
+      lastTagsKey = "";
     }
 
     function restore(saved) {
-      if (saved.preserveSessionZoom) {
-        applySessionZoom();
-      } else {
-        scale = saved.scale ?? 1;
-        offsetX = saved.offsetX ?? 0;
-        offsetY = saved.offsetY ?? 0;
+      if (saved.preserveSessionZoom) applySessionZoom();
+      else {
+        scale = saved.scale ?? 1; offsetX = saved.offsetX ?? 0; offsetY = saved.offsetY ?? 0;
         sessionZoom = Math.abs(scale - 1) < .005 ? {mode: "fit", scale: 1} : {mode: "custom", scale};
       }
       search.value = saved.query || "";
       meta.open = Boolean(saved.metaOpen);
       filmOpen = Boolean(saved.film);
-      selectedTag = saved.selectedTag || null;
       setPanel(Boolean(saved.panel), false, false);
       panelScroll.scrollTop = saved.scroll || 0;
-      if (panelVisible && selectedTag) focusTag(selectedTag);
       setControls(saved.controls !== false);
       renderFilm();
     }
 
-    function position() {
-      if (!frame || !imageWidth || !imageHeight || !stage.clientWidth || !stage.clientHeight) return;
-      fit = Math.min(stage.clientWidth / imageWidth, stage.clientHeight / imageHeight);
-      const width = imageWidth * fit, height = imageHeight * fit;
-      const scaledW = width * scale, scaledH = height * scale;
-      const slackX = Math.min(stage.clientWidth * 0.25, scaledW * 0.45);
-      const slackY = Math.min(stage.clientHeight * 0.25, scaledH * 0.45);
-      const limitX = Math.abs(scaledW - stage.clientWidth) / 2 + slackX;
-      const limitY = Math.abs(scaledH - stage.clientHeight) / 2 + slackY;
+    function applyTransformOnly() {
+      if (!frame || !imageWidth || !imageHeight || !stageW || !stageH) return;
+      const scaledW = imageWidth * fit * scale, scaledH = imageHeight * fit * scale;
+      const limitX = Math.abs(scaledW - stageW) / 2 + Math.min(stageW * 0.25, scaledW * 0.45);
+      const limitY = Math.abs(scaledH - stageH) / 2 + Math.min(stageH * 0.25, scaledH * 0.45);
       offsetX = bound(offsetX, -limitX, limitX);
       offsetY = bound(offsetY, -limitY, limitY);
+      frame.style.transform = "translate(-50%, -50%) translate(" + offsetX + "px," + offsetY + "px) scale(" + scale + ")";
+    }
+
+    function position() {
+      if (!frame || !imageWidth || !imageHeight) return;
+      stageW = stage.clientWidth; stageH = stage.clientHeight;
+      if (!stageW || !stageH) return;
+      fit = Math.min(stageW / imageWidth, stageH / imageHeight);
+      const width = imageWidth * fit, height = imageHeight * fit;
+      applyTransformOnly();
       const snapped = Math.abs(scale - 1) < .001 && Math.abs(offsetX) < .5 && Math.abs(offsetY) < .5;
       frame.style.width = (snapped ? Math.round(width) : width) + "px";
       frame.style.height = (snapped ? Math.round(height) : height) + "px";
-      frame.style.transform = "translate(-50%, -50%) translate(" + offsetX + "px," + offsetY + "px) scale(" + scale + ")";
       stage.classList.toggle("av-zoomed", ready);
     }
 
-    function fitFrame() {scale = 1; offsetX = 0; offsetY = 0; position();}
-    function rawScale() {return 1 / (fit * (window.devicePixelRatio || 1));}
-    function widthScale() {return imageWidth ? stage.clientWidth / (imageWidth * fit) : 1;}
+    function schedulePosition(transformOnly = false) {
+      if (!transformOnly) panPendingFull = true;
+      if (panRaf) return;
+      panRaf = requestAnimationFrame(() => {
+        panRaf = 0;
+        const full = panPendingFull;
+        panPendingFull = false;
+        if (full || !stageW) position();
+        else applyTransformOnly();
+      });
+    }
+
+    function fitFrame() { scale = 1; offsetX = 0; offsetY = 0; position(); }
+    function rawScale() { return 1 / (fit * (window.devicePixelRatio || 1)); }
+    function widthScale() { return imageWidth ? (stageW || stage.clientWidth) / (imageWidth * fit) : 1; }
 
     function animateZoom(run) {
       const before = frame && !reducedMotion() ? getComputedStyle(frame).transform : "";
@@ -1355,34 +1148,29 @@
       animation?.cancel();
       animateZoom(() => {
         fitFrame();
-        if (value === "raw") {
-          scale = rawScale();
-          sessionZoom = {mode: "raw", scale};
-        } else if (value === "width") {
+        if (value === "raw") { scale = rawScale(); sessionZoom = {mode: "raw", scale}; }
+        else if (value === "width") {
           scale = widthScale();
-          offsetY = Math.max(0, (imageHeight * fit * scale - stage.clientHeight) / 2);
+          offsetY = Math.max(0, (imageHeight * fit * scale - stageH) / 2);
           sessionZoom = {mode: "width", scale};
         } else if (value === "125" || value === "150" || value === "200") {
           scale = bound(Number(value) / 100, Math.min(.25, rawScale()), Math.max(8, rawScale()));
           sessionZoom = {mode: "pct", pct: Number(value)};
-        } else {
-          sessionZoom = {mode: "fit", scale: 1};
-        }
+        } else sessionZoom = {mode: "fit", scale: 1};
         position();
       });
       renderDock();
     }
 
-    function zoomAt(factor, clientX, clientY) {
+    function zoomAt(factor, clientX, clientY, deferDom = false) {
       if (!ready) return;
       animation?.cancel();
       removeStaleFrames(frame);
       const rect = stage.getBoundingClientRect(), before = scale;
+      stageW = rect.width; stageH = rect.height;
       scale = bound(factor, Math.min(.25, rawScale()), Math.max(8, rawScale()));
       if (Math.abs(scale - 1) < .005) {
-        scale = 1;
-        offsetX = 0;
-        offsetY = 0;
+        scale = 1; offsetX = 0; offsetY = 0;
         sessionZoom = {mode: "fit", scale: 1};
       } else {
         const ratio = scale / before, x = clientX - rect.left - rect.width / 2, y = clientY - rect.top - rect.height / 2;
@@ -1390,26 +1178,21 @@
         offsetY = y - (y - offsetY) * ratio;
         sessionZoom = {mode: "custom", scale};
       }
-      position();
+      if (deferDom) schedulePosition(true); else position();
       syncZoomUI();
     }
 
     function removeStaleFrames(keepEl) {
-      for (const el of stage.querySelectorAll("img.av-frame")) {
-        if (el !== keepEl) el.remove();
-      }
+      for (const el of stage.querySelectorAll("img.av-frame")) { if (el !== keepEl) el.remove(); }
       if (outgoingFrame && outgoingFrame !== keepEl) outgoingFrame = null;
       flushDeferredRevokes();
     }
 
     function arrival(fromTile, dissolve = false) {
-      const dir = navDir;
-      navDir = 0;
+      const dir = navDir; navDir = 0;
       const wasOpening = dialog.classList.contains("av-opening");
       if (reducedMotion() || !frame?.animate) {
-        dialog.classList.remove("av-opening");
-        removeStaleFrames(frame);
-        return;
+        dialog.classList.remove("av-opening"); removeStaleFrames(frame); return;
       }
       const dest = frame.getBoundingClientRect(), src = options.sourceElement?.getBoundingClientRect();
       if (fromTile && src?.width > 0 && src?.height > 0 && dest.width > 0) {
@@ -1422,79 +1205,51 @@
         const cropY = Math.max(0, (100 - src.height / (ratio * dest.height) * 100) / 2);
         dialog.animate([{backgroundColor: "transparent"}, {backgroundColor: "#08080a"}], {duration: 240, easing: "cubic-bezier(.22, 1, .36, 1)"});
         if (controls) {
-          topVeil.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 40, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
-          topBar.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 40, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
-          bottomVeil.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 40, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
-          bottom.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 40, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
+          for (const node of [topVeil, topBar, bottomVeil, bottom]) {
+            node.animate([{opacity: 0}, {opacity: 1}], {duration: 220, delay: 40, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards"});
+          }
         }
-        if (panelVisible) {
-          panel.animate([{opacity: 0, transform: "translateX(16px)"}, {opacity: 1, transform: "none"}], {duration: 240, easing: "cubic-bezier(.22, 1, .36, 1)"});
-        }
+        if (panelVisible) panel.animate([{opacity: 0, transform: "translateX(16px)"}, {opacity: 1, transform: "none"}], {duration: 240, easing: "cubic-bezier(.22, 1, .36, 1)"});
         animation = frame.animate(
           [{transform: "translate(-50%,-50%) translate(" + dx + "px," + dy + "px) scale(" + ratio + ")", clipPath: "inset(" + cropY + "% " + cropX + "%)"},
            {transform: frame.style.transform, clipPath: "inset(0%)"}],
           {duration: 240, easing: "cubic-bezier(.2,.75,.25,1)"}
         );
       } else if (wasOpening) {
-        removeStaleFrames(frame);
-        dialog.classList.remove("av-opening");
+        removeStaleFrames(frame); dialog.classList.remove("av-opening");
         dialog.animate([{opacity: 0}, {opacity: 1}], {duration: 200, easing: "cubic-bezier(.22, 1, .36, 1)"});
-      } else if (dissolve && outgoingFrame) {
-        dialog.classList.remove("av-opening");
-        const old = outgoingFrame;
-        outgoingFrame = null;
-        // 旧图前 40% 保持 opacity:1 垫底防漏黑，后半段平滑淡出以柔和消除不同画幅边缘
-        const oldFade = old.animate(
-          [{opacity: 1}, {opacity: 1, offset: .4}, {opacity: 0}],
-          {duration: 340, easing: "linear", fill: "forwards"}
-        );
-        const zoomStart = Math.abs(scale - 1) < .001 ? " scale(1.014)" : "";
-        animation = frame.animate(
-          [{opacity: 0, transform: frame.style.transform + zoomStart}, {opacity: 1, transform: frame.style.transform}],
-          {duration: 340, easing: "cubic-bezier(.22, 1, .36, 1)"}
-        );
-        Promise.allSettled([animation.finished, oldFade.finished]).finally(() => {
-          old.remove();
-          flushDeferredRevokes();
-        });
       } else if (outgoingFrame) {
         dialog.classList.remove("av-opening");
-        const old = outgoingFrame;
-        outgoingFrame = null;
-        const cs = getComputedStyle(dialog);
-        const num = (name, fallback) => { const v = parseFloat(cs.getPropertyValue(name)); return Number.isFinite(v) && v > 0 ? v : fallback; };
-        const pageMs = Math.min(220, num('--av-page-ms', 210)), pageShift = Math.min(20, num('--av-page-shift', 18));
-        const slide = dir ? " translateX(" + (dir * pageShift) + "px)" : "";
-        const oldFade = old.animate(
-          [{opacity: 1}, {opacity: 1, offset: .42}, {opacity: 0}],
-          {duration: pageMs, easing: "linear", fill: "forwards"}
-        );
+        const old = outgoingFrame; outgoingFrame = null;
+        let dur = 340, offset = .4, extraTransform = Math.abs(scale - 1) < .001 ? " scale(1.014)" : "";
+        if (!dissolve) {
+          const cs = getComputedStyle(dialog);
+          const num = (name, fallback) => { const v = parseFloat(cs.getPropertyValue(name)); return Number.isFinite(v) && v > 0 ? v : fallback; };
+          dur = Math.min(220, num("--av-page-ms", 210));
+          offset = .42;
+          extraTransform = dir ? " translateX(" + (dir * Math.min(20, num("--av-page-shift", 18))) + "px)" : "";
+        }
+        const oldFade = old.animate([{opacity: 1}, {opacity: 1, offset}, {opacity: 0}], {duration: dur, easing: "linear", fill: "forwards"});
         animation = frame.animate(
-          [{opacity: 0, transform: frame.style.transform + slide}, {opacity: 1, transform: frame.style.transform}],
-          {duration: pageMs, easing: "cubic-bezier(.22, 1, .36, 1)"}
+          [{opacity: 0, transform: frame.style.transform + extraTransform}, {opacity: 1, transform: frame.style.transform}],
+          {duration: dur, easing: "cubic-bezier(.22, 1, .36, 1)"}
         );
-        Promise.allSettled([animation.finished, oldFade.finished]).finally(() => {
-          old.remove();
-          flushDeferredRevokes();
-        });
+        Promise.allSettled([animation.finished, oldFade.finished]).finally(() => { old.remove(); flushDeferredRevokes(); });
       } else {
-        dialog.classList.remove("av-opening");
-        removeStaleFrames(frame);
+        dialog.classList.remove("av-opening"); removeStaleFrames(frame);
         animation = frame.animate([{opacity: 0}, {opacity: 1}], {duration: 180, easing: "cubic-bezier(.22, 1, .36, 1)"});
       }
     }
 
     function load(target, saved, fromTile = false) {
       panelConfirmClose?.();
-      clearTimeout(timer);
-      clearTimeout(clickTimer);
+      clearTimeout(timer); clearTimeout(clickTimer);
       releaseOriginals(false);
       const dissolve = playMode && running && !fromTile && !saved;
       const token = ++request, item = target < 0 ? saved.photo : items[target];
       if (!item) return;
       pendingTarget = target;
-      let draft = null;
-      let committed = false;
+      let draft = null, committed = false;
 
       function createFrameElement(srcUrl, blobUrl = null) {
         const el = new Image();
@@ -1506,11 +1261,25 @@
         return el;
       }
 
+      // Reuse already-decoded Image from imageCache when detached (eliminates double 12-48MP decode!).
+      function mountEntryImage(entry) {
+        if (entry.img && !entry.img.isConnected) {
+          const el = entry.img;
+          el.className = "av-frame";
+          el.alt = item.title;
+          el.draggable = false;
+          el.style.cssText = "";
+          if (entry.blobUrl) el._blobUrl = entry.blobUrl;
+          commitSuccess(entry, el);
+          return;
+        }
+        const imgEl = createFrameElement(entry.src, entry.blobUrl);
+        decodeImageElement(imgEl).then(() => commitSuccess(entry, imgEl), () => handleFailure("无法解码原图"));
+      }
+
       function swapFrame(nextImg, preserveOutgoing) {
         if (preserveOutgoing && frame && frame.isConnected && !reducedMotion()) {
-          for (const el of stage.querySelectorAll("img.av-frame")) {
-            if (el !== frame) el.remove();
-          }
+          for (const el of stage.querySelectorAll("img.av-frame")) { if (el !== frame) el.remove(); }
           outgoingFrame = frame;
           stage.insertBefore(nextImg, error);
         } else {
@@ -1525,81 +1294,56 @@
         animation?.cancel();
         swapFrame(draftImg, Boolean(frame && !fromTile && !saved));
         draft = draftImg;
-        index = pendingTarget;
-        currentPhoto = item;
-        error.hidden = true;
-        ready = true;
-        failed = false;
+        index = pendingTarget; currentPhoto = item;
+        error.hidden = true; ready = true; failed = false;
         imageWidth = item.w || draftImg.naturalWidth;
         imageHeight = item.h || draftImg.naturalHeight;
         if (!saved) applySessionZoom(); else fitFrame();
         resetDetails();
-        if (saved) {restore(saved); position();} else if (panelVisible) {renderTags(); updateDetails();}
-        renderTitle();
-        renderFilm();
-        renderDock();
-        updateDetails(undefined, false, true);
+        if (saved) { restore(saved); position(); }
+        else if (panelVisible) { renderTags(); updateDetails(); }
+        renderTitle(); renderFilm(); renderDock();
+        if (!panelVisible) updateDetails(undefined, false, true);
         if (!saved) arrival(fromTile, dissolve);
       }
 
       function handleFailure(problem = "原图丢失") {
         if (committed || token !== request || currentSession !== session) return;
-        committed = true;
-        clearTimeout(draftTimer);
-        const positionInResults = pendingTarget;
-        pendingTarget = null;
+        committed = true; clearTimeout(draftTimer);
+        const positionInResults = pendingTarget; pendingTarget = null;
         dialog.classList.remove("av-opening");
         error.textContent = problem;
         if (playMode && running && items.length > 1) {
           consecutivePlayErrors++;
           if (consecutivePlayErrors < items.length) {
-            report(problem + "，自动跳过下一张");
-            renderDock();
-            timer = setTimeout(() => {
-              if (currentSession === session && playMode && running) step(1, true);
-            }, 1200);
+            report(problem + "，自动跳过下一张"); renderDock();
+            timer = setTimeout(() => { if (currentSession === session && playMode && running) step(1, true); }, 1200);
             return;
           }
-          running = false;
-          report("当前列表照片均无法加载，已停止播放");
+          running = false; report("当前列表照片均无法加载，已停止播放");
         }
         if (problem !== "原图丢失" && draft) {
-          failed = true;
-          error.hidden = true;
-          setControls(true);
-          renderDock();
+          failed = true; error.hidden = true; setControls(true); renderDock();
           report(problem + "，当前显示预览图");
           return;
         }
         animation?.cancel();
-        index = positionInResults;
-        currentPhoto = item;
-        ready = false;
-        failed = true;
-        removeStaleFrames(null);
-        frame = null;
-        error.hidden = false;
-        stage.classList.remove("av-zoomed");
-        setControls(true);
+        index = positionInResults; currentPhoto = item;
+        ready = false; failed = true;
+        removeStaleFrames(null); frame = null;
+        error.hidden = false; stage.classList.remove("av-zoomed"); setControls(true);
         if (!saved) applySessionZoom(); else fitFrame();
         resetDetails();
-        if (saved) {restore(saved); position();}
-        else if (panelVisible) {renderTags(); updateDetails();}
+        if (saved) { restore(saved); position(); } else if (panelVisible) { renderTags(); updateDetails(); }
         if (saved?.panel) updateDetails(saved);
-        renderTitle();
-        renderFilm();
-        renderDock();
+        renderTitle(); renderFilm(); renderDock();
       }
 
       function commitSuccess(entry, decodedImg) {
         if (committed || token !== request || currentSession !== session) return;
-        committed = true;
-        clearTimeout(draftTimer);
-        consecutivePlayErrors = 0;
-        const positionInResults = pendingTarget;
-        pendingTarget = null;
+        committed = true; clearTimeout(draftTimer); consecutivePlayErrors = 0;
+        const positionInResults = pendingTarget; pendingTarget = null;
 
-        // 若此前已展示了同张照片的缩略图/预览图，则原地无黑底覆盖升级为原图
         if (draft && frame === draft) {
           const old = draft;
           const upgradeIn = () => {
@@ -1607,19 +1351,9 @@
             decodedImg.style.cssText = old.style.cssText;
             stage.insertBefore(decodedImg, error);
             frame = decodedImg;
-            if (reducedMotion() || !decodedImg.animate) {
-              old.remove();
-              flushDeferredRevokes();
-              return;
-            }
-            const fade = decodedImg.animate(
-              [{opacity: 0}, {opacity: 1}],
-              {duration: 180, easing: "cubic-bezier(.22, 1, .36, 1)"}
-            );
-            fade.finished.catch(() => {}).finally(() => {
-              old.remove();
-              flushDeferredRevokes();
-            });
+            if (reducedMotion() || !decodedImg.animate) { old.remove(); flushDeferredRevokes(); return; }
+            decodedImg.animate([{opacity: 0}, {opacity: 1}], {duration: 180, easing: "cubic-bezier(.22, 1, .36, 1)"})
+              .finished.catch(() => {}).finally(() => { old.remove(); flushDeferredRevokes(); });
           };
           if (animation && animation.playState === "running") animation.finished.catch(() => {}).then(upgradeIn);
           else upgradeIn();
@@ -1629,23 +1363,19 @@
         }
 
         animation?.cancel();
-        index = positionInResults;
-        currentPhoto = item;
-        ready = true;
-        failed = false;
+        index = positionInResults; currentPhoto = item;
+        ready = true; failed = false;
         swapFrame(decodedImg, Boolean(frame && !fromTile && !saved));
         error.hidden = true;
         imageWidth = entry.w || item.w || decodedImg.naturalWidth;
         imageHeight = entry.h || item.h || decodedImg.naturalHeight;
         if (!saved) applySessionZoom(); else fitFrame();
         resetDetails();
-        if (saved) {restore(saved); position();}
-        else if (panelVisible) {renderTags(); updateDetails();}
+        if (saved) { restore(saved); position(); }
+        else if (panelVisible) { renderTags(); updateDetails(); }
         if (saved?.panel) updateDetails(saved);
-        renderTitle();
-        renderFilm();
-        renderDock();
-        updateDetails(undefined, false, true);
+        renderTitle(); renderFilm(); renderDock();
+        if (!panelVisible) updateDetails(undefined, false, true);
         if (!saved) arrival(fromTile, dissolve);
         scheduleNeighborPreload(index);
         if (running) schedule();
@@ -1655,20 +1385,14 @@
       const cached = imageCache.get(cacheKey);
       if (cached) {
         touchImageCache(cacheKey, cached);
-        const imgEl = createFrameElement(cached.src, cached.blobUrl);
-        decodeImageElement(imgEl).then(
-          () => commitSuccess(cached, imgEl),
-          () => handleFailure("无法解码原图")
-        );
+        mountEntryImage(cached);
         return;
       }
 
-      // 进入大图时（fromTile）：先用已缓存的瓦片缩略图解码后立刻完成共享元素展开，再后台无缝覆盖升级原图
       if (fromTile && item.originalSrc && options.sourceElement) {
         const thumbImg = createFrameElement(item.src);
         decodeImageElement(thumbImg).then(() => mountDraft(thumbImg), () => {});
       } else if (!fromTile && item.originalSrc) {
-        // 手动/播放切图且原图未命中缓存：120ms 阈值内优先直切原图；超时才回退 512px /preview 避免长等待
         draftTimer = setTimeout(() => {
           if (committed || token !== request || currentSession !== session) return;
           const previewUrl = item.previewSrc || item.src;
@@ -1679,11 +1403,9 @@
       }
 
       originalRequest = new AbortController();
-      fetchOriginalCached(item, originalRequest.signal, "high").then(async entry => {
+      fetchOriginalCached(item, originalRequest.signal, "high").then(entry => {
         if (committed || token !== request || currentSession !== session) return;
-        const imgEl = createFrameElement(entry.src, entry.blobUrl);
-        await decodeImageElement(imgEl);
-        commitSuccess(entry, imgEl);
+        mountEntryImage(entry);
       }).catch(err => {
         if (err.name === "AbortError") return;
         handleFailure(err.problem || "暂时无法读取原图");
@@ -1697,50 +1419,35 @@
         playCycleMs = seconds * 1000;
         syncProgress(true);
         timer = setTimeout(() => step(1, true), playCycleMs);
-      } else {
-        syncProgress(false);
-      }
+      } else syncProgress(false);
     }
 
     function pause() {
       if (!playMode) return;
-      running = false;
-      clearTimeout(timer);
-      clearTimeout(hideTimer);
-      progressAnim?.cancel();
-      progressAnim = null;
-      if (pendingTarget !== null && frame) {request++; pendingTarget = null; releaseOriginals(false);}
-      setControls(true);
-      renderDock();
+      running = false; clearTimeout(timer); clearTimeout(hideTimer);
+      progressAnim?.cancel(); progressAnim = null;
+      if (pendingTarget !== null && frame) { request++; pendingTarget = null; releaseOriginals(false); }
+      setControls(true); renderDock();
     }
 
     function togglePlay() {
       if (!playMode || (items.length <= 1 && !loadMore)) return;
-      if (running) {pause(); return;}
-      running = true;
-      failed = false;
-      consecutivePlayErrors = 0;
-      ended = false;
+      if (running) { pause(); return; }
+      running = true; failed = false; consecutivePlayErrors = 0;
       if (!ready && items.length) load(bound(index, 0, items.length - 1));
       else schedule();
-      renderDock();
-      activity();
+      renderDock(); activity();
     }
 
     function beginPlay() {
       if (playMode || !ready || !items.length || tagWrite) return;
-      playOrigin = {...snapshot(), photo:photo()};
+      playOrigin = {...snapshot(), photo: photo()};
       setPanel(false, false, false);
       playMode = true;
       running = items.length > 1 || Boolean(loadMore);
-      ended = false;
       consecutivePlayErrors = 0;
-      setControls(true);
-      renderTitle();
-      renderFilm();
-      renderDock();
-      if (index < 0) load(0);
-      else schedule();
+      setControls(true); renderSequence();
+      if (index < 0) load(0); else schedule();
       activity();
     }
 
@@ -1748,8 +1455,7 @@
       if (tagWrite) await tagWrite.catch(() => {});
       if (currentSession !== session || leaving) return;
       if (refreshFailed) refreshSequence();
-      const {signal} = sequence;
-      const ticket = request;
+      const {signal} = sequence, ticket = request;
       if (refreshing) await refreshing;
       const outdated = () => signal.aborted || request !== ticket || leaving || (automatic && !running);
       if (outdated() || !items.length) return;
@@ -1767,24 +1473,15 @@
               if (pending) pendingTarget = items.indexOf(pending);
               if (!page.hasPrevious) loadPrevious = undefined;
               renderSequence();
-            }).finally(() => {if (!signal.aborted) previousRequest = undefined;});
+            }).finally(() => { if (!signal.aborted) previousRequest = undefined; });
             await previousRequest;
           }
-        }
-        catch (err) {
+        } catch (err) {
           if (outdated()) return;
-          if (err.code === "reader_changed" && retryCursor) {
-            refreshSequence();
-            return step(direction, automatic, false);
-          }
+          if (err.code === "reader_changed" && retryCursor) { refreshSequence(); return step(direction, automatic, false); }
           report(err.message);
           if (automatic && playMode && running) {
-            if (items.length > 1) {
-              navDir = 1;
-              load(0);
-            } else {
-              schedule();
-            }
+            if (items.length > 1) { navDir = 1; load(0); } else schedule();
           }
           return;
         }
@@ -1796,70 +1493,18 @@
         if (direction > 0 && curPos >= items.length - 1 && !loadMore) target = 0;
         else if (direction < 0 && curPos <= 0 && !loadPrevious) target = items.length - 1;
         else target = bound(curPos + direction, 0, items.length - 1);
-      } else {
-        target = bound(curPos + direction, 0, items.length - 1);
-      }
-      if (target !== index) {
-        ended = false;
-        navDir = direction;
-        load(target);
-      } else if (playMode && running && items.length > 1) {
-        schedule();
-      }
-    }
-
-    function confirmViewerTrash(item) {
-      return new Promise(resolve => {
-        if (!dialog.open || confirmDialogOpen) {resolve(false); return;}
-        confirmDialogOpen = true;
-        let decided = false;
-        const confirmEl = element("dialog", "av-confirm-dialog");
-        confirmEl.setAttribute("aria-label", "确认移入回收站");
-        const box = element("div", "av-confirm-panel");
-        const title = element("h3", "", "移入回收站？");
-        const desc = element("p", "", "确定将「" + item.title + "」移入应用回收站吗？原图仍保留在硬盘中，可随时在回收站恢复。");
-        const row = element("div", "av-confirm-actions");
-        const cancelBtn = element("button", "av-confirm-btn", "取消");
-        cancelBtn.type = "button";
-        const okBtn = element("button", "av-confirm-btn av-confirm-danger", "移入回收站");
-        okBtn.type = "button";
-        const finish = result => {
-          if (decided) return;
-          decided = true;
-          if (confirmEl.open) confirmEl.close();
-          confirmDialogOpen = false;
-          dialog.focus({preventScroll: true});
-          resolve(result);
-        };
-        cancelBtn.onclick = () => finish(false);
-        okBtn.onclick = () => finish(true);
-        let backdropDown = false;
-        confirmEl.addEventListener("pointerdown", e => {backdropDown = e.target === confirmEl;});
-        confirmEl.addEventListener("click", e => {
-          if (backdropDown && e.target === confirmEl) finish(false);
-          backdropDown = false;
-        });
-        confirmEl.addEventListener("cancel", e => {e.preventDefault(); e.stopPropagation(); finish(false);});
-        confirmEl.addEventListener("close", () => {
-          confirmEl.remove();
-          if (!decided) finish(false);
-        }, {once: true});
-        row.append(cancelBtn, okBtn);
-        box.append(title, desc, row);
-        confirmEl.append(box);
-        dialog.append(confirmEl);
-        confirmEl.showModal();
-        cancelBtn.focus({preventScroll: true});
-      });
+      } else target = bound(curPos + direction, 0, items.length - 1);
+      if (target !== index) { navDir = direction; load(target); }
+      else if (playMode && running && items.length > 1) schedule();
     }
 
     async function systemRecycle() {
       if (!options.onSystemRecycle || busy || confirmDialogOpen || playMode) return;
       const item = photo();
       busy = true;
-      try {if (await options.onSystemRecycle(item) === false) {report("照片未能移至系统回收站"); return;}}
-      catch (err) {report(err.message); return;}
-      finally {busy = false;}
+      try { if (await options.onSystemRecycle(item) === false) { report("照片未能移至系统回收站"); return; } }
+      catch (err) { report(err.message); return; }
+      finally { busy = false; }
       if (currentSession !== session) return;
       await removeFromSequence(item);
       report("已移至系统回收站");
@@ -1869,51 +1514,54 @@
       if (!options.onRecycle || busy || confirmDialogOpen || playMode) return;
       const item = photo();
       if (options.recycleLabel !== "恢复") {
-        const ok = await confirmViewerTrash(item);
+        confirmDialogOpen = true;
+        const ok = await confirmDialog({
+          title: "移入回收站？",
+          message: "确定将「" + item.title + "」移入应用回收站吗？原图仍保留在硬盘中，可随时在回收站恢复。",
+          confirmLabel: "移入回收站",
+          ariaLabel: "确认移入回收站",
+          container: dialog,
+          dark: true,
+        });
+        confirmDialogOpen = false;
+        dialog.focus({preventScroll: true});
         if (!ok || currentSession !== session) return;
       }
       busy = true;
-      try {if (await options.onRecycle(item) === false) {report("照片操作未能完成"); return;}}
-      catch (err) {report(err.message); return;}
-      finally {busy = false;}
+      try { if (await options.onRecycle(item) === false) { report("照片操作未能完成"); return; } }
+      catch (err) { report(err.message); return; }
+      finally { busy = false; }
       if (currentSession !== session) return;
       await removeFromSequence(item);
     }
 
     async function removeFromSequence(item) {
-      while (refreshing) {
-        await refreshing;
-        if (currentSession !== session) return;
-      }
+      while (refreshing) { await refreshing; if (currentSession !== session) return; }
       const target = items.findIndex(row => row.id === item.id);
       const pending = pendingTarget === null ? null : items[pendingTarget];
       if (target >= 0) {
         items.splice(target, 1);
         if (typeof totalCount === "number") totalCount = Math.max(items.length, totalCount - 1);
       }
-      if (!items.length) {dismiss(); return;}
+      if (!items.length) { dismiss(); return; }
       index = items.indexOf(photo());
       if (pending) pendingTarget = items.indexOf(pending);
       if (photo().id === item.id) load(bound(target, 0, items.length - 1));
-      else if (pending?.id === item.id) {
-        request++;
-        pendingTarget = null;
-        releaseOriginals();
-      }
+      else if (pending?.id === item.id) { request++; pendingTarget = null; releaseOriginals(); }
       renderSequence();
     }
 
     async function toggleScreen() {
       try {
         if (document.fullscreenElement) await document.exitFullscreen();
-        else {await document.documentElement.requestFullscreen(); fullscreenOwned = true;}
-      } catch {renderTitle();}
+        else { await document.documentElement.requestFullscreen(); fullscreenOwned = true; }
+      } catch { renderTitle(); }
     }
 
     let leaving = false;
     function returnToWall() {
       if (leaving) return;
-      if (reducedMotion() || !frame || !ready) {dismiss(); return;}
+      if (reducedMotion() || !frame || !ready) { dismiss(); return; }
       leaving = true;
       clearTimeout(timer); clearTimeout(clickTimer); clearTimeout(hideTimer);
       const tile = options.sourceElement;
@@ -1928,12 +1576,7 @@
         const cropX = 50 * (1 - dest.width / (box.width * ratio)), cropY = 50 * (1 - dest.height / (box.height * ratio));
         const startTransform = getComputedStyle(frame).transform;
         animation?.cancel();
-        if (controls) {
-          topVeil.animate([{opacity: 1}, {opacity: 0}], timing);
-          topBar.animate([{opacity: 1}, {opacity: 0}], timing);
-          bottomVeil.animate([{opacity: 1}, {opacity: 0}], timing);
-          bottom.animate([{opacity: 1}, {opacity: 0}], timing);
-        }
+        if (controls) for (const node of [topVeil, topBar, bottomVeil, bottom]) node.animate([{opacity: 1}, {opacity: 0}], timing);
         if (panelVisible) panel.animate([{opacity: 1}, {opacity: 0}], timing);
         dialog.animate([{backgroundColor: "#08080a"}, {backgroundColor: "transparent"}], timing);
         dialog.classList.add("av-returning");
@@ -1957,108 +1600,69 @@
     function goBack() {
       if (playMode && playOrigin) {
         const saved = {...playOrigin, preserveSessionZoom: true};
-        pause();
-        playMode = false;
-        playOrigin = null;
-        ended = false;
-        const savedIdx = items.findIndex(item => item.id === saved.id);
-        load(savedIdx, saved);
+        pause(); playMode = false; playOrigin = null;
+        load(items.findIndex(item => item.id === saved.id), saved);
       } else returnToWall();
     }
 
     function escape() {
-      if (panelConfirmClose) {panelConfirmClose(); return;}
-      if (editor && !editor.hidden) {setAddOpen(false); return;}
+      if (panelConfirmClose) { panelConfirmClose(); return; }
+      if (editor && !editor.hidden) { setAddOpen(false); return; }
       if (window.AlbumPopover.isOpen(dialog)) window.AlbumPopover.close(true);
-      else if (document.fullscreenElement) {document.exitFullscreen().catch(() => {});}
+      else if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
       else if (panelVisible) setPanel(false, true, false);
       else goBack();
     }
 
-    listen(dialog, "cancel", e => {e.preventDefault(); escape();});
-    listen(dialog, "close", () => {if (!dialog.open) dismiss();});
+    listen(dialog, "cancel", e => { e.preventDefault(); escape(); });
+    listen(dialog, "close", () => { if (!dialog.open) dismiss(); });
     listen(document, "keydown", event => {
       if (currentSession !== session || !dialog.open || confirmDialogOpen || event.defaultPrevented || event.isComposing || window.AlbumPopover.isOpen(dialog)) return;
-      if (event.key === "Escape") {event.preventDefault(); event.stopPropagation(); escape(); return;}
-      if (panelConfirmClose) return;
-      if (event.target?.closest?.("input,textarea,select,[contenteditable=true]")) return;
-      if (event.altKey || event.ctrlKey || event.metaKey) return;
-      if (!playMode && (event.key === "m" || event.key === "M")) {
-        event.preventDefault(); event.stopPropagation();
-        if (!event.repeat) setPanel(!panelVisible, false, true);
-        return;
-      }
-      if (!playMode && (event.key === "n" || event.key === "N")) {
-        event.preventDefault(); event.stopPropagation();
-        if (!event.repeat) toggleFavorite();
-        return;
-      }
-      if (!playMode && (event.key === "h" || event.key === "H")) {
-        event.preventDefault(); event.stopPropagation();
-        if (!event.repeat) setControls(!controls);
-        return;
-      }
-      if (event.code === "Space" && playMode) {
-        event.preventDefault(); event.stopPropagation();
-        if (!event.repeat) togglePlay();
-        return;
-      }
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); escape(); return; }
+      if (panelConfirmClose || event.target?.closest?.("input,textarea,select,[contenteditable=true]") || event.altKey || event.ctrlKey || event.metaKey) return;
+      const k = event.key.toLowerCase();
+      if (!playMode && k === "m") { event.preventDefault(); event.stopPropagation(); if (!event.repeat) setPanel(!panelVisible, false, true); return; }
+      if (!playMode && k === "n") { event.preventDefault(); event.stopPropagation(); if (!event.repeat) toggleFavorite(); return; }
+      if (!playMode && k === "h") { event.preventDefault(); event.stopPropagation(); if (!event.repeat) setControls(!controls); return; }
+      if (event.code === "Space" && playMode) { event.preventDefault(); event.stopPropagation(); if (!event.repeat) togglePlay(); return; }
       const centerZoom = factor => {
         const r = stage.getBoundingClientRect();
         animateZoom(() => zoomAt(factor, r.left + r.width / 2, r.top + r.height / 2));
       };
-      const canPanY = ready && imageHeight * fit * scale > stage.clientHeight + 1;
-      const panStep = 120;
-      if (event.key === "ArrowLeft") {
-        event.preventDefault(); event.stopPropagation(); step(-1); return;
-      }
-      if (event.key === "ArrowRight") {
-        event.preventDefault(); event.stopPropagation(); step(1); return;
-      }
-      if (event.key === "ArrowUp") {
-        event.preventDefault(); event.stopPropagation();
-        if (canPanY) { offsetY += panStep; position(); } else step(-1);
-        return;
-      }
-      if (event.key === "ArrowDown") {
-        event.preventDefault(); event.stopPropagation();
-        if (canPanY) { offsetY -= panStep; position(); } else step(1);
-        return;
-      }
-      if (event.key === "F5") {
-        event.preventDefault(); event.stopPropagation();
-        if (!event.repeat) beginPlay();
-        return;
-      }
+      const canPanY = ready && imageHeight * fit * scale > (stageH || stage.clientHeight) + 1;
+      if (event.key === "ArrowLeft") { event.preventDefault(); event.stopPropagation(); step(-1); return; }
+      if (event.key === "ArrowRight") { event.preventDefault(); event.stopPropagation(); step(1); return; }
+      if (event.key === "ArrowUp") { event.preventDefault(); event.stopPropagation(); if (canPanY) { offsetY += 120; schedulePosition(true); } else step(-1); return; }
+      if (event.key === "ArrowDown") { event.preventDefault(); event.stopPropagation(); if (canPanY) { offsetY -= 120; schedulePosition(true); } else step(1); return; }
+      if (event.key === "F5") { event.preventDefault(); event.stopPropagation(); if (!event.repeat) beginPlay(); return; }
       if (event.key === "Delete" && !playMode && (options.onSystemRecycle || options.onRecycle)) {
         event.preventDefault(); event.stopPropagation();
-        if (!event.repeat) {
-          if (options.onSystemRecycle) systemRecycle();
-          else recycle();
-        }
+        if (!event.repeat) (options.onSystemRecycle ? systemRecycle : recycle)();
         return;
       }
-      if (event.key === "+" || event.key === "=") {
-        event.preventDefault(); event.stopPropagation();
-        centerZoom(scale * 1.25);
-        return;
-      }
-      if (event.key === "-" || event.key === "_") {
-        event.preventDefault(); event.stopPropagation();
-        centerZoom(scale / 1.25);
-      }
+      if (event.key === "+" || event.key === "=") { event.preventDefault(); event.stopPropagation(); centerZoom(scale * 1.25); return; }
+      if (event.key === "-" || event.key === "_") { event.preventDefault(); event.stopPropagation(); centerZoom(scale / 1.25); }
     }, {capture: true});
 
-    listen(search, "input", () => {renderTags(); panelScroll.scrollTop = 0;});
+    let tagSearchTimer = 0, tagComposing = false;
+    const applyTagSearch = (immediate = false) => {
+      clearTimeout(tagSearchTimer);
+      const run = () => { renderTags(); panelScroll.scrollTop = 0; };
+      if (immediate || !search.value) run();
+      else tagSearchTimer = setTimeout(run, 80);
+    };
+    listen(search, "compositionstart", () => { tagComposing = true; });
+    listen(search, "compositionend", () => { tagComposing = false; applyTagSearch(true); });
+    listen(search, "input", e => { if (!tagComposing && !e.isComposing) applyTagSearch(false); });
 
     listen(stage, "wheel", e => {
       e.preventDefault();
       if (e.shiftKey) {
         offsetY -= (e.deltaY || e.deltaX) * (e.deltaMode === 1 ? 16 : 1);
-        position();
+        schedulePosition(true);
       } else {
         const delta = e.deltaY * (e.deltaMode === 1 ? 16 : 1);
-        zoomAt(scale * Math.exp(-bound(delta, -280, 280) * .0018), e.clientX, e.clientY);
+        zoomAt(scale * Math.exp(-bound(delta, -280, 280) * .0018), e.clientX, e.clientY, true);
       }
     }, {passive: false});
     stage.tabIndex = -1;
@@ -2081,65 +1685,49 @@
       }
       drag.moved = true;
       offsetX = drag.offsetX + dx; offsetY = drag.offsetY + dy;
-      position();
+      schedulePosition(true);
     });
     listen(stage, "pointerup", e => {
       if (!drag || e.pointerId !== drag.id) return;
       const tap = !drag.moved && drag.button === 0;
-      drag = null;
-      stage.classList.remove("av-dragging");
+      drag = null; stage.classList.remove("av-dragging");
       if (tap) {
         clearTimeout(clickTimer);
         clickTimer = setTimeout(() => {
           if (panelVisible && matchMedia("(max-width: 740px)").matches) setPanel(false);
-          else {
-            setControls(!controls);
-            if (controls && playMode && running) activity();
-          }
+          else { setControls(!controls); if (controls && playMode && running) activity(); }
         }, 230);
       }
     });
-    listen(stage, "pointercancel", () => {drag = null; stage.classList.remove("av-dragging");});
+    listen(stage, "pointercancel", () => { drag = null; stage.classList.remove("av-dragging"); });
     listen(stage, "dblclick", e => {
-      e.preventDefault();
-      clearTimeout(clickTimer);
+      e.preventDefault(); clearTimeout(clickTimer);
       animateZoom(() => {
         if (Math.abs(scale - 1) > .01 || Math.hypot(offsetX, offsetY) > 6) {
-          fitFrame();
-          sessionZoom = {mode: "fit", scale: 1};
-          syncZoomUI();
-        } else {
-          zoomAt(2, e.clientX, e.clientY);
-        }
+          fitFrame(); sessionZoom = {mode: "fit", scale: 1}; syncZoomUI();
+        } else zoomAt(2, e.clientX, e.clientY);
       });
     });
-    listen(document, "fullscreenchange", () => {if (!document.fullscreenElement) fullscreenOwned = false; renderTitle();});
-    listen(window, "resize", () => {position(); if (!window.AlbumPopover.isOpen(dialog)) renderDock();});
+    listen(document, "fullscreenchange", () => { if (!document.fullscreenElement) fullscreenOwned = false; renderTitle(); });
+    listen(window, "resize", () => { position(); if (!window.AlbumPopover.isOpen(dialog)) renderDock(); });
 
-    if (!start && !reducedMotion()) dialog.classList.add("av-opening");
-    if (panelVisible) {
-      dialog.classList.add("av-panel-instant", "av-panel-open");
-      panel.inert = false;
-    }
+    if (!reducedMotion()) dialog.classList.add("av-opening");
+    if (panelVisible) { dialog.classList.add("av-panel-instant", "av-panel-open"); panel.inert = false; }
     setControls(controls);
     dialog.showModal();
     dialog.focus({preventScroll: true});
+    syncFilterBar();
     if (panelVisible) {
-      syncFilterBar();
-      renderTags();
-      updateDetails();
       void stage.offsetWidth;
       requestAnimationFrame(() => dialog.classList.remove("av-panel-instant"));
-    } else {
-      syncFilterBar();
     }
     renderTitle();
     renderDock();
     if (totalCount === null) syncViewerTotalCount();
-    load(index, start, !start);
+    load(index, undefined, true);
     activity();
     return true;
   }
 
-  window.AlbumViewer = {open, snapshot: () => currentSession?.snapshot(), close: () => currentSession?.dismiss()};
+  window.AlbumViewer = { open, close: () => currentSession?.dismiss() };
 })();

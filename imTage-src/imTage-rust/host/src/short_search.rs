@@ -47,13 +47,11 @@ pub fn candidates(db: &Connection, needle: &str) -> Result<Option<Vec<(i64, i64)
     if chars.next().is_some() {
         return Ok(None);
     }
-    let max: i64 = db.query_row("select coalesce(max(id),0) from photos", [], |r| r.get(0))?;
+    let (min_id, max): (i64, i64) = db
+        .prepare_cached("select coalesce(min(id),1), coalesce(max(id),0) from photos")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let blocks = max.saturating_add(BLOCK - 1) / BLOCK;
-    if blocks > MAX_BLOCKS
-        || db.query_row("select exists(select 1 from photos where id<=0)", [], |r| {
-            r.get::<_, bool>(0)
-        })?
-    {
+    if blocks > MAX_BLOCKS || min_id <= 0 {
         return Ok(None);
     }
     let wanted = positions(key(first, second));
@@ -99,24 +97,15 @@ mod tests {
         for block in 0..10 {
             let mut bits = vec![0; BYTES];
             record(&mut bits, if block == 3 { "aB冬雪" } else { "sample" });
-            db.execute(
-                "insert into short_name_blocks values(?,'test',?)",
-                params![block, bits],
-            )?;
+            db.execute("insert into short_name_blocks values(?,'test',?)", params![block, bits])?;
         }
         for needle in ["AB", "冬", "冬雪"] {
-            assert_eq!(
-                candidates(&db, needle)?,
-                Some(vec![(3 * BLOCK + 1, 4 * BLOCK)])
-            );
+            assert_eq!(candidates(&db, needle)?, Some(vec![(3 * BLOCK + 1, 4 * BLOCK)]));
         }
         assert_eq!(candidates(&db, "氙氚")?, Some(vec![]));
         assert_eq!(candidates(&db, "sa")?, None);
         db.execute("delete from short_name_blocks where block=4", [])?;
-        assert_eq!(
-            candidates(&db, "冬雪")?,
-            Some(vec![(3 * BLOCK + 1, 5 * BLOCK)])
-        );
+        assert_eq!(candidates(&db, "冬雪")?, Some(vec![(3 * BLOCK + 1, 5 * BLOCK)]));
         Ok(())
     }
 }
@@ -125,26 +114,30 @@ fn fill_batch(host: &Shared) -> Result<bool> {
     if host.tagger.is_running() || crate::import::active(host)? {
         return Ok(false);
     }
-    let reader = host.read_db()?;
-    let max: i64 = reader.query_row("select coalesce(max(id),0) from photos", [], |r| r.get(0))?;
-    let blocks = max.saturating_add(BLOCK - 1) / BLOCK;
-    if blocks == 0 || blocks > MAX_BLOCKS {
-        return Ok(false);
-    }
-    let mut pending = vec![true; blocks as usize];
-    let mut stmt = reader.prepare(
-        "select block from short_name_blocks where bits is not null and block>=0 and block<?",
-    )?;
-    for block in stmt.query_map([blocks], |r| r.get::<_, usize>(0))? {
-        pending[block?] = false;
-    }
-    let pending: Vec<_> = pending
-        .into_iter()
-        .enumerate()
-        .filter(|(_, p)| *p)
-        .take(24)
-        .map(|(b, _)| b as i64)
-        .collect();
+    let pending: Vec<i64> = {
+        let reader = host.read_db()?;
+        let max: i64 = reader
+            .prepare_cached("select coalesce(max(id),0) from photos")?
+            .query_row([], |r| r.get(0))?;
+        let blocks = max.saturating_add(BLOCK - 1) / BLOCK;
+        if blocks == 0 || blocks > MAX_BLOCKS {
+            return Ok(false);
+        }
+        let mut pending = vec![true; blocks as usize];
+        let mut stmt = reader.prepare_cached(
+            "select block from short_name_blocks where bits is not null and block>=0 and block<?",
+        )?;
+        for block in stmt.query_map([blocks], |r| r.get::<_, usize>(0))? {
+            pending[block?] = false;
+        }
+        pending
+            .into_iter()
+            .enumerate()
+            .filter(|(_, p)| *p)
+            .take(24)
+            .map(|(b, _)| b as i64)
+            .collect()
+    };
     if pending.is_empty() {
         return Ok(false);
     }
@@ -152,27 +145,41 @@ fn fill_batch(host: &Shared) -> Result<bool> {
     {
         let mut writer = host.db()?;
         let tx = writer.transaction()?;
+        let mut ins = tx.prepare_cached(
+            "insert or replace into short_name_blocks(block,token,bits) values(?,?,null)",
+        )?;
         for &b in &pending {
-            tx.execute(
-                "insert or replace into short_name_blocks(block,token,bits) values(?,?,null)",
-                params![b, token],
-            )?;
+            ins.execute(params![b, token])?;
         }
+        drop(ins);
         tx.commit()?;
     }
-    let mut scan = reader.prepare("select name from photos where id between ? and ?")?;
-    for b in pending {
-        let mut bits = vec![0; BYTES];
-        {
+    // Scan under reader, then release reader BEFORE committing all 24 blocks in one write transaction.
+    let built: Vec<(i64, Vec<u8>)> = {
+        let reader = host.read_db()?;
+        let mut scan = reader.prepare_cached("select name from photos where id between ? and ?")?;
+        let mut out = Vec::with_capacity(pending.len());
+        for b in pending {
+            let mut bits = vec![0u8; BYTES];
             let mut rows = scan.query([b * BLOCK + 1, (b + 1) * BLOCK])?;
             while let Some(row) = rows.next()? {
                 record(&mut bits, row.get_ref(0)?.as_str()?);
             }
+            out.push((b, bits));
         }
-        host.db()?.execute(
+        out
+    };
+    {
+        let mut writer = host.db()?;
+        let tx = writer.transaction()?;
+        let mut upd = tx.prepare_cached(
             "update short_name_blocks set bits=? where block=? and token=?",
-            params![bits, b, token],
         )?;
+        for (b, bits) in built {
+            upd.execute(params![bits, b, token])?;
+        }
+        drop(upd);
+        tx.commit()?;
     }
     Ok(true)
 }

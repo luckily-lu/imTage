@@ -1,7 +1,7 @@
 use crate::import::pack_path;
 use crate::store::{Host, bump, set};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -69,27 +69,30 @@ impl Drop for ProgressGuard<'_> {
 }
 
 pub fn reclaimable_summary(host: &Host, db: &Connection) -> Result<(i64, u64)> {
-    let (mut count, thumb_bytes): (i64, i64) = db.query_row(
-        "select count(*), coalesce(sum(coalesce(p.len, 0)), 0)
-         from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
-         where p.archived=0 and p.missing=1
-           and (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
-           and s.removed=0",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (mut count, thumb_bytes): (i64, i64) = db
+        .prepare_cached(
+            "select count(*), coalesce(sum(coalesce(p.len, 0)), 0)
+             from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
+             where p.archived=0 and p.missing=1
+               and (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
+               and s.removed=0",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let mut bytes = u64::try_from(thumb_bytes.max(0)).unwrap_or(0);
     let preview_sizes = host.preview_cache.cached_photo_sizes();
     if !preview_sizes.is_empty() {
+        // Scan missing photos ONCE (uses by_missing_folder index) instead of querying up to 12k cached previews.
         let mut stmt = db.prepare_cached(
-            "select (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
+            "select p.id, (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
              from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
-             where p.id=? and p.archived=0 and p.missing=1 and s.removed=0",
+             where p.archived=0 and p.missing=1 and s.removed=0",
         )?;
-        for (photo_id, size) in preview_sizes {
-            if let Some(has_thumb) = stmt.query_row([photo_id], |r| r.get::<_, bool>(0)).optional()? {
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let pid: i64 = r.get(0)?;
+            if let Some(&size) = preview_sizes.get(&pid) {
                 bytes = bytes.saturating_add(size);
-                if !has_thumb {
+                if !r.get::<_, bool>(1)? {
                     count += 1;
                 }
             }
@@ -99,8 +102,14 @@ pub fn reclaimable_summary(host: &Host, db: &Connection) -> Result<(i64, u64)> {
 }
 
 pub fn reclaimable_by_source(host: &Host, db: &Connection) -> Result<HashMap<i64, i64>> {
+    let any_missing: bool = db
+        .prepare_cached("select exists(select 1 from photos where archived=0 and missing=1)")?
+        .query_row([], |r| r.get(0))?;
+    if !any_missing {
+        return Ok(HashMap::new());
+    }
     let mut counts: HashMap<i64, i64> = db
-        .prepare(
+        .prepare_cached(
             "select f.source, count(*)
              from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
              where p.archived=0 and p.missing=1
@@ -113,32 +122,27 @@ pub fn reclaimable_by_source(host: &Host, db: &Connection) -> Result<HashMap<i64
     let preview_sizes = host.preview_cache.cached_photo_sizes();
     if !preview_sizes.is_empty() {
         let mut stmt = db.prepare_cached(
-            "select f.source, (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
+            "select p.id, f.source
              from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
-             where p.id=? and p.archived=0 and p.missing=1 and s.removed=0",
+             where p.archived=0 and p.missing=1 and s.removed=0
+               and p.pack is null and p.thumb_version=0 and p.off is null and p.len is null",
         )?;
-        for photo_id in preview_sizes.into_keys() {
-            if let Some((source_id, has_thumb)) = stmt
-                .query_row([photo_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))
-                .optional()?
-            {
-                if !has_thumb {
-                    *counts.entry(source_id).or_insert(0) += 1;
-                }
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let pid: i64 = r.get(0)?;
+            if preview_sizes.contains_key(&pid) {
+                *counts.entry(r.get(1)?).or_insert(0) += 1;
             }
         }
     }
     Ok(counts)
 }
 
-/// A replacement volume is journaled before writing it. The transaction that publishes
-/// its offsets transfers that journal entry to the old volume. After a crash only an
-/// unreferenced volume can be removed, whichever side of the commit survived.
 pub fn reap_unused_packs(db: &Connection, dir: &Path) -> Result<u64> {
     let packs = db
-        .prepare(
+        .prepare_cached(
             "select g.pack from thumbnail_pack_gc g
-         where not exists(select 1 from photos p where p.pack=g.pack)",
+             where not exists(select 1 from photos p where p.pack=g.pack)",
         )?
         .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -200,7 +204,6 @@ fn select_missing(
             continue;
         }
         let path: String = row.get(1)?;
-        // A file can return after the rescan. An access error is not evidence of absence.
         if !matches!(Path::new(&path).try_exists(), Ok(false)) {
             result.skipped += 1;
             continue;
@@ -232,11 +235,12 @@ fn next_pack_id(db: &Connection, dir: &Path) -> Result<i64> {
 }
 
 fn compact_pack(
+    host: &Host,
     db: &mut Connection,
-    dir: &Path,
     pack: i64,
     missing: &HashSet<i64>,
 ) -> Result<(usize, u64)> {
+    let dir = &host.data;
     let rows = db
         .prepare("select id,off,len from photos where pack=? order by off,len,id")?
         .query_map([pack], |r| {
@@ -293,14 +297,14 @@ fn compact_pack(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut cleared = 0;
     {
-        let mut reset = tx.prepare("update photos set pack=null,off=null,len=null,thumb_version=0,version=version+1 where id=?")?;
+        let mut reset = tx.prepare_cached("update photos set pack=null,off=null,len=null,thumb_version=0,version=version+1 where id=?")?;
         for id in to_reset {
             cleared += reset.execute([id])?;
         }
     }
     if let Some((number, file_len, mtime, relocations)) = replacement_meta {
         {
-            let mut relocate = tx.prepare("update photos set pack=?,off=? where id=?")?;
+            let mut relocate = tx.prepare_cached("update photos set pack=?,off=? where id=?")?;
             for (id, off) in relocations {
                 relocate.execute(params![number, off, id])?;
             }
@@ -314,8 +318,10 @@ fn compact_pack(
     }
     tx.execute("delete from pack_meta where pack=?", [pack])?;
     tx.execute("insert or ignore into thumbnail_pack_gc(pack) values(?)", [pack])?;
-    bump(&tx)?;
+    let new_rev = bump(&tx)?;
     tx.commit()?;
+    host.note_change(new_rev, false, false);
+    host.invalidate_pack(pack);
     let removed = reap_unused_packs(db, dir)?;
     Ok((cleared, removed.saturating_sub(written)))
 }
@@ -339,12 +345,11 @@ fn clean(host: &Host, db: &mut Connection, source: Option<i64>) -> Result<Value>
         p.reclaimed_bytes = reclaimed;
     });
     if !selection.packs.is_empty() {
-        // Stop appending to any volume being retired, including one containing only missing photos.
         let next = next_pack_id(db, &host.data)?;
         host.pack_writer.lock().unwrap().reset(next);
         set(db, "next_pack", &next.to_string())?;
         for (idx, pack) in selection.packs.into_iter().enumerate() {
-            let (cleared, bytes) = compact_pack(db, &host.data, pack, &selection.ids)?;
+            let (cleared, bytes) = compact_pack(host, db, pack, &selection.ids)?;
             thumbs += cleared;
             reclaimed += bytes;
             progress.update(|p| {
@@ -355,11 +360,10 @@ fn clean(host: &Host, db: &mut Connection, source: Option<i64>) -> Result<Value>
         }
     }
     if !selection.stale.is_empty() {
-        // Startup audit can have already removed an invalid pack pointer.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut leftovers = 0;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "update photos set off=null,len=null,thumb_version=0,version=version+1
                  where id=? and pack is null and (thumb_version<>0 or off is not null or len is not null)",
             )?;
@@ -367,10 +371,14 @@ fn clean(host: &Host, db: &mut Connection, source: Option<i64>) -> Result<Value>
                 leftovers += stmt.execute([id])?;
             }
         }
+        let mut new_rev = None;
         if leftovers > 0 {
-            bump(&tx)?;
+            new_rev = Some(bump(&tx)?);
         }
         tx.commit()?;
+        if let Some(r) = new_rev {
+            host.note_change(r, false, false);
+        }
         thumbs += leftovers;
     }
     progress.update(|p| {
@@ -383,14 +391,16 @@ fn clean(host: &Host, db: &mut Connection, source: Option<i64>) -> Result<Value>
         p.cleared_previews = previews;
         p.reclaimed_bytes = reclaimed + preview_bytes;
     });
-    Ok(
-        json!({"ok":true,"clearedThumbs":thumbs,"clearedPreviews":previews,
-              "reclaimedBytes":reclaimed + preview_bytes,"skipped":selection.skipped}),
-    )
+    Ok(json!({
+        "ok": true,
+        "clearedThumbs": thumbs,
+        "clearedPreviews": previews,
+        "reclaimedBytes": reclaimed + preview_bytes,
+        "skipped": selection.skipped,
+    }))
 }
 
 pub fn clear(host: &Host, source: Option<i64>) -> Result<Value> {
-    // The shared write connection serializes rescans, lazy repairs and concurrent cleanups.
     let mut db = host.db()?;
     let original_sync: i64 = db.pragma_query_value(None, "synchronous", |r| r.get(0))?;
     db.pragma_update(None, "synchronous", "FULL")?;

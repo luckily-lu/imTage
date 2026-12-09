@@ -11,11 +11,15 @@ use std::{
     fs::File,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, atomic::AtomicBool},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub type Shared = Arc<Host>;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagBackend {
@@ -61,8 +65,15 @@ impl TagBackend {
     }
 }
 
+struct ReadPoolState {
+    idle: Vec<Connection>,
+    opened: usize,
+}
+
 pub struct ReadPool {
-    state: Mutex<Vec<Connection>>,
+    path: PathBuf,
+    max: usize,
+    state: Mutex<ReadPoolState>,
     cv: Condvar,
 }
 
@@ -81,49 +92,66 @@ impl Deref for ReadGuard<'_> {
 impl Drop for ReadGuard<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            let mut list = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-            list.push(conn);
+            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.idle.push(conn);
             self.pool.cv.notify_one();
         }
     }
 }
 
 impl ReadPool {
-    fn open(path: &Path, size: usize) -> Result<Self> {
-        let mut conns = Vec::with_capacity(size);
+    fn open_one(path: &Path) -> Result<Connection> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        for _ in 0..size {
-            let db = Connection::open_with_flags(path, flags)?;
-            db.execute_batch(
-                "pragma query_only=ON;
-                 pragma busy_timeout=15000;
-                 pragma temp_store=MEMORY;
-                 pragma cache_size=-32768;
-                 pragma mmap_size=268435456;",
-            )?;
-            conns.push(db);
-        }
+        let db = Connection::open_with_flags(path, flags)?;
+        db.set_prepared_statement_cache_capacity(128);
+        db.execute_batch(
+            "pragma query_only=ON;
+             pragma busy_timeout=15000;
+             pragma temp_store=MEMORY;
+             pragma cache_size=-32768;
+             pragma mmap_size=268435456;",
+        )?;
+        Ok(db)
+    }
+
+    fn open(path: &Path, max: usize) -> Result<Self> {
+        // Open only 1 connection at boot for fast startup; expand lazily up to `max` under load.
+        let first = Self::open_one(path)?;
+        let mut idle = Vec::with_capacity(max);
+        idle.push(first);
         Ok(Self {
-            state: Mutex::new(conns),
+            path: path.to_path_buf(),
+            max: max.max(1),
+            state: Mutex::new(ReadPoolState { idle, opened: 1 }),
             cv: Condvar::new(),
         })
     }
 
     pub fn acquire(&self) -> Result<ReadGuard<'_>> {
-        let mut list = self
+        let mut st = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("read pool poisoned"))?;
         loop {
-            if let Some(conn) = list.pop() {
-                return Ok(ReadGuard {
-                    pool: self,
-                    conn: Some(conn),
-                });
+            if let Some(conn) = st.idle.pop() {
+                return Ok(ReadGuard { pool: self, conn: Some(conn) });
             }
-            list = self
+            if st.opened < self.max {
+                st.opened += 1;
+                drop(st);
+                match Self::open_one(&self.path) {
+                    Ok(conn) => return Ok(ReadGuard { pool: self, conn: Some(conn) }),
+                    Err(err) => {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.opened -= 1;
+                        self.cv.notify_one();
+                        return Err(err);
+                    }
+                }
+            }
+            st = self
                 .cv
-                .wait(list)
+                .wait(st)
                 .map_err(|_| anyhow::anyhow!("read pool poisoned"))?;
         }
     }
@@ -138,10 +166,20 @@ pub struct TagDictEntry {
 }
 
 pub fn load_tag_dict_from_path(path: &Path) -> Result<(HashMap<String, TagDictEntry>, String)> {
+    load_tag_dict_inner(path, true)
+}
+
+fn load_tag_dict_inner(
+    path: &Path,
+    need_hash: bool,
+) -> Result<(HashMap<String, TagDictEntry>, String)> {
     let bytes = std::fs::read(path)?;
-    let digest = hex::encode(Sha256::digest(&bytes));
-    let short_hash = digest[..12].to_owned();
-    let mut dict = HashMap::new();
+    let short_hash = if need_hash {
+        hex::encode(Sha256::digest(&bytes))[..12].to_owned()
+    } else {
+        String::new()
+    };
+    let mut dict = HashMap::with_capacity(110_000);
     let mut csv = csv::Reader::from_reader(bytes.as_slice());
     for record in csv.records() {
         let r = record?;
@@ -155,19 +193,15 @@ pub fn load_tag_dict_from_path(path: &Path) -> Result<(HashMap<String, TagDictEn
                     subcategory: r[5].to_owned(),
                 },
             );
-        } else if r.len() >= 5 {
-            dict.insert(
-                r[1].to_owned(),
-                TagDictEntry {
-                    zh: r[4].to_owned(),
-                    model_category: r[3].to_owned(),
-                    category: String::new(),
-                    subcategory: String::new(),
-                },
-            );
         }
     }
     Ok((dict, short_hash))
+}
+
+fn file_stamp_str(path: &Path) -> Option<String> {
+    let meta = path.metadata().ok()?;
+    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{}:{mtime}", meta.len()))
 }
 
 fn normalize_tag_key(raw: &str) -> String {
@@ -228,13 +262,7 @@ impl Taxonomy {
             }
         }
 
-        let mut model_categories: HashMap<String, (String, String)> = HashMap::from([
-            ("Character".into(), ("角色与作品".into(), "角色".into())),
-            ("Copyright".into(), ("角色与作品".into(), "作品".into())),
-            ("Rating".into(), ("元信息".into(), "分级".into())),
-            ("Quality".into(), ("元信息".into(), "画质".into())),
-            ("Meta".into(), ("元信息".into(), "来源与修订".into())),
-        ]);
+        let mut model_categories: HashMap<String, (String, String)> = HashMap::new();
         if let Some(obj) = doc["model_categories"].as_object() {
             for (k, v) in obj {
                 if let Some(arr) = v.as_array() {
@@ -318,7 +346,7 @@ pub fn sync_tag_categories_if_needed(
     }
 
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let existing_model_cats: HashMap<i64, Vec<(String, String)>> = {
+    let existing_model_cats: HashMap<i64, Vec<(String, String)>> = if dict.is_empty() {
         let mut out: HashMap<i64, Vec<(String, String)>> = HashMap::new();
         let mut stmt = tx.prepare("select tid, cat, sub from categories")?;
         let mut rows = stmt.query([])?;
@@ -340,23 +368,19 @@ pub fn sync_tag_categories_if_needed(
             }
         }
         out
+    } else {
+        HashMap::new()
     };
 
     let all_tags: Vec<(i64, String, String)> = {
         let mut stmt = tx.prepare("select tid, id, name from tags")?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+        stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    {
+    if !dict.is_empty() {
         let mut upd_name =
             tx.prepare_cached("update tags set name=?, version=version+1 where tid=?")?;
         for (tid, id, old_name) in &all_tags {
@@ -407,24 +431,37 @@ pub struct Host {
     pub runtime: PathBuf,
     pub tag_backend: TagBackend,
     pub token: String,
-    pub tls: Arc<ServerConfig>,
+    tls_cert: Vec<u8>,
+    tls_key: Vec<u8>,
+    tls: OnceLock<Arc<ServerConfig>>,
     pub fingerprint: String,
     pub lan_port: u16,
     pub discovery_port: u16,
     pub cert_name: String,
     pub pair: Mutex<Option<(String, i64, u8)>>,
     pub sharing: tokio::sync::watch::Sender<bool>,
+    pub keep_running: AtomicBool,
     pub shutdown: tokio::sync::watch::Sender<bool>,
-    pub dict: HashMap<String, TagDictEntry>,
+    dict_path: Option<PathBuf>,
+    dict: OnceLock<HashMap<String, TagDictEntry>>,
     pub taxonomy: Taxonomy,
     pub aliases: HashMap<String, Vec<String>>,
-    pub tag_cache: RwLock<HashMap<String, (i64, bool)>>,
-    pub tid_cats: RwLock<HashMap<i64, Vec<(String, String)>>>,
-    // Keep one global catalog and the most recently browsed folder tree.
+    pub tag_cache: RwLock<HashMap<String, i64>>,
+    pub tid_cats: RwLock<HashMap<i64, Arc<[(String, String)]>>>,
+    pub device_tokens: RwLock<HashMap<String, String>>,
+    pub pack_readers: RwLock<HashMap<i64, (Arc<File>, u64)>>,
+    pub rev: AtomicI64,
+    pub tag_rev: AtomicI64,
+    pub tag_meta_rev: AtomicI64,
+    pub folder_rev: AtomicI64,
+    pub folders_cache: Mutex<Option<(i64, Arc<str>)>>,
+    pub folder_subtrees: Mutex<(i64, HashMap<i64, Arc<[i64]>>)>,
     pub tag_catalogs: Mutex<[Option<Arc<crate::browse::TagCatalog>>; 2]>,
+    pub tag_meta_cache: Mutex<Option<(i64, Arc<crate::browse::TagMetaTable>)>>,
     pub queries: crate::query_cancel::Registry,
     pub random_ranks: Mutex<Option<(String, Arc<Vec<(u64, i64)>>)>>,
-    pub folder_tags_cache: Mutex<VecDeque<(String, Value)>>,
+    pub tags_page_cache: Mutex<VecDeque<(String, Arc<str>)>>,
+    pub response_cache: Mutex<VecDeque<(String, bytes::Bytes)>>,
     pub pack_writer: Mutex<crate::import::PackWriter>,
     pub verified_model_stamp: Mutex<Option<(u64, i64)>>,
     pub preview_cache: crate::preview::PreviewCache,
@@ -445,33 +482,35 @@ pub fn digest(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 pub fn setting(db: &Connection, key: &str) -> Result<String> {
-    Ok(db.query_row("select val from settings where key=?", [key], |r| r.get(0))?)
+    let mut stmt = db.prepare_cached("select val from settings where key=?")?;
+    Ok(stmt.query_row([key], |r| r.get(0))?)
 }
 pub fn set(db: &Connection, key: &str, val: &str) -> Result<()> {
-    db.execute(
+    let mut stmt = db.prepare_cached(
         "insert into settings(key,val) values(?1,?2) on conflict(key) do update set val=excluded.val",
-        params![key, val],
     )?;
+    stmt.execute(params![key, val])?;
     Ok(())
 }
 pub fn revision(db: &Connection) -> Result<i64> {
     Ok(setting(db, "revision")?.parse()?)
 }
 pub fn bump(db: &Connection) -> Result<i64> {
-    db.execute(
-        "update settings set val=cast(val as integer)+1 where key='revision'",
-        [],
+    let mut stmt = db.prepare_cached(
+        "update settings set val=cast(val as integer)+1 where key='revision' returning cast(val as integer)",
     )?;
-    revision(db)
+    Ok(stmt.query_row([], |r| r.get(0))?)
 }
 
 pub fn configure_write_db(db: &Connection) -> Result<()> {
+    db.set_prepared_statement_cache_capacity(128);
     db.execute_batch(
         "pragma journal_mode=WAL;
          pragma synchronous=NORMAL;
          pragma busy_timeout=15000;
          pragma temp_store=MEMORY;
          pragma cache_size=-65536;
+         pragma mmap_size=268435456;
          pragma wal_autocheckpoint=4000;
          pragma foreign_keys=ON;",
     )?;
@@ -496,6 +535,9 @@ fn ensure_column(db: &Connection, table: &str, column: &str, definition: &str) -
 
 pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
     let user_version: i64 = db.query_row("pragma user_version", [], |r| r.get(0))?;
+    if user_version == CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
     let has_photos: bool = db.query_row(
         "select exists(select 1 from sqlite_master where type='table' and name='photos')",
         [],
@@ -503,7 +545,7 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
     )?;
     if !has_photos {
         db.execute_batch(include_str!("schema.sql"))?;
-        db.execute_batch("pragma user_version=4;")?;
+        db.execute_batch(&format!("pragma user_version={CURRENT_SCHEMA_VERSION};"))?;
         return Ok(());
     }
     if user_version < 2 {
@@ -520,7 +562,6 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
         ensure_column(db, "tasks", "started_at", "integer not null default 0")?;
         ensure_column(db, "tasks", "finished_at", "integer not null default 0")?;
 
-        // Check whether tags is still v0 (text primary key, no tid column)
         let has_tid: bool = db
             .prepare("pragma table_info(tags)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -583,14 +624,49 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
         ensure_column(db, "photos", "thumb_spec", "integer not null default 1")?;
         db.execute_batch(include_str!("schema.sql"))?;
         db.execute_batch("pragma user_version=3;")?;
-    } else {
-        db.execute_batch(include_str!("schema.sql"))?;
     }
     if user_version < 4 {
         let tx = db.transaction()?;
+        tx.execute_batch(include_str!("schema.sql"))?;
         tx.execute_batch(
             "insert into tags_text_fts(tags_text_fts) values('rebuild'); pragma user_version=4;",
         )?;
+        tx.commit()?;
+    }
+    if user_version < 5 {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "drop index if exists by_thumb_upgrade;
+             drop trigger if exists tag_part_photo_au;
+             drop trigger if exists tag_part_photo_bd;
+             drop trigger if exists tag_part_assignment_ai;
+             drop trigger if exists tag_part_assignment_ad;
+             drop trigger if exists tag_part_assignment_au;
+             drop trigger if exists tag_part_category_ai;
+             drop trigger if exists tag_part_category_ad;
+             drop trigger if exists tag_part_category_au;
+             drop trigger if exists tag_part_visibility_au;
+             drop trigger if exists summary_photo_au;
+             drop trigger if exists summary_photo_bd;
+             drop trigger if exists summary_assignment_ai;
+             drop trigger if exists summary_assignment_ad;
+             drop trigger if exists summary_assignment_au;
+             drop trigger if exists summary_category_ai;
+             drop trigger if exists summary_category_ad;
+             drop trigger if exists summary_category_au;
+             drop trigger if exists summary_visibility_au;",
+        )?;
+        tx.execute_batch(include_str!("schema.sql"))?;
+        tx.execute_batch("pragma user_version=5;")?;
+        tx.commit()?;
+    }
+    if user_version < 6 {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "create index if not exists by_tags_bm_ver on tags(tid) where hidden=0 and (bookmark>0 or version>1);
+             create index if not exists by_tag_stats_cover on tag_stats(cover_weight_q desc,cover_imported desc,cover_photo desc,tid) where cover_photo is not null;",
+        )?;
+        tx.execute_batch(&format!("pragma user_version={CURRENT_SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
     Ok(())
@@ -607,10 +683,139 @@ impl Host {
         self.reads.acquire()
     }
 
+    pub fn dict(&self) -> &HashMap<String, TagDictEntry> {
+        self.dict.get_or_init(|| {
+            self.dict_path
+                .as_deref()
+                .and_then(|p| load_tag_dict_inner(p, false).ok())
+                .map(|(d, _)| d)
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn tls_config(&self) -> Result<Arc<ServerConfig>> {
+        if let Some(cfg) = self.tls.get() {
+            return Ok(cfg.clone());
+        }
+        let cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(self.tls_cert.clone())],
+                    PrivatePkcs8KeyDer::from(self.tls_key.clone()).into(),
+                )?,
+        );
+        let _ = self.tls.set(cfg.clone());
+        Ok(cfg)
+    }
+
+    pub fn current_revision(&self) -> i64 {
+        self.rev.load(Ordering::Acquire)
+    }
+
+    pub fn note_change(&self, new_rev: i64, tags_changed: bool, folders_changed: bool) {
+        self.rev.fetch_max(new_rev, Ordering::AcqRel);
+        if tags_changed {
+            self.tag_rev.fetch_add(1, Ordering::AcqRel);
+        }
+        if folders_changed {
+            self.folder_rev.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn note_tag_meta_change(&self) {
+        self.tag_meta_rev.fetch_add(1, Ordering::AcqRel);
+        self.tag_rev.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn checkpoint_passive(&self) {
         if let Ok(db) = self.db() {
             let _ = db.execute_batch("pragma wal_checkpoint(PASSIVE);");
         }
+    }
+
+    fn get_pack_reader(&self, pack: i64, min_end: u64) -> Option<(Arc<File>, u64)> {
+        if let Some(entry) = self.pack_readers.read().unwrap().get(&pack) {
+            if min_end <= entry.1 {
+                return Some(entry.clone());
+            }
+            if let Ok(meta) = entry.0.metadata() {
+                let len = meta.len();
+                if min_end <= len {
+                    let f = entry.0.clone();
+                    self.pack_readers.write().unwrap().insert(pack, (f.clone(), len));
+                    return Some((f, len));
+                }
+            }
+        }
+        let file = File::open(crate::import::pack_path(&self.data, pack)).ok()?;
+        let len = file.metadata().ok()?.len();
+        if min_end > len {
+            return None;
+        }
+        let arc = Arc::new(file);
+        self.pack_readers.write().unwrap().insert(pack, (arc.clone(), len));
+        Some((arc, len))
+    }
+
+    #[cfg(windows)]
+    fn read_exact_at(file: &File, mut off: u64, mut buf: &mut [u8]) -> bool {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            match file.seek_read(buf, off) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => {
+                    off += n as u64;
+                    buf = &mut buf[n..];
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(not(windows))]
+    fn read_exact_at(file: &File, off: u64, buf: &mut [u8]) -> bool {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, off).is_ok()
+    }
+
+    pub fn read_pack_slice(&self, pack: i64, off: u64, len: usize) -> Option<Vec<u8>> {
+        let end = off.checked_add(len as u64)?;
+        let (file, _) = self.get_pack_reader(pack, end)?;
+        let mut buf = vec![0u8; len];
+        if !Self::read_exact_at(&file, off, &mut buf) {
+            return None;
+        }
+        crate::preview::valid_webp_bytes(&buf).then_some(buf)
+    }
+
+    pub fn check_pack_record(&self, pack: i64, off: u64, len: u64) -> bool {
+        if pack < 0 || len < 12 {
+            return false;
+        }
+        let Some(end) = off.checked_add(len) else {
+            return false;
+        };
+        let Some((file, _)) = self.get_pack_reader(pack, end) else {
+            return false;
+        };
+        let mut hdr = [0u8; 12];
+        if !Self::read_exact_at(&file, off, &mut hdr) {
+            return false;
+        }
+        if &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WEBP" {
+            return false;
+        }
+        let riff_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        riff_size + 8 == len || riff_size + 8 + (riff_size & 1) == len
+    }
+
+    pub fn invalidate_pack(&self, pack: i64) {
+        self.pack_readers.write().unwrap().remove(&pack);
+    }
+
+    pub fn clear_pack_readers(&self) {
+        self.pack_readers.write().unwrap().clear();
     }
 
     pub fn lock_data_dir(data: &Path) -> Result<File> {
@@ -637,7 +842,10 @@ impl Host {
         discovery_port: u16,
     ) -> Result<Shared> {
         let file = data.join("rust-library.sqlite3");
-        let mut db = Connection::open(&file)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut db = Connection::open_with_flags(&file, flags)?;
         configure_write_db(&db)?;
         migrate_if_needed(&mut db)?;
         db.execute(
@@ -657,8 +865,7 @@ impl Host {
         if token.len() != 64 {
             bail!("invalid local credential")
         }
-        let tx = db.transaction()?;
-        let identity: Option<(Vec<u8>, Vec<u8>)> = tx
+        let identity: Option<(Vec<u8>, Vec<u8>)> = db
             .query_row("select cert,key from identity where id=1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
@@ -674,10 +881,9 @@ impl Host {
             ])?;
             let cert = cp.self_signed(&key)?.der().to_vec();
             let key = key.serialize_der();
-            tx.execute("insert into identity values(1,?,?)", params![cert, key])?;
+            db.execute("insert into identity values(1,?,?)", params![cert, key])?;
             (cert, key)
         };
-        tx.commit()?;
         if let Err(err) = crate::missing_thumbs::reap_unused_packs(&db, &data) {
             eprintln!("缩略图旧卷待下次清理：{err:#}");
         }
@@ -693,14 +899,10 @@ impl Host {
             });
         let fallback = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv");
-        let (dict, dict_hash) = if let Some(path) = dict_path
+        let resolved_dict = dict_path
             .filter(|p| p.is_file())
-            .or_else(|| fallback.is_file().then_some(fallback))
-        {
-            load_tag_dict_from_path(&path)?
-        } else {
-            (HashMap::new(), String::new())
-        };
+            .or_else(|| fallback.is_file().then_some(fallback));
+
         let taxonomy = Taxonomy::from_json_str(include_str!(
             "../../../../imTage-assets/imTage-tag-categories.json"
         ))?;
@@ -709,48 +911,52 @@ impl Host {
         ))?;
         let aliases = serde_json::from_value(aliasfile["aliases"].clone())?;
 
-        sync_tag_categories_if_needed(&mut db, &dict, &taxonomy, &dict_hash)?;
-
-        let mut tag_cache_map = HashMap::new();
-        {
-            let mut stmt = db.prepare("select tid, id, hidden from tags")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let tid: i64 = r.get(0)?;
-                let id: String = r.get(1)?;
-                let hidden: bool = r.get::<_, i64>(2)? != 0;
-                tag_cache_map.insert(id, (tid, hidden));
+        // Fast startup path: skip reading/hashing/parsing the 8.6 MB CSV unless its file stamp
+        // or taxonomy rules version changed. Dictionary loads lazily on first unknown tag insert.
+        let dict_cell: OnceLock<HashMap<String, TagDictEntry>> = OnceLock::new();
+        let stored_rules = setting(&db, "category_rules_version").ok();
+        let stored_stamp = setting(&db, "dict_file_stamp").ok();
+        let current_stamp = resolved_dict.as_deref().and_then(file_stamp_str);
+        let rules_prefix = format!("{}:", taxonomy.version);
+        let skip_dict_load = match (&resolved_dict, &current_stamp, &stored_stamp, &stored_rules) {
+            (Some(_), Some(cur), Some(prev), Some(rules)) => {
+                cur == prev && rules.starts_with(&rules_prefix)
             }
-        }
-        let mut tid_cats_map: HashMap<i64, Vec<(String, String)>> = HashMap::new();
-        {
-            let mut stmt = db.prepare("select tid, cat, sub from categories")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                tid_cats_map
-                    .entry(r.get(0)?)
-                    .or_default()
-                    .push((r.get(1)?, r.get(2)?));
+            (None, _, _, Some(rules)) => rules == &taxonomy.version,
+            _ => false,
+        };
+        if !skip_dict_load {
+            let (loaded, hash) = if let Some(path) = resolved_dict.as_deref() {
+                load_tag_dict_from_path(path)?
+            } else {
+                (HashMap::new(), String::new())
+            };
+            sync_tag_categories_if_needed(&mut db, &loaded, &taxonomy, &hash)?;
+            if let Some(stamp) = current_stamp {
+                set(&db, "dict_file_stamp", &stamp)?;
             }
+            let _ = dict_cell.set(loaded);
         }
 
         let initial_next_pack = setting(&db, "next_pack")
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
-        let reads = ReadPool::open(&file, 6)?;
+        let initial_rev = revision(&db).unwrap_or(0);
+        let initial_sharing = setting(&db, "sharing")? == "1";
+        let initial_keep = setting(&db, "keepRunning")? == "1";
+
+        let max_readers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(6)
+            .clamp(6, 12);
+        let reads = ReadPool::open(&file, max_readers)?;
 
         let fingerprint = hex::encode(Sha256::digest(&cert));
-        let tls = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert)],
-                PrivatePkcs8KeyDer::from(key).into(),
-            )?;
-        let sharing = tokio::sync::watch::channel(setting(&db, "sharing")? == "1").0;
+        let sharing = tokio::sync::watch::channel(initial_sharing).0;
         let shutdown = tokio::sync::watch::channel(false).0;
-            let preview_cache = crate::preview::PreviewCache::new(data.join("preview-cache"));
-            Ok(Arc::new(Host {
+        let preview_cache = crate::preview::PreviewCache::new(data.join("preview-cache"));
+        Ok(Arc::new(Host {
             db: Mutex::new(db),
             reads,
             scan_cancels: Mutex::new(HashMap::new()),
@@ -761,23 +967,37 @@ impl Host {
             runtime,
             tag_backend,
             token,
-            tls: Arc::new(tls),
+            tls_cert: cert,
+            tls_key: key,
+            tls: OnceLock::new(),
             fingerprint,
             lan_port,
             discovery_port,
             cert_name: "imTage".into(),
             sharing,
+            keep_running: AtomicBool::new(initial_keep),
             shutdown,
             pair: Mutex::new(None),
-            dict,
+            dict_path: resolved_dict,
+            dict: dict_cell,
             taxonomy,
             aliases,
-            tag_cache: RwLock::new(tag_cache_map),
-            tid_cats: RwLock::new(tid_cats_map),
+            tag_cache: RwLock::new(HashMap::new()),
+            tid_cats: RwLock::new(HashMap::new()),
+            device_tokens: RwLock::new(HashMap::new()),
+            pack_readers: RwLock::new(HashMap::new()),
+            rev: AtomicI64::new(initial_rev),
+            tag_rev: AtomicI64::new(1),
+            tag_meta_rev: AtomicI64::new(1),
+            folder_rev: AtomicI64::new(1),
+            folders_cache: Mutex::new(None),
+            folder_subtrees: Mutex::new((0, HashMap::new())),
             tag_catalogs: Mutex::new([None, None]),
+            tag_meta_cache: Mutex::new(None),
             queries: Default::default(),
             random_ranks: Mutex::new(None),
-            folder_tags_cache: Mutex::new(VecDeque::with_capacity(16)),
+            tags_page_cache: Mutex::new(VecDeque::with_capacity(24)),
+            response_cache: Mutex::new(VecDeque::with_capacity(32)),
             pack_writer: Mutex::new(crate::import::PackWriter::new(initial_next_pack)),
             verified_model_stamp: Mutex::new(None),
             preview_cache,
@@ -790,37 +1010,35 @@ impl Host {
         &self,
         db: &Connection,
         tid: i64,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Arc<[(String, String)]>> {
         if let Some(cached) = self.tid_cats.read().unwrap().get(&tid) {
             return Ok(cached.clone());
         }
         let mut stmt = db.prepare_cached("select cat, sub from categories where tid=?")?;
-        let rows = stmt
+        let rows: Arc<[(String, String)]> = stmt
             .query_map([tid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into();
         if db.is_autocommit() {
             self.tid_cats.write().unwrap().insert(tid, rows.clone());
         }
         Ok(rows)
     }
 
-    /// Registers a tag inside `db` (which may be an uncommitted transaction), returning its `tid`.
-    /// When `db` is an uncommitted transaction, call `cache_tags_from_db` after committing so
-    /// rolled-back transactions cannot pollute the in-memory caches.
-    pub fn register_tag(&self, db: &Connection, name: &str, category: &str) -> Result<i64> {
-        if let Some(&(tid, _)) = self.tag_cache.read().unwrap().get(name) {
-            return Ok(tid);
+    /// Registers a tag inside `db`, returning `(tid, inserted_new)`.
+    pub fn register_tag_tracked(&self, db: &Connection, name: &str, category: &str) -> Result<(i64, bool)> {
+        if let Some(&tid) = self.tag_cache.read().unwrap().get(name) {
+            return Ok((tid, false));
         }
-        if let Some(tid) = db
-            .query_row("select tid from tags where id=?", [name], |r| r.get::<_, i64>(0))
-            .optional()?
-        {
+        let mut sel = db.prepare_cached("select tid from tags where id=?")?;
+        if let Some(tid) = sel.query_row([name], |r| r.get::<_, i64>(0)).optional()? {
             if db.is_autocommit() {
                 let _ = self.cache_tags_from_db(db, &[name.to_owned()]);
             }
-            return Ok(tid);
+            return Ok((tid, false));
         }
-        let entry = lookup_dict(&self.dict, name);
+        let dict = self.dict();
+        let entry = lookup_dict(dict, name);
         let zh = entry
             .map(|x| x.zh.as_str())
             .filter(|s| !s.is_empty())
@@ -834,74 +1052,92 @@ impl Host {
             .map(|a| a.join(" "))
             .unwrap_or_default();
         let hidden = cat == "Rating";
-        db.execute(
-            "insert or ignore into tags(id,name,aliases,hidden) values(?,?,?,?)",
-            params![name, zh, aliases, hidden],
-        )?;
-        let tid: i64 = db.query_row("select tid from tags where id=?", [name], |r| r.get(0))?;
-        let cs = self.taxonomy.classify(name, cat, &self.dict);
-        for (a, b) in &cs {
-            db.execute(
-                "insert or ignore into categories(tid,cat,sub) values(?,?,?)",
-                params![tid, a, b],
-            )?;
+        db.prepare_cached("insert or ignore into tags(id,name,aliases,hidden) values(?,?,?,?)")?
+            .execute(params![name, zh, aliases, hidden])?;
+        let tid: i64 = sel.query_row([name], |r| r.get(0))?;
+        let cs = self.taxonomy.classify(name, cat, dict);
+        {
+            let mut ins = db.prepare_cached("insert or ignore into categories(tid,cat,sub) values(?,?,?)")?;
+            for (a, b) in &cs {
+                ins.execute(params![tid, a, b])?;
+            }
         }
-        db.execute("insert or ignore into tag_stats(tid) values(?)", [tid])?;
+        db.prepare_cached("insert or ignore into tag_stats(tid) values(?)")?
+            .execute([tid])?;
         if db.is_autocommit() {
-            self.tag_cache
-                .write()
-                .unwrap()
-                .insert(name.to_owned(), (tid, hidden));
-            self.tid_cats.write().unwrap().insert(tid, cs);
+            self.tag_cache.write().unwrap().insert(name.to_owned(), tid);
+            self.tid_cats.write().unwrap().insert(tid, cs.into());
         }
-        Ok(tid)
+        Ok((tid, true))
     }
 
     pub fn cache_tags_from_db(&self, db: &Connection, names: &[String]) -> Result<()> {
         if names.is_empty() {
             return Ok(());
         }
-        let mut t_stmt = db.prepare_cached("select tid, hidden from tags where id=?")?;
+        let missing: Vec<&String> = {
+            let map = self.tag_cache.read().unwrap();
+            names.iter().filter(|n| !map.contains_key(*n)).collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut t_stmt = db.prepare_cached("select tid from tags where id=?")?;
         let mut c_stmt = db.prepare_cached("select cat, sub from categories where tid=?")?;
-        let mut t_map = self.tag_cache.write().unwrap();
-        let mut c_map = self.tid_cats.write().unwrap();
-        for name in names {
-            if t_map.contains_key(name) {
-                continue;
-            }
-            if let Some((tid, hidden)) = t_stmt
-                .query_row([name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0)))
-                .optional()?
-            {
-                t_map.insert(name.clone(), (tid, hidden));
-                let cats = c_stmt
+        let mut fetched = Vec::with_capacity(missing.len());
+        for name in missing {
+            if let Some(tid) = t_stmt.query_row([name], |r| r.get::<_, i64>(0)).optional()? {
+                let cats: Arc<[(String, String)]> = c_stmt
                     .query_map([tid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into();
+                fetched.push((name.clone(), tid, cats));
+            }
+        }
+        if !fetched.is_empty() {
+            let mut t_map = self.tag_cache.write().unwrap();
+            let mut c_map = self.tid_cats.write().unwrap();
+            for (name, tid, cats) in fetched {
+                t_map.insert(name, tid);
                 c_map.insert(tid, cats);
             }
         }
         Ok(())
     }
 
-    pub fn cached_folder_tags(&self, key: &str) -> Option<Value> {
-        let mut cache = self.folder_tags_cache.lock().unwrap();
-        if let Some(pos) = cache.iter().position(|(k, _)| k == key) {
-            let entry = cache.remove(pos).unwrap();
-            let val = entry.1.clone();
-            cache.push_back(entry);
-            return Some(val);
-        }
-        None
+    fn lru_get<T: Clone>(cache: &Mutex<VecDeque<(String, T)>>, key: &str) -> Option<T> {
+        let mut guard = cache.lock().unwrap();
+        let pos = guard.iter().position(|(k, _)| k == key)?;
+        let entry = guard.remove(pos).unwrap();
+        let val = entry.1.clone();
+        guard.push_back(entry);
+        Some(val)
     }
 
-    pub fn put_folder_tags(&self, key: String, val: Value) {
-        let mut cache = self.folder_tags_cache.lock().unwrap();
-        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
-            cache.remove(pos);
-        } else if cache.len() >= 16 {
-            cache.pop_front();
+    fn lru_put<T>(cache: &Mutex<VecDeque<(String, T)>>, cap: usize, key: String, val: T) {
+        let mut guard = cache.lock().unwrap();
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            guard.remove(pos);
+        } else if guard.len() >= cap {
+            guard.pop_front();
         }
-        cache.push_back((key, val));
+        guard.push_back((key, val));
+    }
+
+    pub fn cached_tags_page(&self, key: &str) -> Option<Arc<str>> {
+        Self::lru_get(&self.tags_page_cache, key)
+    }
+
+    pub fn put_tags_page(&self, key: String, val: Arc<str>) {
+        Self::lru_put(&self.tags_page_cache, 24, key, val);
+    }
+
+    pub fn cached_response(&self, key: &str) -> Option<bytes::Bytes> {
+        Self::lru_get(&self.response_cache, key)
+    }
+
+    pub fn put_response(&self, key: String, val: bytes::Bytes) {
+        Self::lru_put(&self.response_cache, 32, key, val);
     }
 
     pub fn cl_details(&self) -> (bool, bool, bool) {
@@ -920,21 +1156,21 @@ impl Host {
 
     pub fn status(&self) -> Result<Value> {
         let db = self.read_db()?;
-        let counts: (i64, i64, i64, i64, i64, i64) = db.query_row(
-            "select coalesce(sum(fs.active_count),0),
-                    (select count(*) from sources where removed=0),
-                    coalesce(sum(fs.trash_count),0),
-                    coalesce((select sum(archived_count) from folder_stats),0),
-                    (select count(*) from tasks where state in ('queued','counting','running')),
-                    coalesce(sum(fs.missing_count),0)
-             from folder_stats fs join folders f on f.id=fs.folder join sources s on s.id=f.source where s.removed=0",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-        )?;
+        let counts: (i64, i64, i64, i64, i64, i64) = db
+            .prepare_cached(
+                "select coalesce(sum(fs.active_count),0),
+                        (select count(*) from sources where removed=0),
+                        coalesce(sum(fs.trash_count),0),
+                        coalesce((select sum(archived_count) from folder_stats),0),
+                        (select count(*) from tasks where state in ('queued','counting','running')),
+                        coalesce(sum(fs.missing_count),0)
+                 from folder_stats fs join folders f on f.id=fs.folder join sources s on s.id=f.source where s.removed=0",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
         let devices = db
-            .prepare("select id,name from devices order by rowid desc")?
+            .prepare_cached("select id,name from devices order by rowid desc")?
             .query_map([], |r| {
-                Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?}))
+                Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?}))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let pack_bytes = std::fs::read_dir(self.data.join("packs"))
@@ -945,14 +1181,8 @@ impl Host {
             .filter_map(|e| e.metadata().ok())
             .map(|m| m.len())
             .sum::<u64>();
-        let preview_bytes = std::fs::read_dir(self.data.join("preview-cache"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.metadata().ok())
-            .map(|m| m.len())
-            .sum::<u64>();
+        // O(1) in-memory counter instead of re-statting up to 12,000 files in preview-cache/.
+        let preview_bytes = self.preview_cache.total_bytes();
         let db_bytes = [
             self.data.join("rust-library.sqlite3"),
             self.data.join("rust-library.sqlite3-wal"),
@@ -982,14 +1212,13 @@ impl Host {
             "missingReclaimableCount": missing_reclaimable_count,
             "missingReclaimableBytes": missing_reclaimable_bytes,
             "missingCleanup": missing_cleanup,
-            "sharing": setting(&db, "sharing")? == "1",
-            "keepRunning": setting(&db, "keepRunning")? == "1",
+            "sharing": *self.sharing.borrow(),
+            "keepRunning": self.keep_running.load(Ordering::Acquire),
             "dataDir": self.data,
             "packBytes": pack_bytes,
             "previewBytes": preview_bytes,
             "dbBytes": db_bytes,
             "clReady": self.cl_ready(),
-            "vectorReady": false,
             "tagging": tagging,
             "devices": devices,
             "port": self.lan_port,
@@ -1020,62 +1249,20 @@ mod tests {
     fn taxonomy_handles_normalization_nsfw_and_guards() {
         let tax = load_taxonomy();
         let (dict, _) = load_dict();
-        assert_eq!(
-            tax.classify("long_hair", "General", &dict),
-            vec![("外貌与神态".into(), "发型".into())]
-        );
-        assert_eq!(
-            tax.classify("long hair", "General", &dict),
-            vec![("外貌与神态".into(), "发型".into())]
-        );
-        assert_eq!(
-            tax.classify("cum", "General", &dict),
-            vec![("性行为".into(), "精液".into())]
-        );
-        assert_eq!(
-            tax.classify("fellatio", "General", &dict),
-            vec![("性行为".into(), "口交".into())]
-        );
-        assert_eq!(
-            tax.classify("bondage", "General", &dict),
-            vec![("调教与束缚".into(), "绳缚与拘束".into())]
-        );
-        assert_eq!(
-            tax.classify("bar censor", "General", &dict),
-            vec![("构图与画面".into(), "打码与审查".into())]
-        );
-        assert_eq!(
-            tax.classify("nude", "General", &dict),
-            vec![("裸露".into(), "全裸".into())]
-        );
-        assert_eq!(
-            tax.classify("bikini", "General", &dict),
-            vec![("贴身与制服".into(), "泳装与比基尼".into())]
-        );
-        assert_eq!(
-            tax.classify("thighhighs", "General", &dict),
-            vec![("贴身与制服".into(), "过膝与吊带袜".into())]
-        );
-        assert_eq!(
-            tax.classify("feet", "General", &dict),
-            vec![("身体部位".into(), "足部".into())]
-        );
-        assert_eq!(
-            tax.classify("0109 (artist)", "General", &dict),
-            vec![("角色与作品".into(), "画师".into())]
-        );
-        assert_eq!(
-            tax.classify("masterpiece", "Quality", &dict),
-            vec![("元信息".into(), "画质".into())]
-        );
-        assert_eq!(
-            tax.classify("highres", "Meta", &dict),
-            vec![("元信息".into(), "画质".into())]
-        );
-        assert_eq!(
-            tax.classify("custom_user_tag_not_in_vocab", "General", &dict),
-            vec![("其他".into(), "未分类".into())]
-        );
+        assert_eq!(tax.classify("long_hair", "General", &dict), vec![("外貌与神态".into(), "发型".into())]);
+        assert_eq!(tax.classify("long hair", "General", &dict), vec![("外貌与神态".into(), "发型".into())]);
+        assert_eq!(tax.classify("cum", "General", &dict), vec![("性行为".into(), "精液".into())]);
+        assert_eq!(tax.classify("fellatio", "General", &dict), vec![("性行为".into(), "口交".into())]);
+        assert_eq!(tax.classify("bondage", "General", &dict), vec![("调教与束缚".into(), "绳缚与拘束".into())]);
+        assert_eq!(tax.classify("bar censor", "General", &dict), vec![("构图与画面".into(), "打码与审查".into())]);
+        assert_eq!(tax.classify("nude", "General", &dict), vec![("裸露".into(), "全裸".into())]);
+        assert_eq!(tax.classify("bikini", "General", &dict), vec![("贴身与制服".into(), "泳装与比基尼".into())]);
+        assert_eq!(tax.classify("thighhighs", "General", &dict), vec![("贴身与制服".into(), "过膝与吊带袜".into())]);
+        assert_eq!(tax.classify("feet", "General", &dict), vec![("身体部位".into(), "足部".into())]);
+        assert_eq!(tax.classify("0109 (artist)", "General", &dict), vec![("角色与作品".into(), "画师".into())]);
+        assert_eq!(tax.classify("masterpiece", "Quality", &dict), vec![("元信息".into(), "画质".into())]);
+        assert_eq!(tax.classify("highres", "Meta", &dict), vec![("元信息".into(), "画质".into())]);
+        assert_eq!(tax.classify("custom_user_tag_not_in_vocab", "General", &dict), vec![("其他".into(), "未分类".into())]);
     }
 
     #[test]
@@ -1083,96 +1270,37 @@ mod tests {
         let mut db = Connection::open_in_memory()?;
         configure_write_db(&db)?;
         migrate_if_needed(&mut db)?;
-        db.execute(
-            "insert into sources(id,path,label,auto_tag,auto_vector) values(1,'d:/s','s',1,0)",
-            [],
-        )?;
+        db.execute("insert into sources(id,path,label,auto_tag,auto_vector) values(1,'d:/s','s',1,0)", [])?;
         db.execute("insert into folders(id,source,rel) values(1,1,'a')", [])?;
         db.execute(
             "insert into photos(id,folder,path,name,width,height,bytes,format,mtime,imported,version,thumb_version,cl_done)
              values(1,1,'d:/s/a/1.jpg','1.jpg',100,100,10,'jpg',1,100,1,1,1)",
             [],
         )?;
-        db.execute(
-            "insert into tags(tid,id,name) values(1,'cum','旧译精液'),(2,'miku','初音未来'),(3,'highres','高分辨率')",
-            [],
-        )?;
-        db.execute(
-            "insert into categories(tid,cat,sub) values(1,'其他','未分类'),(2,'角色与作品','角色'),(3,'构图与画面属性','元信息')",
-            [],
-        )?;
-        db.execute(
-            "insert into assignments(photo,tid,score_q,manual,weight_q) values(1,1,9000,0,9000),(1,2,9500,0,9500),(1,3,9200,0,9200)",
-            [],
-        )?;
+        db.execute("insert into tags(tid,id,name) values(1,'cum','旧译精液'),(2,'miku','初音未来'),(3,'highres','高分辨率')", [])?;
+        db.execute("insert into categories(tid,cat,sub) values(1,'其他','未分类'),(2,'角色与作品','角色'),(3,'构图与画面属性','元信息')", [])?;
+        db.execute("insert into assignments(photo,tid,score_q,manual,weight_q) values(1,1,9000,0,9000),(1,2,9500,0,9500),(1,3,9200,0,9200)", [])?;
 
         let tax = load_taxonomy();
         let mut dict = HashMap::new();
-        dict.insert(
-            "cum".into(),
-            TagDictEntry {
-                zh: "精液".into(),
-                model_category: "General".into(),
-                category: "性行为".into(),
-                subcategory: "精液".into(),
-            },
-        );
-        dict.insert(
-            "miku".into(),
-            TagDictEntry {
-                zh: "初音未来".into(),
-                model_category: "Character".into(),
-                category: "角色与作品".into(),
-                subcategory: "角色".into(),
-            },
-        );
-        dict.insert(
-            "highres".into(),
-            TagDictEntry {
-                zh: "高分辨率".into(),
-                model_category: "Meta".into(),
-                category: "元信息".into(),
-                subcategory: "画质".into(),
-            },
-        );
+        dict.insert("cum".into(), TagDictEntry { zh: "精液".into(), model_category: "General".into(), category: "性行为".into(), subcategory: "精液".into() });
+        dict.insert("miku".into(), TagDictEntry { zh: "初音未来".into(), model_category: "Character".into(), category: "角色与作品".into(), subcategory: "角色".into() });
+        dict.insert("highres".into(), TagDictEntry { zh: "高分辨率".into(), model_category: "Meta".into(), category: "元信息".into(), subcategory: "画质".into() });
 
         assert!(sync_tag_categories_if_needed(&mut db, &dict, &tax, "testhash123")?);
         assert!(!sync_tag_categories_if_needed(&mut db, &dict, &tax, "testhash123")?);
 
         let cum_name: String = db.query_row("select name from tags where tid=1", [], |r| r.get(0))?;
         assert_eq!(cum_name, "精液");
-
-        let cum_cat: (String, String) = db.query_row(
-            "select cat, sub from categories where tid=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let cum_cat: (String, String) = db.query_row("select cat, sub from categories where tid=1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         assert_eq!(cum_cat, ("性行为".into(), "精液".into()));
-
-        let miku_cat: (String, String) = db.query_row(
-            "select cat, sub from categories where tid=2",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let miku_cat: (String, String) = db.query_row("select cat, sub from categories where tid=2", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         assert_eq!(miku_cat, ("角色与作品".into(), "角色".into()));
-
-        let meta_cat: (String, String) = db.query_row(
-            "select cat, sub from categories where tid=3",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let meta_cat: (String, String) = db.query_row("select cat, sub from categories where tid=3", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         assert_eq!(meta_cat, ("元信息".into(), "画质".into()));
-
-        let stat_cnt: i64 = db.query_row(
-            "select photo_count from category_stats where cat='性行为' and sub='精液'",
-            [],
-            |r| r.get(0),
-        )?;
+        let stat_cnt: i64 = db.query_row("select photo_count from category_stats where cat='性行为' and sub='精液'", [], |r| r.get(0))?;
         assert_eq!(stat_cnt, 1);
-        assert_eq!(
-            setting(&db, "category_rules_version")?,
-            format!("{}:testhash123", tax.version)
-        );
+        assert_eq!(setting(&db, "category_rules_version")?, format!("{}:testhash123", tax.version));
         Ok(())
     }
 }

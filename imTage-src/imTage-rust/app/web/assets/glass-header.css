@@ -27,10 +27,9 @@
   --gh-aux-shift: 0px;
   --gh-sort-shift: 0px;
   --gh-blur: 0px;
-  --gh-fringe-blur: 0px;
   --gh-feather: 0px;
   --gh-ink: 19;
-  --gh-secondary: 91;
+  --gh-secondary: 54;
   --gh-tint: 255;
   --gh-tint-opacity: 0;
   --gh-titlebar-tint: 0;
@@ -69,8 +68,6 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   bottom: auto;
   height: var(--win-bar-h, 0px);
   opacity: var(--gh-chrome);
-  -webkit-backdrop-filter: blur(var(--gh-blur)) saturate(2.08) brightness(1.06);
-  backdrop-filter: blur(var(--gh-blur)) saturate(2.08) brightness(1.06);
   background: rgb(var(--gh-tint) var(--gh-tint) var(--gh-tint) / var(--gh-titlebar-tint));
 }
 .glass-header > .gh-prog-blur,
@@ -79,28 +76,23 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   bottom: calc(-1 * var(--gh-feather));
   opacity: var(--gh-chrome);
 }
-.glass-header > .gh-blur-1 {
-  -webkit-backdrop-filter: blur(calc(1.2px * var(--gh-progress, 0))) saturate(calc(1 + .25 * var(--gh-progress, 0))) brightness(calc(1 + .02 * var(--gh-progress, 0)));
+#page-head.glass-header.is-scrolled > .gh-titlebar-frost {
+  backdrop-filter: blur(var(--gh-blur)) saturate(2.08) brightness(1.06);
+}
+#page-head.glass-header.is-scrolled > .gh-blur-1 {
   backdrop-filter: blur(calc(1.2px * var(--gh-progress, 0))) saturate(calc(1 + .25 * var(--gh-progress, 0))) brightness(calc(1 + .02 * var(--gh-progress, 0)));
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%);
   mask-image: linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%);
 }
-.glass-header > .gh-blur-2 {
-  -webkit-backdrop-filter: blur(calc(2.5px * var(--gh-progress, 0)));
+#page-head.glass-header.is-scrolled > .gh-blur-2 {
   backdrop-filter: blur(calc(2.5px * var(--gh-progress, 0)));
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 50%, transparent 84%);
   mask-image: linear-gradient(to bottom, #000 0%, #000 50%, transparent 84%);
 }
-.glass-header > .gh-blur-3 {
-  -webkit-backdrop-filter: blur(calc(4.5px * var(--gh-progress, 0)));
+#page-head.glass-header.is-scrolled > .gh-blur-3 {
   backdrop-filter: blur(calc(4.5px * var(--gh-progress, 0)));
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 26%, transparent 64%);
   mask-image: linear-gradient(to bottom, #000 0%, #000 26%, transparent 64%);
 }
-.glass-header > .gh-blur-4 {
-  -webkit-backdrop-filter: blur(calc(7.5px * var(--gh-progress, 0)));
+#page-head.glass-header.is-scrolled > .gh-blur-4 {
   backdrop-filter: blur(calc(7.5px * var(--gh-progress, 0)));
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 6%, transparent 42%);
   mask-image: linear-gradient(to bottom, #000 0%, #000 6%, transparent 42%);
 }
 .glass-header > .gh-tint {
@@ -228,7 +220,6 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   inset: calc(var(--gh-rise) + var(--gh-command-y)) var(--gh-leading) auto auto;
   z-index: 1;
   transform: none;
-  translate: var(--gh-cmd-shift, 0px) 0;
   display: flex;
   gap: 9px;
   align-items: center;
@@ -330,7 +321,6 @@ html.win-frameless #win-titlebar {
   z-index: 10;
   color: #202227;
   user-select: none;
-  -webkit-user-select: none;
   background: rgb(255 255 255 / calc(.78 - var(--gh-progress, 0) * .60));
   border-bottom: 1px solid rgb(15 23 42 / calc(.06 + var(--gh-progress, 0) * .02));
   box-shadow: inset 0 1px 0 rgb(255 255 255 / .88);

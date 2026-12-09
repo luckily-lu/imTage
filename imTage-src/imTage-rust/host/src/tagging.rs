@@ -2,12 +2,13 @@ use crate::import::{file_stamp, verified_source};
 use crate::{stats, store::*};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as Sql};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -32,17 +33,6 @@ impl TagScope {
             Self::AutoSources => "auto".into(),
             Self::AllSources => "all".into(),
             Self::SingleSource(id) => format!("source:{id}"),
-        }
-    }
-    fn label(self, db: &Connection) -> String {
-        match self {
-            Self::AutoSources => "自动标注文件夹".into(),
-            Self::AllSources => "全部文件夹".into(),
-            Self::SingleSource(id) => db
-                .query_row("select label from sources where id=?", [id], |r| {
-                    r.get::<_, String>(0)
-                })
-                .unwrap_or_else(|_| "指定文件夹".into()),
         }
     }
 }
@@ -127,11 +117,12 @@ impl Tagger {
         if *host.shutdown.borrow() || !host.cl_ready() {
             return;
         }
-        let s = self.state.lock().unwrap();
-        if s.user_paused || s.thread_active {
-            return;
+        {
+            let s = self.state.lock().unwrap();
+            if s.user_paused || s.thread_active {
+                return;
+            }
         }
-        drop(s);
         let _ = self.launch(host, TagScope::AutoSources, false);
     }
 
@@ -177,94 +168,86 @@ impl Tagger {
         self.status(host)
     }
 
-    pub fn retry_failed(self: &Arc<Self>, host: Shared, source_id: Option<i64>) -> Result<Value> {
+    fn reset_and_start(
+        self: &Arc<Self>,
+        host: Shared,
+        source_id: Option<i64>,
+        retag_all: bool,
+    ) -> Result<Value> {
         ensure!(!*host.shutdown.borrow(), "主机正在关闭");
         ensure!(host.cl_ready(), "缺少 CL Tagger v2 模型或 GPU 运行时");
-        {
+        let new_rev = {
             let mut db = host.db()?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if let Some(sid) = source_id {
-                tx.execute(
-                    "update photos set cl_done=0, cl_error='' where archived=0 and missing=0 and recycled=0 and cl_done=-1 and folder in (select id from folders where source=?)",
-                    [sid],
-                )?;
-                tx.execute(
-                    "update folder_stats set pending_count = pending_count + failed_count, failed_count = 0 where failed_count > 0 and folder in (select id from folders where source=?)",
-                    [sid],
-                )?;
-            } else {
-                tx.execute(
-                    "update photos set cl_done=0, cl_error='' where archived=0 and missing=0 and recycled=0 and cl_done=-1",
-                    [],
-                )?;
-                tx.execute(
-                    "update folder_stats set pending_count = pending_count + failed_count, failed_count = 0 where failed_count > 0",
-                    [],
-                )?;
+            match (retag_all, source_id) {
+                (false, Some(sid)) => {
+                    tx.prepare_cached(
+                        "update photos set cl_done=0, cl_error='' where archived=0 and missing=0 and recycled=0 and cl_done=-1 and folder in (select id from folders where source=?)",
+                    )?.execute([sid])?;
+                    tx.prepare_cached(
+                        "update folder_stats set pending_count = pending_count + failed_count, failed_count = 0 where failed_count > 0 and folder in (select id from folders where source=?)",
+                    )?.execute([sid])?;
+                }
+                (false, None) => {
+                    tx.prepare_cached(
+                        "update photos set cl_done=0, cl_error='' where archived=0 and missing=0 and recycled=0 and cl_done=-1",
+                    )?.execute([])?;
+                    tx.prepare_cached(
+                        "update folder_stats set pending_count = pending_count + failed_count, failed_count = 0 where failed_count > 0",
+                    )?.execute([])?;
+                }
+                (true, Some(sid)) => {
+                    tx.prepare_cached(
+                        "update photos set cl_done=0, cl_error='', version=version+1 where archived=0 and missing=0 and recycled=0 and folder in (select id from folders where source=?)",
+                    )?.execute([sid])?;
+                    tx.prepare_cached(
+                        "update folder_stats set pending_count = active_count, tagged_count = 0, failed_count = 0 where folder in (select id from folders where source=?)",
+                    )?.execute([sid])?;
+                }
+                (true, None) => {
+                    tx.prepare_cached(
+                        "update photos set cl_done=0, cl_error='', version=version+1 where archived=0 and missing=0 and recycled=0",
+                    )?.execute([])?;
+                    tx.prepare_cached(
+                        "update folder_stats set pending_count = active_count, tagged_count = 0, failed_count = 0",
+                    )?.execute([])?;
+                }
             }
+            let rev = if retag_all { Some(bump(&tx)?) } else { None };
             tx.commit()?;
+            rev
+        };
+        if let Some(rev) = new_rev {
+            host.note_change(rev, false, false);
         }
-        {
-            let mut s = self.state.lock().unwrap();
-            if source_id.is_none() {
-                s.recent_errors.clear();
-            }
+        if source_id.is_none() {
+            self.state.lock().unwrap().recent_errors.clear();
         }
         let scope = source_id.map_or(TagScope::AllSources, TagScope::SingleSource);
         self.start(host, scope)
+    }
+
+    pub fn retry_failed(self: &Arc<Self>, host: Shared, source_id: Option<i64>) -> Result<Value> {
+        self.reset_and_start(host, source_id, false)
     }
 
     pub fn retag(self: &Arc<Self>, host: Shared, source_id: Option<i64>) -> Result<Value> {
-        ensure!(!*host.shutdown.borrow(), "主机正在关闭");
-        ensure!(host.cl_ready(), "缺少 CL Tagger v2 模型或 GPU 运行时");
-        {
-            let mut db = host.db()?;
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if let Some(sid) = source_id {
-                tx.execute(
-                    "update photos set cl_done=0, cl_error='', version=version+1 where archived=0 and missing=0 and recycled=0 and folder in (select id from folders where source=?)",
-                    [sid],
-                )?;
-                tx.execute(
-                    "update folder_stats set pending_count = active_count, tagged_count = 0, failed_count = 0 where folder in (select id from folders where source=?)",
-                    [sid],
-                )?;
-            } else {
-                tx.execute(
-                    "update photos set cl_done=0, cl_error='', version=version+1 where archived=0 and missing=0 and recycled=0",
-                    [],
-                )?;
-                tx.execute(
-                    "update folder_stats set pending_count = active_count, tagged_count = 0, failed_count = 0",
-                    [],
-                )?;
-            }
-            bump(&tx)?;
-            tx.commit()?;
-        }
-        {
-            let mut s = self.state.lock().unwrap();
-            if source_id.is_none() {
-                s.recent_errors.clear();
-            }
-        }
-        let scope = source_id.map_or(TagScope::AllSources, TagScope::SingleSource);
-        self.start(host, scope)
+        self.reset_and_start(host, source_id, true)
     }
 
     pub fn brief(&self, db: &Connection) -> Result<Value> {
-        let (total, tagged, pending, failed): (i64, i64, i64, i64) = db.query_row(
-            "select coalesce(sum(fs.active_count), 0),
-                    coalesce(sum(fs.tagged_count), 0),
-                    coalesce(sum(fs.pending_count), 0),
-                    coalesce(sum(fs.failed_count), 0)
-             from folder_stats fs
-             join folders f on f.id=fs.folder
-             join sources s on s.id=f.source
-             where s.removed=0",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+        let (total, tagged, pending, failed): (i64, i64, i64, i64) = db
+            .prepare_cached(
+                "select coalesce(sum(fs.active_count), 0),
+                        coalesce(sum(fs.tagged_count), 0),
+                        coalesce(sum(fs.pending_count), 0),
+                        coalesce(sum(fs.failed_count), 0)
+                 from folder_stats fs
+                 join folders f on f.id=fs.folder
+                 join sources s on s.id=f.source
+                 where s.removed=0",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         let s = self.state.lock().unwrap();
         Ok(json!({
             "state": s.state,
@@ -279,21 +262,16 @@ impl Tagger {
 
     pub fn status(&self, host: &Host) -> Result<Value> {
         let db = host.read_db()?;
-        let (total, tagged, pending, failed, auto_pending): (i64, i64, i64, i64, i64) = db.query_row(
-            "select coalesce(sum(fs.active_count), 0),
-                    coalesce(sum(fs.tagged_count), 0),
-                    coalesce(sum(fs.pending_count), 0),
-                    coalesce(sum(fs.failed_count), 0),
-                    coalesce(sum(case when s.auto_tag=1 then fs.pending_count else 0 end), 0)
-             from folder_stats fs
-             join folders f on f.id=fs.folder
-             join sources s on s.id=f.source
-             where s.removed=0",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        let mut total = 0_i64;
+        let mut tagged = 0_i64;
+        let mut pending = 0_i64;
+        let mut failed = 0_i64;
+        let mut auto_pending = 0_i64;
+        let mut source_meta: Vec<(i64, String, i64)> = Vec::new();
+
+        // Single aggregation query derives both per-source breakdown and global/scope totals.
         let sources = db
-            .prepare(
+            .prepare_cached(
                 "select s.id, s.label, s.path, s.auto_tag,
                         coalesce(sum(fs.active_count), 0),
                         coalesce(sum(fs.tagged_count), 0),
@@ -307,23 +285,38 @@ impl Tagger {
                  order by s.id",
             )?
             .query_map([], |r| {
+                let id = r.get::<_, i64>(0)?;
+                let label = r.get::<_, String>(1)?;
                 let path = r.get::<_, String>(2)?;
+                let auto_tag = r.get::<_, bool>(3)?;
+                let s_total = r.get::<_, i64>(4)?;
+                let s_tagged = r.get::<_, i64>(5)?;
+                let s_pending = r.get::<_, i64>(6)?;
+                let s_failed = r.get::<_, i64>(7)?;
+                total += s_total;
+                tagged += s_tagged;
+                pending += s_pending;
+                failed += s_failed;
+                if auto_tag {
+                    auto_pending += s_pending;
+                }
+                source_meta.push((id, label.clone(), s_pending));
                 Ok(json!({
-                    "id": r.get::<_, i64>(0)?.to_string(),
-                    "label": r.get::<_, String>(1)?,
+                    "id": id.to_string(),
+                    "label": label,
                     "path": path,
-                    "online": Path::new(&path).is_dir(),
-                    "autoTag": r.get::<_, bool>(3)?,
-                    "total": r.get::<_, i64>(4)?,
-                    "tagged": r.get::<_, i64>(5)?,
-                    "pending": r.get::<_, i64>(6)?,
-                    "failed": r.get::<_, i64>(7)?,
+                    "autoTag": auto_tag,
+                    "total": s_total,
+                    "tagged": s_tagged,
+                    "pending": s_pending,
+                    "failed": s_failed,
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let db_errors = db
-            .prepare(
+        let need_db_errors = failed > 0 && self.state.lock().unwrap().recent_errors.is_empty();
+        let db_errors = if need_db_errors {
+            db.prepare_cached(
                 "select p.id, p.name, p.path, p.cl_error
                  from photos p indexed by by_cl_failed join folders f on f.id=p.folder join sources s on s.id=f.source
                  where p.archived=0 and p.missing=0 and p.recycled=0 and p.cl_done=-1 and s.removed=0
@@ -337,35 +330,28 @@ impl Tagger {
                     "error": r.get::<_, String>(3)?,
                 }))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
 
         let s = self.state.lock().unwrap();
-        let scope_label = s.scope.label(&db);
-        let scope_pending: i64 = match s.scope {
-            TagScope::AutoSources => auto_pending,
-            TagScope::AllSources => pending,
-            TagScope::SingleSource(sid) => db
-                .query_row(
-                    "select coalesce(sum(fs.pending_count), 0)
-                     from folder_stats fs join folders f on f.id=fs.folder
-                     where f.source=?",
-                    [sid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0),
+        let (scope_label, scope_pending) = match s.scope {
+            TagScope::AutoSources => ("自动标注文件夹".to_owned(), auto_pending),
+            TagScope::AllSources => ("全部文件夹".to_owned(), pending),
+            TagScope::SingleSource(sid) => source_meta
+                .iter()
+                .find(|(id, _, _)| *id == sid)
+                .map(|(_, label, p)| (label.clone(), *p))
+                .unwrap_or_else(|| ("指定文件夹".to_owned(), 0)),
         };
         let elapsed_seconds = s
             .session_started_at
             .map(|started| ((now() - started).max(0) as f64) / 1000.0)
             .unwrap_or(0.0);
         let rate_per_sec = if !s.recent_durations.is_empty() {
-            let avg =
-                s.recent_durations.iter().sum::<f64>() / s.recent_durations.len() as f64;
-            if avg > 0.0001 {
-                Some((1.0 / avg * 100.0).round() / 100.0)
-            } else {
-                None
-            }
+            let avg = s.recent_durations.iter().sum::<f64>() / s.recent_durations.len() as f64;
+            (avg > 0.0001).then(|| (1.0 / avg * 100.0).round() / 100.0)
         } else if s.session_done > 0 && elapsed_seconds > 0.5 {
             Some(((s.session_done as f64 / elapsed_seconds) * 100.0).round() / 100.0)
         } else {
@@ -439,25 +425,50 @@ impl Tagger {
 
 type QueueRow = (i64, String, String, String, i64);
 
+struct PreparedItem {
+    id: i64,
+    path: PathBuf,
+    name: String,
+    stamp: (i64, i64),
+}
+
+#[derive(Deserialize)]
+struct BatchReply {
+    error: Option<String>,
+    results: Option<Vec<ItemReply>>,
+}
+
+#[derive(Deserialize)]
+struct ItemReply {
+    error: Option<String>,
+    tags: Option<Vec<TagReply>>,
+}
+
+#[derive(Deserialize)]
+struct TagReply {
+    name: String,
+    #[serde(default)]
+    category: String,
+    score: f64,
+    #[serde(default)]
+    selected: bool,
+}
+
 fn next_batch(host: &Host, scope: TagScope, after_id: i64) -> Result<Vec<QueueRow>> {
     let db = host.read_db()?;
-    let (extra_where, extra_param): (&str, Option<i64>) = match scope {
-        TagScope::AutoSources => ("and s.auto_tag=1", None),
-        TagScope::AllSources => ("", None),
-        TagScope::SingleSource(sid) => ("and s.id=?", Some(sid)),
-    };
-    let folder_sql = format!(
-        "select f.id from folders f join sources s on s.id=f.source where s.removed=0 {extra_where}"
-    );
-    let folder_ids: Vec<i64> = {
-        let mut stmt = db.prepare(&folder_sql)?;
-        if let Some(sid) = extra_param {
-            stmt.query_map([sid], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            stmt.query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        }
+    let folder_ids: Vec<i64> = match scope {
+        TagScope::AutoSources => db
+            .prepare_cached("select f.id from folders f join sources s on s.id=f.source where s.removed=0 and s.auto_tag=1")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        TagScope::AllSources => db
+            .prepare_cached("select f.id from folders f join sources s on s.id=f.source where s.removed=0")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        TagScope::SingleSource(sid) => db
+            .prepare_cached("select f.id from folders f join sources s on s.id=f.source where s.removed=0 and s.id=?")?
+            .query_map([sid], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
     };
     if folder_ids.is_empty() {
         return Ok(Vec::new());
@@ -475,7 +486,8 @@ fn next_batch(host: &Host, scope: TagScope, after_id: i64) -> Result<Vec<QueueRo
          order by p.id asc limit 64"
     );
     let query_once = |min_id: i64| -> Result<Vec<QueueRow>> {
-        let mut args = vec![Sql::Integer(min_id)];
+        let mut args = Vec::with_capacity(folder_ids.len() + 1);
+        args.push(Sql::Integer(min_id));
         args.extend(folder_ids.iter().copied().map(Sql::Integer));
         let mut stmt = db.prepare(&sql)?;
         let rows = stmt
@@ -518,15 +530,15 @@ fn mark_photo_failed(host: &Host, id: i64, err: &str) {
     if let Ok(mut db) = host.db() {
         if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
             let old_s = stats::load_photo_state(&tx, id).ok().flatten();
+            let truncated: String = err.chars().take(400).collect();
             let updated = tx
-                .execute(
-                    "update photos set cl_done=-1, cl_error=? where id=? and cl_done=0",
-                    params![err.chars().take(400).collect::<String>(), id],
-                )
+                .prepare_cached("update photos set cl_done=-1, cl_error=? where id=? and cl_done=0")
+                .and_then(|mut s| s.execute(params![truncated, id]))
                 .unwrap_or(0);
             if updated > 0 {
-                if let (Some(o), Some(n)) = (old_s, stats::load_photo_state(&tx, id).ok().flatten())
-                {
+                if let Some(o) = old_s {
+                    let mut n = o.clone();
+                    n.cl_done = -1;
                     let _ = stats::apply_folder_delta(&tx, Some(&o), Some(&n));
                 }
             }
@@ -566,8 +578,57 @@ fn filter_needed_ids(host: &Host, ids: &[i64]) -> HashSet<i64> {
         .unwrap_or_default()
 }
 
+fn prepare_slice(
+    host: &Host,
+    tagger: &Tagger,
+    slice: &[QueueRow],
+    need_recheck: bool,
+    last_id: &mut i64,
+) -> (Vec<PreparedItem>, Option<CurrentItem>) {
+    let needed = if need_recheck {
+        let ids: Vec<i64> = slice.iter().map(|r| r.0).collect();
+        Some(filter_needed_ids(host, &ids))
+    } else {
+        None
+    };
+    let mut valid = Vec::with_capacity(slice.len());
+    let mut first_current = None;
+    for (id, path_str, name, folder_label, source_id) in slice {
+        *last_id = (*id).max(*last_id);
+        if needed.as_ref().is_some_and(|set| !set.contains(id)) {
+            continue;
+        }
+        let path = PathBuf::from(path_str);
+        match file_stamp(&path) {
+            Ok(stamp) if verified_source(&path) => {
+                if first_current.is_none() {
+                    first_current = Some(CurrentItem {
+                        id: id.to_string(),
+                        name: name.clone(),
+                        folder: folder_label.clone(),
+                        source_id: source_id.to_string(),
+                    });
+                }
+                valid.push(PreparedItem {
+                    id: *id,
+                    path,
+                    name: name.clone(),
+                    stamp,
+                });
+            }
+            _ => {
+                let msg = format!("推理前原图不可用或已变更：{}", path.display());
+                mark_photo_failed(host, *id, &msg);
+                push_error(tagger, *id, name, &path, &msg);
+            }
+        }
+    }
+    (valid, first_current)
+}
+
 fn run_loop(host: Shared, tagger: Arc<Tagger>) {
     let mut worker: Option<Worker> = None;
+    let mut worker_verified_stamp: Option<(u64, i64)> = None;
     let mut cold_start = true;
     let mut had_fatal = false;
     let mut batch_cap = MAX_BATCH;
@@ -581,6 +642,7 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
             break;
         }
         let scope = tagger.state.lock().unwrap().scope;
+        let batch_rev = host.current_revision();
         let batch = match next_batch(&host, scope, last_id) {
             Ok(b) => b,
             Err(e) => {
@@ -613,130 +675,193 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
             break;
         }
 
+        // 2-deep pipeline slot: while the host commits batch N to SQLite, batch N+1 is already
+        // in flight on the GPU worker.
+        let mut in_flight: Option<(Vec<PreparedItem>, usize, Instant)> = None;
         let mut offset = 0usize;
         while offset < batch.len() {
             if tagger.stop_requested.load(Ordering::SeqCst) || *host.shutdown.borrow() {
                 break 'outer;
             }
-            let current_scope = tagger.state.lock().unwrap().scope;
-            if current_scope != scope {
+            if tagger.state.lock().unwrap().scope != scope {
+                // Drain/drop worker if an orphaned pipelined request was already sent.
+                if in_flight.take().is_some() {
+                    drop(worker.take());
+                    tagger.state.lock().unwrap().worker_running = false;
+                }
                 last_id = 0;
                 continue 'outer;
             }
 
-            let take = batch_cap.min(batch.len() - offset);
-            let slice = &batch[offset..offset + take];
-            let chunk_ids: Vec<i64> = slice.iter().map(|r| r.0).collect();
-            let needed = filter_needed_ids(&host, &chunk_ids);
-
-            struct PreparedItem {
-                id: i64,
-                path: PathBuf,
-                name: String,
-                stamp: (i64, i64),
-            }
-            let mut valid: Vec<PreparedItem> = Vec::with_capacity(take);
-            for (id, path_str, name, folder_label, source_id) in slice {
-                last_id = (*id).max(last_id);
-                if !needed.contains(id) {
+            let (valid, take, started) = if let Some(pending) = in_flight.take() {
+                pending
+            } else {
+                let take = batch_cap.min(batch.len() - offset);
+                let need_recheck = offset > 0 && host.current_revision() != batch_rev;
+                let (valid, first_current) = prepare_slice(
+                    &host,
+                    &tagger,
+                    &batch[offset..offset + take],
+                    need_recheck,
+                    &mut last_id,
+                );
+                if valid.is_empty() {
+                    offset += take;
                     continue;
                 }
-                {
+                if let Some(cur) = first_current {
                     let mut s = tagger.state.lock().unwrap();
                     s.state = "running";
-                    s.current = Some(CurrentItem {
-                        id: id.to_string(),
-                        name: name.clone(),
-                        folder: folder_label.clone(),
-                        source_id: source_id.to_string(),
-                    });
+                    s.current = Some(cur);
                 }
-                let path = PathBuf::from(path_str);
-                match file_stamp(&path) {
-                    Ok(stamp) if verified_source(&path) => valid.push(PreparedItem {
-                        id: *id,
-                        path,
-                        name: name.clone(),
-                        stamp,
-                    }),
-                    _ => {
-                        let msg = format!("推理前原图不可用或已变更：{}", path.display());
-                        mark_photo_failed(&host, *id, &msg);
-                        push_error(&tagger, *id, name, &path, &msg);
-                    }
-                }
-            }
-
-            if valid.is_empty() {
-                offset += take;
-                continue;
-            }
-
-            if worker.is_none() {
-                {
-                    let mut s = tagger.state.lock().unwrap();
-                    s.state = "loading_model";
-                    s.worker_running = false;
-                }
-                let stamp = model_data_stamp(&host);
-                let skip_hash = stamp.is_some()
-                    && *host.verified_model_stamp.lock().unwrap() == stamp;
-                match Worker::start(&host, skip_hash) {
-                    Ok(child) => {
-                        worker = Some(child);
-                        cold_start = true;
-                        worker_processed = 0;
+                if worker.is_none() {
+                    {
                         let mut s = tagger.state.lock().unwrap();
-                        s.worker_running = true;
-                        if !tagger.stop_requested.load(Ordering::SeqCst) {
-                            s.state = "running";
+                        s.state = "loading_model";
+                        s.worker_running = false;
+                    }
+                    let stamp = model_data_stamp(&host);
+                    let skip_hash =
+                        stamp.is_some() && *host.verified_model_stamp.lock().unwrap() == stamp;
+                    match Worker::start(&host, skip_hash) {
+                        Ok(child) => {
+                            worker = Some(child);
+                            worker_verified_stamp = if !skip_hash { stamp } else { None };
+                            cold_start = true;
+                            worker_processed = 0;
+                            let mut s = tagger.state.lock().unwrap();
+                            s.worker_running = true;
+                            if !tagger.stop_requested.load(Ordering::SeqCst) {
+                                s.state = "running";
+                            }
+                        }
+                        Err(e) => {
+                            let mut s = tagger.state.lock().unwrap();
+                            s.last_error = format!("{e:#}");
+                            s.state = "error";
+                            had_fatal = true;
+                            break 'outer;
                         }
                     }
-                    Err(e) => {
+                }
+                let req_paths: Vec<&Path> = valid.iter().map(|v| v.path.as_path()).collect();
+                let started = Instant::now();
+                if let Err(e) = worker.as_mut().unwrap().send_batch(&req_paths) {
+                    // Treat write failure identically to worker crash below.
+                    if tagger.stop_requested.load(Ordering::SeqCst) || *host.shutdown.borrow() {
+                        break 'outer;
+                    }
+                    let msg = format!("{e:#}");
+                    drop(worker.take());
+                    tagger.state.lock().unwrap().worker_running = false;
+                    worker_processed = 0;
+                    steady_since_scale = 0;
+                    if valid.len() > 1 {
+                        batch_cap = (valid.len() / 2).max(1);
+                        continue;
+                    }
+                    consecutive_crashes += 1;
+                    if consecutive_crashes == 1 {
+                        continue;
+                    }
+                    let poison = &valid[0];
+                    mark_photo_failed(&host, poison.id, &msg);
+                    push_error(&tagger, poison.id, &poison.name, &poison.path, &msg);
+                    offset += take;
+                    if consecutive_crashes >= 4 {
                         let mut s = tagger.state.lock().unwrap();
-                        s.last_error = format!("{e:#}");
+                        s.last_error = msg;
                         s.state = "error";
                         had_fatal = true;
                         break 'outer;
                     }
+                    continue;
                 }
-            }
+                (valid, take, started)
+            };
 
-            let req_paths: Vec<PathBuf> = valid.iter().map(|v| v.path.clone()).collect();
-            let started = Instant::now();
+            // Pre-stat the next chunk on CPU while the GPU worker processes the current batch.
+            let next_offset = offset + take;
+            let can_pipeline = !cold_start
+                && batch_cap == MAX_BATCH
+                && worker_processed + valid.len() as u64 + MAX_BATCH as u64 <= RECYCLE_AFTER
+                && next_offset < batch.len()
+                && !tagger.stop_requested.load(Ordering::SeqCst)
+                && !*host.shutdown.borrow();
+            let prefetched = if can_pipeline {
+                let next_take = batch_cap.min(batch.len() - next_offset);
+                let need_recheck = host.current_revision() != batch_rev;
+                let (next_valid, next_cur) = prepare_slice(
+                    &host,
+                    &tagger,
+                    &batch[next_offset..next_offset + next_take],
+                    need_recheck,
+                    &mut last_id,
+                );
+                Some((next_valid, next_take, next_cur))
+            } else {
+                None
+            };
+
             let reply = worker
                 .as_mut()
                 .unwrap()
-                .request_batch(&host, &tagger.stop_requested, &req_paths);
+                .recv_batch(&host, &tagger.stop_requested);
             let elapsed = started.elapsed().as_secs_f64();
 
-            match reply {
-                Ok(val) if val.get("error").is_none() && val["results"].is_array() => {
+            let err_msg: String = match reply {
+                Ok(BatchReply {
+                    error: None,
+                    results: Some(results),
+                }) => {
                     consecutive_crashes = 0;
-                    if host.verified_model_stamp.lock().unwrap().is_none() {
-                        *host.verified_model_stamp.lock().unwrap() = model_data_stamp(&host);
+                    if let Some(stamp) = worker_verified_stamp.take() {
+                        *host.verified_model_stamp.lock().unwrap() = Some(stamp);
                     }
-                    let results = val["results"].as_array().unwrap();
-                    let mut to_commit: Vec<(i64, PathBuf, String, (i64, i64), Value)> =
-                        Vec::with_capacity(valid.len());
-                    for (item, res) in valid.into_iter().zip(results.iter()) {
-                        if let Some(err) = res["error"].as_str() {
-                            let msg = format!("CL 推理失败：{err}");
-                            mark_photo_failed(&host, item.id, &msg);
-                            push_error(&tagger, item.id, &item.name, &item.path, &msg);
-                        } else {
-                            to_commit.push((
-                                item.id,
-                                item.path,
-                                item.name,
-                                item.stamp,
-                                res.clone(),
-                            ));
+                    // Immediately dispatch the prefetched batch N+1 before writing batch N to SQLite,
+                    // hiding DB transaction latency behind GPU execution.
+                    if let Some((next_valid, next_take, next_cur)) = prefetched {
+                        if !next_valid.is_empty()
+                            && !tagger.stop_requested.load(Ordering::SeqCst)
+                            && !*host.shutdown.borrow()
+                            && tagger.state.lock().unwrap().scope == scope
+                        {
+                            let req_paths: Vec<&Path> =
+                                next_valid.iter().map(|v| v.path.as_path()).collect();
+                            let next_started = Instant::now();
+                            if worker
+                                .as_mut()
+                                .unwrap()
+                                .send_batch(&req_paths)
+                                .is_ok()
+                            {
+                                if let Some(cur) = next_cur {
+                                    let mut s = tagger.state.lock().unwrap();
+                                    s.state = "running";
+                                    s.current = Some(cur);
+                                }
+                                in_flight = Some((next_valid, next_take, next_started));
+                            }
                         }
                     }
 
-                    let ok_count = to_commit.len();
-                    if ok_count > 0 {
+                    let mut to_commit: Vec<(PreparedItem, Vec<TagReply>)> =
+                        Vec::with_capacity(valid.len());
+                    for (item, res) in valid.into_iter().zip(results.into_iter()) {
+                        if let Some(err) = res.error {
+                            let msg = format!("CL 推理失败：{err}");
+                            mark_photo_failed(&host, item.id, &msg);
+                            push_error(&tagger, item.id, &item.name, &item.path, &msg);
+                        } else if let Some(tags) = res.tags {
+                            to_commit.push((item, tags));
+                        } else {
+                            let msg = "CL 返回缺少 tags";
+                            mark_photo_failed(&host, item.id, msg);
+                            push_error(&tagger, item.id, &item.name, &item.path, msg);
+                        }
+                    }
+
+                    if !to_commit.is_empty() {
                         match store_batch_results(&host, &to_commit) {
                             Ok((committed, errs)) => {
                                 for (eid, ename, epath, emsg) in errs {
@@ -763,9 +888,9 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
                             }
                             Err(e) => {
                                 let msg = format!("{e:#}");
-                                for (id, path, name, _, _) in to_commit {
-                                    mark_photo_failed(&host, id, &msg);
-                                    push_error(&tagger, id, &name, &path, &msg);
+                                for (item, _) in to_commit {
+                                    mark_photo_failed(&host, item.id, &msg);
+                                    push_error(&tagger, item.id, &item.name, &item.path, &msg);
                                 }
                             }
                         }
@@ -775,75 +900,50 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
                         batch_cap = (batch_cap * 2).min(MAX_BATCH);
                         steady_since_scale = 0;
                     }
-                    if worker_processed >= RECYCLE_AFTER {
+                    if in_flight.is_none() && worker_processed >= RECYCLE_AFTER {
                         drop(worker.take());
                         tagger.state.lock().unwrap().worker_running = false;
                         worker_processed = 0;
                         host.checkpoint_passive();
                     }
                     offset += take;
+                    continue;
                 }
-                Ok(val) => {
-                    // Top-level inference error returned in JSON.
-                    let msg = val["error"]
-                        .as_str()
-                        .unwrap_or("CL 推理批次返回异常")
-                        .to_owned();
-                    drop(worker.take());
-                    tagger.state.lock().unwrap().worker_running = false;
-                    worker_processed = 0;
-                    steady_since_scale = 0;
-                    if valid.len() > 1 || batch_cap > 1 {
-                        batch_cap = (batch_cap / 2).max(1);
-                        continue;
-                    }
-                    consecutive_crashes += 1;
-                    if consecutive_crashes == 1 {
-                        // Retry once on fresh worker
-                        continue;
-                    }
-                    let poison = &valid[0];
-                    let err_msg = format!("CL 推理失败：{msg}");
-                    mark_photo_failed(&host, poison.id, &err_msg);
-                    push_error(&tagger, poison.id, &poison.name, &poison.path, &err_msg);
-                    offset += take;
-                    if consecutive_crashes >= 4 {
-                        let mut s = tagger.state.lock().unwrap();
-                        s.last_error = err_msg;
-                        s.state = "error";
-                        had_fatal = true;
-                        break 'outer;
-                    }
-                }
+                Ok(other) => format!(
+                    "CL 推理失败：{}",
+                    other.error.as_deref().unwrap_or("CL 推理批次返回异常")
+                ),
                 Err(e) => {
                     if tagger.stop_requested.load(Ordering::SeqCst) || *host.shutdown.borrow() {
                         break 'outer;
                     }
-                    let msg = format!("{e:#}");
-                    drop(worker.take());
-                    tagger.state.lock().unwrap().worker_running = false;
-                    worker_processed = 0;
-                    steady_since_scale = 0;
-                    if valid.len() > 1 || batch_cap > 1 {
-                        batch_cap = (batch_cap / 2).max(1);
-                        continue;
-                    }
-                    consecutive_crashes += 1;
-                    if consecutive_crashes == 1 {
-                        continue;
-                    }
-                    let poison = &valid[0];
-                    mark_photo_failed(&host, poison.id, &msg);
-                    push_error(&tagger, poison.id, &poison.name, &poison.path, &msg);
-                    offset += take;
-                    if consecutive_crashes >= 4 {
-                        let mut s = tagger.state.lock().unwrap();
-                        s.last_error = msg;
-                        s.state = "error";
-                        had_fatal = true;
-                        break 'outer;
-                    }
+                    format!("{e:#}")
                 }
+            };
+
+            in_flight = None;
+            drop(worker.take());
+            tagger.state.lock().unwrap().worker_running = false;
+            worker_processed = 0;
+            steady_since_scale = 0;
+            if valid.len() > 1 {
+                batch_cap = (valid.len() / 2).max(1);
+                continue;
+            }
+            consecutive_crashes += 1;
+            if consecutive_crashes == 1 {
+                continue;
+            }
+            let poison = &valid[0];
+            mark_photo_failed(&host, poison.id, &err_msg);
+            push_error(&tagger, poison.id, &poison.name, &poison.path, &err_msg);
+            offset += take;
+            if consecutive_crashes >= 4 {
+                let mut s = tagger.state.lock().unwrap();
+                s.last_error = err_msg;
+                s.state = "error";
+                had_fatal = true;
+                break 'outer;
             }
         }
     }
@@ -860,6 +960,7 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
 
 struct Worker {
     child: Child,
+    stdin: Option<BufWriter<ChildStdin>>,
     responses: Receiver<std::io::Result<String>>,
     errors: Arc<Mutex<String>>,
 }
@@ -887,6 +988,7 @@ impl Worker {
             cmd.creation_flags(0x08000000);
         }
         let mut child = cmd.spawn().context("启动 CL 推理进程失败")?;
+        let stdin = BufWriter::new(child.stdin.take().context("缺少推理进程输入")?);
         let stdout = child.stdout.take().context("缺少推理进程输出")?;
         let stderr = child.stderr.take().context("缺少推理进程诊断")?;
         let (send, responses) = mpsc::channel();
@@ -908,21 +1010,21 @@ impl Worker {
         });
         Ok(Self {
             child,
+            stdin: Some(stdin),
             responses,
             errors,
         })
     }
 
-    fn request_batch(
-        &mut self,
-        host: &Host,
-        stop: &AtomicBool,
-        paths: &[PathBuf],
-    ) -> Result<Value> {
-        let stdin = self.child.stdin.as_mut().context("推理进程输入已关闭")?;
+    fn send_batch(&mut self, paths: &[&Path]) -> Result<()> {
+        let stdin = self.stdin.as_mut().context("推理进程输入已关闭")?;
         serde_json::to_writer(&mut *stdin, &json!({"images": paths, "selectedOnly": true}))?;
         stdin.write_all(b"\n")?;
         stdin.flush()?;
+        Ok(())
+    }
+
+    fn recv_batch(&mut self, host: &Host, stop: &AtomicBool) -> Result<BatchReply> {
         loop {
             ensure!(
                 !stop.load(Ordering::SeqCst) && !*host.shutdown.borrow(),
@@ -942,7 +1044,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        drop(self.child.stdin.take());
+        drop(self.stdin.take());
         for _ in 0..12 {
             if self.child.try_wait().ok().flatten().is_some() {
                 return;
@@ -954,97 +1056,137 @@ impl Drop for Worker {
     }
 }
 
-#[allow(clippy::type_complexity)]
 fn store_batch_results(
     host: &Host,
-    items: &[(i64, PathBuf, String, (i64, i64), Value)],
+    items: &[(PreparedItem, Vec<TagReply>)],
 ) -> Result<(usize, Vec<(i64, String, PathBuf, String)>)> {
     let mut db = host.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut batch_tids: HashMap<String, i64> = HashMap::new();
     let mut newly_seen: Vec<String> = Vec::new();
+    let mut any_tag_meta_new = false;
     let mut committed = 0usize;
     let mut item_errors = Vec::new();
+    let mut resolved: Vec<(i64, i64)> = Vec::with_capacity(64);
 
-    for (id, path, name, stamp, result) in items {
-        let Some(tags) = result["tags"].as_array() else {
-            item_errors.push((*id, name.clone(), path.clone(), "CL 返回缺少 tags".into()));
-            continue;
-        };
-        if file_stamp(path).ok() != Some(*stamp) {
-            item_errors.push((*id, name.clone(), path.clone(), "推理期间原图已更改".into()));
+    for (item, tags) in items {
+        if file_stamp(&item.path).ok() != Some(item.stamp) {
+            item_errors.push((
+                item.id,
+                item.name.clone(),
+                item.path.clone(),
+                "推理期间原图已更改".into(),
+            ));
             continue;
         }
-        let active: Option<(i64, i64)> = tx
-            .query_row(
-                "select mtime, archived from photos where id=?",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        // Single PK lookup fetches mtime + full PhotoState in one shot.
+        let loaded: Option<(i64, stats::PhotoState)> = tx
+            .prepare_cached(
+                "select mtime, folder, archived, missing, recycled, favorite, cl_done, imported, thumb_version from photos where id=?",
+            )?
+            .query_row([item.id], |r| {
+                Ok((
+                    r.get(0)?,
+                    stats::PhotoState {
+                        id: item.id,
+                        folder: r.get(1)?,
+                        archived: r.get(2)?,
+                        missing: r.get(3)?,
+                        recycled: r.get(4)?,
+                        favorite: r.get(5)?,
+                        cl_done: r.get(6)?,
+                        imported: r.get(7)?,
+                        thumb_version: r.get(8)?,
+                    },
+                ))
+            })
             .optional()?;
-        if active != Some((stamp.1, 0)) {
-            continue;
-        }
-        let Some(old_state) = stats::load_photo_state(&tx, *id)? else {
+        let Some((mtime, old_state)) = loaded else {
             continue;
         };
+        if mtime != item.stamp.1 || old_state.archived != 0 {
+            continue;
+        }
         let old_eff = if old_state.is_visible() {
-            stats::load_effective_photo_tags(&tx, *id)?
+            stats::load_effective_photo_tags(&tx, item.id)?
         } else {
             Vec::new()
         };
 
-        tx.execute(
-            "update assignments set score_q=null, weight_q=case when manual=1 then 10001 else null end where photo=?",
-            [id],
-        )?;
-        for tag in tags.iter().filter(|t| t["selected"] == true) {
-            let tname = tag["name"].as_str().context("缺失标签名")?;
-            let score = tag["score"].as_f64().context("缺失标签分数")?;
+        tx.prepare_cached(
+            "update assignments set score_q=null, weight_q=case when manual=1 then 10001 else null end where photo=? and score_q is not null",
+        )?
+        .execute([item.id])?;
+
+        // Resolve cached tag IDs in a single tag_cache read lock before registering any misses.
+        resolved.clear();
+        let mut misses: Vec<(&str, &str, i64)> = Vec::new();
+        {
+            let cache = host.tag_cache.read().unwrap();
+            for tag in tags.iter().filter(|t| t.selected) {
+                let sq = stats::score_to_q(tag.score);
+                if let Some(&tid) = batch_tids.get(tag.name.as_str()) {
+                    resolved.push((tid, sq));
+                } else if let Some(&tid) = cache.get(tag.name.as_str()) {
+                    resolved.push((tid, sq));
+                } else {
+                    misses.push((tag.name.as_str(), tag.category.as_str(), sq));
+                }
+            }
+        }
+        for (tname, category, sq) in misses {
             let tid = if let Some(&tid) = batch_tids.get(tname) {
                 tid
             } else {
-                let was_cached = host.tag_cache.read().unwrap().contains_key(tname);
-                let tid = host.register_tag(&tx, tname, tag["category"].as_str().unwrap_or(""))?;
+                let (tid, inserted) = host.register_tag_tracked(&tx, tname, category)?;
                 batch_tids.insert(tname.to_owned(), tid);
-                if !was_cached {
-                    newly_seen.push(tname.to_owned());
-                }
+                newly_seen.push(tname.to_owned());
+                any_tag_meta_new |= inserted;
                 tid
             };
-            let sq = stats::score_to_q(score);
-            tx.prepare_cached(
+            resolved.push((tid, sq));
+        }
+
+        {
+            let mut upsert = tx.prepare_cached(
                 "insert into assignments(photo,tid,score_q,manual,weight_q) values(?1,?2,?3,0,?3)
                  on conflict(photo,tid) do update set
                    score_q=excluded.score_q,
-                   weight_q=case when assignments.manual=1 then 10001 when assignments.manual=0 then excluded.score_q else null end"
-            )?.execute(
-                params![id, tid, sq],
+                   weight_q=case when assignments.manual=1 then 10001 when assignments.manual=0 then excluded.score_q else null end",
             )?;
-        }
-        tx.execute(
-            "update photos set cl_done=1, cl_error='', version=version+1 where id=?",
-            [id],
-        )?;
-        if let Some(new_state) = stats::load_photo_state(&tx, *id)? {
-            stats::apply_folder_delta(&tx, Some(&old_state), Some(&new_state))?;
-            if new_state.is_visible() {
-                let new_eff = stats::load_effective_photo_tags(&tx, *id)?;
-                stats::apply_photo_tag_diff(host, &tx, &new_state, &old_eff, &new_eff)?;
+            for &(tid, sq) in &resolved {
+                upsert.execute(params![item.id, tid, sq])?;
             }
+        }
+
+        tx.prepare_cached("update photos set cl_done=1, cl_error='', version=version+1 where id=?")?
+            .execute([item.id])?;
+
+        let mut new_state = old_state.clone();
+        new_state.cl_done = 1;
+        stats::apply_folder_delta(&tx, Some(&old_state), Some(&new_state))?;
+        if new_state.is_visible() {
+            let new_eff = stats::load_effective_photo_tags(&tx, item.id)?;
+            stats::apply_photo_tag_diff(host, &tx, &new_state, &old_eff, &new_eff)?;
         }
         committed += 1;
     }
 
-    if committed > 0 {
-        bump(&tx)?;
-    }
+    let new_rev = if committed > 0 {
+        Some(bump(&tx)?)
+    } else {
+        None
+    };
     tx.commit()?;
-    drop(db);
     if !newly_seen.is_empty() {
-        if let Ok(db) = host.db() {
-            let _ = host.cache_tags_from_db(&db, &newly_seen);
-        }
+        let _ = host.cache_tags_from_db(&db, &newly_seen);
+    }
+    drop(db);
+    if let Some(rev) = new_rev {
+        host.note_change(rev, true, false);
+    }
+    if any_tag_meta_new {
+        host.note_tag_meta_change();
     }
     Ok((committed, item_errors))
 }

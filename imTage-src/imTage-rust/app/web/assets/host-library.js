@@ -33,12 +33,6 @@
   const thumbnail = (id, version) => photoPath(id) + '/thumb?v=' + encodeURIComponent(version || 0);
   const preview = (id, version) => photoPath(id) + '/preview?v=' + encodeURIComponent(version || 0);
   const key = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
-  function formatBytes(bytes) {
-    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
-    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MiB';
-    if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB';
-    return Math.round(bytes) + ' B';
-  }
 
   function scopeOf(state, grid) {
     const params = {};
@@ -63,7 +57,7 @@
     return {type:'tags', params};
   }
 
-  function create(onChange, visibleWallRows = () => 0) {
+  function create(onChange, visibleWallRows = () => 0, onCountChange = onChange) {
     const scopes = new Map();
     const tagPageIds = new WeakMap();
     let active;
@@ -75,7 +69,7 @@
       if (target.version !== row.version) target.detailsVersion = undefined;
       return Object.assign(target, row, {
         w: row.width, h: row.height, title: row.name,
-        sizeLabel: formatBytes(row.bytes),
+        sizeLabel: window.AlbumUI.fmtBytes(row.bytes, {emptyZero: true}),
         src: thumbnail(row.id, row.thumbnailVersion),
         previewSrc: preview(row.id, row.thumbnailVersion),
         originalSrc: photoPath(row.id) + '/original?v=' + row.thumbnailVersion
@@ -153,7 +147,6 @@
         signal?.throwIfAborted();
         if (restarted) items.length = 0;
         else if (revision !== undefined && result.revision !== revision) {
-          // Random cursors can survive a revision, but the result set may have changed.
           items.length = 0;
           revision = undefined;
           page.cursor = null;
@@ -183,7 +176,7 @@
     function countParamsOf(params = {}) {
       const clean = {};
       for (const [k, v] of Object.entries(params)) {
-        if (["sort", "seed", "cursor", "limit", "anchor", "previous", "atRevision"].includes(k)) continue;
+        if (['sort', 'seed', 'cursor', 'limit', 'anchor', 'previous', 'atRevision'].includes(k)) continue;
         if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
       }
       return clean;
@@ -201,11 +194,11 @@
         const n = Number(res?.count);
         if (Number.isFinite(n)) scope.totalCount = n;
         scope.totalCountLoading = false;
-        if (active === scope && !scope.restoring) onChange();
+        if (active === scope && !scope.restoring) onCountChange(scope);
       }).catch(error => {
         if (error?.name === 'AbortError' || ctrl.signal.aborted) return;
         scope.totalCountLoading = false;
-        if (active === scope && !scope.restoring) onChange();
+        if (active === scope && !scope.restoring) onCountChange(scope);
       }).finally(() => {
         scope.abort.signal.removeEventListener('abort', onScopeAbort);
         if (scope.countAbort === ctrl) scope.countAbort = null;
@@ -270,7 +263,6 @@
       return active;
     }
     function refresh() {
-      // A write during a reload needs a subsequent read at its new revision.
       if (!queuedRefresh) {
         queuedRefresh = refreshTail.then(() => {
           queuedRefresh = undefined;
@@ -287,9 +279,8 @@
       if (!previous) return Promise.resolve();
       const scope = {...previous, abort:new AbortController(), loadingMore:null, restoring:true, countAbort:null};
       active = scope;
-      scopes.set(scope.id,scope);
+      scopes.set(scope.id, scope);
       if (scope.type === 'photos') fetchTotalCount(scope);
-      // Keep the visible rows and scroll extent intact until the replacement is ready.
       const fresh = {...scope, rows:[], records:new Map(previous.records), loading:null, cursor:null, done:false, error:'', countAbort:null};
       const previousTagCount = previous.type === 'tags' ? (previous.catalog?.items?.length || 0) : 0;
       scope.loading = (async () => {
@@ -317,10 +308,10 @@
             scope.totalCountLoading = false;
           }
         }
-        scope.error=fresh.error;
-        scope.restoring=false;
-        scope.loading=null;
-        if(active===scope)onChange();
+        scope.error = fresh.error;
+        scope.restoring = false;
+        scope.loading = null;
+        if (active === scope) onChange();
       })();
       await scope.loading;
     }
@@ -340,7 +331,6 @@
       item.detailsVersion = data.version;
       return item;
     }
-    // Keep successes from earlier chunks if a later request fails. Undo can act on exactly those revisions.
     async function apply(action, records, options = {}) {
       const succeeded = [], failed = [];
       let firstRevision, revision, contiguous = true;
@@ -354,10 +344,10 @@
             body:JSON.stringify(payload)
           };
           let result;
-          try { result=await json('/v1/actions',request); }
-          catch(error){
-            if(error.status && error.status<500)throw error;
-            result=await json('/v1/actions',request);
+          try { result = await json('/v1/actions', request); }
+          catch (error) {
+            if (error.status && error.status < 500) throw error;
+            result = await json('/v1/actions', request);
           }
           const outcomes = new Map(result.items.map(row => [row.id, row]));
           if (offset === 0) firstRevision = result.previousRevision;
@@ -369,7 +359,7 @@
             else failed.push(response?.error || '主机未确认该项操作');
           }
         } catch (error) {
-          for(let remaining=offset;remaining<records.length;remaining++)failed.push(error.message);
+          for (let remaining = offset; remaining < records.length; remaining++) failed.push(error.message);
           break;
         }
       }
@@ -385,14 +375,12 @@
       const sameOrder = action === 'bookmark' || (action === 'favorite' && !scope.params.favorites) ||
         (action.startsWith('tag_') && !scope.params.include && !scope.params.exclude && !scope.params.q);
       if (!sameOrder || !scope.rows.length) return refresh();
-      // Only our own revision changed and this action preserves membership and ordering.
-      // Resume from the last loaded photo without downloading the entire prefix again.
-      const tail = scope.rows[scope.rows.length-1];
+      const tail = scope.rows[scope.rows.length - 1];
       const page = await json(endpoint('/v1/photos', {...scope.params, anchor:tail.id, limit:1}),
         {signal:scope.abort.signal}).catch(() => null);
       if (active !== scope) return refresh();
       if (!page?.anchored || page.revision !== change.revision || scope.loading ||
-          scope.rows[scope.rows.length-1] !== tail) return refresh();
+          scope.rows[scope.rows.length - 1] !== tail) return refresh();
       for (const [id, other] of scopes) {
         if (other !== scope) {other.abort.abort(); scopes.delete(id);}
       }
@@ -405,10 +393,9 @@
           if (action === 'favorite') known.favorite = options.value;
         }
       } else {
-        // A tag bookmark affects tag details on any loaded photo.
         for (const known of scope.records.values()) known.detailsVersion = undefined;
       }
-      Object.assign(scope,{revision:page.revision,cursor:page.nextCursor,done:!page.nextCursor});
+      Object.assign(scope, {revision:page.revision, cursor:page.nextCursor, done:!page.nextCursor});
       onChange();
     }
     async function appendTags(scope, owner) {
@@ -457,7 +444,7 @@
       return Boolean(scope && (grid ? scope.rows.length > 0 || scope.done : Boolean(scope.catalog)));
     }
 
-    return { ensure, hasCached, refresh, refreshAfter, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current:() => active };
+    return { ensure, hasCached, refreshAfter, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current: () => active };
   }
 
   window.HostLibrary = {create, json, thumbnail, preview, key, endpoint};

@@ -15,12 +15,11 @@ use rustls::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    net::{Ipv4Addr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Debug)]
@@ -81,8 +80,6 @@ pub struct Client {
     http: Http,
     cache: Option<Arc<OfflineCache>>,
     disconnected: Arc<AtomicBool>,
-    #[cfg(windows)]
-    window: Option<Arc<std::fs::File>>,
 }
 
 impl Client {
@@ -131,8 +128,6 @@ impl Client {
             http: builder.build()?,
             cache: None,
             disconnected: Default::default(),
-            #[cfg(windows)]
-            window: None,
         })
     }
 
@@ -184,12 +179,9 @@ impl Client {
         Ok(serde_json::from_slice(&data)?)
     }
     pub fn bytes(&self, path: &str) -> Result<Vec<u8>> {
-        self.bytes_limited(path, 128 * 1024 * 1024)
-    }
-    pub fn bytes_limited(&self, path: &str, max: usize) -> Result<Vec<u8>> {
         self.download(
             path,
-            max,
+            128 * 1024 * 1024,
             path.starts_with("/v1/photos/") && path.ends_with("/thumb"),
         )
     }
@@ -251,9 +243,6 @@ impl Client {
             .http
             .post(self.url_for(path)?)
             .header("Idempotency-Key", key);
-        if path == "/v1/admin/thumbs/clear-missing" {
-            req = req.timeout(Duration::from_secs(3600));
-        }
         if !self.token.is_empty() {
             req = req.bearer_auth(&self.token);
         }
@@ -271,148 +260,4 @@ impl Client {
             .into();
         Ok(client)
     }
-
-    pub fn discover() -> Result<Vec<Value>> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        socket.set_broadcast(true)?;
-        socket.set_read_timeout(Some(Duration::from_millis(250)))?;
-        socket.send_to(b"imtage-discover-v1", (Ipv4Addr::BROADCAST, 48762))?;
-        let mut buf = [0; 4096];
-        let mut found = Vec::new();
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            match socket.recv_from(&mut buf) {
-                Ok((n, src)) => {
-                    if let Ok(mut record) = serde_json::from_slice::<Value>(&buf[..n]) {
-                        if let (Some(port), Some(_)) = (
-                            record["port"].as_u64().and_then(|n| u16::try_from(n).ok()),
-                            record["fingerprint"].as_str(),
-                        ) {
-                            record["url"] = format!("https://{}:{port}", src.ip()).into();
-                            if !found.iter().any(|v: &Value| v["url"] == record["url"]) {
-                                found.push(record);
-                            }
-                        }
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    ()
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(found)
-    }
-}
-
-#[cfg(windows)]
-pub fn desktop() -> Result<Client> {
-    use std::{
-        fs, io::ErrorKind, num::NonZeroU16, os::windows::process::CommandExt, path::PathBuf,
-        process::Command, thread::sleep,
-    };
-    let exe = std::env::current_exe()?;
-    let bin = exe.parent().context("无法定位程序目录")?;
-    let port_file = bin.join("local-port.txt");
-    let port = match fs::read_to_string(&port_file) {
-        Ok(value) => value
-            .trim_start_matches('\u{feff}')
-            .trim()
-            .parse::<NonZeroU16>()
-            .context("local-port.txt 必须填写 1 到 65535 之间的端口号")?
-            .get(),
-        Err(err) if err.kind() == ErrorKind::NotFound => 48760,
-        Err(err) => return Err(err).context("无法读取 local-port.txt"),
-    };
-    let url = format!("http://127.0.0.1:{port}");
-    let data = std::env::var_os("IMTAGE_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| bin.join("imTage-rust-data"));
-    fs::create_dir_all(&data)?;
-    let lease = Arc::new(
-        fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(data.join("windows.lock"))?,
-    );
-    lease.lock_shared()?;
-    // Serialize simultaneous desktop launches until the first host accepts requests.
-    let startup = fs::File::options().read(true).write(true).create(true).truncate(false)
-        .open(data.join("host-start.lock"))?;
-    startup.lock()?;
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let connect = || -> Result<Client> {
-        // A refused loopback connection can otherwise take two seconds on Windows.
-        std::net::TcpStream::connect_timeout(&address, Duration::from_millis(40))?;
-        let secret = fs::read_to_string(data.join("local-token"))?;
-        let mut client = Client::new(&url, secret.trim(), "")?;
-        client.get("/v1/revision")?;
-        client.window = Some(lease.clone());
-        Ok(client)
-    };
-    let initializing = match connect() {
-        Ok(client) => return Ok(client),
-        Err(err) => err.to_string().contains("HOST_INITIALIZING"),
-    };
-    let mut child = if initializing { None } else { Some(Command::new(bin.join("imtage-host.exe"))
-        .arg("--data")
-        .arg(&data)
-        .arg("--local-port")
-        .arg(port.to_string())
-        .creation_flags(0x08000000)
-        .spawn()
-        .context("启动图库主机失败")?) };
-    let start = Instant::now();
-    loop {
-        match connect() {
-            Ok(client) => return Ok(client),
-            Err(err) => {
-                let text = err.to_string();
-                let initializing = text.contains("HOST_INITIALIZING") || text.contains("HTTP 503");
-                let limit = if initializing {
-                    Duration::from_secs(300)
-                } else {
-                    Duration::from_secs(20)
-                };
-                if start.elapsed() > limit {
-                    if let Some(child) = child.as_mut() {
-                        if let Some(status) = child.try_wait()? {
-                            bail!("图库主机已退出 ({status})");
-                        }
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                    bail!("图库主机启动超时");
-                }
-            }
-        }
-        sleep(Duration::from_millis(40));
-    }
-}
-
-#[cfg(windows)]
-pub fn shutdown_desktop(client: &Client) {
-    // Each desktop process holds a shared lease. Only the last closing window
-    // can take it exclusively; the host then applies its keep-running setting.
-    let Some(lease) = &client.window else { return };
-    if lease.unlock().is_err() || lease.try_lock().is_err() {
-        return;
-    }
-    if client
-        .post("/v1/admin/shutdown", json!({}))
-        .is_ok_and(|r| r["stopping"] == true)
-    {
-        let start = Instant::now();
-        while client.get("/v1/revision").is_ok() && start.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    let _ = lease.unlock();
 }

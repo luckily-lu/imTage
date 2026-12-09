@@ -34,11 +34,10 @@
   position: relative;
   display: grid;
   grid-template-columns: clamp(164px, 23vw, 188px) minmax(0, 1fr);
-  block-size: min(312px, calc(100dvh - 54px));
+  block-size: min(620px, calc(100dvh - 48px));
   overflow: clip;
   border-radius: 23px;
   background: var(--settings-bg);
-  -webkit-backdrop-filter: blur(26px) saturate(1.92);
   backdrop-filter: blur(26px) saturate(1.92);
   /* 用 inset 阴影环代替 1px 边框：边框会占布局，1px 在 125%/150% 下是 1.25/1.5 设备像素，把内部内容整体推半个像素 */
   box-shadow: 0 24px 72px -18px rgb(15 23 42 / .26), 0 4px 16px rgb(15 23 42 / .08), inset 0 1px 0 rgb(255 255 255 / .92), inset 0 0 0 1px rgb(255 255 255 / .78);
@@ -158,7 +157,6 @@
     rgb(var(--settings-header-rgb) / .72) 72%,
     transparent 100%
   );
-  -webkit-backdrop-filter: blur(calc(18px * var(--collapse)));
   backdrop-filter: blur(calc(18px * var(--collapse)));
   mask-image: linear-gradient(#000 0%, #000 76%, transparent 100%);
   pointer-events: none;
@@ -222,9 +220,6 @@
   border: 1px solid rgb(255 255 255 / .75);
   box-shadow: 0 1px 3px rgb(15 23 42 / .04);
 }
-#settings-modal.desktop-settings .settings-window {
-  block-size: min(620px, calc(100dvh - 48px));
-}
 .host-mono {
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 12px;
@@ -279,7 +274,6 @@ html[data-focus-modality="keyboard"] .host-icon-btn:focus-visible {
   padding: 9px 14px;
   border-radius: 12px;
   background: rgb(252 253 255 / .88);
-  -webkit-backdrop-filter: blur(16px) saturate(1.8);
   backdrop-filter: blur(16px) saturate(1.8);
   border: 1px solid rgb(15 23 42 / .08);
   box-shadow: 0 4px 14px -4px rgb(15 23 42 / .12);
@@ -539,7 +533,7 @@ html[data-focus-modality="keyboard"] #settings-modal button.settings-row:focus-v
   .settings-window {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto auto minmax(0, 1fr) auto;
-    block-size: min(330px, calc(100dvh - 24px));
+    block-size: min(620px, calc(100dvh - 24px));
   }
   .settings-sidebar { display: contents; }
   #settings-title { grid-row: 1; margin: 18px 22px 13px; }
@@ -560,13 +554,6 @@ html[data-focus-modality="keyboard"] #settings-modal button.settings-row:focus-v
   #settings-modal .settings-back { inset: 12px 15px auto auto; }
   .settings-groups { padding: 0 16px 8px; }
   .settings-library-tools { grid-row: 4; margin: 0; padding: 9px 18px 13px; }
-}
-@media (max-width: 360px) {
-  .settings-tabs [data-tab-icon] { display: none; }
-}
-@media (max-height: 340px) and (max-width: 580px) {
-  .settings-window { overflow-y: auto; display: flex; flex-direction: column; }
-  .settings-scroll { flex-shrink: 0; overflow: visible; }
 }
 
 .about-hero {

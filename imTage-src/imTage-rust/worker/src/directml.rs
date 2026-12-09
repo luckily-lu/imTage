@@ -67,27 +67,6 @@ fn adapters() -> Result<Vec<Adapter>> {
     Ok(result)
 }
 
-fn recommended_adapter(devices: &[Adapter]) -> Option<&Adapter> {
-    let mut discrete = devices.iter().filter(|a| a.discrete);
-    let first = discrete.next()?;
-    discrete.all(|a| a.vendor == first.vendor).then_some(first)
-}
-
-pub fn recommend_backend() -> Result<()> {
-    if let Some(first) = recommended_adapter(&adapters()?) {
-        println!(
-            "{}",
-            if first.vendor == AMD {
-                "directml"
-            } else {
-                "cuda"
-            }
-        );
-        println!("{}", first.name);
-    }
-    Ok(())
-}
-
 fn preferred_adapter(devices: &[Adapter], vendor: Option<u32>) -> Option<&Adapter> {
     devices
         .iter()
@@ -117,23 +96,6 @@ pub(super) fn select_adapter(backend: super::Backend) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recommendation_uses_the_discrete_vendor() {
-        let device = |vendor, discrete| Adapter {
-            index: 0,
-            vendor,
-            discrete,
-            memory: 0,
-            name: String::new(),
-        };
-        for (vendor, integrated) in [(AMD, NVIDIA), (NVIDIA, AMD)] {
-            let devices = [device(integrated, false), device(vendor, true)];
-            assert_eq!(recommended_adapter(&devices).unwrap().vendor, vendor);
-        }
-        assert!(recommended_adapter(&[device(AMD, true), device(NVIDIA, true)]).is_none());
-        assert!(recommended_adapter(&[device(AMD, false)]).is_none());
-    }
 
     #[test]
     fn directml_auto_prefers_discrete_then_memory_across_vendors() {

@@ -23,8 +23,7 @@ sha2 = "0.10"
 tokio = {version = "1", features = ["macros","net","rt-multi-thread","time","sync","io-util","fs"]}
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring","tls12"] }
 tokio-util = { version = "0.7", features = ["io"] }
-futures-util = "0.3"
-url = "2"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 walkdir = "2"
 webp = {version = "0.3",default-features=false}
 
