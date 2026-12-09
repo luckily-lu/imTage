@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.5" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.6" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-stack.svg" alt="Engine Rust WebView2" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-gpu.svg" alt="DirectML AMD NVIDIA" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-offline.svg" alt="Windows x64 100% Offline" height="26" />&nbsp;
@@ -20,7 +20,7 @@
 
 <p>
   <strong>简体中文</strong> · <a href="README.en.md">English</a> &nbsp;|&nbsp;
-  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>下载 Windows 安装器 (v1.1.5)</strong></a> ·
+  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>下载 Windows 安装器 (v1.1.6)</strong></a> ·
   <a href="#功能演示">功能演示</a> ·
   <a href="#核心优势">核心优势</a> ·
   <a href="#快速开始">快速开始</a> ·
@@ -121,7 +121,7 @@
 
 Windows 单文件安装器包含应用、DirectML 和加密模型。
 
-1. **下载安装器**。从 [最新 Release](https://github.com/luckily-lu/imTage/releases/latest) 下载 `imTage-Setup-x64-v1.1.5.exe`（约 1.93 GiB）。同页提供 `SHA256SUMS.txt`。
+1. **下载安装器**。从 [最新 Release](https://github.com/luckily-lu/imTage/releases/latest) 下载 `imTage-Setup-x64-v1.1.6.exe`（约 1.93 GiB）。同页提供 `SHA256SUMS.txt`。
 2. **自动部署与自检**。同意 **CL Tagger v2** 模型许可并选择安装路径后，安装器会解包并按 SHA-256 校验随附模型，安装随附的 DirectML，再执行一次 GPU 推理自检。
 3. **导入文件夹即看**：打开 `imTage`，点击「导入文件夹」选择你的本地图库目录即可开始使用。
 
@@ -176,7 +176,7 @@ Windows 单文件安装器包含应用、DirectML 和加密模型。
 <details>
 <summary><strong>支持手机局域网看图吗？</strong></summary>
 
-Windows 主机已内置局域网 HTTPS 共享、UDP 发现与一次性配对码机制；配套 Android arm64 客户端已完成基础构建，目前仍处于开发与待真机验收阶段。
+Windows 主机已内置局域网 HTTPS 共享、UDP 发现与一次性配对码机制；Android 移动端客户端暂未构建，待后续版本规划实现。
 
 </details>
 
@@ -189,7 +189,7 @@ Windows 主机已内置局域网 HTTPS 共享、UDP 发现与一次性配对码�
 - [x] **Windows x64 原生桌面端**：照片墙、两级中文标签工作区、纯黑看图器、增量重扫与双层回收站
 - [x] **单文件安装与跨厂商 GPU 推理**：CL Tagger v2 + DirectML（AMD / NVIDIA 独显自适应）+ 安装期自检
 - [x] **双通道存储架构**：`.pack` 缩略图归档 + 按需中高清封面 300 MB LRU 磁盘缓存
-- [ ] **Android arm64 局域网客户端**：完成真机全流程验收（局域网发现、配对同步、手势交互与视觉对齐）
+- [ ] **Android 局域网客户端**：待后续重新规划构建与真机验收
 
 ---
 
@@ -203,12 +203,11 @@ Windows 主机已内置局域网 HTTPS 共享、UDP 发现与一次性配对码�
 ### 仓库结构
 
 - `imTage-src/imTage-rust/`：Rust 工作区源码
-  - `app/`：Windows WebView2 桌面壳（内嵌前端资源）及 Android 原生壳
+  - `app/`：Windows WebView2 桌面壳（内嵌前端资源）
   - `host/`：SQLite 图库索引、`.pack` 缩略图存储、按需高清预览缓存与 HTTP/HTTPS 服务（见 [host/README.md](imTage-src/imTage-rust/host/README.md)）
   - `worker/`：CL Tagger v2 ONNX Runtime（DirectML / CUDA）推理 Worker
   - `client/`：局域网增量同步与离线缓存客户端库
-  - `android/`：Android APK 清单配置
-  - `package.ps1`：Windows / DirectML / Windows 安装器 / Android 统一构建脚本
+  - `package.ps1`：Windows / DirectML / Windows 安装器统一构建脚本
 - `imTage-assets/`：应用图标、v3 标签分类规则、标签别名及 CL Tagger v2 中文词表
 
 ### 构建命令
@@ -224,9 +223,6 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
 
 # 构建内置模型和 DirectML 的 Windows 安装器（需 Inno Setup 7.1.1 x64）
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
-
-# 构建 Android arm64 APK（实验性）
-pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
 ```
 
 完整构建产物默认输出至 `imTage-dist/`（已由 `.gitignore` 忽略）。更多细节见 [主机服务文档](imTage-src/imTage-rust/host/README.md) · [Windows 安装器与 DirectML 说明](imTage-src/imTage-rust/windows-installer/README.md)。

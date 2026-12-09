@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.5" height="26" />&nbsp;
+  <img src="imTage-illustrate/badge-release.svg" alt="Release v1.1.6" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-stack.svg" alt="Engine Rust WebView2" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-gpu.svg" alt="DirectML AMD NVIDIA" height="26" />&nbsp;
   <img src="imTage-illustrate/badge-offline.svg" alt="Windows x64 100% Offline" height="26" />&nbsp;
@@ -20,7 +20,7 @@
 
 <p>
   <a href="README.md">简体中文</a> · <strong>English</strong> &nbsp;|&nbsp;
-  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>Download Windows Installer (v1.1.5)</strong></a> ·
+  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>Download Windows Installer (v1.1.6)</strong></a> ·
   <a href="#visual-tour">Visual Tour</a> ·
   <a href="#why-imtage">Why imTage</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -121,7 +121,7 @@
 
 The single-file Windows installer includes the app, DirectML, and an encrypted copy of the model.
 
-1. **Download the installer.** Get `imTage-Setup-x64-v1.1.5.exe` (about 1.93 GiB) from the [latest release](https://github.com/luckily-lu/imTage/releases/latest). The same page provides `SHA256SUMS.txt`.
+1. **Download the installer.** Get `imTage-Setup-x64-v1.1.6.exe` (about 1.93 GiB) from the [latest release](https://github.com/luckily-lu/imTage/releases/latest). The same page provides `SHA256SUMS.txt`.
 2. **Install and run the GPU check.** Accept the **CL Tagger v2** model license and choose an install folder. Setup extracts and verifies the bundled model, installs the included DirectML runtime, and runs a GPU inference check.
 3. **Import Folders**: Launch `imTage`, click **Import Folder**, and choose your local image directories to browse immediately.
 
@@ -176,7 +176,7 @@ No. Running a newer installer pre-fills your existing installation directory, ve
 <details>
 <summary><strong>Can I browse my library from a phone over LAN?</strong></summary>
 
-The Windows host includes LAN HTTPS sharing, UDP discovery, and one-time pairing codes. The companion Android arm64 client is built in-repo and currently awaits physical-device verification.
+The Windows host includes LAN HTTPS sharing, UDP discovery, and one-time pairing codes. The companion Android client is not yet built and is planned for a future release.
 
 </details>
 
@@ -189,7 +189,7 @@ The Windows host includes LAN HTTPS sharing, UDP discovery, and one-time pairing
 - [x] **Windows x64 Native Desktop App**: Masonry wall, two-level tag workspace, pure-black viewer, incremental rescan, and two-layer recycle bin
 - [x] **Single-File Installer & Multi-Vendor GPU Tagging**: CL Tagger v2 + DirectML (AMD / NVIDIA auto-selection) + post-install self-check
 - [x] **Dual-Channel Storage Pipeline**: `.pack` thumbnail archives + on-demand 300 MB LRU preview cache
-- [ ] **Android arm64 LAN Companion App**: Complete real-device QA (LAN discovery, pairing/sync, touch gestures, and UI polish)
+- [ ] **Android LAN Companion App**: Planned for future development and physical-device QA
 
 ---
 
@@ -203,12 +203,11 @@ The Windows host includes LAN HTTPS sharing, UDP discovery, and one-time pairing
 ### Repository Layout
 
 - `imTage-src/imTage-rust/`: Rust workspace source
-  - `app/`: Windows WebView2 desktop shell (embedded frontend) and Android native shell
+  - `app/`: Windows WebView2 desktop shell (embedded frontend)
   - `host/`: SQLite library index, `.pack` thumbnail store, on-demand preview cache, and HTTP/HTTPS API (see [host/README.md](imTage-src/imTage-rust/host/README.md))
   - `worker/`: CL Tagger v2 ONNX Runtime (DirectML / CUDA) inference worker
   - `client/`: LAN incremental sync and offline cache client library
-  - `android/`: Android APK manifest configuration
-  - `package.ps1`: Unified build script for Windows, DirectML, the Windows installer, and Android
+  - `package.ps1`: Unified build script for Windows, DirectML, and the Windows installer
 - `imTage-assets/`: App icons, v3 tag categories, tag aliases, and CL Tagger v2 Chinese vocabulary
 
 ### Build Commands
@@ -224,9 +223,6 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
 
 # Build the Windows installer with the model and DirectML (requires Inno Setup 7.1.1 x64)
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
-
-# Build Android arm64 APK (experimental)
-pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Android
 ```
 
 Build outputs are written to `imTage-dist/` (git-ignored). See the [Host API Reference](imTage-src/imTage-rust/host/README.md) and the [Windows Installer and DirectML Guide](imTage-src/imTage-rust/windows-installer/README.md).
