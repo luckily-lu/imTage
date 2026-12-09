@@ -102,60 +102,85 @@
           return entry;
         });
       }
-      if (inflightOriginals.has(key)) {
-        const shared = inflightOriginals.get(key);
-        if (!signal) return shared;
-        return new Promise((resolve, reject) => {
-          if (signal.aborted) { reject(Object.assign(new Error("Aborted"), { name: "AbortError" })); return; }
-          const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-          signal.addEventListener("abort", onAbort, { once: true });
-          shared.then(
-            val => { signal.removeEventListener("abort", onAbort); resolve(val); },
-            err => { signal.removeEventListener("abort", onAbort); reject(err); }
-          );
-        });
+      if (signal?.aborted) {
+        return Promise.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
       }
-      const ctrl = new AbortController();
-      const onCallerAbort = () => ctrl.abort();
-      if (signal) {
-        if (signal.aborted) return Promise.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-        signal.addEventListener("abort", onCallerAbort, { once: true });
+      let shared = inflightOriginals.get(key);
+      if (!shared) {
+        const ctrl = new AbortController();
+        const entryTask = { ctrl, refs: 0, settled: false, promise: null };
+        entryTask.promise = (async () => {
+          let blobUrl = null;
+          try {
+            const response = await fetch(item.originalSrc, { signal: ctrl.signal, priority });
+            if (!response.ok) {
+              const problem = response.status === 404 ? "原图丢失" : "暂时无法读取原图";
+              throw Object.assign(new Error(problem), { problem });
+            }
+            const bytes = await response.blob();
+            if (ctrl.signal.aborted || currentSession !== session) {
+              throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+            }
+            blobUrl = URL.createObjectURL(bytes);
+            const probe = new Image();
+            probe.src = blobUrl;
+            await decodeImageElement(probe);
+            if (ctrl.signal.aborted || currentSession !== session) {
+              URL.revokeObjectURL(blobUrl);
+              throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+            }
+            // Retain the already-decoded HTMLImageElement so mounting onto stage skips a duplicate full-res decode.
+            const entry = { key, blobUrl, src: blobUrl, img: probe, w: item.w || probe.naturalWidth, h: item.h || probe.naturalHeight };
+            touchImageCache(key, entry);
+            return entry;
+          } catch (err) {
+            if (blobUrl) URL.revokeObjectURL(blobUrl);
+            if (err.name === "AbortError" || err.problem) throw err;
+            throw Object.assign(err, { problem: err.message === "decode_error" ? "无法解码原图" : "无法连接图库主机" });
+          } finally {
+            entryTask.settled = true;
+            if (inflightOriginals.get(key) === entryTask) inflightOriginals.delete(key);
+          }
+        })();
+        entryTask.promise.catch(() => {});
+        inflightOriginals.set(key, entryTask);
+        shared = entryTask;
       }
-      const task = (async () => {
-        let blobUrl = null;
-        try {
-          const response = await fetch(item.originalSrc, { signal: ctrl.signal, priority });
-          if (!response.ok) {
-            const problem = response.status === 404 ? "原图丢失" : "暂时无法读取原图";
-            throw Object.assign(new Error(problem), { problem });
+      shared.refs++;
+      if (!signal) {
+        return shared.promise.finally(() => { shared.refs = Math.max(0, shared.refs - 1); });
+      }
+      return new Promise((resolve, reject) => {
+        let detached = false;
+        const onAbort = () => {
+          if (detached) return;
+          detached = true;
+          signal.removeEventListener("abort", onAbort);
+          shared.refs = Math.max(0, shared.refs - 1);
+          if (shared.refs === 0 && !shared.settled) {
+            if (inflightOriginals.get(key) === shared) inflightOriginals.delete(key);
+            shared.ctrl.abort();
           }
-          const bytes = await response.blob();
-          if (ctrl.signal.aborted || currentSession !== session) {
-            throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+          reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        shared.promise.then(
+          val => {
+            if (detached) return;
+            detached = true;
+            signal.removeEventListener("abort", onAbort);
+            shared.refs = Math.max(0, shared.refs - 1);
+            resolve(val);
+          },
+          err => {
+            if (detached) return;
+            detached = true;
+            signal.removeEventListener("abort", onAbort);
+            shared.refs = Math.max(0, shared.refs - 1);
+            reject(err);
           }
-          blobUrl = URL.createObjectURL(bytes);
-          const probe = new Image();
-          probe.src = blobUrl;
-          await decodeImageElement(probe);
-          if (currentSession !== session) {
-            URL.revokeObjectURL(blobUrl);
-            throw Object.assign(new Error("Aborted"), { name: "AbortError" });
-          }
-          // Retain the already-decoded HTMLImageElement so mounting onto stage skips a duplicate full-res decode.
-          const entry = { key, blobUrl, src: blobUrl, img: probe, w: item.w || probe.naturalWidth, h: item.h || probe.naturalHeight };
-          touchImageCache(key, entry);
-          return entry;
-        } catch (err) {
-          if (blobUrl) URL.revokeObjectURL(blobUrl);
-          if (err.name === "AbortError" || err.problem) throw err;
-          throw Object.assign(err, { problem: err.message === "decode_error" ? "无法解码原图" : "无法连接图库主机" });
-        } finally {
-          if (signal) signal.removeEventListener("abort", onCallerAbort);
-          if (inflightOriginals.get(key) === task) inflightOriginals.delete(key);
-        }
-      })();
-      inflightOriginals.set(key, task);
-      return task;
+        );
+      });
     }
     function scheduleNeighborPreload(centerIndex) {
       clearTimeout(preloadTimer);
@@ -192,9 +217,10 @@
         clearTimeout(preloadTimer);
         for (const ctrl of prefetchControllers.values()) ctrl.abort();
         prefetchControllers.clear();
+        for (const shared of inflightOriginals.values()) shared.ctrl.abort();
+        inflightOriginals.clear();
         for (const entry of imageCache.values()) { if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl); }
         imageCache.clear();
-        inflightOriginals.clear();
         for (const url of deferredRevokeUrls) URL.revokeObjectURL(url);
         deferredRevokeUrls.clear();
       }
@@ -424,9 +450,9 @@
     function edgeButton(label, symbol, className, delta, shortcut) {
       const btn = element("button", "av-edge-zone " + className);
       btn.type = "button";
-      setTip(btn, label, shortcut);
       btn.setAttribute("aria-label", label);
       const chevron = element("span", "av-edge-chevron");
+      setTip(chevron, label, shortcut);
       chevron.append(iconNode(symbol, 22));
       btn.append(chevron);
       btn.onclick = e => { if (e.detail > 0) dialog.focus({preventScroll: true}); step(delta); };
@@ -598,10 +624,12 @@
       clearTimeout(tagSearchTimer);
       progressAnim?.cancel(); progressAnim = null;
       animation?.cancel();
-      for (const el of stage.querySelectorAll("img.av-frame")) el.remove();
+      for (const el of stage.querySelectorAll("img.av-frame")) detachFrame(el);
       frame = null; outgoingFrame = null;
       events.abort();
       if (fullscreenOwned && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      // The dialog is reused. Release filled exit effects before hiding it or notifying callers.
+      for (const effect of dialog.getAnimations()) effect.cancel();
       if (dialog.open) dialog.close();
       dialog.classList.remove("av-panel-open", "av-panel-instant", "av-opening", "av-returning", "av-hud-hidden", "av-play-mode", "av-film-open");
       dialog.replaceChildren();
@@ -1182,8 +1210,18 @@
       syncZoomUI();
     }
 
+    function cancelElementAnimations(el) {
+      for (const anim of el?.getAnimations?.() || []) anim.cancel();
+    }
+
+    function detachFrame(el) {
+      if (!el) return;
+      cancelElementAnimations(el);
+      el.remove();
+    }
+
     function removeStaleFrames(keepEl) {
-      for (const el of stage.querySelectorAll("img.av-frame")) { if (el !== keepEl) el.remove(); }
+      for (const el of stage.querySelectorAll("img.av-frame")) { if (el !== keepEl) detachFrame(el); }
       if (outgoingFrame && outgoingFrame !== keepEl) outgoingFrame = null;
       flushDeferredRevokes();
     }
@@ -1234,7 +1272,11 @@
           [{opacity: 0, transform: frame.style.transform + extraTransform}, {opacity: 1, transform: frame.style.transform}],
           {duration: dur, easing: "cubic-bezier(.22, 1, .36, 1)"}
         );
-        Promise.allSettled([animation.finished, oldFade.finished]).finally(() => { old.remove(); flushDeferredRevokes(); });
+        Promise.allSettled([animation.finished, oldFade.finished]).finally(() => {
+          oldFade.cancel();
+          if (old !== frame) detachFrame(old);
+          flushDeferredRevokes();
+        });
       } else {
         dialog.classList.remove("av-opening"); removeStaleFrames(frame);
         animation = frame.animate([{opacity: 0}, {opacity: 1}], {duration: 180, easing: "cubic-bezier(.22, 1, .36, 1)"});
@@ -1243,7 +1285,8 @@
 
     function load(target, saved, fromTile = false) {
       panelConfirmClose?.();
-      clearTimeout(timer); clearTimeout(clickTimer);
+      cancelAnimationFrame(panRaf); panRaf = 0;
+      clearTimeout(timer); clearTimeout(clickTimer); clearTimeout(preloadTimer);
       releaseOriginals(false);
       const dissolve = playMode && running && !fromTile && !saved;
       const token = ++request, item = target < 0 ? saved.photo : items[target];
@@ -1263,8 +1306,9 @@
 
       // Reuse already-decoded Image from imageCache when detached (eliminates double 12-48MP decode!).
       function mountEntryImage(entry) {
-        if (entry.img && !entry.img.isConnected) {
+        if (entry.img && !entry.img.isConnected && entry.img.complete && entry.img.naturalWidth > 0) {
           const el = entry.img;
+          cancelElementAnimations(el);
           el.className = "av-frame";
           el.alt = item.title;
           el.draggable = false;
@@ -1278,8 +1322,8 @@
       }
 
       function swapFrame(nextImg, preserveOutgoing) {
-        if (preserveOutgoing && frame && frame.isConnected && !reducedMotion()) {
-          for (const el of stage.querySelectorAll("img.av-frame")) { if (el !== frame) el.remove(); }
+        if (preserveOutgoing && frame && frame !== nextImg && frame.isConnected && !reducedMotion()) {
+          for (const el of stage.querySelectorAll("img.av-frame")) { if (el !== frame && el !== nextImg) detachFrame(el); }
           outgoingFrame = frame;
           stage.insertBefore(nextImg, error);
         } else {
@@ -1351,9 +1395,9 @@
             decodedImg.style.cssText = old.style.cssText;
             stage.insertBefore(decodedImg, error);
             frame = decodedImg;
-            if (reducedMotion() || !decodedImg.animate) { old.remove(); flushDeferredRevokes(); return; }
+            if (reducedMotion() || !decodedImg.animate) { if (old !== frame) detachFrame(old); flushDeferredRevokes(); return; }
             decodedImg.animate([{opacity: 0}, {opacity: 1}], {duration: 180, easing: "cubic-bezier(.22, 1, .36, 1)"})
-              .finished.catch(() => {}).finally(() => { old.remove(); flushDeferredRevokes(); });
+              .finished.catch(() => {}).finally(() => { if (old !== frame) detachFrame(old); flushDeferredRevokes(); });
           };
           if (animation && animation.playState === "running") animation.finished.catch(() => {}).then(upgradeIn);
           else upgradeIn();
@@ -1402,12 +1446,13 @@
         }, 120);
       }
 
-      originalRequest = new AbortController();
-      fetchOriginalCached(item, originalRequest.signal, "high").then(entry => {
+      const reqCtrl = new AbortController();
+      originalRequest = reqCtrl;
+      fetchOriginalCached(item, reqCtrl.signal, "high").then(entry => {
         if (committed || token !== request || currentSession !== session) return;
         mountEntryImage(entry);
       }).catch(err => {
-        if (err.name === "AbortError") return;
+        if (err.name === "AbortError" && (reqCtrl.signal.aborted || token !== request || currentSession !== session)) return;
         handleFailure(err.problem || "暂时无法读取原图");
       });
     }
@@ -1495,6 +1540,10 @@
         else target = bound(curPos + direction, 0, items.length - 1);
       } else target = bound(curPos + direction, 0, items.length - 1);
       if (target !== index) { navDir = direction; load(target); }
+      else if (pendingTarget !== null && pendingTarget !== index) {
+        request++; pendingTarget = null; releaseOriginals(false);
+        if (playMode && running && items.length > 1) schedule();
+      }
       else if (playMode && running && items.length > 1) schedule();
     }
 
@@ -1592,8 +1641,6 @@
       closing.finished.catch(() => {}).then(() => {
         if (currentSession !== session) return;
         dismiss();
-        dialog.classList.remove("av-returning");
-        for (const effect of dialog.getAnimations()) effect.cancel();
       });
     }
 

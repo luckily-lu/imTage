@@ -3,9 +3,7 @@
   'use strict';
 
   const { el, clamp } = window.AlbumUI;
-  const COLD_DELAY = 380;
-  const WARM_DELAY = 70;
-  const WARM_WINDOW = 450;
+  const SHOW_DELAY = 3000;
   const GAP = 8;
   const MARGIN = 8;
 
@@ -13,7 +11,6 @@
   let currentTarget = null;
   let pendingTarget = null;
   let showTimer = 0;
-  let lastClosedAt = 0;
   let isOpen = false;
 
   function ensureTip() {
@@ -27,7 +24,7 @@
 
   function isEligible(target) {
     if (!target || !target.isConnected) return false;
-    if (target.disabled || target.getAttribute('aria-disabled') === 'true') return false;
+    if (target.disabled || target.closest(':disabled, [aria-disabled="true"]')) return false;
     if (!target.dataset.tooltip) return false;
     if (target.closest('[inert], [aria-hidden="true"]')) return false;
     if (target.dataset.tooltipOverflow === 'true' && target.scrollWidth <= target.clientWidth + 1) return false;
@@ -47,10 +44,7 @@
   }
 
   function positionTip(node, target) {
-    const anchor = target.classList.contains('av-edge-zone')
-      ? (target.querySelector('.av-edge-chevron') || target)
-      : target;
-    const rect = anchor.getBoundingClientRect();
+    const rect = target.getBoundingClientRect();
     if (!rect.width && !rect.height) return false;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -111,7 +105,6 @@
       isOpen = false;
       return;
     }
-    lastClosedAt = performance.now();
     currentTarget = null;
     isOpen = false;
     tipEl.classList.remove('is-open');
@@ -125,15 +118,15 @@
   function scheduleShow(target) {
     if (!isEligible(target)) { hide(); return; }
     if ((currentTarget === target && isOpen) || pendingTarget === target) return;
+    if (currentTarget && currentTarget !== target) hide();
     clearTimeout(showTimer);
     pendingTarget = target;
-    const delay = (isOpen || (performance.now() - lastClosedAt < WARM_WINDOW)) ? WARM_DELAY : COLD_DELAY;
     showTimer = setTimeout(() => {
       showTimer = 0;
       const t = pendingTarget;
       pendingTarget = null;
       if (t) show(t);
-    }, delay);
+    }, SHOW_DELAY);
   }
 
   function set(node, label, shortcut = '', opts = null) {
@@ -175,7 +168,7 @@
     if (!active) return;
     const related = e.relatedTarget;
     if (related && active.contains(related)) return;
-    if (!related?.closest?.('[data-tooltip]')) hide();
+    hide();
   }, true);
 
   document.addEventListener('pointerdown', () => hide(true), true);
