@@ -79,7 +79,7 @@ pub(super) fn select_adapter(backend: super::Backend) -> Result<i32> {
         super::Backend::NvidiaDirectMl => (Some(NVIDIA), "NVIDIA"),
         super::Backend::DirectMl => (Some(AMD), "AMD"),
         super::Backend::AutoDirectMl => (None, "AMD 或 NVIDIA"),
-        super::Backend::Cuda => anyhow::bail!("CUDA uses its own adapter selection"),
+        _ => anyhow::bail!("backend uses its own adapter selection"),
     };
     let devices = adapters()?;
     let adapter = preferred_adapter(&devices, vendor)

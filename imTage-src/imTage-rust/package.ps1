@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Windows', 'WindowsAmd', 'WindowsInstaller')] [string]$Platform = 'Windows',
+    [ValidateSet('Windows', 'WindowsTensorRT', 'WindowsAmd', 'WindowsInstaller')] [string]$Platform = 'Windows',
     [string]$ModelDir,
+    [string]$DesktopOutputDir,
     [string]$NativeLibraries,
     [string]$DirectMlWheel,
     [string]$MsvcRuntime,
@@ -10,6 +11,7 @@ param(
     [string]$InstallerOutputDir
 )
 $ErrorActionPreference = 'Stop'
+if ($DesktopOutputDir) { $DesktopOutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DesktopOutputDir) }
 if ($DirectMlWheel) { $DirectMlWheel = (Resolve-Path -LiteralPath $DirectMlWheel).Path }
 if ($Platform -eq 'WindowsInstaller') {
     if ($ModelDir) { $ModelDir = (Resolve-Path -LiteralPath $ModelDir).Path }
@@ -44,10 +46,14 @@ function BuildEnv([string]$Name, [string]$Value) {
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    if ($Platform -in 'Windows','WindowsAmd','WindowsInstaller') {
+    if ($Platform -in 'Windows','WindowsTensorRT','WindowsAmd','WindowsInstaller') {
         $buildDirectMl = $Platform -in 'WindowsAmd','WindowsInstaller'
-        $desktopName = if ($buildDirectMl) { 'windows-DML-x64' } else { 'windows-x64' }
-        $desktop = if ($Platform -eq 'WindowsInstaller') {
+        $buildTensorRt = $Platform -eq 'WindowsTensorRT'
+        if ($buildTensorRt -and (!$NativeLibraries -or !(Test-Path -LiteralPath (Join-Path $NativeLibraries 'onnxruntime_providers_tensorrt.dll')))) {
+            throw 'Pass -NativeLibraries with the tested TensorRT 10, CUDA and ONNX Runtime DLLs.'
+        }
+        $desktopName = if ($buildTensorRt) { 'windows-RTX-x64' } elseif ($buildDirectMl) { 'windows-DML-x64' } else { 'windows-x64' }
+        $desktop = if ($DesktopOutputDir) { Get-BuildDirectory $DesktopOutputDir } elseif ($Platform -eq 'WindowsInstaller') {
             Get-BuildDirectory (Join-Path $cache 'windows-installer-staging')
         } else {
             Get-BuildDirectory (Join-Path $dist $desktopName)
@@ -59,6 +65,9 @@ try {
         }
         BuildEnv CARGO_TARGET_DIR $target
         $cargoArgs = @('build','--locked','--release','--workspace','--bins')
+        if ($buildTensorRt) {
+            $cargoArgs += @('--features','imtage-app/rtx4070s,imtage-host/rtx4070s')
+        }
         if ($Platform -eq 'WindowsInstaller') {
             $cargoArgs += @('--features','imtage-worker/model-consent')
         }
@@ -80,7 +89,8 @@ try {
                 -DownloadDirectory (Join-Path $cache 'directml') `
                 -Wheel $DirectMlWheel
         } else {
-            $runtime = Get-BuildDirectory (Join-Path $desktop 'runtime')
+            $runtimeName = if ($buildTensorRt) { 'runtime-tensorrt' } else { 'runtime' }
+            $runtime = Get-BuildDirectory (Join-Path $desktop $runtimeName)
             $models = Get-BuildDirectory (Join-Path $desktop 'models/cl')
             Stage (Get-Item (Join-Path $root 'imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv')) $models
             if (!$ModelDir) { $ModelDir = Join-Path $root 'imTage-models/imTage-cl-tagger-v2/v2_00' }
@@ -100,6 +110,17 @@ try {
                     throw 'Pass -NativeLibraries with the ONNX Runtime and CUDA DLL directory.'
                 }
             }
+        }
+        if ($buildTensorRt) {
+            $selection = Join-Path $desktop 'tag-backend.txt'
+            if (!(Test-Path -LiteralPath $selection)) {
+                Set-Content -Encoding ascii -LiteralPath $selection -Value 'tensorrt-mixed'
+            }
+            $localPort = Join-Path $desktop 'local-port.txt'
+            if (!(Test-Path -LiteralPath $localPort)) {
+                Set-Content -Encoding ascii -LiteralPath $localPort -Value '48763'
+            }
+            [void](Get-BuildDirectory (Join-Path $runtime 'engine-cache'))
         }
         Write-Output (Join-Path $desktop 'imtage.exe')
         if ($Platform -eq 'WindowsInstaller') {

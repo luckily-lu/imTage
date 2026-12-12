@@ -52,12 +52,6 @@ struct Service {
     lan: Mutex<Option<Lan>>,
 }
 
-enum InitState {
-    Initializing,
-    Ready(Arc<Service>),
-    Failed(String),
-}
-
 fn json_bytes_response(status: StatusCode, bytes: Bytes) -> Reply {
     let body = Full::new(bytes)
         .map_err(|never| match never {})
@@ -116,58 +110,10 @@ fn status(host: &Host) -> Result<Value> {
     Ok(value)
 }
 
-fn decode_component(input: &[u8]) -> String {
-    if !input.contains(&b'%') && !input.contains(&b'+') {
-        return String::from_utf8_lossy(input).into_owned();
-    }
-    let hex_val = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        match input[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < input.len() => {
-                if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn parse_query(raw: Option<&str>) -> browse::Query {
-    let mut map = browse::Query::new();
-    let Some(qs) = raw.filter(|s| !s.is_empty()) else {
-        return map;
-    };
-    for pair in qs.as_bytes().split(|&b| b == b'&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = match pair.iter().position(|&b| b == b'=') {
-            Some(pos) => (&pair[..pos], &pair[pos + 1..]),
-            None => (pair, &[][..]),
-        };
-        map.insert(decode_component(k), decode_component(v));
-    }
-    map
+    form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+        .into_owned()
+        .collect()
 }
 
 async fn serve<S>(io: S, service: Arc<Service>, local: bool)
@@ -353,30 +299,6 @@ fn pair_device(host: &Host, body: &Value) -> Result<Value> {
     Ok(json!({"deviceId": id, "token": token}))
 }
 
-fn load_pack_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
-    let row: (Option<i64>, Option<i64>, Option<i64>, i64) = host
-        .read_db()?
-        .prepare_cached(
-            "select pack,off,len,thumb_version from photos where id=? and archived=0 and missing=0",
-        )?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .optional()?
-        .context("MEDIA_NOT_FOUND")?;
-    let existing = (|| -> Option<Vec<u8>> {
-        if row.3 <= 0 {
-            return None;
-        }
-        let pack = row.0.filter(|&p| p >= 0)?;
-        let offset = u64::try_from(row.1?).ok()?;
-        let len = usize::try_from(row.2?).ok().filter(|&l| (12..=4 * 1024 * 1024).contains(&l))?;
-        host.read_pack_slice(pack, offset, len)
-    })();
-    match existing {
-        Some(buf) => Ok(buf),
-        None => import::repair_thumb(host, id).context("MEDIA_NOT_FOUND"),
-    }
-}
-
 fn webp_response(bytes: Bytes, cacheable: bool) -> Result<Reply> {
     let len = bytes.len();
     let cache_ctrl = if cacheable {
@@ -396,10 +318,6 @@ fn webp_response(bytes: Bytes, cacheable: bool) -> Result<Reply> {
 }
 
 fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
-    if kind == "thumb" {
-        return webp_response(Bytes::from(load_pack_thumb(host, id)?), cacheable);
-    }
-
     if kind == "preview" {
         let (path, expected_bytes, mtime, thumb_version): (String, u64, i64, i64) = host
             .read_db()?
@@ -418,7 +336,10 @@ fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
         ) {
             return webp_response(bytes, cacheable);
         }
-        return webp_response(Bytes::from(load_pack_thumb(host, id)?), cacheable);
+    }
+    if matches!(kind, "thumb" | "preview") {
+        let webp = import::load_thumb(host, id).context("MEDIA_NOT_FOUND")?;
+        return webp_response(Bytes::from(webp), cacheable);
     }
 
     let (path, format, expected_bytes, mtime): (String, String, u64, i64) = host
@@ -457,41 +378,36 @@ fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
         .body(StreamBody::new(stream).boxed_unsync())?)
 }
 
-fn photo_cache_key(rev: i64, path: &str, raw_qs: Option<&str>) -> Option<String> {
-    if path == "/v1/photos/count" {
-        return Some(format!("{rev}:C:{}", raw_qs.unwrap_or("")));
-    }
-    if matches!(path, "/v1/photos" | "/api/v1/assets") {
-        let qs = raw_qs.unwrap_or("");
-        // Strip transient requestId and skip unseeded random requests so auto-seeds remain unique.
-        let mut is_random = false;
-        let mut has_seed = false;
-        let mut cleaned = String::with_capacity(qs.len());
-        for pair in qs.split('&').filter(|p| !p.is_empty()) {
-            if pair.starts_with("requestId=") {
-                continue;
+fn photo_cache_key(rev: i64, frev: i64, path: &str, q: &browse::Query) -> Option<String> {
+    match path {
+        "/v1/photos/count" => Some(format!("{rev}:C:{q:?}")),
+        "/v1/photos" | "/api/v1/assets" => {
+            if q.get("sort").is_some_and(|s| s == "random") && q.get("seed").is_none_or(String::is_empty) {
+                return None;
             }
-            if pair == "sort=random" {
-                is_random = true;
-            } else if pair.starts_with("seed=") && pair.len() > 5 {
-                has_seed = true;
-            }
-            if !cleaned.is_empty() {
-                cleaned.push('&');
-            }
-            cleaned.push_str(pair);
+            Some(format!("{rev}:{frev}:P:{q:?}"))
         }
-        if is_random && !has_seed {
-            return None;
-        }
-        return Some(format!("{rev}:P:{cleaned}"));
-    }
-    if let Some(rest) = path.strip_prefix("/v1/photos/") {
-        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(format!("{rev}:D:{rest}"));
+        _ => {
+            let id = path.strip_prefix("/v1/photos/")?;
+            (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| format!("{rev}:{frev}:D:{id}"))
         }
     }
-    None
+}
+
+#[test]
+fn cache_keys_respect_random_sessions_and_decoded_queries() -> Result<()> {
+    let key = |raw| -> Result<_> {
+        let q = browse::photo_query(parse_query(Some(raw)))?;
+        Ok(photo_cache_key(7, 1, "/v1/photos", &q))
+    };
+    assert!(key("order=random")?.is_none());
+    assert!(key("sort=%72andom&seed=")?.is_none());
+    assert_eq!(key("order=random&seed=x+y")?, key("seed=x%20y&sort=random")?);
+    assert_eq!(key("sort=latest&sort=random&seed=x")?, key("order=random&seed=x")?);
+    assert_ne!(key("q=a%26b%3Dc")?, key("q=a&b=c")?);
+    assert_ne!(key("order=random&seed=x")?, key("order=random&seed=y")?);
+    assert!(key("order=random&sort=latest").is_err());
+    Ok(())
 }
 
 async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -> Result<Reply> {
@@ -535,28 +451,28 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
         return Ok(json_bytes_response(StatusCode::OK, Bytes::from(payload)));
     }
 
-    // Fast paths for /v1/folders, /v1/tags, /v1/photos* when cached in memory (zero SQLite / spawn_blocking).
+    let mut query = parse_query(head.uri.query());
+    // Cancellation belongs to the caller, not to the result or cursor scope.
+    let request_id = query.remove("requestId");
     let cache_key = if method == "GET" {
-        if path == "/v1/folders" {
-            if let Some(bytes) = browse::folders_cached(host) {
-                return Ok(json_bytes_response(StatusCode::OK, bytes));
-            }
-            None
-        } else if matches!(path, "/v1/tags" | "/api/v1/tag-browser") {
-            let q = parse_query(head.uri.query());
-            if let Some(bytes) = browse::tags_cached_bytes(host, &q) {
-                return Ok(json_bytes_response(StatusCode::OK, bytes));
-            }
-            None
-        } else {
-            let key = photo_cache_key(host.current_revision(), path, head.uri.query());
-            if let Some(ref k) = key {
-                if let Some(bytes) = host.cached_response(k) {
-                    return Ok(json_bytes_response(StatusCode::OK, bytes));
-                }
-            }
-            key
+        if matches!(path, "/v1/photos/count" | "/v1/photos" | "/api/v1/assets") {
+            query = browse::photo_query(query)?;
         }
+        let key = photo_cache_key(host.current_revision(), host.folder_rev.load(Ordering::Acquire), path, &query);
+        let hit = match path {
+            "/v1/folders" => browse::folders_cached(host),
+            "/v1/tags" | "/api/v1/tag-browser" => browse::tags_cached_bytes(host, &query),
+            _ => key.as_deref().and_then(|k| host.response_cache.get(k)),
+        };
+        if let Some(bytes) = hit {
+            if let Some(id) = request_id.as_deref()
+                && matches!(path, "/v1/photos/count" | "/v1/photos" | "/api/v1/assets" | "/v1/tags" | "/api/v1/tag-browser")
+            {
+                host.queries.check_cached(&client, id)?;
+            }
+            return Ok(json_bytes_response(StatusCode::OK, bytes));
+        }
+        key
     } else {
         None
     };
@@ -595,7 +511,6 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
         service.configure(opt("sharing")?, opt("keepRunning")?).await?;
     }
 
-    let mut query = parse_query(head.uri.query());
     let host = host.clone();
     let method = method.to_owned();
     let path = path.to_owned();
@@ -666,17 +581,18 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
                 json!({"ok": true, "stopping": stopping})
             }
             ("GET", "/v1/tags" | "/api/v1/tag-browser") => {
-                let id = query.remove("requestId");
-                let bytes = host.queries.read(host, &client, id.as_deref(), |db| {
+                let bytes = host.queries.read(host, &client, request_id.as_deref(), |db| {
                     browse::tags_bytes(host, db, &query)
                 })?;
+                if query.get("q").is_none_or(|s| s.trim().is_empty()) {
+                    browse::warm_tag_index(host);
+                }
                 return Ok(json_bytes_response(StatusCode::OK, bytes));
             }
             ("GET", "/v1/photos/count" | "/v1/photos" | "/api/v1/assets") => {
-                let id = query.remove("requestId");
-                host.queries.read(host, &client, id.as_deref(), |db| match path {
-                    "/v1/photos/count" => browse::photo_count(db, &browse::photo_query(query)?),
-                    _ => browse::photos(host, db, &browse::photo_query(query)?),
+                host.queries.read(host, &client, request_id.as_deref(), |db| match path {
+                    "/v1/photos/count" => browse::photo_count(db, &query),
+                    _ => browse::photos(host, db, &query),
                 })?
             }
             ("POST", "/v1/query/cancel") => {
@@ -705,7 +621,7 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
         };
         let bytes = Bytes::from(value.to_string());
         if let Some(k) = cache_key {
-            host.put_response(k, bytes.clone());
+            host.response_cache.put(k, bytes.clone());
         }
         Ok(json_bytes_response(StatusCode::OK, bytes))
     })
@@ -761,7 +677,9 @@ async fn main() -> Result<()> {
     });
     let runtime = runtime.unwrap_or_else(|| {
         let directory = bin.join(tag_backend.runtime_dir());
-        if tag_backend != TagBackend::Cuda && !tag_backend.runtime_available(&directory) {
+        if tag_backend.runtime_dir() == "runtime-directml"
+            && !tag_backend.runtime_available(&directory)
+        {
             let legacy = bin.join("runtime-amd");
             if tag_backend.runtime_available(&legacy) {
                 return legacy;
@@ -773,11 +691,8 @@ async fn main() -> Result<()> {
     let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .context("本机端口不可用")?;
-    let init_state = Arc::new(std::sync::RwLock::new(InitState::Initializing));
-    let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(false);
-    let init_state_bg = init_state.clone();
-    tokio::task::spawn_blocking(move || {
-        let res = Host::open_with_lock(
+    let mut opening = tokio::task::spawn_blocking(move || {
+        Host::open_with_lock(
             lock,
             data,
             worker,
@@ -786,55 +701,23 @@ async fn main() -> Result<()> {
             tag_backend,
             lan_port,
             discovery_port,
-        );
-        match res {
-            Ok(host) => {
-                let svc = Arc::new(Service { host, lan: Mutex::new(None) });
-                *init_state_bg.write().unwrap() = InitState::Ready(svc);
-            }
-            Err(e) => {
-                *init_state_bg.write().unwrap() = InitState::Failed(format!("{e:#}"));
-            }
-        }
-        let _ = ready_tx.send(true);
+        )
     });
-
-    let service = loop {
+    let host = loop {
         tokio::select! {
-            _ = ready_rx.changed() => {
-                let guard = init_state.read().unwrap();
-                match &*guard {
-                    InitState::Ready(svc) => break svc.clone(),
-                    InitState::Failed(msg) => bail!("{msg}"),
-                    InitState::Initializing => (),
-                }
-            }
-            res = tcp.accept() => {
-                let (socket, _) = res?;
+            biased;
+            result = &mut opening => break result??,
+            accepted = tcp.accept() => {
+                let (socket, _) = accepted?;
                 let _ = socket.set_nodelay(true);
-                let current = {
-                    let guard = init_state.read().unwrap();
-                    match &*guard {
-                        InitState::Ready(svc) => Some(svc.clone()),
-                        _ => None,
-                    }
-                };
-                if let Some(svc) = current {
-                    tokio::spawn(serve(socket, svc, true));
-                } else {
-                    tokio::spawn(serve_initializing(socket));
-                }
+                tokio::spawn(serve_initializing(socket));
             }
         }
     };
-
+    let service = Arc::new(Service { host, lan: Mutex::new(None) });
     let mut stop = service.host.shutdown.subscribe();
     folder_summary::warm(service.host.clone());
     short_search::warm(service.host.clone());
-    let dict_warm_host = service.host.clone();
-    tokio::task::spawn_blocking(move || {
-        let _ = dict_warm_host.dict();
-    });
     if *service.host.sharing.borrow() {
         if let Err(e) = service.configure(Some(true), None).await {
             eprintln!("共享启动失败：{e:#}");

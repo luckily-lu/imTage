@@ -118,7 +118,7 @@ impl PackWriter {
         }
 
         let mut out = Vec::with_capacity(blobs.len());
-        let mut touched: BTreeMap<i64, (u64, i64)> = BTreeMap::new();
+        let mut touched = BTreeMap::<i64, i64>::new();
 
         for blob in blobs {
             let blen = blob.len() as u64;
@@ -132,9 +132,6 @@ impl PackWriter {
                 }
                 if let Some((old_num, old_file, old_len)) = self.active.take() {
                     old_file.sync_data()?;
-                    if let Some(entry) = touched.get_mut(&old_num) {
-                        entry.0 = old_len;
-                    }
                     if old_num == number && old_len > 0 && old_len.saturating_add(blen) > PACK_LIMIT
                     {
                         number += 1;
@@ -163,16 +160,11 @@ impl PackWriter {
             file.write_all(blob)?;
             *cur_len += blen;
             out.push((*pack_num, offset as i64, blob.len() as i64));
-            let entry = touched.entry(*pack_num).or_insert((*cur_len, 0));
-            entry.0 = *cur_len;
-            entry.1 += 1;
+            *touched.entry(*pack_num).or_default() += 1;
         }
 
-        if let Some((pack_num, file, cur_len)) = self.active.as_mut() {
+        if let Some((_, file, _)) = &self.active {
             file.sync_data()?;
-            if let Some(entry) = touched.get_mut(pack_num) {
-                entry.0 = *cur_len;
-            }
         }
 
         self.next_pack = number;
@@ -187,7 +179,7 @@ impl PackWriter {
                record_count=pack_meta.record_count + ?4,
                audited_at=excluded.audited_at",
         )?;
-        for (pnum, (_, delta)) in touched {
+        for (pnum, delta) in touched {
             let meta = if let Some((cur, ref f, _)) = self.active && cur == pnum {
                 f.metadata()?
             } else {
@@ -266,7 +258,7 @@ pub fn tasks(host: &Host) -> Result<Value> {
                     }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            item["errors"] = json!(errs);
+            item["errors"] = Value::Array(errs);
         } else {
             item["errors"] = json!([]);
         }
@@ -278,7 +270,7 @@ pub fn tasks(host: &Host) -> Result<Value> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
 
-    let reclaimable_missing = crate::missing_thumbs::reclaimable_by_source(host, &db)?;
+    let (reclaimable_missing, _) = crate::missing_thumbs::reclaimable(host, &db)?;
 
     let sources = db
         .prepare_cached(
@@ -322,10 +314,9 @@ pub fn tasks(host: &Host) -> Result<Value> {
 
     let archived: (i64, i64, i64, i64) = db
         .prepare_cached(
-            "select coalesce((select sum(archived_count) from folder_stats),0),
-                    coalesce((select sum(archived_tagged) from folder_stats),0),
-                    coalesce((select sum(archived_fav) from folder_stats),0),
-                    (select count(*) from sources where removed=1)",
+            "select coalesce(sum(archived_count),0), coalesce(sum(archived_tagged),0),
+                    coalesce(sum(archived_fav),0), (select count(*) from sources where removed=1)
+             from folder_stats",
         )?
         .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
 
@@ -1001,59 +992,37 @@ fn audit_single_pack(
     invalid_ids: &mut Vec<i64>,
     max_valid_pack: &mut i64,
     bumped_min_pack: &mut i64,
-) -> Result<(bool, Option<(i64, i64, usize)>)> {
-    if pack < 0 {
-        let mut stmt = db.prepare("select id from photos where pack=?")?;
+) -> Result<Option<(i64, i64, usize)>> {
+    let Some(mut file) = (pack >= 0).then(|| File::open(pack_path(dir, pack)).ok()).flatten() else {
+        let mut stmt = db.prepare_cached("select id from photos where pack=?")?;
         for r in stmt.query_map([pack], |r| r.get::<_, i64>(0))? {
             invalid_ids.push(r?);
         }
-        return Ok((false, None));
-    }
-    let path = pack_path(dir, pack);
-    let Ok(mut file) = File::open(&path) else {
-        let mut stmt = db.prepare("select id from photos where pack=?")?;
-        for r in stmt.query_map([pack], |r| r.get::<_, i64>(0))? {
-            invalid_ids.push(r?);
-        }
-        *bumped_min_pack = (*bumped_min_pack).max(pack + 1);
-        return Ok((false, None));
+        *bumped_min_pack = (*bumped_min_pack).max(pack.saturating_add(1));
+        return Ok(None);
     };
     let meta = file.metadata()?;
     let file_len = meta.len();
     let file_mtime = meta_mtime_ns(&meta);
 
-    let rows: Vec<(i64, Option<i64>, Option<i64>)> = db
-        .prepare("select id, off, len from photos where pack=? order by off, len, id")?
-        .query_map([pack], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut candidates: Vec<(i64, u64, u64)> = Vec::with_capacity(rows.len());
+    let mut stmt = db.prepare_cached("select id, off, len from photos where pack=? order by off, len, id")?;
+    let mut rows = stmt.query([pack])?;
+    let mut candidates = Vec::new();
     let mut had_oob = false;
     let mut had_overlap = false;
-    let mut sweep_end: u64 = 0;
-
-    for (id, off, len) in rows {
-        let (Some(off), Some(len)) = (off, len) else {
-            invalid_ids.push(id);
-            had_oob = true;
-            continue;
-        };
-        if off < 0 || len < 12 {
+    let mut sweep_end = 0;
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        let off = row.get::<_, Option<i64>>(1)?.unwrap_or(-1);
+        let len = row.get::<_, Option<i64>>(2)?.unwrap_or(-1);
+        // Two nonnegative SQLite integers always fit in u64 when added.
+        if off < 0 || len < 12 || off as u64 + len as u64 > file_len {
             invalid_ids.push(id);
             had_oob = true;
             continue;
         }
         let (off_u, len_u) = (off as u64, len as u64);
-        let Some(end) = off_u.checked_add(len_u) else {
-            invalid_ids.push(id);
-            had_oob = true;
-            continue;
-        };
-        if end > file_len {
-            invalid_ids.push(id);
-            had_oob = true;
-            continue;
-        }
+        let end = off_u + len_u;
         if off_u < sweep_end {
             had_overlap = true;
         }
@@ -1070,22 +1039,19 @@ fn audit_single_pack(
         let last_ok = candidates.len() == 1 || valid_pack_record(&mut file, last.1, last.2);
         if first_ok && last_ok {
             *max_valid_pack = (*max_valid_pack).max(pack);
-            return Ok((true, Some((file_len as i64, file_mtime, candidates.len()))));
-        }
-    }
-
-    let mut valid_hdr: Vec<(i64, u64, u64)> = Vec::with_capacity(candidates.len());
-    for (id, off_u, len_u) in candidates {
-        if valid_pack_record(&mut file, off_u, len_u) {
-            valid_hdr.push((id, off_u, len_u));
-        } else {
-            invalid_ids.push(id);
+            return Ok(Some((file_len as i64, file_mtime, candidates.len())));
         }
     }
 
     let mut collided = HashSet::new();
     let mut active: Option<(i64, u64)> = None;
-    for &(id, off_u, len_u) in &valid_hdr {
+    let mut valid_count = 0;
+    for (id, off_u, len_u) in candidates {
+        if !valid_pack_record(&mut file, off_u, len_u) {
+            invalid_ids.push(id);
+            continue;
+        }
+        valid_count += 1;
         let end = off_u + len_u;
         if let Some((prev_id, prev_end)) = active {
             if off_u < prev_end {
@@ -1100,30 +1066,31 @@ fn audit_single_pack(
         active = Some((id, end));
     }
 
-    let valid_count = valid_hdr.len().saturating_sub(collided.len());
+    valid_count -= collided.len();
     invalid_ids.extend(collided);
     if valid_count > 0 {
         *max_valid_pack = (*max_valid_pack).max(pack);
-        Ok((true, Some((file_len as i64, file_mtime, valid_count))))
+        Ok(Some((file_len as i64, file_mtime, valid_count)))
     } else {
-        Ok((false, None))
+        Ok(None)
     }
 }
 
 pub fn audit_packs(db: &mut Connection, dir: &Path) -> Result<usize> {
-    let tracked: HashMap<i64, (i64, i64, i64)> = db
-        .prepare("select pack, file_len, file_mtime, record_count from pack_meta")?
-        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-
-    let untracked_packs: Vec<i64> = db
+    // Seek directly to the next distinct pack in by_pack_off, skipping its other records.
+    let packs: Vec<(i64, Option<i64>, Option<i64>)> = db
         .prepare(
-            "select distinct pack from photos
-             where pack is not null
-               and pack not in (select pack from pack_meta)",
+            "with recursive used(pack) as (
+               select min(pack) from photos where pack is not null
+               union all
+               select (select min(pack) from photos where pack>used.pack) from used where pack is not null
+             )
+             select pack,file_len,file_mtime from pack_meta
+             union all
+             select pack,null,null from used where pack is not null and pack not in (select pack from pack_meta)",
         )?
-        .query_map([], |r| r.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
 
     let mut invalid_ids = Vec::new();
     let mut max_valid_pack: i64 = -1;
@@ -1131,17 +1098,16 @@ pub fn audit_packs(db: &mut Connection, dir: &Path) -> Result<usize> {
     let mut meta_upserts: Vec<(i64, i64, i64, usize)> = Vec::new();
     let mut meta_deletes: Vec<i64> = Vec::new();
 
-    for (&pack, &(rec_len, rec_mtime, _)) in &tracked {
-        let path = pack_path(dir, pack);
-        if let Ok(meta) = path.metadata() {
-            let f_len = meta.len() as i64;
-            let f_mtime = meta_mtime_ns(&meta);
-            if f_len == rec_len && f_mtime == rec_mtime && f_mtime != 0 {
-                max_valid_pack = max_valid_pack.max(pack);
-                continue;
-            }
+    for (pack, rec_len, rec_mtime) in packs {
+        if let (Some(len), Some(stamp)) = (rec_len, rec_mtime)
+            && stamp != 0
+            && let Ok(meta) = pack_path(dir, pack).metadata()
+            && meta.len() as i64 == len && meta_mtime_ns(&meta) == stamp
+        {
+            max_valid_pack = max_valid_pack.max(pack);
+            continue;
         }
-        let (keep, info) = audit_single_pack(
+        let info = audit_single_pack(
             db,
             dir,
             pack,
@@ -1149,28 +1115,10 @@ pub fn audit_packs(db: &mut Connection, dir: &Path) -> Result<usize> {
             &mut max_valid_pack,
             &mut bumped_min_pack,
         )?;
-        if keep {
-            if let Some((flen, fmtime, cnt)) = info {
-                meta_upserts.push((pack, flen, fmtime, cnt));
-            }
-        } else {
+        if let Some((flen, fmtime, cnt)) = info {
+            meta_upserts.push((pack, flen, fmtime, cnt));
+        } else if rec_len.is_some() {
             meta_deletes.push(pack);
-        }
-    }
-
-    for pack in untracked_packs {
-        let (keep, info) = audit_single_pack(
-            db,
-            dir,
-            pack,
-            &mut invalid_ids,
-            &mut max_valid_pack,
-            &mut bumped_min_pack,
-        )?;
-        if keep {
-            if let Some((flen, fmtime, cnt)) = info {
-                meta_upserts.push((pack, flen, fmtime, cnt));
-            }
         }
     }
 
@@ -1216,28 +1164,23 @@ pub fn audit_packs(db: &mut Connection, dir: &Path) -> Result<usize> {
     Ok(invalid_ids.len())
 }
 
-pub fn repair_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
-    let (path_str, bytes, mtime, pack, off, len, thumb_ver): (
-        String,
-        i64,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        i64,
-    ) = host
-        .read_db()?
-        .prepare_cached(
-            "select path, bytes, mtime, pack, off, len, thumb_version from photos where id=? and archived=0 and missing=0",
-        )?
-        .query_row([id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
-        })
-        .optional()?
-        .context("MEDIA_NOT_FOUND")?;
-    if let Some(buf) = try_read_existing_thumb(host, pack, off, len, thumb_ver) {
-        return Ok(buf);
-    }
+pub fn load_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
+    let existing = |r: &rusqlite::Row<'_>| {
+        let version = r.get(3)?;
+        Ok((try_read_existing_thumb(host, r.get(0)?, r.get(1)?, r.get(2)?, version), version))
+    };
+    let (path_str, bytes, mtime) = {
+        let db = host.read_db()?;
+        let mut stmt = db.prepare_cached(
+            "select pack,off,len,thumb_version,path,bytes,mtime from photos where id=? and archived=0 and missing=0",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let row = rows.next()?.context("MEDIA_NOT_FOUND")?;
+        if let Some(buf) = existing(row)?.0 {
+            return Ok(buf);
+        }
+        (row.get::<_, String>(4)?, row.get(5)?, row.get(6)?)
+    };
     let path = PathBuf::from(&path_str);
     ensure!(verified_source(&path), "MEDIA_NOT_FOUND");
     ensure!(file_stamp(&path)? == (bytes, mtime), "MEDIA_NOT_FOUND");
@@ -1246,17 +1189,12 @@ pub fn repair_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
 
     let mut db = host.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let current: Option<(i64, i64, Option<i64>, Option<i64>, Option<i64>, i64)> = tx
-        .prepare_cached(
-            "select bytes, mtime, pack, off, len, thumb_version from photos where id=? and archived=0 and missing=0",
-        )?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
-        .optional()?;
-    let Some((cb, cm, cp, co, cl, cv)) = current else {
-        bail!("MEDIA_NOT_FOUND");
-    };
-    ensure!(cb == bytes && cm == mtime, "MEDIA_NOT_FOUND");
-    if let Some(buf) = try_read_existing_thumb(host, cp, co, cl, cv) {
+    // Another reader may have repaired the thumbnail while this one decoded the original.
+    let (current, version) = tx.prepare_cached(
+        "select pack,off,len,thumb_version from photos
+         where id=? and path=? and bytes=? and mtime=? and archived=0 and missing=0",
+    )?.query_row(params![id, path_str, bytes, mtime], existing).optional()?.context("MEDIA_NOT_FOUND")?;
+    if let Some(buf) = current {
         return Ok(buf);
     }
     let old_state = stats::load_photo_state(&tx, id)?;
@@ -1271,12 +1209,18 @@ pub fn repair_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
         params![new_pack, new_off, new_len, CURRENT_THUMB_SPEC, id, mtime],
     )?;
     if let (Some(old), Some(new_s)) = (old_state, stats::load_photo_state(&tx, id)?) {
-        stats::apply_folder_delta(&tx, Some(&old), Some(&new_s))?;
+        let mut stats = stats::StatsBatch::default();
+        stats.edit_folder(Some(&old), Some(&new_s));
         if old.thumb_version == 0 && new_s.thumb_version > 0 {
-            stats::refresh_tag_covers_for_photo(host, &tx, &new_s)?;
+            stats.refresh_covers(host, &tx, &new_s)?;
         }
+        stats.flush(&tx)?;
     }
     tx.commit()?;
+    if version == 0 {
+        // Refresh list/detail/cover caches without invalidating the user's pagination cursor.
+        host.note_change(host.current_revision(), true, true);
+    }
     Ok(webp)
 }
 
@@ -1424,22 +1368,14 @@ enum CommitItem {
         id: i64,
         needs_tag: bool,
     },
-    Tier1Wake {
+    Unchanged {
         id: i64,
         folder_rel: String,
         file_name: String,
         archived: i64,
         cl_done: i64,
         sha: Option<String>,
-    },
-    RebuildThumb {
-        id: i64,
-        folder_rel: String,
-        file_name: String,
-        archived: i64,
-        cl_done: i64,
-        sha: Option<String>,
-        webp: Vec<u8>,
+        webp: Option<Vec<u8>>,
     },
     Changed {
         id: i64,
@@ -1463,7 +1399,8 @@ enum CommitItem {
         bytes: i64,
         mtime: i64,
         sha: String,
-        webp: Option<Vec<u8>>,
+        webp: Vec<u8>,
+        rebuilt: bool,
     },
     Fresh {
         folder_rel: String,
@@ -1504,13 +1441,14 @@ fn run_decode_worker(
             ensure!(verified_source(&djob.path), "原图路径不再属于该来源");
             if let Some(old) = &djob.existing {
                 if djob.hash_only {
-                    return Ok(CommitItem::Tier1Wake {
+                    return Ok(CommitItem::Unchanged {
                         id: old.id,
                         folder_rel: djob.folder_rel,
                         file_name: djob.file_name,
                         archived: old.archived,
                         cl_done: old.cl_done,
                         sha: file_sha256(&djob.path).ok(),
+                        webp: None,
                     });
                 }
                 let raw = read_image_bytes(&djob.path)?;
@@ -1520,14 +1458,14 @@ fn run_decode_worker(
                     "生成缩略图期间原图已更改"
                 );
                 if old.bytes == djob.bytes && old.mtime == djob.mtime {
-                    return Ok(CommitItem::RebuildThumb {
+                    return Ok(CommitItem::Unchanged {
                         id: old.id,
                         folder_rel: djob.folder_rel,
                         file_name: djob.file_name,
                         archived: old.archived,
                         cl_done: old.cl_done,
                         sha: old.sha.is_empty().then(|| hex::encode(Sha256::digest(&raw))),
-                        webp,
+                        webp: Some(webp),
                     });
                 }
                 return Ok(CommitItem::Changed {
@@ -1553,7 +1491,7 @@ fn run_decode_worker(
                     .prepare_cached(
                         "select id, path, pack, off, len, thumb_version
                          from photos
-                         where archived=1 and sha256=?
+                         where archived=1 and sha256!='' and sha256=?
                          order by cl_done desc, thumb_version desc, imported desc limit 5",
                     )?
                     .query_map([&sha], |r| {
@@ -1565,16 +1503,9 @@ fn run_decode_worker(
                     .find(|(_, cp, ..)| !Path::new(cp).try_exists().unwrap_or(true))
                     .or_else(|| cands.first())
                 {
-                    let webp = if tv > 0
-                        && let (Some(pk), Some(of), Some(ln)) = (pack, off, len)
-                        && pk >= 0
-                        && of >= 0
-                        && ln >= 12
-                        && host.check_pack_record(pk, of as u64, ln as u64)
-                    {
-                        None
-                    } else {
-                        Some(decode_and_thumb_from_bytes(&raw)?.3)
+                    let (webp, rebuilt) = match try_read_existing_thumb(host, pack, off, len, tv) {
+                        Some(bytes) => (bytes, false),
+                        None => (decode_and_thumb_from_bytes(&raw)?.3, true),
                     };
                     ensure!(
                         file_stamp(&djob.path)? == (djob.bytes, djob.mtime),
@@ -1583,6 +1514,7 @@ fn run_decode_worker(
                     return Ok(CommitItem::Tier2 {
                         cand_id,
                         cand_path: cand_path.clone(),
+                        rebuilt,
                         folder_rel: djob.folder_rel,
                         file_name: djob.file_name,
                         path_text: djob.path_text,
@@ -1835,13 +1767,14 @@ fn scan(
                             let item = if old.archived == 0 && !old.missing {
                                 CommitItem::Skip { id: old.id, needs_tag: old.cl_done == 0 }
                             } else {
-                                CommitItem::Tier1Wake {
+                                CommitItem::Unchanged {
                                     id: old.id,
                                     folder_rel: job.folder_rel,
                                     file_name: job.file_name,
                                     archived: old.archived,
                                     cl_done: old.cl_done,
                                     sha: None,
+                                    webp: None,
                                 }
                             };
                             let _ = cls_commit_tx.send(item);
@@ -1885,16 +1818,28 @@ fn scan(
             let mut db = host.db()?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-            // Collect all WebP blobs in deterministic order and write in ONE batched fsync!
+            // Reserve each missing original for one move. Other files with the same
+            // hash are copies and must own distinct pack records, even in this batch.
+            let mut moves = HashMap::new();
             let mut blob_slices: Vec<&[u8]> = Vec::new();
-            for item in &items {
+            for (index, item) in items.iter().enumerate() {
                 match item {
-                    CommitItem::RebuildThumb { webp, .. }
+                    CommitItem::Unchanged { webp: Some(webp), .. }
                     | CommitItem::Changed { webp, .. }
-                    | CommitItem::Fresh { webp, .. } => blob_slices.push(webp.as_slice()),
-                    CommitItem::Tier2 {
-                        webp: Some(webp), ..
-                    } => blob_slices.push(webp.as_slice()),
+                    | CommitItem::Fresh { webp, .. } => blob_slices.push(webp),
+                    CommitItem::Tier2 { cand_id, cand_path, webp, rebuilt, .. } => {
+                        if let std::collections::hash_map::Entry::Vacant(slot) = moves.entry(*cand_id)
+                            && !Path::new(cand_path).try_exists().unwrap_or(true)
+                            && let Some(old) = stats::load_photo_state(&tx, *cand_id)?
+                            && old.archived == 1
+                        {
+                            slot.insert((index, old));
+                            if !rebuilt {
+                                continue;
+                            }
+                        }
+                        blob_slices.push(webp);
+                    }
                     _ => {}
                 }
             }
@@ -1903,8 +1848,10 @@ fn scan(
                 .lock()
                 .unwrap()
                 .append_batch(&tx, &host.data, &blob_slices)?;
-            let mut ptr_idx = 0usize;
+            let mut records = ptrs.into_iter();
+            let mut next_thumb = || records.next().context("缩略图记录与导入批次不匹配");
 
+            let mut deferred = stats::StatsBatch::default();
             let mut d_scanned = 0i64;
             let mut d_imported = 0i64;
             let mut d_restored = 0i64;
@@ -1918,9 +1865,8 @@ fn scan(
 
             let mut existing_err_count: Option<i64> = None;
             let mut skipped_ids: Vec<i64> = Vec::new();
-            let mut fresh_folders: HashMap<i64, (i64, (i64, i64, i64))> = HashMap::new();
 
-            for item in items {
+            for (index, item) in items.into_iter().enumerate() {
                 match item {
                     CommitItem::Skip { id, needs_tag } => {
                         skipped_ids.push(id);
@@ -1930,70 +1876,36 @@ fn scan(
                             any_needs_tag = true;
                         }
                     }
-                    CommitItem::Tier1Wake {
-                        id,
-                        folder_rel,
-                        file_name,
-                        archived,
-                        cl_done,
-                        sha,
-                    } => {
-                        let old_state = stats::load_photo_state(&tx, id)?;
+                    CommitItem::Unchanged { id, folder_rel, file_name, archived, cl_done, sha, webp } => {
+                        let old = stats::load_photo_state(&tx, id)?;
                         let folder_id = ensure_folder(&tx, folder_cache, source, &folder_rel)?;
-                        let was_hidden = old_state.as_ref().is_some_and(|s| !s.is_visible());
-                        tx.prepare_cached(
-                            "update photos set folder=?, name=?, archived=0, missing=0, scan_epoch=?, sha256=coalesce(?, sha256), version=case when archived>0 or missing>0 then version+1 else version end where id=?",
-                        )?
-                        .execute(params![folder_id, file_name, job, sha, id])?;
-                        if let (Some(old_s), Some(new_s)) =
-                            (old_state, stats::load_photo_state(&tx, id)?)
-                        {
-                            stats::apply_folder_delta(&tx, Some(&old_s), Some(&new_s))?;
-                            if !old_s.is_visible() && new_s.is_visible() {
-                                let eff = stats::load_effective_photo_tags(&tx, id)?;
-                                stats::apply_photo_tag_diff(host, &tx, &new_s, &[], &eff)?;
-                                any_visible_change = true;
-                            }
-                        } else if was_hidden {
+                        if webp.is_some() {
+                            let (pack, off, len) = next_thumb()?;
+                            tx.prepare_cached(
+                                "update photos set folder=?, name=?, archived=0, missing=0, scan_epoch=?, sha256=coalesce(?, sha256),
+                                 pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1, version=version+1 where id=?",
+                            )?.execute(params![folder_id, file_name, job, sha, pack, off, len, CURRENT_THUMB_SPEC, id])?;
                             any_visible_change = true;
+                            d_thumbs += 1;
+                        } else {
+                            tx.prepare_cached(
+                                "update photos set folder=?, name=?, archived=0, missing=0, scan_epoch=?, sha256=coalesce(?, sha256),
+                                 version=case when archived>0 or missing>0 then version+1 else version end where id=?",
+                            )?.execute(params![folder_id, file_name, job, sha, id])?;
                         }
-                        d_scanned += 1;
-                        if archived > 0 { d_restored += 1; } else { d_skipped += 1; }
-                        if cl_done == 0 { any_needs_tag = true; }
-                    }
-                    CommitItem::RebuildThumb {
-                        id,
-                        folder_rel,
-                        file_name,
-                        archived,
-                        cl_done,
-                        sha,
-                        ..
-                    } => {
-                        let (new_pack, new_off, new_len) = ptrs[ptr_idx];
-                        ptr_idx += 1;
-                        let old_state = stats::load_photo_state(&tx, id)?;
-                        let folder_id = ensure_folder(&tx, folder_cache, source, &folder_rel)?;
-                        tx.prepare_cached(
-                            "update photos set folder=?, name=?, archived=0, missing=0, scan_epoch=?, sha256=coalesce(?, sha256), pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1, version=version+1 where id=?",
-                        )?
-                        .execute(params![folder_id, file_name, job, sha, new_pack, new_off, new_len, CURRENT_THUMB_SPEC, id])?;
-                        if let (Some(old_s), Some(new_s)) =
-                            (old_state, stats::load_photo_state(&tx, id)?)
-                        {
-                            stats::apply_folder_delta(&tx, Some(&old_s), Some(&new_s))?;
-                            if !old_s.is_visible() && new_s.is_visible() {
+                        if let (Some(old), Some(new)) = (old, stats::load_photo_state(&tx, id)?) {
+                            deferred.edit_folder(Some(&old), Some(&new));
+                            if !old.is_visible() && new.is_visible() {
                                 let eff = stats::load_effective_photo_tags(&tx, id)?;
-                                stats::apply_photo_tag_diff(host, &tx, &new_s, &[], &eff)?;
-                            } else if old_s.thumb_version == 0 && new_s.thumb_version > 0 {
-                                stats::refresh_tag_covers_for_photo(host, &tx, &new_s)?;
+                                deferred.edit_photo(host, &tx, &new, &[], &eff)?;
+                                any_visible_change = true;
+                            } else if old.thumb_version == 0 && new.thumb_version > 0 {
+                                deferred.refresh_covers(host, &tx, &new)?;
                             }
                         }
-                        any_visible_change = true;
                         d_scanned += 1;
-                        d_thumbs += 1;
                         if archived > 0 { d_restored += 1; } else { d_skipped += 1; }
-                        if cl_done == 0 { any_needs_tag = true; }
+                        any_needs_tag |= cl_done == 0;
                     }
                     CommitItem::Changed {
                         id,
@@ -2008,8 +1920,7 @@ fn scan(
                         sha,
                         ..
                     } => {
-                        let (pack, offset, len) = ptrs[ptr_idx];
-                        ptr_idx += 1;
+                        let (pack, offset, len) = next_thumb()?;
                         let old_state = stats::load_photo_state(&tx, id)?;
                         let old_eff = if old_state.as_ref().is_some_and(stats::PhotoState::is_visible) {
                             stats::load_effective_photo_tags(&tx, id)?
@@ -2028,10 +1939,10 @@ fn scan(
                         if let (Some(old_s), Some(new_s)) =
                             (old_state, stats::load_photo_state(&tx, id)?)
                         {
-                            stats::apply_folder_delta(&tx, Some(&old_s), Some(&new_s))?;
+                            deferred.edit_folder(Some(&old_s), Some(&new_s));
                             if new_s.is_visible() {
                                 let new_eff = stats::load_effective_photo_tags(&tx, id)?;
-                                stats::apply_photo_tag_diff(host, &tx, &new_s, &old_eff, &new_eff)?;
+                                deferred.edit_photo(host, &tx, &new_s, &old_eff, &new_eff)?;
                             }
                         }
                         any_visible_change = true;
@@ -2044,144 +1955,55 @@ fn scan(
                             d_skipped += 1;
                         }
                     }
-                    CommitItem::Tier2 {
-                        cand_id,
-                        cand_path,
-                        folder_rel,
-                        file_name,
-                        path_text,
-                        bytes,
-                        mtime,
-                        sha,
-                        webp,
-                    } => {
-                        let rebuilt_ptr = if webp.is_some() {
-                            let p = ptrs[ptr_idx];
-                            ptr_idx += 1;
-                            Some(p)
-                        } else {
-                            None
-                        };
+                    CommitItem::Tier2 { cand_id, folder_rel, file_name, path_text, bytes, mtime, sha, rebuilt, .. } => {
                         let folder_id = ensure_folder(&tx, folder_cache, source, &folder_rel)?;
-                        let cand_row: Option<(
-                            i64,
-                            i64,
-                            i64,
-                            String,
-                            Option<i64>,
-                            Option<i64>,
-                            Option<i64>,
-                            i64,
-                            i64,
-                            String,
-                            bool,
-                        )> = tx
-                            .query_row(
-                                "select archived, width, height, format, pack, off, len, thumb_spec, cl_done, cl_error, favorite from photos where id=?",
-                                [cand_id],
-                                |r| {
-                                    Ok((
-                                        r.get(0)?,
-                                        r.get(1)?,
-                                        r.get(2)?,
-                                        r.get(3)?,
-                                        r.get(4)?,
-                                        r.get(5)?,
-                                        r.get(6)?,
-                                        r.get(7)?,
-                                        r.get(8)?,
-                                        r.get(9)?,
-                                        r.get(10)?,
-                                    ))
-                                },
-                            )
-                            .optional()?;
-                        let Some((cand_arch, w, h, fmt, cp, co, cl, cand_spec, cl_done, cl_error, fav)) =
-                            cand_row
-                        else {
-                            continue;
-                        };
-                        let migrate_in_place = cand_arch == 1
-                            && !Path::new(&cand_path).try_exists().unwrap_or(true);
-                        if migrate_in_place {
-                            let old_s = stats::load_photo_state(&tx, cand_id)?;
-                            if let Some((np, no, nl)) = rebuilt_ptr {
-                                tx.execute(
-                                    "update photos set folder=?, path=?, name=?, bytes=?, mtime=?, archived=0, missing=0, scan_epoch=?, pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1, version=version+1 where id=?",
-                                    params![folder_id, path_text, file_name, bytes, mtime, job, np, no, nl, CURRENT_THUMB_SPEC, cand_id],
-                                )?;
-                                d_thumbs += 1;
+                        let previous = moves.get(&cand_id).filter(|(i, _)| *i == index).map(|(_, old)| old);
+                        let id = if previous.is_some() {
+                            if rebuilt {
+                                let (pack, off, len) = next_thumb()?;
+                                tx.prepare_cached(
+                                    "update photos set folder=?, path=?, name=?, bytes=?, mtime=?, archived=0, missing=0,
+                                     scan_epoch=?, pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1,
+                                     version=version+1 where id=?",
+                                )?.execute(params![folder_id, path_text, file_name, bytes, mtime, job, pack, off, len, CURRENT_THUMB_SPEC, cand_id])?;
                             } else {
-                                tx.execute(
-                                    "update photos set folder=?, path=?, name=?, bytes=?, mtime=?, archived=0, missing=0, scan_epoch=?, version=version+1 where id=?",
-                                    params![folder_id, path_text, file_name, bytes, mtime, job, cand_id],
-                                )?;
+                                tx.prepare_cached(
+                                    "update photos set folder=?, path=?, name=?, bytes=?, mtime=?, archived=0, missing=0,
+                                     scan_epoch=?, version=version+1 where id=?",
+                                )?.execute(params![folder_id, path_text, file_name, bytes, mtime, job, cand_id])?;
                             }
-                            if let (Some(o), Some(n)) =
-                                (old_s, stats::load_photo_state(&tx, cand_id)?)
-                            {
-                                stats::apply_folder_delta(&tx, Some(&o), Some(&n))?;
-                                if n.is_visible() {
-                                    let eff = stats::load_effective_photo_tags(&tx, cand_id)?;
-                                    stats::apply_photo_tag_diff(host, &tx, &n, &[], &eff)?;
-                                }
-                            }
-                            any_visible_change = true;
-                            d_scanned += 1;
-                            d_restored += 1;
-                            if cl_done == 0 {
-                                any_needs_tag = true;
-                            }
+                            cand_id
                         } else {
-                            let (fp, fo, fl, fspec) = match rebuilt_ptr {
-                                Some((p, o, l)) => {
-                                    d_thumbs += 1;
-                                    (p, o, l, CURRENT_THUMB_SPEC)
-                                }
-                                None => (cp.unwrap(), co.unwrap(), cl.unwrap(), cand_spec),
-                            };
-                            tx.execute(
-                                "insert into photos(folder, path, name, width, height, bytes, format, mtime, imported, favorite, archived, scan_epoch, pack, off, len, thumb_spec, thumb_version, cl_done, cl_error, sha256)
-                                 values(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,1,?,?,?)",
-                                params![
-                                    folder_id,
-                                    path_text,
-                                    file_name,
-                                    w,
-                                    h,
-                                    bytes,
-                                    fmt,
-                                    mtime,
-                                    batch_ts,
-                                    fav,
-                                    job,
-                                    fp,
-                                    fo,
-                                    fl,
-                                    fspec,
-                                    cl_done,
-                                    cl_error,
-                                    sha,
-                                ],
-                            )?;
-                            let new_id = tx.last_insert_rowid();
-                            tx.execute(
+                            let (pack, off, len) = next_thumb()?;
+                            let copied = tx.prepare_cached(
+                                "insert into photos(folder,path,name,width,height,bytes,format,mtime,imported,favorite,scan_epoch,
+                                 pack,off,len,thumb_spec,thumb_version,cl_done,cl_error,sha256)
+                                 select ?,?,?,width,height,?,format,?,?,favorite,?,?,?,?,coalesce(?,thumb_spec),1,cl_done,cl_error,?
+                                 from photos where id=?",
+                            )?.execute(params![folder_id, path_text, file_name, bytes, mtime, batch_ts, job,
+                                pack, off, len, rebuilt.then_some(CURRENT_THUMB_SPEC), sha, cand_id])?;
+                            if copied == 0 {
+                                continue;
+                            }
+                            let id = tx.last_insert_rowid();
+                            tx.prepare_cached(
                                 "insert or ignore into assignments(photo, tid, score_q, manual, weight_q)
                                  select ?, tid, score_q, manual, weight_q from assignments where photo=?",
-                                params![new_id, cand_id],
-                            )?;
-                            if let Some(n) = stats::load_photo_state(&tx, new_id)? {
-                                stats::apply_folder_delta(&tx, None, Some(&n))?;
-                                let eff = stats::load_effective_photo_tags(&tx, new_id)?;
-                                stats::apply_photo_tag_diff(host, &tx, &n, &[], &eff)?;
+                            )?.execute(params![id, cand_id])?;
+                            id
+                        };
+                        if let Some(new) = stats::load_photo_state(&tx, id)? {
+                            deferred.edit_folder(previous, Some(&new));
+                            if new.is_visible() {
+                                let tags = stats::load_effective_photo_tags(&tx, id)?;
+                                deferred.edit_photo(host, &tx, &new, &[], &tags)?;
                             }
-                            any_visible_change = true;
-                            d_scanned += 1;
-                            d_restored += 1;
-                            if cl_done == 0 {
-                                any_needs_tag = true;
-                            }
+                            any_needs_tag |= new.cl_done == 0;
                         }
+                        any_visible_change = true;
+                        d_scanned += 1;
+                        d_restored += 1;
+                        d_thumbs += i64::from(rebuilt);
                     }
                     CommitItem::Fresh {
                         folder_rel,
@@ -2195,8 +2017,7 @@ fn scan(
                         sha,
                         ..
                     } => {
-                        let (pack, offset, len) = ptrs[ptr_idx];
-                        ptr_idx += 1;
+                        let (pack, offset, len) = next_thumb()?;
                         let folder_id = ensure_folder(&tx, folder_cache, source, &folder_rel)?;
                         tx.prepare_cached(
                             "insert into photos(folder,path,name,width,height,bytes,format,mtime,imported,archived,scan_epoch,sha256,pack,off,len,thumb_spec,thumb_version)
@@ -2219,12 +2040,7 @@ fn scan(
                             len,
                             CURRENT_THUMB_SPEC,
                         ])?;
-                        let new_id = tx.last_insert_rowid();
-                        let entry = fresh_folders.entry(folder_id).or_insert((0, (batch_ts, new_id, 1)));
-                        entry.0 += 1;
-                        if (batch_ts, new_id) > (entry.1.0, entry.1.1) {
-                            entry.1 = (batch_ts, new_id, 1);
-                        }
+                        deferred.add_fresh(folder_id);
                         any_visible_change = true;
                         any_needs_tag = true;
                         d_scanned += 1;
@@ -2260,31 +2076,17 @@ fn scan(
                 }
             }
 
-            if !skipped_ids.is_empty() {
-                for chunk in skipped_ids.chunks(256) {
-                    let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
-                    let sql = format!("update photos set scan_epoch=? where id in ({ph})");
-                    let mut p = Vec::with_capacity(chunk.len() + 1);
-                    p.push(rusqlite::types::Value::Integer(job));
-                    p.extend(chunk.iter().copied().map(rusqlite::types::Value::Integer));
-                    tx.prepare_cached(&sql)?.execute(params_from_iter(p))?;
-                }
+            for chunk in skipped_ids.chunks(256) {
+                let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                let sql = format!("update photos set scan_epoch=? where id in ({ph})");
+                tx.prepare_cached(&sql)?.execute(params_from_iter(std::iter::once(&job).chain(chunk)))?;
             }
-            if !fresh_folders.is_empty() {
-                stats::apply_fresh_folder_batch(&tx, &fresh_folders)?;
-            }
-
-            if let Some(ref err) = last_err {
-                tx.prepare_cached(
-                    "update tasks set total=?, scanned=scanned+?, imported=imported+?, restored=restored+?, skipped=skipped+?, thumbs=thumbs+?, failed=failed+?, error=? where id=?",
-                )?
-                .execute(params![total_seen, d_scanned, d_imported, d_restored, d_skipped, d_thumbs, d_failed, err, job])?;
-            } else {
-                tx.prepare_cached(
-                    "update tasks set total=?, scanned=scanned+?, imported=imported+?, restored=restored+?, skipped=skipped+?, thumbs=thumbs+? where id=?",
-                )?
-                .execute(params![total_seen, d_scanned, d_imported, d_restored, d_skipped, d_thumbs, job])?;
-            }
+            deferred.flush(&tx)?;
+            ensure!(records.next().is_none(), "导入批次存在未使用的缩略图记录");
+            tx.prepare_cached(
+                "update tasks set total=?, scanned=scanned+?, imported=imported+?, restored=restored+?,
+                 skipped=skipped+?, thumbs=thumbs+?, failed=failed+?, error=coalesce(?,error) where id=?",
+            )?.execute(params![total_seen, d_scanned, d_imported, d_restored, d_skipped, d_thumbs, d_failed, last_err, job])?;
             let new_rev = if any_visible_change {
                 Some(bump(&tx)?)
             } else {
@@ -2380,7 +2182,7 @@ fn scan(
             let mut db = host.db()?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut change = false;
-            let mut deferred = stats::DeferredCovers::default();
+            let mut deferred = stats::StatsBatch::default();
             for (id, path_str) in chunk {
                 if !Path::new(&path_str).try_exists()? {
                     let old_s = stats::load_photo_state(&tx, id)?;
@@ -2392,9 +2194,9 @@ fn scan(
                     tx.prepare_cached("update photos set missing=1, version=version+1 where id=?")?
                         .execute([id])?;
                     if let (Some(o), Some(n)) = (old_s, stats::load_photo_state(&tx, id)?) {
-                        stats::apply_folder_delta_deferred(&tx, Some(&o), Some(&n), Some(&mut deferred))?;
+                        deferred.edit_folder(Some(&o), Some(&n));
                         if o.is_visible() && !n.is_visible() {
-                            stats::apply_photo_tag_diff_deferred(host, &tx, &o, &eff, &[], Some(&mut deferred))?;
+                            deferred.edit_photo(host, &tx, &o, &eff, &[])?;
                         }
                     }
                     change = true;
@@ -2456,15 +2258,14 @@ mod tests {
         db.last_insert_rowid()
     }
 
-    #[test]
-    fn audit_packs_clears_stale_corrupt_and_overlapping_entries_while_keeping_valid() {
+    fn pack_fixture() -> (PathBuf, Connection, i64) {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "imtage-pack-audit-test-{}-{seq}",
             std::process::id()
         ));
         std::fs::create_dir_all(dir.join("packs")).unwrap();
-        let mut db = Connection::open_in_memory().unwrap();
+        let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("schema.sql")).unwrap();
         db.execute(
             "insert into sources(path,label,auto_tag,auto_vector) values('/virtual','virtual',0,0)",
@@ -2475,7 +2276,12 @@ mod tests {
         db.execute("insert into folders(source,rel) values(?,'')", [src])
             .unwrap();
         let folder = db.last_insert_rowid();
+        (dir, db, folder)
+    }
 
+    #[test]
+    fn audit_packs_clears_stale_corrupt_and_overlapping_entries_while_keeping_valid() {
+        let (dir, mut db, folder) = pack_fixture();
         let rec1 = fake_webp(b"AAAA");
         let rec2 = fake_webp(b"BBBBBB");
         let mut pack0 = Vec::new();
@@ -2525,24 +2331,7 @@ mod tests {
 
     #[test]
     fn audit_packs_skips_unchanged_pack_via_pack_meta() {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "imtage-pack-meta-test-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(dir.join("packs")).unwrap();
-        let mut db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("schema.sql")).unwrap();
-        db.execute(
-            "insert into sources(path,label,auto_tag,auto_vector) values('/virtual','virtual',0,0)",
-            [],
-        )
-        .unwrap();
-        let src = db.last_insert_rowid();
-        db.execute("insert into folders(source,rel) values(?,'')", [src])
-            .unwrap();
-        let folder = db.last_insert_rowid();
-
+        let (dir, mut db, folder) = pack_fixture();
         let rec = fake_webp(b"VALID123");
         let mut writer = PackWriter::new(0);
         let ptrs = {

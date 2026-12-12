@@ -34,6 +34,11 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsa
 const INDEX: &str = include_str!("../web/index.html");
 const APP_ICON: &[u8] = include_bytes!("../../../../imTage-assets/imTage-icon.png");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
+    concat!(env!("CARGO_PKG_VERSION"), "-RTX")
+} else {
+    APP_VERSION
+};
 const REPO_URL: &str = "https://github.com/luckily-lu/imTage";
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_LATEST_RELEASE_PATH: &str = "/repos/luckily-lu/imTage/releases/latest";
@@ -387,14 +392,15 @@ impl LocalHost {
             .filter(|(s, _)| *s == 200)
             .and_then(|(_, b)| serde_json::from_slice::<Value>(&b).ok())
             .is_some_and(|v| v["stopping"] == true);
+        // The host holds this lease until the database is released. Reconnecting
+        // to a closed TCP port can itself take seconds on Windows.
         if stopping {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(2)
-                && self
-                    .request_raw("GET", "/v1/revision", None, None, 16 * 1024, Duration::from_millis(250))
-                    .is_ok()
-            {
-                sleep(Duration::from_millis(20));
+            let lock = resolve_data_dir().ok().and_then(|dir| File::open(dir.join("host.lock")).ok());
+            if let Some(lock) = lock {
+                let start = Instant::now();
+                while lock.try_lock_shared().is_err() && start.elapsed() < Duration::from_secs(2) {
+                    sleep(Duration::from_millis(10));
+                }
             }
         }
         let _ = self.window.unlock();
@@ -481,12 +487,12 @@ fn index_html() -> Vec<u8> {
         .replace(
             "<html lang=\"zh-CN\">",
             &format!(
-                "<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\" data-app-version=\"{APP_VERSION}\">"
+                "<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\" data-app-version=\"{DISPLAY_VERSION}\">"
             ),
         )
         .replace("./assets/", "/assets/")
-        .replace(".css\"", &format!(".css?v={APP_VERSION}\""))
-        .replace(".js\"", &format!(".js?v={APP_VERSION}\""))
+        .replace(".css\"", &format!(".css?v={DISPLAY_VERSION}\""))
+        .replace(".js\"", &format!(".js?v={DISPLAY_VERSION}\""))
         .into_bytes()
 }
 
@@ -921,7 +927,7 @@ fn summarize_notes(body: &str) -> String {
 
 fn update_none(message: &str) -> Value {
     json!({
-        "currentVersion": APP_VERSION,
+        "currentVersion": DISPLAY_VERSION,
         "latestVersion": Value::Null,
         "hasUpdate": false,
         "noRelease": true,
@@ -941,7 +947,7 @@ fn update_found(
     source: &str,
 ) -> Value {
     json!({
-        "currentVersion": APP_VERSION,
+        "currentVersion": DISPLAY_VERSION,
         "latestVersion": latest,
         "hasUpdate": compare_versions(latest, APP_VERSION) == Some(Ordering::Greater),
         "noRelease": false,

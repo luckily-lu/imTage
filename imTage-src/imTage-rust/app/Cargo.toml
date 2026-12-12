@@ -7,6 +7,9 @@ edition = "2021"
 name = "imtage"
 path = "src/main.rs"
 
+[features]
+rtx4070s = []
+
 [dependencies]
 anyhow = "1"
 serde_json = "1"

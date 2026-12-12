@@ -34,15 +34,25 @@ struct Args {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Backend {
     Cuda,
+    TensorRtMixed,
+    TensorRtFp32,
     DirectMl,
     NvidiaDirectMl,
     AutoDirectMl,
 }
 
 impl Backend {
+    fn uses_directml(self) -> bool {
+        matches!(
+            self,
+            Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl
+        )
+    }
+
     fn provider(self) -> &'static str {
         match self {
             Self::Cuda => "CUDAExecutionProvider",
+            Self::TensorRtMixed | Self::TensorRtFp32 => "TensorrtExecutionProvider",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "DmlExecutionProvider",
         }
     }
@@ -64,11 +74,15 @@ fn arguments() -> Result<Args> {
             Some("--backend") => {
                 backend = match args.next().as_deref().and_then(|arg| arg.to_str()) {
                     Some("cuda") => Backend::Cuda,
+                    Some("tensorrt-mixed") => Backend::TensorRtMixed,
+                    Some("tensorrt-fp32") => Backend::TensorRtFp32,
                     Some("directml") => Backend::DirectMl,
                     Some("directml-nvidia") => Backend::NvidiaDirectMl,
                     Some("directml-auto") => Backend::AutoDirectMl,
                     _ => {
-                        bail!("--backend expects cuda, directml, directml-nvidia or directml-auto")
+                        bail!(
+                            "--backend expects cuda, tensorrt-mixed, tensorrt-fp32, directml, directml-nvidia or directml-auto"
+                        )
                     }
                 };
                 continue;
@@ -153,6 +167,8 @@ struct Output<'a> {
     cuda_kernel_events: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     directml_kernel_events: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tensorrt_kernel_events: Option<usize>,
     tags: Vec<tags::Tag<'a>>,
 }
 
@@ -204,7 +220,7 @@ impl<'a> Inference<'a> {
             .with_name("imtage-worker")
             .with_telemetry(false)
             .build()?;
-        let directml_adapter = if args.backend != Backend::Cuda {
+        let directml_adapter = if args.backend.uses_directml() {
             #[cfg(windows)]
             {
                 Some(directml::select_adapter(args.backend)?)
@@ -271,6 +287,49 @@ impl<'a> Inference<'a> {
                     .build()
                     .error_on_failure()]),
             )?,
+            Backend::TensorRtMixed | Backend::TensorRtFp32 => {
+                let mixed = self.args.backend == Backend::TensorRtMixed;
+                let mode = if mixed { "mixed" } else { "fp32" };
+                let cache_root = env::var_os("IMTAGE_TRT_CACHE")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        let portable = self.args.runtime.join("engine-cache");
+                        portable.is_dir().then_some(portable)
+                    })
+                    .or_else(|| {
+                        env::var_os("LOCALAPPDATA")
+                            .map(|p| PathBuf::from(p).join("imTage/trt-cache"))
+                    })
+                    .context("set IMTAGE_TRT_CACHE to a writable engine cache directory")?;
+                // A runtime update or a precision change requires a new engine.
+                let mut cache = cache_root.join("cl-v2_00-b1-8-strict").join(mode);
+                for dll in ["onnxruntime.dll", "nvinfer_10.dll"] {
+                    let file = fs::metadata(self.args.runtime.join(dll))?;
+                    let stamp = file
+                        .modified()?
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_nanos();
+                    cache.push(format!("{}-{stamp}", file.len()));
+                }
+                fs::create_dir_all(&cache)?;
+                let cache = cache.to_str().context("invalid TensorRT cache path")?;
+                let trt = ort::ep::TensorRT::default()
+                    .with_fp16(mixed)
+                    .with_layer_norm_fp32_fallback(mixed)
+                    .with_engine_cache(true)
+                    .with_engine_cache_path(cache)
+                    .with_timing_cache(true)
+                    .with_timing_cache_path(cache)
+                    .with_profile_min_shapes("pixel_values:1x3x384x384")
+                    .with_profile_opt_shapes("pixel_values:8x3x384x384")
+                    .with_profile_max_shapes("pixel_values:8x3x384x384")
+                    .build()
+                    .error_on_failure();
+                ort_ok(options.with_execution_providers([
+                    trt,
+                    CUDA::default().with_tf32(false).build().error_on_failure(),
+                ]))?
+            }
             #[cfg(windows)]
             Backend::DirectMl | Backend::NvidiaDirectMl | Backend::AutoDirectMl => {
                 let device_id = self.directml_adapter.context("missing DirectML adapter")?;
@@ -326,7 +385,6 @@ impl<'a> Inference<'a> {
         &mut self,
         input: &[f32],
         tensor_batch: usize,
-        valid_rows: usize,
         vocab: &'v tags::Vocabulary,
         selected_only: bool,
     ) -> Result<Vec<Result<Vec<tags::Tag<'v>>>>> {
@@ -347,7 +405,6 @@ impl<'a> Inference<'a> {
                 );
                 Ok(logits
                     .chunks_exact(tags::COUNT)
-                    .take(valid_rows)
                     .map(|row| tags::select_filtered(vocab, row, selected_only))
                     .collect())
             })();
@@ -369,12 +426,13 @@ fn infer<'a>(
     input: &[f32],
     selected_only: bool,
 ) -> Result<Output<'a>> {
-    let mut rows = inference.predict(input, 1, 1, vocab, selected_only)?;
+    let mut rows = inference.predict(input, 1, vocab, selected_only)?;
     Ok(Output {
         model: "cl",
         provider: inference.args.backend.provider(),
         cuda_kernel_events: None,
         directml_kernel_events: None,
+        tensorrt_kernel_events: None,
         tags: rows.pop().context("model_shape_mismatch")??,
     })
 }
@@ -439,8 +497,7 @@ fn prepare_into(paths: &[PathBuf], mut tensor: Vec<f32>) -> PreparedBatch {
 fn append_batch<'a>(
     inference: &mut Inference<'_>,
     vocab: &'a tags::Vocabulary,
-    mut prepared: PreparedBatch,
-    tensor_batch: usize,
+    prepared: PreparedBatch,
     selected_only: bool,
     results: &mut Vec<BatchItem<'a>>,
 ) -> Result<Vec<f32>> {
@@ -448,20 +505,7 @@ fn append_batch<'a>(
     let mut rows = if valid == 0 {
         Vec::new()
     } else {
-        let pad_len = tensor_batch * preprocess::ELEMENTS;
-        if prepared.tensor.len() < pad_len {
-            prepared.tensor.resize(pad_len, 0.0);
-        } else {
-            // Zero any trailing padded rows beyond `valid`.
-            prepared.tensor[valid * preprocess::ELEMENTS..pad_len].fill(0.0);
-        }
-        inference.predict(
-            &prepared.tensor,
-            tensor_batch,
-            valid,
-            vocab,
-            selected_only,
-        )?
+        inference.predict(&prepared.tensor, valid, vocab, selected_only)?
     }
     .into_iter();
     for slot in prepared.slots {
@@ -472,6 +516,7 @@ fn append_batch<'a>(
                 provider: inference.args.backend.provider(),
                 cuda_kernel_events: None,
                 directml_kernel_events: None,
+                tensorrt_kernel_events: None,
                 tags,
             }),
             Err(error) => BatchItem::Err {
@@ -487,42 +532,40 @@ fn infer_batch<'a>(
     vocab: &'a tags::Vocabulary,
     paths: &[PathBuf],
     selected_only: bool,
-    tensor_buf: &mut Vec<f32>,
+    tensors: &std::sync::Mutex<Vec<Vec<f32>>>,
 ) -> Result<BatchOutput<'a>> {
     let mut results = Vec::with_capacity(paths.len());
-    if inference.directml_adapter.is_some() {
-        // DirectML fused graph runs fastest and uses minimal VRAM at fixed batch 1; overlap CPU
-        // decode of the next image with GPU inference of the current image.
-        if paths.len() <= 1 {
-            let prepared = prepare_into(paths, std::mem::take(tensor_buf));
-            *tensor_buf = append_batch(inference, vocab, prepared, 1, selected_only, &mut results)?;
-        } else {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<PreparedBatch>(2);
-            let mut returned_buf = Vec::new();
-            std::thread::scope(|scope| -> Result<()> {
-                let first_buf = std::mem::take(tensor_buf);
-                scope.spawn(move || {
-                    let mut buf = first_buf;
-                    for chunk in paths.chunks(1) {
-                        let prepared = prepare_into(chunk, buf);
-                        if tx.send(prepared).is_err() {
-                            break;
-                        }
-                        buf = Vec::with_capacity(preprocess::ELEMENTS);
-                    }
-                });
-                for prepared in rx {
-                    returned_buf =
-                        append_batch(inference, vocab, prepared, 1, selected_only, &mut results)?;
-                }
-                Ok(())
-            })?;
-            *tensor_buf = returned_buf;
-        }
+    // DirectML uses a fixed single-image graph, TensorRT accepts 1..=8 and CUDA is dynamic.
+    let limit = match inference.args.backend {
+        _ if inference.directml_adapter.is_some() => 1,
+        Backend::TensorRtMixed | Backend::TensorRtFp32 => 8,
+        _ => paths.len().max(1),
+    };
+    let prepare = |chunk: &[PathBuf]| {
+        let buf = tensors.lock().unwrap().pop().unwrap_or_default();
+        prepare_into(chunk, buf)
+    };
+    let mut append = |prepared| -> Result<()> {
+        let buf = append_batch(inference, vocab, prepared, selected_only, &mut results)?;
+        tensors.lock().unwrap().push(buf);
+        Ok(())
+    };
+    if paths.len() <= limit {
+        append(prepare(paths))?;
     } else {
-        let prepared = prepare_into(paths, std::mem::take(tensor_buf));
-        let valid = prepared.valid;
-        *tensor_buf = append_batch(inference, vocab, prepared, valid, selected_only, &mut results)?;
+        // At most one tensor each in decode, in the channel, and on the GPU.
+        // Keep those buffers across requests to avoid re-allocating every batch.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| -> Result<()> {
+            scope.spawn(move || {
+                for chunk in paths.chunks(limit) {
+                    if tx.send(prepare(chunk)).is_err() {
+                        break;
+                    }
+                }
+            });
+            rx.into_iter().try_for_each(append)
+        })?;
     }
     Ok(BatchOutput { results })
 }
@@ -548,7 +591,7 @@ fn serve(
     vocab: &tags::Vocabulary,
     stdout: &mut impl Write,
 ) -> Result<()> {
-    let mut tensor_buf = Vec::new();
+    let tensors = std::sync::Mutex::new(Vec::new());
     for line in io::stdin().lock().split(b'\n') {
         let req = match serde_json::from_slice::<Request>(&line?)
             .context("invalid inference request")
@@ -559,13 +602,7 @@ fn serve(
                 continue;
             }
         };
-        match infer_batch(
-            inference,
-            vocab,
-            &req.images,
-            req.selected_only,
-            &mut tensor_buf,
-        ) {
+        match infer_batch(inference, vocab, &req.images, req.selected_only, &tensors) {
             Ok(output) => write_response(stdout, &output)?,
             Err(error) => write_error(stdout, &error)?,
         }
@@ -596,6 +633,11 @@ fn require_model_consent() -> Result<()> {
 
 fn run() -> Result<()> {
     let args = arguments()?;
+    if matches!(args.backend, Backend::TensorRtMixed | Backend::TensorRtFp32) {
+        // Set before ORT or CUDA initializes. Both modes use full FP32 wherever
+        // TensorRT chooses FP32, including the entire strict FP32 baseline.
+        unsafe { env::set_var("NVIDIA_TF32_OVERRIDE", "0") };
+    }
     #[cfg(feature = "model-consent")]
     require_model_consent()?;
     let input = if args.check_backend {
@@ -603,9 +645,7 @@ fn run() -> Result<()> {
     } else {
         args.image.as_deref().map(preprocess::tensor).transpose()?
     };
-    let (model_bytes, vocab_bytes) = tags::verify(&args.model_root, args.skip_data_hash)?;
-    let vocab = tags::Vocabulary::load(&vocab_bytes)?;
-    drop(vocab_bytes);
+    let (model_bytes, vocab) = tags::verify(&args.model_root, args.skip_data_hash)?;
     let mut inference = Inference::new(&args, &model_bytes)?;
     drop(model_bytes);
     let mut stdout = BufWriter::new(io::stdout().lock());
@@ -622,6 +662,10 @@ fn run() -> Result<()> {
             .filter(|e| e["args"]["provider"] == output.provider)
             .count();
         match args.backend {
+            Backend::TensorRtMixed | Backend::TensorRtFp32 => {
+                ensure!(count > 0, "cl_tensorrt_execution_missing");
+                output.tensorrt_kernel_events = Some(count);
+            }
             Backend::Cuda => {
                 ensure!(count > 0, "cl_cuda_execution_missing");
                 output.cuda_kernel_events = Some(count);

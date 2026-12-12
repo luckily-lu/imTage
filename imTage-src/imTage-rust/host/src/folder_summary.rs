@@ -161,6 +161,7 @@ impl Summary {
 
     pub fn scope(db: &Connection, folders: &[i64]) -> Result<Self> {
         let mut result = Self::default();
+        let mut groups = Groups::default();
         let mut lookup = db.prepare_cached(
             "select payload from folder_tag_summaries where folder=? and payload is not null",
         )?;
@@ -168,7 +169,7 @@ impl Summary {
             let bytes: Option<Vec<u8>> = lookup.query_row([folder], |r| r.get(0)).optional()?;
             let summary = match bytes {
                 Some(bytes) => Self::from_blob(&bytes)?,
-                None => build(db, *folder, |_, _| Ok(()))?,
+                None => build(db, *folder, &mut groups, |_, _| Ok(()))?,
             };
             result.merge(summary);
         }
@@ -176,35 +177,18 @@ impl Summary {
     }
 }
 
+#[derive(Default)]
 struct Groups {
     names: BTreeMap<(String, String), usize>,
     memberships: HashMap<i64, Vec<usize>>,
 }
 
-fn load_groups(db: &Connection) -> Result<Groups> {
-    let mut groups = BTreeMap::new();
-    let mut memberships: HashMap<i64, Vec<usize>> = HashMap::new();
-    let mut stmt = db.prepare_cached(
-        "select t.tid, coalesce(c.cat,'其他'), coalesce(c.sub,'未分类')
-        from tags t left join categories c on c.tid=t.tid where t.hidden=0",
+fn build_part(db: &Connection, folder: i64, block: i64, groups: &mut Groups) -> Result<Summary> {
+    // Fetch memberships once per distinct tag encountered across the entire subtree.
+    let mut categories = db.prepare_cached(
+        "select coalesce(c.cat,'其他'), coalesce(c.sub,'未分类')
+         from tags t left join categories c on c.tid=t.tid where t.tid=? and t.hidden=0",
     )?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let cat: String = row.get(1)?;
-        let sub: String = row.get(2)?;
-        let member = memberships.entry(row.get(0)?).or_default();
-        for key in [(cat.clone(), String::new()), (cat, sub)] {
-            let next = groups.len();
-            let group = *groups.entry(key).or_insert(next);
-            if !member.contains(&group) {
-                member.push(group);
-            }
-        }
-    }
-    Ok(Groups { names: groups, memberships })
-}
-
-fn build_part(db: &Connection, folder: i64, block: i64, groups: &Groups) -> Result<Summary> {
     let mut totals = vec![Tally::default(); groups.names.len()];
     let mut result = Summary::default();
     let mut stmt = db.prepare_cached(
@@ -217,12 +201,31 @@ fn build_part(db: &Connection, folder: i64, block: i64, groups: &Groups) -> Resu
     let mut rows = stmt.query([first, first + 8191, folder])?;
     while let Some(r) = rows.next()? {
         let tid = r.get(3)?;
-        let Some(branches) = groups.memberships.get(&tid) else {
-            continue;
+        let branches = match groups.memberships.entry(tid) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut member = Vec::new();
+                let mut cats = categories.query([tid])?;
+                while let Some(row) = cats.next()? {
+                    let cat: String = row.get(0)?;
+                    for key in [(cat.clone(), String::new()), (cat, row.get(1)?)] {
+                        let next = groups.names.len();
+                        let group = *groups.names.entry(key).or_insert(next);
+                        if !member.contains(&group) {
+                            member.push(group);
+                        }
+                    }
+                }
+                totals.resize(groups.names.len(), Tally::default());
+                e.insert(member)
+            }
         };
+        if branches.is_empty() {
+            continue;
+        }
         let (photo, imported, thumb, weight) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(4)?);
         result.tags.entry(tid).or_default().observe(photo, weight, imported, thumb);
-        for &i in branches {
+        for &i in branches.iter() {
             totals[i].observe(photo, weight, imported, thumb);
         }
     }
@@ -237,6 +240,7 @@ fn build_part(db: &Connection, folder: i64, block: i64, groups: &Groups) -> Resu
 fn build(
     db: &Connection,
     folder: i64,
+    groups: &mut Groups,
     mut save: impl FnMut(i64, &Summary) -> Result<()>,
 ) -> Result<Summary> {
     let mut blocks = db.prepare_cached(
@@ -245,7 +249,6 @@ fn build(
     )?;
     let mut lookup =
         db.prepare_cached("select payload from folder_tag_parts where folder=? and block=?")?;
-    let mut groups = None;
     let mut result = Summary::default();
     for block in blocks.query_map([folder], |r| r.get::<_, i64>(0))? {
         let block = block?;
@@ -253,10 +256,7 @@ fn build(
         let part = match cached {
             Some(bytes) => Summary::from_blob(&bytes)?,
             None => {
-                if groups.is_none() {
-                    groups = Some(load_groups(db)?);
-                }
-                let part = build_part(db, folder, block, groups.as_ref().unwrap())?;
+                let part = build_part(db, folder, block, groups)?;
                 save(block, &part)?;
                 part
             }
@@ -286,7 +286,7 @@ fn prepare_next(host: &Shared) -> Result<bool> {
     let bytes = {
         let db = host.read_db()?;
         let snapshot = db.unchecked_transaction()?;
-        build(&snapshot, folder, |block, summary| {
+        build(&snapshot, folder, &mut Groups::default(), |block, summary| {
             parts.push((block, summary.to_blob()));
             Ok(())
         })?

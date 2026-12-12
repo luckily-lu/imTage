@@ -172,7 +172,8 @@
   let selectingFrom = "";
   const undoStack = [], purgedIds = new Set();
   let deferredRefresh = false, pendingLibraryRefresh = false;
-  let layoutKey = "", layoutBoxes = [], layoutById = new Map(), layoutHeights = [], layoutWallHeight = 0, layoutCount = 0;
+  const layoutById = new Map();
+  let layoutRows, layoutKey, layoutBoxes = [], layoutHeights = [];
   let tallestTile = 0, cachedWallInset = 14;
   let scrollSyncRaf = 0, sessionColumns = null, quickFilter = null;
   let lastTagsCatalog = null, tagsCatalogFetchKey = "", tagsCatalogRequest;
@@ -230,15 +231,7 @@
       if (!box || box.y + box.h < viewTop - 40 || box.y > viewBot + 40) continue;
       const im = b.firstElementChild;
       if (!im || im.tagName !== "IMG") continue;
-      if (im.complete && im.naturalWidth > 0) {
-        if (typeof im.decode === "function") waiters.push(im.decode().catch(() => {}));
-      } else {
-        waiters.push(new Promise(resolve => {
-          const done = () => (im.naturalWidth > 0 && typeof im.decode === "function") ? im.decode().then(resolve, resolve) : resolve();
-          im.addEventListener("load", done, {once:true});
-          im.addEventListener("error", resolve, {once:true});
-        }));
-      }
+      if (typeof im.decode === "function") waiters.push(im.decode().catch(() => {}));
     }
     if (!waiters.length) return Promise.resolve();
     return Promise.race([Promise.all(waiters), new Promise(r => setTimeout(r, capMs))]);
@@ -291,11 +284,7 @@
   scroller.addEventListener("wheel", () => stopWallScroll(), {passive:true});
 
   function ensureTagsCatalog(force = false) {
-    const params = {sort:state.tagSort === "name" ? "name" : "count", limit:"240", offset:"0"};
-    if (state.scopeFolder) params.folder = state.scopeFolder;
-    if (state.savedTags) params.bookmarked = "true";
-    if (!state.savedTags && state.categoryPath[0]) params.category = state.categoryPath[0];
-    if (!state.savedTags && state.categoryPath.length > 1) params.subcategory = state.categoryPath.slice(1).join(",");
+    const params = HostLibrary.tagParams(state);
     const key = JSON.stringify(params);
     if (!force && tagsCatalogFetchKey === key && (lastTagsCatalog || tagsCatalogRequest)) return;
     tagsCatalogRequest?.abort();
@@ -603,8 +592,7 @@
     if (!visibleTiles.length) return;
     const viewH = Math.max(320, scroller.clientHeight), viewW = Math.max(320, scroller.clientWidth);
     for (const {b, box} of visibleTiles) {
-      if (b._waveTimer) { clearTimeout(b._waveTimer); b._waveTimer = 0; }
-      b.classList.remove("tile-wave-in");
+      b._endWave?.();
       const delay = Math.min(200, Math.round(Math.max(0, (box.y - viewTop) / viewH) * 155 + clamp(box.x / viewW, 0, 1) * 45));
       b.style.setProperty("--wave-delay", delay + "ms");
     }
@@ -615,10 +603,12 @@
         if (e && e.target !== b) return;
         b.classList.remove("tile-wave-in");
         b.removeEventListener("animationend", cleanup);
-        if (b._waveTimer) { clearTimeout(b._waveTimer); b._waveTimer = 0; }
+        clearTimeout(timer);
+        b._endWave = null;
       };
+      const timer = setTimeout(cleanup, 760);
+      b._endWave = cleanup;
       b.addEventListener("animationend", cleanup);
-      b._waveTimer = setTimeout(cleanup, 760);
     }
   }
   function travelDockDrop(fromBtn, toBtn) {
@@ -789,10 +779,15 @@
     }
     if (mode) {
       const total = items().length, count = state.selected.size;
+      const records = live.current()?.records;
+      let allFavorites = true;
+      for (const id of state.selected) {
+        if (!records?.get(id)?.favorite) { allFavorites = false; break; }
+      }
       $("select-range").textContent = count && count === total ? "取消全选" : "全选";
       $("select-range").disabled = !total;
       $("batch-fav").hidden = trash;
-      $("batch-fav").lastElementChild.textContent = count && items().filter(p => state.selected.has(p.id)).every(isFavorite) ? "取消收藏" : "收藏";
+      $("batch-fav").lastElementChild.textContent = count && allFavorites ? "取消收藏" : "收藏";
       $("batch-bin").lastElementChild.textContent = trash ? "恢复照片" : "移入回收站";
       const binIcon = trash ? "back" : "trash";
       if ($("batch-bin").firstElementChild.dataset.icon !== binIcon) {
@@ -818,7 +813,7 @@
   function openViewer(photo, play = false) {
     cancelPendingPreview(); closeQuickFilter();
     const list = items();
-    const idx = photo ? list.findIndex(p => p.id === photo.id) : list.findIndex(p => p.id === state.focused);
+    const idx = wallIndex(list, photo?.id ?? state.focused);
     const entry = list[Math.max(0, idx)]; if (!entry) return;
     const anchorId = entry.id;
     state.focused = anchorId; const before = scroller.scrollTop;
@@ -874,9 +869,11 @@
   function select(photo, event) {
     state.focused = photo.id;
     if (event.shiftKey && selectingFrom) {
-      const result = items(), a = result.findIndex(p => p.id === selectingFrom), b = result.indexOf(photo);
+      const result = items(), a = wallIndex(result, selectingFrom), b = wallIndex(result, photo.id);
       if (!event.ctrlKey && !event.metaKey) state.selected.clear();
-      if (a >= 0) result.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(p => state.selected.add(p.id));
+      if (a >= 0 && b >= 0) {
+        for (let i = Math.min(a, b); i <= Math.max(a, b); i++) state.selected.add(result[i].id);
+      }
     } else {
       if (!event.ctrlKey && !event.metaKey && !state.selectMode) state.selected.clear();
       if (state.selected.has(photo.id)) state.selected.delete(photo.id); else state.selected.add(photo.id);
@@ -916,7 +913,7 @@
     }
     const step = {ArrowRight:1, ArrowLeft:-1}[e.key]; if (!step) return;
     e.preventDefault();
-    const list = items(), next = list[clamp(list.indexOf(photo) + step, 0, list.length - 1)];
+    const list = items(), next = list[clamp(wallIndex(list, photo.id) + step, 0, list.length - 1)];
     if (!next) return;
     state.focused = next.id;
     let target = tiles.get(next.id);
@@ -961,13 +958,20 @@
     return b;
   }
 
-  function acquireTile(photo, priority) {
+  function setTilePriority(b, visible) {
+    if (b._visible === visible) return;
+    b._visible = visible;
+    const img = b.firstElementChild;
+    img.fetchPriority = visible ? "high" : "low";
+  }
+
+  function acquireTile(photo, visible) {
     const b = tilePool.pop() || buildTileShell();
     b.photo = photo;
     b.dataset.id = photo.id;
     b.dataset.title = photo.title;
     const img = b.firstElementChild;
-    img.fetchPriority = priority;
+    setTilePriority(b, visible);
     img.hidden = false;
     if (b._broken) b._broken.hidden = true;
     const known = isSrcLoaded(photo.src);
@@ -984,9 +988,9 @@
 
   function releaseTile(b) {
     b.remove();
-    if (tilePool.length >= 120) return;
-    if (b._waveTimer) { clearTimeout(b._waveTimer); b._waveTimer = 0; }
+    b._endWave?.();
     b._swapToken = null; b._swapSrc = null; b._layoutBox = null;
+    if (tilePool.length >= 120) return;
     b._selectMode = undefined; b._selected = undefined; b.photo = null;
     b.className = "tile"; b.removeAttribute("aria-pressed"); b.style.cssText = "";
     for (const s of b.querySelectorAll(".tile-img-swap")) s.remove();
@@ -1007,12 +1011,21 @@
     return clamp(Math.floor((scroller.clientWidth - 2 * cachedWallInset + 6) / target), min, Math.min(7, max));
   }
 
+  function wallIndex(rows, id) {
+    const index = layoutById.get(id)?.index;
+    return rows === layoutRows && index !== undefined ? index : rows.findIndex(p => p.id === id);
+  }
+
+  function clearLayout() {
+    layoutRows = layoutKey = undefined;
+    layoutBoxes = []; layoutHeights = []; layoutById.clear(); tallestTile = 0;
+  }
+
   function resetVirtualWall() {
     for (const b of tiles.values()) releaseTile(b);
     tiles.clear();
     wall.replaceChildren();
-    layoutKey = ""; layoutBoxes = []; layoutById.clear(); layoutHeights = [];
-    layoutWallHeight = 0; tallestTile = 0; layoutCount = 0;
+    clearLayout();
     wall.style.height = "";
   }
 
@@ -1032,28 +1045,28 @@
   function computeLayout(visible, forceFull = false) {
     const inset = cachedWallInset, count = columns(), gap = scroller.clientWidth > 750 ? 6 : 4;
     const width = Math.max(20, (scroller.clientWidth - 2 * inset - (count - 1) * gap) / count);
-    const scopeId = live.current()?.id || "";
-    const nextKey = [scopeId, count, Math.round(width * 10), gap, visible[0]?.id || ""].join(":");
-    const canAppend = !forceFull && nextKey === layoutKey && layoutCount <= visible.length &&
-      (!layoutCount || layoutBoxes[layoutCount - 1]?.id === visible[layoutCount - 1]?.id);
-    if (!canAppend) {
-      layoutKey = nextKey; layoutBoxes = []; layoutById.clear();
-      layoutHeights = Array(count).fill(0); tallestTile = 0; layoutCount = 0;
+    const nextKey = [count, width, inset, gap].join(":");
+    // Pages append to the same array. Refresh and expired cursors replace it, even when
+    // the two end IDs are unchanged and only an interior row has moved or changed size.
+    if (forceFull || layoutRows !== visible || layoutKey !== nextKey) {
+      clearLayout();
+      layoutRows = visible;
+      layoutKey = nextKey;
+      layoutHeights = Array(count).fill(0);
     }
     const w = Math.round(width);
-    for (let i = layoutCount; i < visible.length; i++) {
+    for (let i = layoutBoxes.length; i < visible.length; i++) {
       const p = visible[i];
       const h = Math.round(clamp(width * p.h / p.w, width * .55, width * 1.85));
       let col = 0;
       for (let c = 1; c < count; c++) { if (layoutHeights[c] < layoutHeights[col]) col = c; }
       const x = Math.round(inset + col * (width + gap)), y = Math.round(layoutHeights[col]);
       layoutHeights[col] += h + gap;
-      const box = {id:p.id, photo:p, x, y, w, h};
+      const box = {id:p.id, index:i, photo:p, x, y, w, h};
       if (h > tallestTile) tallestTile = h;
       layoutBoxes.push(box); layoutById.set(p.id, box);
     }
-    layoutCount = visible.length;
-    layoutWallHeight = layoutHeights.length ? Math.max(...layoutHeights) : 0;
+    const layoutWallHeight = Math.max(...layoutHeights);
     wall.style.height = (layoutWallHeight + (visible.length ? 100 : 0)) + "px";
   }
 
@@ -1070,7 +1083,7 @@
   }
   function animateWallDiff(snap) {
     if (!snap || reduce()) return;
-    const hadOld = snap.size > 0, remaining = new Map(snap);
+    const hadOld = snap.size > 0, remaining = snap;
     // Batch ALL getBoundingClientRect() reads BEFORE mutating styles/animations (zero layout thrash).
     const moves = [], enters = [];
     for (const [id, b] of tiles) {
@@ -1124,6 +1137,8 @@
     if (current !== p.src) {
       im.hidden = false;
       if (b._broken) b._broken.hidden = true;
+      b._swapToken = null;
+      for (const swap of b.querySelectorAll(".tile-img-swap")) swap.remove();
       const known = isSrcLoaded(p.src);
       if (known || reduce() || !im.animate) {
         b._swapSrc = null;
@@ -1157,44 +1172,42 @@
     syncTileSelection(b, p);
   }
 
-  function syncVisibleTiles(allowPool = true) {
+  function syncVisibleTiles(allowPool = true, scrolling = false) {
     if (!isGrid() || wall.hidden) return;
     const wallTop = wall.offsetTop, viewTop = Math.max(0, scroller.scrollTop - wallTop), viewBot = viewTop + scroller.clientHeight;
     const buffer = Math.max(900, scroller.clientHeight * 1.5);
     const minY = Math.max(0, viewTop - buffer), maxY = viewBot + buffer;
-    const want = new Map();
-    for (let i = firstTileAt(minY - tallestTile); i < layoutBoxes.length; i++) {
-      const box = layoutBoxes[i];
-      if (box.y > maxY) break;
-      if (box.y + box.h >= minY) want.set(box.id, box);
-    }
-    const focused = layoutById.get(state.focused);
-    if (focused) want.set(focused.id, focused);
+    const inBuffer = box => box.y <= maxY && box.y + box.h >= minY;
     for (const [id, b] of tiles) {
-      if (!want.has(id)) {
+      const box = layoutById.get(id);
+      if (!box || (id !== state.focused && !inBuffer(box))) {
         if (allowPool) releaseTile(b); else b.remove();
         tiles.delete(id);
       }
     }
-    const frag = document.createDocumentFragment();
-    let mountedNew = false;
-    for (const [id, box] of want) {
-      const priority = box.y < viewBot && box.y + box.h > viewTop ? "high" : "low";
-      let b = tiles.get(id);
+    let frag;
+    const mount = box => {
+      const visible = box.y < viewBot && box.y + box.h > viewTop;
+      let b = tiles.get(box.id);
       if (!b) {
-        b = acquireTile(box.photo, priority);
-        tiles.set(id, b);
-        applyTileBox(b, box);
+        b = acquireTile(box.photo, visible);
+        tiles.set(box.id, b);
         syncTileSelection(b, box.photo);
-        frag.append(b);
-        mountedNew = true;
+        (frag ??= document.createDocumentFragment()).append(b);
       } else {
-        if (b.firstElementChild.fetchPriority !== priority) b.firstElementChild.fetchPriority = priority;
-        syncTileState(b, box.photo);
-        applyTileBox(b, box);
+        setTilePriority(b, visible);
+        if (!scrolling || b._layoutBox !== box) syncTileState(b, box.photo);
       }
+      applyTileBox(b, box);
+    };
+    for (let i = firstTileAt(minY - tallestTile); i < layoutBoxes.length; i++) {
+      const box = layoutBoxes[i];
+      if (box.y > maxY) break;
+      if (inBuffer(box)) mount(box);
     }
-    if (mountedNew) wall.append(frag);
+    const focused = layoutById.get(state.focused);
+    if (focused && !inBuffer(focused)) mount(focused);
+    if (frag) wall.append(frag);
   }
 
   function arrange(animate = false, anchorId = "") {
@@ -1467,7 +1480,7 @@
           if (inlineTags && pendingInlineAlign) { pendingInlineAlign = false; alignInlineResults(true); }
           if (wasSameScopeNonEmpty) {
             tiles.clear();
-            layoutKey = ""; layoutBoxes = []; layoutById.clear(); layoutHeights = []; layoutWallHeight = 0; tallestTile = 0; layoutCount = 0;
+            clearLayout();
             const tok = ++emptyDelayToken;
             for (const b of exitingTiles) {
               b.style.pointerEvents = "none";
@@ -1607,14 +1620,13 @@
     if (!scrollSyncRaf) {
       scrollSyncRaf = requestAnimationFrame(() => {
         scrollSyncRaf = 0;
-        if (isGrid() && !wall.hidden) syncVisibleTiles();
+        const scope = live.current();
+        const prefetch = !AlbumSettings.isOpen() && scope?.type === "photos" && !scope.done && !scope.error &&
+          scroller.scrollTop + scroller.clientHeight > scroller.scrollHeight - 500;
         syncWallScrollbar();
         pingSbActive();
-        const scope = live.current();
-        if (!AlbumSettings.isOpen() && scope?.type === "photos" && !scope.done && !scope.error &&
-            scroller.scrollTop + scroller.clientHeight > scroller.scrollHeight - 500) {
-          live.next(scope);
-        }
+        syncVisibleTiles(true, true);
+        if (prefetch) live.next(scope);
       });
     }
   }, {passive:true});

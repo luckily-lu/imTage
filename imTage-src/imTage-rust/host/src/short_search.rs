@@ -48,7 +48,7 @@ pub fn candidates(db: &Connection, needle: &str) -> Result<Option<Vec<(i64, i64)
         return Ok(None);
     }
     let (min_id, max): (i64, i64) = db
-        .prepare_cached("select coalesce(min(id),1), coalesce(max(id),0) from photos")?
+        .prepare_cached("select coalesce((select min(id) from photos),1), coalesce((select max(id) from photos),0)")?
         .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let blocks = max.saturating_add(BLOCK - 1) / BLOCK;
     if blocks > MAX_BLOCKS || min_id <= 0 {

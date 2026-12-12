@@ -68,74 +68,30 @@ impl Drop for ProgressGuard<'_> {
     }
 }
 
-pub fn reclaimable_summary(host: &Host, db: &Connection) -> Result<(i64, u64)> {
-    let (mut count, thumb_bytes): (i64, i64) = db
-        .prepare_cached(
-            "select count(*), coalesce(sum(coalesce(p.len, 0)), 0)
-             from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
-             where p.archived=0 and p.missing=1
-               and (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
-               and s.removed=0",
-        )?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let mut bytes = u64::try_from(thumb_bytes.max(0)).unwrap_or(0);
-    let preview_sizes = host.preview_cache.cached_photo_sizes();
-    if !preview_sizes.is_empty() {
-        // Scan missing photos ONCE (uses by_missing_folder index) instead of querying up to 12k cached previews.
-        let mut stmt = db.prepare_cached(
-            "select p.id, (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
-             from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
-             where p.archived=0 and p.missing=1 and s.removed=0",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let pid: i64 = r.get(0)?;
-            if let Some(&size) = preview_sizes.get(&pid) {
-                bytes = bytes.saturating_add(size);
-                if !r.get::<_, bool>(1)? {
-                    count += 1;
-                }
-            }
+/// Count each missing photo once, even when it has both a thumbnail and previews.
+pub fn reclaimable(host: &Host, db: &Connection) -> Result<(HashMap<i64, i64>, u64)> {
+    let mut counts = HashMap::new();
+    let mut bytes = 0_u64;
+    let mut stmt = db.prepare_cached(
+        "select p.id, f.source, p.len,
+                (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
+         from photos p indexed by by_missing_folder
+         cross join folders f on f.id=p.folder cross join sources s on s.id=f.source
+         where p.archived=0 and p.missing=1 and s.removed=0",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut previews = None;
+    while let Some(r) = rows.next()? {
+        let pid = r.get::<_, i64>(0)?;
+        let sizes = previews.get_or_insert_with(|| host.preview_cache.cached_photo_sizes());
+        let size = sizes.get(&pid).copied().unwrap_or(0);
+        if size > 0 || r.get::<_, bool>(3)? {
+            *counts.entry(r.get(1)?).or_insert(0) += 1;
+            let thumb = r.get::<_, Option<i64>>(2)?.unwrap_or(0).max(0) as u64;
+            bytes = bytes.saturating_add(size).saturating_add(thumb);
         }
     }
-    Ok((count, bytes))
-}
-
-pub fn reclaimable_by_source(host: &Host, db: &Connection) -> Result<HashMap<i64, i64>> {
-    let any_missing: bool = db
-        .prepare_cached("select exists(select 1 from photos where archived=0 and missing=1)")?
-        .query_row([], |r| r.get(0))?;
-    if !any_missing {
-        return Ok(HashMap::new());
-    }
-    let mut counts: HashMap<i64, i64> = db
-        .prepare_cached(
-            "select f.source, count(*)
-             from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
-             where p.archived=0 and p.missing=1
-               and (p.pack is not null or p.thumb_version<>0 or p.off is not null or p.len is not null)
-               and s.removed=0
-             group by f.source",
-        )?
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-    let preview_sizes = host.preview_cache.cached_photo_sizes();
-    if !preview_sizes.is_empty() {
-        let mut stmt = db.prepare_cached(
-            "select p.id, f.source
-             from photos p join folders f on f.id=p.folder join sources s on s.id=f.source
-             where p.archived=0 and p.missing=1 and s.removed=0
-               and p.pack is null and p.thumb_version=0 and p.off is null and p.len is null",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let pid: i64 = r.get(0)?;
-            if preview_sizes.contains_key(&pid) {
-                *counts.entry(r.get(1)?).or_insert(0) += 1;
-            }
-        }
-    }
-    Ok(counts)
+    Ok((counts, bytes))
 }
 
 pub fn reap_unused_packs(db: &Connection, dir: &Path) -> Result<u64> {

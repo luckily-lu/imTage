@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{self, IgnoredAny, MapAccess, Visitor},
+    de::{self, MapAccess, Visitor},
 };
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fmt, fs::File, io::Read, path::Path};
@@ -44,10 +44,7 @@ fn verify_into_vec(root: &Path, (name, size, expected): (&str, u64, &str)) -> Re
     Ok(bytes)
 }
 
-/// Verify all pinned model files and return the already-verified in-memory bytes
-/// of `model.onnx` and `model_vocabulary.json` so callers avoid reading them twice.
-pub fn verify(root: &Path, skip_data_hash: bool) -> Result<(Vec<u8>, Vec<u8>)> {
-    let model_bytes = verify_into_vec(root, MODEL_ONNX)?;
+fn verify_data(root: &Path, skip_data_hash: bool) -> Result<()> {
     let (name, size, expected) = MODEL_DATA;
     let mut data_file = File::open(root.join(name)).with_context(|| format!("open {name}"))?;
     ensure!(
@@ -69,25 +66,27 @@ pub fn verify(root: &Path, skip_data_hash: bool) -> Result<(Vec<u8>, Vec<u8>)> {
             "CL model checksum mismatch for {name}"
         );
     }
-    let vocab_bytes = verify_into_vec(root, VOCAB_JSON)?;
-    Ok((model_bytes, vocab_bytes))
+    Ok(())
 }
 
-struct ParsedVocab {
+pub fn verify(root: &Path, skip_data_hash: bool) -> Result<(Vec<u8>, Vocabulary)> {
+    // Verify the large external data and parse the verified vocabulary concurrently.
+    // Neither the graph nor its weights can reach the runtime before both checks finish.
+    let model = verify_into_vec(root, MODEL_ONNX)?;
+    std::thread::scope(|scope| {
+        let data = scope.spawn(|| verify_data(root, skip_data_hash));
+        let vocab = verify_into_vec(root, VOCAB_JSON).and_then(|bytes| Vocabulary::load(&bytes));
+        data.join().map_err(|_| anyhow::anyhow!("model data verification failed"))??;
+        Ok((model, vocab?))
+    })
+}
+
+#[derive(Deserialize)]
+struct ParsedVocab<'a> {
     num_tags: usize,
-    names: Vec<String>,
-    categories: Vec<String>,
-    tag_to_cat: HashMap<String, u8>,
-}
-
-fn intern_category(cats: &mut Vec<String>, name: &str) -> u8 {
-    if let Some(pos) = cats.iter().position(|c| c == name) {
-        pos as u8
-    } else {
-        let idx = cats.len() as u8;
-        cats.push(name.to_owned());
-        idx
-    }
+    idx_to_tag: IdxToTag,
+    #[serde(borrow)]
+    tag_to_category: HashMap<String, &'a str>,
 }
 
 struct IdxToTag(Vec<String>);
@@ -126,85 +125,11 @@ impl<'de> Deserialize<'de> for IdxToTag {
     }
 }
 
-impl<'de> Deserialize<'de> for ParsedVocab {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = ParsedVocab;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("vocabulary object")
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut num_tags = 0usize;
-                let mut names = Vec::new();
-                let mut categories = vec!["General".to_owned()];
-                let mut tag_to_cat = HashMap::new();
-                while let Some(key) = map.next_key::<&str>()? {
-                    match key {
-                        "num_tags" => num_tags = map.next_value()?,
-                        "idx_to_tag" => names = map.next_value::<IdxToTag>()?.0,
-                        "tag_to_category" => {
-                            struct CatMap<'a>(&'a mut Vec<String>, &'a mut HashMap<String, u8>);
-                            impl<'de> de::DeserializeSeed<'de> for CatMap<'_> {
-                                type Value = ();
-                                fn deserialize<D: Deserializer<'de>>(
-                                    self,
-                                    d: D,
-                                ) -> std::result::Result<(), D::Error> {
-                                    struct CV<'a>(&'a mut Vec<String>, &'a mut HashMap<String, u8>);
-                                    impl<'de> Visitor<'de> for CV<'_> {
-                                        type Value = ();
-                                        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                                            f.write_str("tag_to_category map")
-                                        }
-                                        fn visit_map<M: MapAccess<'de>>(
-                                            self,
-                                            mut m: M,
-                                        ) -> std::result::Result<(), M::Error> {
-                                            self.1.reserve(COUNT);
-                                            while let Some((tag, cat)) =
-                                                m.next_entry::<String, &str>()?
-                                            {
-                                                let cid = intern_category(self.0, cat);
-                                                self.1.insert(tag, cid);
-                                            }
-                                            Ok(())
-                                        }
-                                    }
-                                    d.deserialize_map(CV(self.0, self.1))
-                                }
-                            }
-                            map.next_value_seed(CatMap(&mut categories, &mut tag_to_cat))?;
-                        }
-                        _ => {
-                            let _: IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(ParsedVocab {
-                    num_tags,
-                    names,
-                    categories,
-                    tag_to_cat,
-                })
-            }
-        }
-        deserializer.deserialize_map(V)
-    }
-}
-
 pub struct Vocabulary {
     names: Vec<String>,
     cat_ids: Vec<u8>,
     categories: Vec<String>,
-    /// Maps category id -> argmax slot index (if Rating/Quality), else u8::MAX.
-    cat_argmax_slot: Vec<u8>,
-    /// Pre-indexed (tag_index, argmax_slot) pairs for Rating/Quality (~8 entries total).
-    argmax_entries: Vec<(usize, u8)>,
-    argmax_slot_count: usize,
+    argmax_entries: Vec<(usize, usize)>,
 }
 
 #[derive(Serialize)]
@@ -216,44 +141,33 @@ pub struct Tag<'a> {
     selected: bool,
 }
 
-#[inline]
-fn argmax_category(category: &str) -> bool {
-    matches!(category, "Rating" | "Quality")
-}
+const ARGMAX: [&str; 2] = ["Rating", "Quality"];
 
 impl Vocabulary {
-    pub fn load(vocab_bytes: &[u8]) -> Result<Self> {
-        let mut parsed: ParsedVocab = serde_json::from_slice(vocab_bytes)?;
-        ensure!(
-            parsed.num_tags == COUNT && parsed.names.len() == COUNT,
-            "vocabulary_mismatch"
-        );
-        let mut cat_argmax_slot = vec![u8::MAX; parsed.categories.len()];
-        let mut argmax_slot_count = 0usize;
-        for (cid, cat) in parsed.categories.iter().enumerate() {
-            if argmax_category(cat) {
-                cat_argmax_slot[cid] = argmax_slot_count as u8;
-                argmax_slot_count += 1;
-            }
-        }
+    fn load(vocab_bytes: &[u8]) -> Result<Self> {
+        let ParsedVocab { num_tags, idx_to_tag: IdxToTag(names), mut tag_to_category } =
+            serde_json::from_slice(vocab_bytes)?;
+        ensure!(num_tags == COUNT, "vocabulary_mismatch");
+        let mut categories = vec!["General"];
         let mut cat_ids = Vec::with_capacity(COUNT);
-        let mut argmax_entries = Vec::with_capacity(16);
-        for (idx, name) in parsed.names.iter().enumerate() {
+        let mut argmax_entries = Vec::new();
+        for (idx, name) in names.iter().enumerate() {
             ensure!(!name.is_empty(), "vocabulary_mismatch");
-            let cid = parsed.tag_to_cat.remove(name).unwrap_or(0);
-            cat_ids.push(cid);
-            let slot = cat_argmax_slot[cid as usize];
-            if slot != u8::MAX {
+            let category = tag_to_category.remove(name).unwrap_or("General");
+            let cid = categories.iter().position(|&c| c == category).unwrap_or_else(|| {
+                categories.push(category);
+                categories.len() - 1
+            });
+            cat_ids.push(u8::try_from(cid).context("vocabulary_mismatch")?);
+            if let Some(slot) = ARGMAX.iter().position(|&c| c == category) {
                 argmax_entries.push((idx, slot));
             }
         }
         Ok(Self {
-            names: parsed.names,
+            names,
             cat_ids,
-            categories: parsed.categories,
-            cat_argmax_slot,
+            categories: categories.into_iter().map(str::to_owned).collect(),
             argmax_entries,
-            argmax_slot_count,
         })
     }
 }
@@ -282,7 +196,7 @@ pub fn select_filtered<'a>(
             continue;
         }
         let cid = vocab.cat_ids[index] as usize;
-        if vocab.cat_argmax_slot[cid] != u8::MAX {
+        if ARGMAX.contains(&vocab.categories[cid].as_str()) {
             continue;
         }
         let score = sigmoid(logit);
@@ -298,10 +212,10 @@ pub fn select_filtered<'a>(
     }
 
     // Handle the ~8 Rating/Quality argmax tags directly with zero HashMap allocations.
-    let mut winners: Vec<Option<(usize, f64)>> = vec![None; vocab.argmax_slot_count];
+    let mut winners = [None; ARGMAX.len()];
     for &(index, slot) in &vocab.argmax_entries {
         let score = sigmoid(logits[index]);
-        let entry = &mut winners[slot as usize];
+        let entry = &mut winners[slot];
         if entry.is_none_or(|(_, best)| score > best) {
             *entry = Some((index, score));
         }
@@ -337,11 +251,11 @@ pub fn select_filtered<'a>(
     if !selected_only {
         let reserved = tags
             .iter()
-            .filter(|t| !t.selected && argmax_category(t.category))
+            .filter(|t| !t.selected && ARGMAX.contains(&t.category))
             .count();
         let mut remaining = 128_usize.saturating_sub(reserved);
         tags.retain(|t| {
-            if t.selected || argmax_category(t.category) {
+            if t.selected || ARGMAX.contains(&t.category) {
                 return true;
             }
             if remaining == 0 {
@@ -352,4 +266,25 @@ pub fn select_filtered<'a>(
         });
     }
     Ok(tags)
+}
+
+#[test]
+fn selection_keeps_one_winner_per_category_and_checks_every_logit() -> Result<()> {
+    let vocab = Vocabulary {
+        names: ["a", "b", "c", "d", "e"].map(String::from).into(),
+        cat_ids: vec![1, 1, 2, 0, 0],
+        categories: ["General", "Rating", "Quality"].map(String::from).into(),
+        argmax_entries: vec![(0, 0), (1, 0), (2, 1)],
+    };
+    let mut logits = vec![-20.0; COUNT];
+    logits[..5].copy_from_slice(&[1., 1., -12., 2., 0.]);
+    let indices = |selected| -> Result<Vec<_>> {
+        Ok(select_filtered(&vocab, &logits, selected)?.into_iter().map(|t| (t.index, t.selected)).collect())
+    };
+    assert_eq!(indices(true)?, [(3, true), (0, true), (2, true)]);
+    assert_eq!(indices(false)?, [(3, true), (0, true), (1, false), (4, false), (2, true)]);
+    logits[COUNT - 1] = f32::NAN;
+    assert!(select_filtered(&vocab, &logits, true).is_err());
+    assert!(select_filtered(&vocab, &logits[..4], false).is_err());
+    Ok(())
 }

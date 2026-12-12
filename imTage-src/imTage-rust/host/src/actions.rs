@@ -92,7 +92,7 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
         }
         items.reserve(ids.len());
         let mut already_bumped_rev = None;
-        let mut deferred = stats::DeferredCovers::default();
+        let mut deferred = stats::StatsBatch::default();
         for v in ids {
             let id = v.as_str().context("图片 ID 应为字符串")?;
             let pid: i64 = match id.parse() {
@@ -142,19 +142,12 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
         .execute(params![client, key, hash, serde_json::to_string(&out)?])?;
     tx.commit()?;
 
+    if any_bumped || inserted_new_tag {
+        let folders_changed = any_bumped && matches!(op, "trash" | "restore" | "system_recycle");
+        host.note_change(final_rev, op != "favorite", folders_changed);
+    }
     if tid.is_some() {
         let _ = host.cache_tags_from_db(&db, &[tag.to_owned()]);
-    }
-    if inserted_new_tag {
-        host.note_tag_meta_change();
-    }
-    if any_bumped {
-        let tags_changed = matches!(
-            op,
-            "trash" | "restore" | "tag_add" | "tag_block" | "tag_clear" | "bookmark" | "system_recycle"
-        );
-        let folders_changed = matches!(op, "trash" | "restore" | "system_recycle");
-        host.note_change(final_rev, tags_changed, folders_changed);
     }
     Ok(out)
 }
@@ -181,32 +174,20 @@ fn mutate(
     pid: i64,
     body: &Value,
     tid: Option<i64>,
-    deferred: &mut stats::DeferredCovers,
+    deferred: &mut stats::StatsBatch,
 ) -> Result<(i64, Option<i64>)> {
     let (ver, path_str, bytes, mtime, old_state) = db
         .prepare_cached(
-            "select version,path,bytes,mtime,folder,archived,missing,recycled,favorite,cl_done,imported,thumb_version
-             from photos where id=?",
+            "select id,folder,archived,missing,recycled,favorite,cl_done,imported,thumb_version,
+                    version,path,bytes,mtime from photos where id=?",
         )?
-        .query_row([pid], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                stats::PhotoState {
-                    id: pid,
-                    folder: r.get(4)?,
-                    archived: r.get(5)?,
-                    missing: r.get(6)?,
-                    recycled: r.get(7)?,
-                    favorite: r.get(8)?,
-                    cl_done: r.get(9)?,
-                    imported: r.get(10)?,
-                    thumb_version: r.get(11)?,
-                },
-            ))
-        })
+        .query_row([pid], |r| Ok((
+            r.get::<_, i64>(9)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, i64>(11)?,
+            r.get::<_, i64>(12)?,
+            stats::PhotoState::from_row(r)?,
+        )))
         .optional()?
         .context("PHOTO_NOT_FOUND")?;
     ensure!(old_state.archived == 0, "PHOTO_NOT_FOUND");
@@ -225,12 +206,14 @@ fn mutate(
             };
             db.prepare_cached("update photos set recycled=?, version=version+1 where id=?")?
                 .execute(params![t, pid])?;
-            stats::apply_folder_delta_deferred(db, Some(&old_state), Some(&new_state), Some(deferred))?;
-            if old_state.is_visible() && !new_state.is_visible() {
-                stats::apply_photo_tag_diff_deferred(host, db, &old_state, &eff_tags, &[], Some(deferred))?;
-            } else if !old_state.is_visible() && new_state.is_visible() {
-                stats::apply_photo_tag_diff_deferred(host, db, &new_state, &[], &eff_tags, Some(deferred))?;
+            if vis_changed {
+                if new_state.is_visible() {
+                    deferred.edit_photo(host, db, &new_state, &[], &eff_tags)?;
+                } else {
+                    deferred.edit_photo(host, db, &old_state, &eff_tags, &[])?;
+                }
             }
+            deferred.edit_folder(Some(&old_state), Some(&new_state));
             Ok((ver + 1, None))
         }
         "tag_add" | "tag_block" | "tag_clear" => {
@@ -250,19 +233,15 @@ fn mutate(
                 0 => existing_score_q,
                 _ => None,
             };
-            let init_wq = if manual == 1 { Some(10001) } else { None };
             db.prepare_cached(
                 "insert into assignments(photo,tid,score_q,manual,weight_q) values(?,?,null,?,?)
                  on conflict(photo,tid) do update set
                    manual=excluded.manual,
-                   weight_q=case when excluded.manual=1 then 10001 when excluded.manual=0 then assignments.score_q else null end",
+                   weight_q=excluded.weight_q",
             )?
-            .execute(params![pid, tid, manual, init_wq])?;
-            if old_state.is_visible() {
-                stats::apply_single_tag_diff(host, db, &old_state, tid, old_wq, new_wq, Some(deferred))?;
-            }
-            db.prepare_cached("update photos set version=version+1 where id=?")?
-                .execute([pid])?;
+            .execute(params![pid, tid, manual, new_wq])?;
+            db.prepare_cached("update photos set version=version+1 where id=?")?.execute([pid])?;
+            deferred.edit_tag(host, db, &old_state, tid, old_wq, new_wq)?;
             Ok((ver + 1, None))
         }
         "system_recycle" => {
@@ -275,7 +254,7 @@ fn mutate(
                 .execute(params![pid, rev])?;
             db.prepare_cached("delete from photos where id=?")?
                 .execute([pid])?;
-            stats::apply_folder_delta_deferred(db, Some(&old_state), None, Some(deferred))?;
+            deferred.edit_folder(Some(&old_state), None);
             Ok((ver + 1, Some(rev)))
         }
         _ => bail!("无效操作"),

@@ -25,7 +25,23 @@ fn key(client: &str, id: &str) -> Result<Key> {
     Ok((client.to_owned(), id.to_owned()))
 }
 
+impl State {
+    fn check(&mut self, key: &Key) -> Result<()> {
+        self.early.retain(|(_, t)| t.elapsed() < Duration::from_secs(30));
+        if let Some(index) = self.early.iter().position(|(k, _)| k == key) {
+            self.early.remove(index);
+            anyhow::bail!("QUERY_CANCELLED");
+        }
+        ensure!(!self.active.contains_key(key), "重复请求编号");
+        Ok(())
+    }
+}
+
 impl Registry {
+    pub fn check_cached(&self, client: &str, id: &str) -> Result<()> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).check(&key(client, id)?)
+    }
+
     pub fn cancel(&self, client: &str, id: &str) -> Result<()> {
         let key = key(client, id)?;
         let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -53,13 +69,7 @@ impl Registry {
         let flag = Arc::new(AtomicBool::new(false));
         {
             let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            s.early
-                .retain(|(_, t)| t.elapsed() < Duration::from_secs(30));
-            if let Some(index) = s.early.iter().position(|(k, _)| *k == key) {
-                s.early.remove(index);
-                anyhow::bail!("QUERY_CANCELLED");
-            }
-            ensure!(!s.active.contains_key(&key), "重复请求编号");
+            s.check(&key)?;
             s.active.insert(key.clone(), flag.clone());
         }
         struct Running<'a>(&'a Registry, &'a Connection, Key);
@@ -78,4 +88,15 @@ impl Registry {
         db.progress_handler(5000, Some(move || flag.load(Ordering::Relaxed)));
         f(&db)
     }
+}
+
+#[test]
+fn cache_hits_honor_early_cancellation_once_per_client() -> Result<()> {
+    let registry = Registry::default();
+    let id = "abcde12345678900abcde12345678900";
+    assert!(registry.check_cached("a", "bad").is_err());
+    registry.cancel("a", id)?;
+    registry.check_cached("b", id)?;
+    assert_eq!(registry.check_cached("a", id).unwrap_err().to_string(), "QUERY_CANCELLED");
+    registry.check_cached("a", id)
 }

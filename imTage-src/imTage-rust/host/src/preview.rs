@@ -1,12 +1,13 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
+use hashlink::LinkedHashMap;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, RwLock},
+    sync::{Arc, Condvar, Mutex, OnceLock, RwLock},
     time::UNIX_EPOCH,
 };
 
@@ -34,6 +35,10 @@ fn parse_photo_id(name: &str) -> Option<i64> {
         .ok()
 }
 
+fn modified_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
+}
+
 fn cache_key(photo_id: i64, thumb_version: i64, expected_bytes: u64, expected_mtime: i64) -> String {
     let mut hasher = Sha256::new();
     hasher.update(expected_mtime.to_le_bytes());
@@ -43,71 +48,43 @@ fn cache_key(photo_id: i64, thumb_version: i64, expected_bytes: u64, expected_mt
     format!("p{photo_id}-tv{thumb_version}-{stamp_hex}.webp")
 }
 
-struct CacheEntry {
-    bytes: u64,
-    seq: u64,
-}
-
 #[derive(Default)]
 struct CacheIndex {
-    entries: HashMap<String, CacheEntry>,
-    lru: BTreeMap<u64, String>,
+    entries: LinkedHashMap<String, u64>,
     by_photo: HashMap<i64, Vec<String>>,
     total_bytes: u64,
-    clock: u64,
 }
 
 impl CacheIndex {
-    fn next_seq(&mut self) -> u64 {
-        self.clock = self.clock.saturating_add(1);
-        self.clock
-    }
-
     fn remove_entry(&mut self, key: &str) -> bool {
-        if let Some(removed) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-            self.lru.remove(&removed.seq);
-            if let Some(pid) = parse_photo_id(key) {
-                if let Some(list) = self.by_photo.get_mut(&pid) {
-                    list.retain(|k| k != key);
-                    if list.is_empty() {
-                        self.by_photo.remove(&pid);
-                    }
-                }
+        let Some(bytes) = self.entries.remove(key) else { return false };
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        if let Some(pid) = parse_photo_id(key)
+            && let Some(list) = self.by_photo.get_mut(&pid)
+        {
+            list.retain(|k| k != key);
+            if list.is_empty() {
+                self.by_photo.remove(&pid);
             }
-            true
-        } else {
-            false
         }
+        true
     }
 
-    fn upsert(&mut self, key: String, bytes: u64) -> u64 {
-        let seq = self.next_seq();
-        if let Some(prev) = self.entries.insert(key.clone(), CacheEntry { bytes, seq }) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
-            self.lru.remove(&prev.seq);
+    fn upsert(&mut self, key: String, bytes: u64) {
+        if let Some(prev) = self.entries.insert(key.clone(), bytes) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev);
         } else if let Some(pid) = parse_photo_id(&key) {
-            self.by_photo.entry(pid).or_default().push(key.clone());
+            self.by_photo.entry(pid).or_default().push(key);
         }
-        self.lru.insert(seq, key);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        seq
     }
 
     fn touch(&mut self, key: &str, bytes: u64) {
-        let seq = self.next_seq();
-        if let Some(entry) = self.entries.get_mut(key) {
-            if entry.bytes != bytes {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(entry.bytes)
-                    .saturating_add(bytes);
-                entry.bytes = bytes;
+        if let Some(stored) = self.entries.to_back(key) {
+            if *stored != bytes {
+                self.total_bytes = self.total_bytes.saturating_sub(*stored).saturating_add(bytes);
+                *stored = bytes;
             }
-            let old_seq = entry.seq;
-            entry.seq = seq;
-            self.lru.remove(&old_seq);
-            self.lru.insert(seq, key.to_owned());
         } else {
             self.upsert(key.to_owned(), bytes);
         }
@@ -116,118 +93,42 @@ impl CacheIndex {
 
 #[derive(Default)]
 struct HotCache {
-    order: VecDeque<(String, u128, Bytes)>,
+    entries: LinkedHashMap<String, (u128, Bytes)>,
     total_bytes: usize,
 }
 
 impl HotCache {
     fn get(&mut self, key: &str, disk_len: u64, disk_mtime: u128) -> Option<Bytes> {
-        let pos = self.order.iter().position(|(k, _, _)| k == key)?;
-        let entry = self.order.remove(pos).unwrap();
-        if entry.2.len() as u64 == disk_len && entry.1 == disk_mtime {
-            let out = entry.2.clone();
-            self.order.push_back(entry);
-            Some(out)
-        } else {
-            self.total_bytes = self.total_bytes.saturating_sub(entry.2.len());
-            None
+        let (mtime, data) = self.entries.to_back(key)?;
+        if data.len() as u64 == disk_len && *mtime == disk_mtime {
+            return Some(data.clone());
         }
+        self.remove(key);
+        None
     }
 
     fn put(&mut self, key: String, mtime: u128, data: Bytes) {
         if data.len() > HOT_MEM_MAX_BYTES / 2 {
             return;
         }
-        if let Some(pos) = self.order.iter().position(|(k, _, _)| k == &key) {
-            if let Some((_, _, old)) = self.order.remove(pos) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.len());
-            }
-        }
-        while self.total_bytes + data.len() > HOT_MEM_MAX_BYTES
-            || self.order.len() >= HOT_MEM_MAX_ENTRIES
-        {
-            let Some((_, _, evicted)) = self.order.pop_front() else {
-                break;
-            };
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
-        }
         self.total_bytes += data.len();
-        self.order.push_back((key, mtime, data));
+        if let Some((_, old)) = self.entries.insert(key, (mtime, data)) {
+            self.total_bytes -= old.len();
+        }
+        while self.total_bytes > HOT_MEM_MAX_BYTES || self.entries.len() > HOT_MEM_MAX_ENTRIES {
+            let Some((_, (_, evicted))) = self.entries.pop_front() else { break };
+            self.total_bytes -= evicted.len();
+        }
     }
 
     fn remove(&mut self, key: &str) {
-        if let Some(pos) = self.order.iter().position(|(k, _, _)| k == key) {
-            if let Some((_, _, old)) = self.order.remove(pos) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.len());
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.order.clear();
-        self.total_bytes = 0;
-    }
-}
-
-struct InFlightState {
-    done: bool,
-    outcome: Option<std::result::Result<Bytes, String>>,
-}
-
-struct InFlight {
-    state: Mutex<InFlightState>,
-    cv: Condvar,
-}
-
-impl InFlight {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(InFlightState { done: false, outcome: None }),
-            cv: Condvar::new(),
-        })
-    }
-
-    fn finish(&self, outcome: std::result::Result<Bytes, String>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.done {
-            st.done = true;
-            st.outcome = Some(outcome);
-            self.cv.notify_all();
-        }
-    }
-
-    fn wait(&self) -> Result<Bytes> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !st.done {
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        match st.outcome.as_ref() {
-            Some(Ok(bytes)) => Ok(bytes.clone()),
-            Some(Err(msg)) => Err(anyhow!("{msg}")),
-            None => Err(anyhow!("PREVIEW_ABORTED")),
+        if let Some((_, old)) = self.entries.remove(key) {
+            self.total_bytes -= old.len();
         }
     }
 }
 
-struct LeaderGuard<'a> {
-    inflight: &'a Mutex<HashMap<String, Arc<InFlight>>>,
-    key: String,
-    slot: Arc<InFlight>,
-    completed: bool,
-}
-
-impl Drop for LeaderGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut map) = self.inflight.lock() {
-            if map.get(&self.key).is_some_and(|cur| Arc::ptr_eq(cur, &self.slot)) {
-                map.remove(&self.key);
-            }
-        }
-        if !self.completed {
-            self.slot.finish(Err("PREVIEW_ABORTED".to_owned()));
-        }
-    }
-}
+type InFlight = OnceLock<std::result::Result<Bytes, String>>;
 
 struct DecodeSemaphore {
     permits: Mutex<usize>,
@@ -311,7 +212,7 @@ impl PreviewCache {
             }
         }
         *guard = Some(CacheIndex::default());
-        self.hot.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.hot.lock().unwrap_or_else(|e| e.into_inner()) = HotCache::default();
         reclaimed
     }
 
@@ -323,11 +224,7 @@ impl PreviewCache {
         let idx = self.ensure_index(&mut guard);
         sizes.reserve(idx.by_photo.len());
         for (&pid, keys) in &idx.by_photo {
-            let sum: u64 = keys
-                .iter()
-                .filter_map(|k| idx.entries.get(k))
-                .map(|e| e.bytes)
-                .sum();
+            let sum: u64 = keys.iter().filter_map(|k| idx.entries.get(k)).sum();
             if sum > 0 {
                 sizes.insert(pid, sum);
             }
@@ -354,7 +251,7 @@ impl PreviewCache {
         for name in keys_to_remove {
             hot.remove(&name);
             let path = self.dir.join(&name);
-            let size = idx.entries.get(&name).map_or(0, |e| e.bytes);
+            let size = idx.entries.get(&name).copied().unwrap_or(0);
             match fs::remove_file(&path) {
                 Ok(()) => {
                     idx.remove_entry(&name);
@@ -393,12 +290,7 @@ impl PreviewCache {
             if !meta.is_file() {
                 continue;
             }
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
+            let mtime_ns = modified_ns(&meta);
             found.push((mtime_ns, name, meta.len()));
         }
         found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -416,41 +308,27 @@ impl PreviewCache {
         let path = self.dir.join(key);
         let meta = fs::metadata(&path).ok()?;
         let disk_len = meta.len();
-        let disk_mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        if let Some(hit) = self
-            .hot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key, disk_len, disk_mtime)
-        {
-            if let Ok(mut guard) = self.index.lock() {
-                let idx = self.ensure_index(&mut guard);
-                idx.touch(key, disk_len);
+        let disk_mtime = modified_ns(&meta);
+        let cached = self.hot.lock().unwrap_or_else(|e| e.into_inner()).get(key, disk_len, disk_mtime);
+        let data = match cached {
+            Some(hit) => hit,
+            None => {
+                let bytes = fs::read(&path).ok()?;
+                if !valid_webp_bytes(&bytes) {
+                    let _ = fs::remove_file(&path);
+                    if let Ok(mut guard) = self.index.lock() {
+                        self.ensure_index(&mut guard).remove_entry(key);
+                    }
+                    return None;
+                }
+                let data = Bytes::from(bytes);
+                self.hot.lock().unwrap_or_else(|e| e.into_inner()).put(key.to_owned(), disk_mtime, data.clone());
+                data
             }
-            return Some(hit);
-        }
-        let bytes = fs::read(&path).ok()?;
-        if !valid_webp_bytes(&bytes) {
-            let _ = fs::remove_file(&path);
-            if let Ok(mut guard) = self.index.lock() {
-                let idx = self.ensure_index(&mut guard);
-                idx.remove_entry(key);
-            }
-            return None;
-        }
-        let data = Bytes::from(bytes);
+        };
         if let Ok(mut guard) = self.index.lock() {
-            let idx = self.ensure_index(&mut guard);
-            idx.touch(key, data.len() as u64);
+            self.ensure_index(&mut guard).touch(key, data.len() as u64);
         }
-        self.hot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(key.to_owned(), disk_mtime, data.clone());
         Some(data)
     }
 
@@ -462,25 +340,16 @@ impl PreviewCache {
         let tmp_path = self.dir.join(format!(".{key}.{rand_hex}.tmp"));
         let final_path = self.dir.join(key);
         // Ephemeral reconstructible cache: atomic temp + rename without blocking SSD fsync.
-        let write_ok = (|| -> std::io::Result<()> {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(webp)?;
-            drop(file);
-            fs::rename(&tmp_path, &final_path)?;
-            Ok(())
-        })();
-        if write_ok.is_err() {
+        // Finish the initial directory scan before any builder creates temporary files.
+        if let Ok(mut guard) = self.index.lock() {
+            self.ensure_index(&mut guard);
+        }
+        if fs::write(&tmp_path, webp).and_then(|_| fs::rename(&tmp_path, &final_path)).is_err() {
             let _ = fs::remove_file(&tmp_path);
             return;
         }
-        let mtime = fs::metadata(&final_path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-
-        let mut remove_files: Vec<PathBuf> = Vec::new();
-        let mut hot_evict: Vec<String> = Vec::new();
+        let mtime = fs::metadata(&final_path).map_or(0, |m| modified_ns(&m));
+        let mut evicted = Vec::new();
         if let Ok(mut guard) = self.index.lock() {
             let idx = self.ensure_index(&mut guard);
             if let Some(existing) = idx.by_photo.get(&photo_id) {
@@ -491,8 +360,7 @@ impl PreviewCache {
                     .collect();
                 for k in stale {
                     idx.remove_entry(&k);
-                    hot_evict.push(k.clone());
-                    remove_files.push(self.dir.join(k));
+                    evicted.push(k);
                 }
             }
             idx.upsert(key.to_owned(), webp.len() as u64);
@@ -504,15 +372,14 @@ impl PreviewCache {
                 let target_bytes = (self.max_bytes.saturating_mul(85)) / 100;
                 let target_entries = ((self.max_entries * 85) / 100).max(1);
                 while idx.total_bytes > target_bytes || idx.entries.len() > target_entries {
-                    let Some((_, k)) = idx.lru.first_key_value().map(|(&s, k)| (s, k.clone())) else {
+                    let Some(k) = idx.entries.front().map(|(k, _)| k.clone()) else {
                         break;
                     };
                     if k == key && idx.entries.len() == 1 {
                         break;
                     }
                     if idx.remove_entry(&k) {
-                        hot_evict.push(k.clone());
-                        remove_files.push(self.dir.join(k));
+                        evicted.push(k);
                     } else {
                         break;
                     }
@@ -521,14 +388,14 @@ impl PreviewCache {
         }
         {
             let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
-            for k in hot_evict {
-                hot.remove(&k);
+            for k in &evicted {
+                hot.remove(k);
             }
             hot.put(key.to_owned(), mtime, webp.clone());
         }
 
-        for path in remove_files {
-            let _ = fs::remove_file(path);
+        for key in evicted {
+            let _ = fs::remove_file(self.dir.join(key));
         }
     }
 
@@ -546,32 +413,10 @@ impl PreviewCache {
             return Ok(cached);
         }
 
-        let (slot, is_leader) = {
-            let mut map = self
-                .inflight
-                .lock()
-                .map_err(|_| anyhow!("preview inflight lock poisoned"))?;
-            if let Some(existing) = map.get(&key) {
-                (existing.clone(), false)
-            } else {
-                let created = InFlight::new();
-                map.insert(key.clone(), created.clone());
-                (created, true)
-            }
-        };
-
-        if !is_leader {
-            return slot.wait();
-        }
-
-        let mut leader = LeaderGuard {
-            inflight: &self.inflight,
-            key: key.clone(),
-            slot: slot.clone(),
-            completed: false,
-        };
-
-        let result = (|| -> Result<Bytes> {
+        // Only concurrent requests share an outcome. A future request may retry a failed decode.
+        let slot = self.inflight.lock().map_err(|_| anyhow!("preview inflight lock poisoned"))?
+            .entry(key.clone()).or_default().clone();
+        let build = || -> Result<Bytes> {
             let _permit = self.decode_sem.acquire();
             if let Some(cached) = self.try_read_cached(&key) {
                 return Ok(cached);
@@ -593,15 +438,14 @@ impl PreviewCache {
             ensure!(valid_webp_bytes(&webp), "PREVIEW_INVALID_WEBP");
             self.store_cached(photo_id, &key, &webp);
             Ok(webp)
-        })();
-
-        match &result {
-            Ok(bytes) => slot.finish(Ok(bytes.clone())),
-            Err(err) => slot.finish(Err(err.to_string())),
+        };
+        let result = slot.get_or_init(|| build().map_err(|err| err.to_string()));
+        if let Ok(mut map) = self.inflight.lock()
+            && map.get(&key).is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
+            map.remove(&key);
         }
-        leader.completed = true;
-        drop(leader);
-        result
+        result.clone().map_err(anyhow::Error::msg)
     }
 }
 
@@ -648,6 +492,25 @@ mod tests {
     fn decode_webp_dims(bytes: &[u8]) -> (u32, u32) {
         let decoded = webp::Decoder::new(bytes).decode().expect("valid webp decode");
         (decoded.width(), decoded.height())
+    }
+
+    #[test]
+    fn concurrent_previews_share_one_decode_and_allow_retries() {
+        let tmp = TempDirGuard::new("preview-shared");
+        let cache = PreviewCache::new(tmp.0.join("cache"));
+        let (path, bytes, stamp) = write_test_png(&tmp.0.join("photo.png"), 640, 480, 9);
+        assert!(cache.get_or_build(1, 1, &tmp.0.join("missing.png"), bytes, stamp).is_err());
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                barrier.wait();
+                cache.get_or_build(1, 1, &path, bytes, stamp).unwrap()
+            })).collect();
+            let results: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            assert!(results.iter().all(|data| data.as_ptr() == results[0].as_ptr()));
+            assert_eq!(cache.total_bytes(), results[0].len() as u64);
+        });
+        assert!(cache.inflight.lock().unwrap().is_empty());
     }
 
     #[test]

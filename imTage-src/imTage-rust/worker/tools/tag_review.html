@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>imTage · 四后端标签审查</title>
+<style>
+:root{--ink:#212724;--dim:#5c675f;--line:#d5dcd5;--paper:#fafbf8;--green:#205a44;--pale:#e9f2e9;--bad:#8e3733;--maybe:#695526}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif}
+button,select,input{font:inherit;color:inherit}button,select{border:1px solid var(--line);background:white;border-radius:6px;padding:6px 10px}
+button{cursor:pointer}button:hover,select:hover{border-color:#89998b}button:disabled{opacity:.4;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #548e73;outline-offset:2px}
+[hidden]{display:none!important}.wrap{max-width:1440px;margin:auto;padding:0 clamp(14px,3.6vw,56px)}
+header{border-bottom:1px solid var(--line);background:#fff}.top,.head,.tools,.nav,.tabbar,.filters,.mark,.choices,.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.top{justify-content:space-between;padding-top:12px;padding-bottom:12px}.brand{font-size:20px;font-weight:700;letter-spacing:-.05em;color:var(--green)}.top .muted{font-size:13px}.tabbar{gap:4px}
+.tabbar button{border-color:transparent}.tabbar button[aria-selected=true],.filters button[aria-pressed=true]{background:var(--green);color:#fff}
+h1,h2,p{margin:0}h1{font-size:clamp(23px,2.4vw,32px);letter-spacing:-.04em}h2{font-size:20px}.head{justify-content:space-between;margin:20px 0 14px}.muted,small{color:var(--dim)}
+progress{accent-color:var(--green);width:clamp(80px,12vw,165px);height:9px}main{padding-bottom:30px}
+.review{display:grid;grid-template-columns:minmax(300px,.95fr) minmax(430px,1.15fr);gap:clamp(16px,2.5vw,38px);align-items:start}
+.viewer{position:sticky;top:12px}.stage{width:100%;height:clamp(320px,59vh,740px);padding:0;background:#171d1a;border:0;border-radius:10px;display:grid;overflow:hidden;cursor:zoom-in}
+.stage img{height:100%;width:100%;object-fit:contain;min-height:0;min-width:0}.nav{justify-content:space-between;margin-top:10px}.nav select{flex:1;min-width:0;max-width:100%;text-overflow:ellipsis}.viewer p{font-size:13px;margin-top:8px}
+.filters{margin:10px 0}.filters button{font-size:13px}.tools{justify-content:space-between;margin-bottom:6px}
+.tally{font-variant-numeric:tabular-nums}.tagrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 12px;align-items:center;padding:9px 2px;border-top:1px solid var(--line)}
+.tagrow strong{font-size:15px;overflow-wrap:anywhere}.latin{font-size:12px;color:var(--dim);overflow-wrap:anywhere}.mark button{font-size:13px;padding:4px 9px}.mark button[data-grade=good][aria-pressed=true]{background:var(--green);color:#fff}.mark button[data-grade=bad][aria-pressed=true]{background:var(--bad);color:#fff}.mark button[data-grade=unsure][aria-pressed=true]{background:var(--maybe);color:#fff}
+.scoreline{grid-column:1/-1;font-size:12px;color:var(--dim);overflow-wrap:anywhere}.tagfooter{margin-top:10px}.choices{gap:14px}.notice{min-height:1.4em;font-size:13px;color:var(--dim)}
+.panel{background:white;border:1px solid var(--line);border-radius:10px;padding:clamp(14px,2vw,26px);margin:14px 0}.tablewrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}th,td{border-bottom:1px solid var(--line);padding:10px 9px}th{font-size:13px;color:var(--dim)}th:first-child,td:first-child{text-align:left}td:last-child{color:var(--green);font-weight:700}
+#summary>p{max-width:850px}.actions{margin:15px 0}.empty{padding:22px 0;color:var(--dim)}dialog{width:96vw;height:94vh;max-width:none;max-height:none;background:#131714;color:white;border:0;border-radius:8px;padding:12px}dialog::backdrop{background:#121712d9}.zoomhead{height:40px;display:flex;gap:12px;justify-content:space-between;align-items:center}.zoomhead span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.zoomhead button{color:var(--ink)}.zoomarea{overflow:auto;text-align:center;height:calc(100% - 44px);margin-top:4px}.zoomarea img{width:100%;height:100%;object-fit:contain;cursor:zoom-in}.zoomarea img.native{width:auto;height:auto;min-width:0;max-width:none;cursor:zoom-out}
+@media(max-width:820px){.review{grid-template-columns:1fr}.viewer{position:static}.stage{height:46vh;min-height:210px}.tagrow{grid-template-columns:minmax(0,1fr) auto}.head{margin-top:14px}.top{gap:6px}.mark{gap:4px}.nav{flex-wrap:nowrap}}
+@media(max-width:460px){.top .muted{display:none}.head{gap:3px}.tagrow{gap:5px}.mark button{padding:4px 6px}.tools{align-items:flex-start}.panel{padding:12px}}
+@media print{header,.review,.head,.actions,.notice,#review,dialog{display:none!important}#summary{display:block!important}}
+</style></head><body>
+<header><div class="wrap top"><div class="choices"><b class="brand">imTage</b><span class="muted">CL Tagger v2 · RTX 4070 SUPER</span></div>
+<nav class="tabbar" aria-label="审查视图"><button id="tabReview" aria-selected="true">逐图审查</button><button id="tabStats" aria-selected="false">准确率对照</button></nav></div></header>
+<main class="wrap">
+<div class="head"><h1 id="title">四后端标签审查</h1><div class="choices"><span class="tally" id="overall"></span><progress id="progress" aria-label="人工审查进度"></progress></div></div>
+<div id="review" class="review">
+<section class="viewer" aria-label="样本图片"><button id="zoom" class="stage" title="查看大图" aria-label="查看大图"><img id="photo" alt=""></button>
+<div class="nav"><button id="prev">上一张</button><select id="imageSelect" aria-label="选择图片"></select><button id="next">下一张</button></div>
+<p class="muted" id="imageStatus"></p></section>
+<section aria-label="标签判断"><div class="tools"><h2>标签判定</h2><label><input type="checkbox" id="reveal"> 显示后端与分数</label></div>
+<p class="muted">按图中内容判断。角色或画师难以确认时可选“存疑”。</p>
+<div class="filters" id="filters" aria-label="标签筛选"><button data-filter="all">全部</button><button data-filter="diff">仅分歧</button><button data-filter="pending">仅待审</button></div>
+<div id="tags"></div><div class="tagfooter"><button id="bulk">将当前列表的待审标签标为正确</button></div></section></div>
+<section id="summary" hidden><p class="muted" id="method"></p><div class="panel tablewrap"><table><thead><tr><th>后端</th><th>输出数</th><th>正确</th><th>错误</th><th>存疑</th><th>待审</th><th>准确率</th></tr></thead><tbody id="results"></tbody></table></div>
+<p>准确率（查准率）＝ 正确 ÷（正确＋错误），每个“图片 × 标签”计一次。存疑和待审单列。只审分歧项时，比率仅代表已判定的那部分标签。</p><p class="muted" id="sampleMeta"></p></section>
+<div class="actions"><button id="export">导出审查 JSON</button><button id="import">导入审查 JSON</button><input type="file" id="file" accept=".json,application/json" hidden><span class="muted" id="storageStatus" role="status"></span></div>
+<div class="notice" id="notice" aria-live="polite"></div>
+</main>
+<dialog id="lightbox"><div class="zoomhead"><span id="zoomName"></span><button id="closeZoom">关闭</button></div><div class="zoomarea"><img id="large" alt="点击切换原始尺寸"></div></dialog>
+<script type="application/json" id="data">__IMTAGE_DATA__</script>
+<script>
+"use strict";
+const data = JSON.parse(document.querySelector("#data").textContent);
+const images = data.images, modes = data.modes, grades = ["good","bad","unsure"];
+const $ = id => document.getElementById(id);
+const tagKey = (i,t) => i + ":" + t.id;
+const validKeys = new Set(images.flatMap((im,i) => im.tags.map(t => tagKey(i,t))));
+const storageKey = "imtage-human-review-v1:" + data.id;
+const filters = {all:"全部",diff:"仅分歧",pending:"仅待审"};
+const gradeNames = {good:"正确",bad:"错误",unsure:"存疑"};
+let marks = Object.create(null), index = 0, filter = "all", statsOpen = false;
+function unpack(record) {
+  if (!record || record.version !== 1 || record.datasetId !== data.id ||
+      !record.marks || typeof record.marks !== "object" || Array.isArray(record.marks))
+    throw Error("文件与本次样本或推理结果不匹配");
+  const next = Object.create(null);
+  for (const [key,value] of Object.entries(record.marks)) {
+    if (!validKeys.has(key) || !grades.includes(value)) throw Error("记录含无效标签或判定");
+    next[key] = value;
+  }
+  return next;
+}
+function record() { return {version:1,datasetId:data.id,seed:data.seed,index,marks}; }
+function position(value) { return Number.isInteger(value) && value>=0 && value<images.length ? value : 0; }
+function persist() {
+  try { localStorage.setItem(storageKey,JSON.stringify(record())); $("storageStatus").textContent="进度已保存在此浏览器"; }
+  catch { $("storageStatus").textContent="本地保存不可用，请导出 JSON 保留进度"; }
+}
+function restore() {
+  try {
+    const raw=localStorage.getItem(storageKey);
+    if (raw) {const saved=JSON.parse(raw); marks=unpack(saved);index=position(saved.index);}
+    $("storageStatus").textContent=raw?"已恢复上次审查":"进度随判定自动保存";
+  } catch { $("storageStatus").textContent="本地记录暂不可用，可导入 JSON"; }
+}
+function node(tag, cls, text) {
+  const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;
+}
+function visible(t){return filter==="all" || (filter==="diff" ? Object.keys(t.scores).length<modes.length : !marks[tagKey(index,t)]);}
+function updateProgress(){
+  const reviewed=Object.keys(marks).length;
+  $("overall").textContent="已审 "+reviewed+" / "+validKeys.size+" 项";
+  $("progress").max=validKeys.size;$("progress").value=reviewed;
+}
+function renderTags(){
+  const im=images[index],rows=im.tags.filter(visible);
+  const nMarked=im.tags.filter(t=>marks[tagKey(index,t)]).length;
+  const diffs=im.tags.filter(t=>Object.keys(t.scores).length<modes.length).length;
+  const counts={all:im.tags.length,pending:im.tags.length-nMarked,diff:diffs};
+  $("imageStatus").textContent="第 "+(index+1)+" / "+images.length+" 张 · 本图已审 "+nMarked+" / "+im.tags.length+" 项 · 点击图片可放大";
+  for (const b of $("filters").querySelectorAll("button")) {
+    b.textContent=filters[b.dataset.filter]+" "+counts[b.dataset.filter];b.setAttribute("aria-pressed",String(filter===b.dataset.filter));
+  }
+  const fragment=document.createDocumentFragment();
+  for(const t of rows){
+    const k=tagKey(index,t), row=node("div","tagrow");row.dataset.key=k;
+    const label=node("div");label.append(node("strong","",t.zh || t.en));
+    label.append(node("div","latin",(t.zh && t.zh!==t.en?t.en+" · ":"")+t.category));
+    const controls=node("div","mark");
+    for(const g of grades){
+      const b=node("button","",gradeNames[g]);b.dataset.grade=g;b.setAttribute("aria-pressed",String(marks[k]===g));b.setAttribute("aria-label",(t.zh || t.en)+"："+gradeNames[g]);controls.append(b);
+    }
+    row.append(label,controls);
+    if ($("reveal").checked) row.append(node("div","scoreline",modes.map(m=>m.name+" "+(Object.hasOwn(t.scores,m.key)?t.scores[m.key].toFixed(4):"—")).join("　")));
+    fragment.append(row);
+  }
+  if(!rows.length)fragment.append(node("p","empty",filter==="diff"?"四个后端在本图选中了相同的标签。":"本图当前筛选下已无待审标签。"));
+  $("tags").replaceChildren(fragment);
+  const remaining=rows.filter(t=>!marks[tagKey(index,t)]).length;
+  $("bulk").textContent="将当前列表的 "+remaining+" 个待审标签标为正确";$("bulk").disabled=remaining===0;
+  updateProgress();
+}
+function renderImage(){
+  const im=images[index];$("photo").src=im.src;$("photo").alt=im.name;$("imageSelect").value=String(index);
+  $("prev").disabled=index===0;$("next").disabled=index===images.length-1;
+  renderTags();
+}
+function go(i){index=position(i);persist();renderImage();window.scrollTo(0,0);}
+function tally(){
+  return modes.map(m=>{
+    const r={backend:m.key,name:m.name,total:0,good:0,bad:0,unsure:0,pending:0};
+    images.forEach((im,i)=>im.tags.forEach(t=>{if(Object.hasOwn(t.scores,m.key)){r.total++;r[marks[tagKey(i,t)] || "pending"]++;}}));
+    r.precision=r.good+r.bad?r.good/(r.good+r.bad):null;return r;
+  });
+}
+function renderStats(){
+  updateProgress();const fragment=document.createDocumentFragment();
+  for(const r of tally()){
+    const tr=node("tr");tr.dataset.mode=r.backend;
+    for(const value of [r.name,r.total,r.good,r.bad,r.unsure,r.pending,r.precision===null?"—":(r.precision*100).toFixed(2)+"%"])tr.append(node("td","",value));
+    fragment.append(tr);
+  }
+  $("results").replaceChildren(fragment);
+  $("method").textContent=Object.keys(marks).length===validKeys.size?"本轮人工审查已完成。":"审查进行中，比率随你的判断更新。";
+}
+function view(stats){
+  statsOpen=stats;$("review").hidden=stats;$("summary").hidden=!stats;$("title").textContent=stats?"四后端准确率对照":"四后端标签审查";
+  $("tabReview").setAttribute("aria-selected",String(!stats));$("tabStats").setAttribute("aria-selected",String(stats));
+  if(stats)renderStats();else renderImage();window.scrollTo(0,0);
+}
+$("tags").onclick=e=>{
+  const b=e.target.closest("button[data-grade]");if(!b)return;
+  const k=b.closest(".tagrow").dataset.key, g=b.dataset.grade;
+  if(marks[k]===g)delete marks[k];else marks[k]=g;
+  persist();renderTags();
+  const row=[...$("tags").children].find(r=>r.dataset.key===k);
+  if(row)row.querySelector('[data-grade="'+g+'"]').focus({preventScroll:true});
+};
+$("filters").onclick=e=>{if(e.target.dataset.filter){filter=e.target.dataset.filter;renderTags();}};
+$("reveal").onchange=renderTags;
+$("bulk").onclick=()=>{
+  const tags=images[index].tags.filter(t=>visible(t) && !marks[tagKey(index,t)]);
+  if(tags.length && confirm("将这张图当前列表里的 "+tags.length+" 个待审标签全部判为正确？")){
+    for(const t of tags)marks[tagKey(index,t)]="good";persist();renderTags();
+  }
+};
+$("tabReview").onclick=()=>view(false);$("tabStats").onclick=()=>view(true);
+$("imageSelect").onchange=e=>go(Number(e.target.value));$("prev").onclick=()=>go(index-1);$("next").onclick=()=>go(index+1);
+$("zoom").onclick=()=>{const im=images[index];$("large").src=im.src;$("large").classList.remove("native");$("zoomName").textContent=im.name+" · 点击切换原始尺寸";$("lightbox").showModal();};
+$("large").onclick=()=>$("large").classList.toggle("native");$("closeZoom").onclick=()=>$("lightbox").close();
+$("export").onclick=()=>{
+  const payload={...record(),results:tally(),items:images.map((im,i)=>({image:im.name,sha256:im.sha256,tags:im.tags.map(t=>({...t,judgment:marks[tagKey(i,t)] || "pending"}))}))};
+  const url=URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:"application/json"}));
+  const link=node("a");link.href=url;link.download="imTage-人工审查-"+data.id.slice(0,10)+".json";link.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+};
+$("import").onclick=()=>$("file").click();
+$("file").onchange=async e=>{
+  try{
+    const file=e.target.files[0];if(!file)return;
+    const saved=JSON.parse(await file.text()),next=unpack(saved);
+    if(Object.keys(marks).length && !confirm("用导入的 "+Object.keys(next).length+" 项判定替换当前进度？"))return;
+    marks=next;index=position(saved.index);persist();view(statsOpen);$("notice").textContent="审查记录已导入。";
+  }catch(error){$("notice").textContent="导入失败："+error.message;}finally{e.target.value="";}
+};
+images.forEach((im,i)=>{const op=node("option","",String(i+1).padStart(2,"0")+" / "+images.length+" · "+im.name);op.value=String(i);$("imageSelect").append(op);});
+$("sampleMeta").textContent="从 "+data.pool+" 张图片中随机抽取 "+images.length+" 张 · 种子 "+data.seed+" · 同一模型、预处理和标签规则。";
+restore();view(false);
+</script></body></html>

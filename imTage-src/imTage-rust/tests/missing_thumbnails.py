@@ -171,6 +171,39 @@ def run(exe, root):
         assert api(f"photos/{pid}/thumb") == before["absent"]
         for name in ("good", "returned", "sealed"):
             assert thumb(name) == before[name]
+        # A restored copy keeps the archived file's metadata but needs its own pack slice.
+        copies = root / "copies"
+        copies.mkdir()
+        (copies / "copy.png").write_bytes(originals["sealed"].read_bytes())
+        scan(api, "import", {"path": str(copies), "autoTag": False})
+        assert stored("copy")[1:3] != stored("sealed")[1:3]
+        # Query the newly appended slice through the host while its old reader is cached.
+        assert api(f"photos/{stored('copy')[0]}/thumb") == before["sealed"]
+        moved = root / "moved"
+        moved.mkdir()
+        originals["sealed"].rename(moved / "moved.png")
+        old_id = stored("sealed")[0]
+        scan(api, "import", {"path": str(moved), "autoTag": False})
+        assert stored("moved")[0] == old_id
+    with closing(sqlite3.connect(dbpath)) as db:
+        db.execute("delete from pack_meta")
+        db.commit()
+    with run_host(exe, data) as api:
+        assert thumb("moved") == thumb("copy") == before["sealed"]
+        api("admin/thumbs/clear", {"confirmed": True})
+        pid = str(stored("absent")[0])
+        def versions():
+            page = api("photos?limit=96")
+            item = next(i for i in page["items"] if i["id"] == pid)
+            tag = next(t for t in api("tags")["items"] if t["id"] == "retained-tag")
+            folder = next(f for f in api("folders")["items"] if f["label"] == "one")
+            return page["revision"], [i["thumbnailVersion"] for i in (item, api(f"photos/{pid}"), tag, folder)]
+        rev, cached = versions()
+        assert cached == [0] * 4, cached
+        assert api(f"photos/{pid}/thumb") == before["absent"]
+        folder_cover = next(f for f in api("folders")["items"] if f["label"] == "one")["coverId"]
+        assert api(f"photos/{folder_cover}/thumb")
+        assert versions() == (rev, [1] * 4), versions()
         assert query("pragma integrity_check") == [("ok",)]
     data = root / "solo-library"
     dbpath = data / "rust-library.sqlite3"
@@ -191,7 +224,7 @@ def run(exe, root):
         assert api("admin/status")["missingReclaimableBytes"] == 0
         assert api("admin/tasks")["sources"][0]["missingReclaimableCount"] == 0
         assert not list((data / "packs").glob("*.pack"))
-    print("OK: mixed and empty packs, scoped and global cleanup, byte counts, rollback, metadata, rescan, restart")
+    print("OK: mixed and empty packs, scoped and global cleanup, byte counts, rollback, metadata, rescan, archive copy/move, restart")
 
 
 if __name__ == "__main__":

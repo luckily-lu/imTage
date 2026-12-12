@@ -1,7 +1,7 @@
 use crate::import::{file_stamp, verified_source};
 use crate::{stats, store::*};
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as Sql};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-const MAX_BATCH: usize = 8;
+const INITIAL_BATCH: usize = 8;
 const RECYCLE_AFTER: u64 = 2500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,39 +179,16 @@ impl Tagger {
         let new_rev = {
             let mut db = host.db()?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            match (retag_all, source_id) {
-                (false, Some(sid)) => {
-                    tx.prepare_cached(
-                        "update photos set cl_done=0, cl_error='' where archived=0 and missing=0 and recycled=0 and cl_done=-1 and folder in (select id from folders where source=?)",
-                    )?.execute([sid])?;
-                    tx.prepare_cached(
-                        "update folder_stats set pending_count = pending_count + failed_count, failed_count = 0 where failed_count > 0 and folder in (select id from folders where source=?)",
-                    )?.execute([sid])?;
-                }
-                (false, None) => {
-                    tx.prepare_cached(
-                        "update photos set cl_done=0, cl_error='' where archived=0 and missing=0 and recycled=0 and cl_done=-1",
-                    )?.execute([])?;
-                    tx.prepare_cached(
-                        "update folder_stats set pending_count = pending_count + failed_count, failed_count = 0 where failed_count > 0",
-                    )?.execute([])?;
-                }
-                (true, Some(sid)) => {
-                    tx.prepare_cached(
-                        "update photos set cl_done=0, cl_error='', version=version+1 where archived=0 and missing=0 and recycled=0 and folder in (select id from folders where source=?)",
-                    )?.execute([sid])?;
-                    tx.prepare_cached(
-                        "update folder_stats set pending_count = active_count, tagged_count = 0, failed_count = 0 where folder in (select id from folders where source=?)",
-                    )?.execute([sid])?;
-                }
-                (true, None) => {
-                    tx.prepare_cached(
-                        "update photos set cl_done=0, cl_error='', version=version+1 where archived=0 and missing=0 and recycled=0",
-                    )?.execute([])?;
-                    tx.prepare_cached(
-                        "update folder_stats set pending_count = active_count, tagged_count = 0, failed_count = 0",
-                    )?.execute([])?;
-                }
+            let scope = if source_id.is_some() { " and folder in (select id from folders where source=?)" } else { "" };
+            let (photos, folders) = if retag_all {
+                ("update photos set cl_done=0,cl_error='',version=version+1 where archived=0 and missing=0 and recycled=0",
+                 "update folder_stats set pending_count=active_count,tagged_count=0,failed_count=0 where 1")
+            } else {
+                ("update photos set cl_done=0,cl_error='' where archived=0 and missing=0 and recycled=0 and cl_done=-1",
+                 "update folder_stats set pending_count=pending_count+failed_count,failed_count=0 where failed_count>0")
+            };
+            for sql in [photos, folders] {
+                tx.prepare_cached(&format!("{sql}{scope}"))?.execute(params_from_iter(source_id))?;
             }
             let rev = if retag_all { Some(bump(&tx)?) } else { None };
             tx.commit()?;
@@ -235,21 +212,9 @@ impl Tagger {
         self.reset_and_start(host, source_id, true)
     }
 
-    pub fn brief(&self, db: &Connection) -> Result<Value> {
-        let (total, tagged, pending, failed): (i64, i64, i64, i64) = db
-            .prepare_cached(
-                "select coalesce(sum(fs.active_count), 0),
-                        coalesce(sum(fs.tagged_count), 0),
-                        coalesce(sum(fs.pending_count), 0),
-                        coalesce(sum(fs.failed_count), 0)
-                 from folder_stats fs
-                 join folders f on f.id=fs.folder
-                 join sources s on s.id=f.source
-                 where s.removed=0",
-            )?
-            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    pub fn brief(&self, total: i64, tagged: i64, pending: i64, failed: i64) -> Value {
         let s = self.state.lock().unwrap();
-        Ok(json!({
+        json!({
             "state": s.state,
             "userPaused": s.user_paused,
             "workerRunning": s.worker_running,
@@ -257,7 +222,7 @@ impl Tagger {
             "tagged": tagged,
             "pending": pending,
             "failed": failed,
-        }))
+        })
     }
 
     pub fn status(&self, host: &Host) -> Result<Value> {
@@ -456,52 +421,29 @@ struct TagReply {
 
 fn next_batch(host: &Host, scope: TagScope, after_id: i64) -> Result<Vec<QueueRow>> {
     let db = host.read_db()?;
-    let folder_ids: Vec<i64> = match scope {
-        TagScope::AutoSources => db
-            .prepare_cached("select f.id from folders f join sources s on s.id=f.source where s.removed=0 and s.auto_tag=1")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-        TagScope::AllSources => db
-            .prepare_cached("select f.id from folders f join sources s on s.id=f.source where s.removed=0")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-        TagScope::SingleSource(sid) => db
-            .prepare_cached("select f.id from folders f join sources s on s.id=f.source where s.removed=0 and s.id=?")?
-            .query_map([sid], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
+    queued_photos(&db, scope, after_id)
+}
+
+fn queued_photos(db: &Connection, scope: TagScope, after_id: i64) -> Result<Vec<QueueRow>> {
+    let source = match scope {
+        TagScope::SingleSource(id) => Some(id),
+        _ => None,
     };
-    if folder_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let holes = (0..folder_ids.len()).map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!(
+    let mut stmt = db.prepare_cached(
         "select p.id, p.path, p.name,
-                case when f.rel='' then s.label else s.label||'/'||f.rel end,
-                s.id
-         from photos p
-         join folders f on f.id=p.folder
-         join sources s on s.id=f.source
+                case when f.rel='' then s.label else s.label||'/'||f.rel end, s.id
+         from photos p indexed by by_cl_queue
+         join folders f on f.id=p.folder join sources s on s.id=f.source
          where p.archived=0 and p.missing=0 and p.recycled=0 and p.cl_done=0
-           and p.id > ? and p.folder in ({holes})
-         order by p.id asc limit 64"
-    );
-    let query_once = |min_id: i64| -> Result<Vec<QueueRow>> {
-        let mut args = Vec::with_capacity(folder_ids.len() + 1);
-        args.push(Sql::Integer(min_id));
-        args.extend(folder_ids.iter().copied().map(Sql::Integer));
-        let mut stmt = db.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_from_iter(args), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
+           and p.id>?1 and s.removed=0 and (?2=0 or s.auto_tag=1) and (?3 is null or s.id=?3)
+         order by p.id limit 64",
+    )?;
+    let mut query_once = |min_id: i64| -> Result<Vec<QueueRow>> {
+        Ok(stmt
+            .query_map(params![min_id, scope == TagScope::AutoSources, source], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     };
     let rows = query_once(after_id)?;
     if rows.is_empty() && after_id > 0 {
@@ -527,21 +469,19 @@ fn push_error(tagger: &Tagger, id: i64, name: &str, path: &Path, msg: &str) {
 }
 
 fn mark_photo_failed(host: &Host, id: i64, err: &str) {
-    if let Ok(mut db) = host.db() {
-        if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-            let old_s = stats::load_photo_state(&tx, id).ok().flatten();
-            let truncated: String = err.chars().take(400).collect();
-            let updated = tx
-                .prepare_cached("update photos set cl_done=-1, cl_error=? where id=? and cl_done=0")
-                .and_then(|mut s| s.execute(params![truncated, id]))
-                .unwrap_or(0);
-            if updated > 0 {
-                if let Some(o) = old_s {
-                    let mut n = o.clone();
-                    n.cl_done = -1;
-                    let _ = stats::apply_folder_delta(&tx, Some(&o), Some(&n));
-                }
-            }
+    let Ok(mut db) = host.db() else { return };
+    let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else { return };
+    let Ok(Some(old)) = stats::load_photo_state(&tx, id) else { return };
+    if old.cl_done != 0 {
+        return;
+    }
+    let truncated: String = err.chars().take(400).collect();
+    if tx.execute("update photos set cl_done=-1, cl_error=? where id=?", params![truncated, id]).is_ok() {
+        let mut batch = stats::StatsBatch::default();
+        let mut new = old.clone();
+        new.cl_done = -1;
+        batch.edit_folder(Some(&old), Some(&new));
+        if batch.flush(&tx).is_ok() {
             let _ = tx.commit();
         }
     }
@@ -569,10 +509,9 @@ fn filter_needed_ids(host: &Host, ids: &[i64]) -> HashSet<i64> {
     let sql = format!(
         "select id from photos where id in ({holes}) and cl_done=0 and archived=0 and recycled=0 and missing=0"
     );
-    let args: Vec<Sql> = ids.iter().copied().map(Sql::Integer).collect();
-    db.prepare(&sql)
+    db.prepare_cached(&sql)
         .and_then(|mut stmt| {
-            stmt.query_map(params_from_iter(args), |r| r.get::<_, i64>(0))?
+            stmt.query_map(params_from_iter(ids), |r| r.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<HashSet<_>>>()
         })
         .unwrap_or_default()
@@ -631,7 +570,12 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
     let mut worker_verified_stamp: Option<(u64, i64)> = None;
     let mut cold_start = true;
     let mut had_fatal = false;
-    let mut batch_cap = MAX_BATCH;
+    // Keep the first response small, then let TensorRT decode ahead in chunks of eight.
+    let max_batch = match host.tag_backend {
+        TagBackend::TensorRtMixed | TagBackend::TensorRtFp32 => 32,
+        _ => INITIAL_BATCH,
+    };
+    let mut batch_cap = max_batch;
     let mut worker_processed: u64 = 0;
     let mut steady_since_scale: u64 = 0;
     let mut consecutive_crashes: u32 = 0;
@@ -693,10 +637,11 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
                 continue 'outer;
             }
 
-            let (valid, take, started) = if let Some(pending) = in_flight.take() {
-                pending
+            let (valid, take, started, sent) = if let Some((valid, take, started)) = in_flight.take() {
+                (valid, take, started, Ok(()))
             } else {
-                let take = batch_cap.min(batch.len() - offset);
+                let cap = if cold_start { batch_cap.min(INITIAL_BATCH) } else { batch_cap };
+                let take = cap.min(batch.len() - offset);
                 let need_recheck = offset > 0 && host.current_revision() != batch_rev;
                 let (valid, first_current) = prepare_slice(
                     &host,
@@ -746,45 +691,20 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
                 }
                 let req_paths: Vec<&Path> = valid.iter().map(|v| v.path.as_path()).collect();
                 let started = Instant::now();
-                if let Err(e) = worker.as_mut().unwrap().send_batch(&req_paths) {
-                    // Treat write failure identically to worker crash below.
-                    if tagger.stop_requested.load(Ordering::SeqCst) || *host.shutdown.borrow() {
-                        break 'outer;
-                    }
-                    let msg = format!("{e:#}");
-                    drop(worker.take());
-                    tagger.state.lock().unwrap().worker_running = false;
-                    worker_processed = 0;
-                    steady_since_scale = 0;
-                    if valid.len() > 1 {
-                        batch_cap = (valid.len() / 2).max(1);
-                        continue;
-                    }
-                    consecutive_crashes += 1;
-                    if consecutive_crashes == 1 {
-                        continue;
-                    }
-                    let poison = &valid[0];
-                    mark_photo_failed(&host, poison.id, &msg);
-                    push_error(&tagger, poison.id, &poison.name, &poison.path, &msg);
-                    offset += take;
-                    if consecutive_crashes >= 4 {
-                        let mut s = tagger.state.lock().unwrap();
-                        s.last_error = msg;
-                        s.state = "error";
-                        had_fatal = true;
-                        break 'outer;
-                    }
-                    continue;
-                }
-                (valid, take, started)
+                let sent = worker.as_mut().unwrap().send_batch(&req_paths);
+                (valid, take, started, sent)
             };
 
+            // Overlap dictionary parsing with model loading. Browsing alone never needs the CSV.
+            if cold_start && sent.is_ok() {
+                let _ = host.dict();
+            }
             // Pre-stat the next chunk on CPU while the GPU worker processes the current batch.
             let next_offset = offset + take;
-            let can_pipeline = !cold_start
-                && batch_cap == MAX_BATCH
-                && worker_processed + valid.len() as u64 + MAX_BATCH as u64 <= RECYCLE_AFTER
+            let can_pipeline = sent.is_ok()
+                && !cold_start
+                && batch_cap == max_batch
+                && worker_processed + valid.len() as u64 + max_batch as u64 <= RECYCLE_AFTER
                 && next_offset < batch.len()
                 && !tagger.stop_requested.load(Ordering::SeqCst)
                 && !*host.shutdown.borrow();
@@ -803,17 +723,14 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
                 None
             };
 
-            let reply = worker
-                .as_mut()
-                .unwrap()
-                .recv_batch(&host, &tagger.stop_requested);
+            let reply = sent.and_then(|()| worker.as_mut().unwrap().recv_batch(&host, &tagger.stop_requested));
             let elapsed = started.elapsed().as_secs_f64();
 
             let err_msg: String = match reply {
                 Ok(BatchReply {
                     error: None,
                     results: Some(results),
-                }) => {
+                }) if results.len() == valid.len() => {
                     consecutive_crashes = 0;
                     if let Some(stamp) = worker_verified_stamp.take() {
                         *host.verified_model_stamp.lock().unwrap() = Some(stamp);
@@ -896,8 +813,8 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
                         }
                     }
 
-                    if batch_cap < MAX_BATCH && steady_since_scale >= 64 {
-                        batch_cap = (batch_cap * 2).min(MAX_BATCH);
+                    if batch_cap < max_batch && steady_since_scale >= 64 {
+                        batch_cap = (batch_cap * 2).min(max_batch);
                         steady_since_scale = 0;
                     }
                     if in_flight.is_none() && worker_processed >= RECYCLE_AFTER {
@@ -1063,8 +980,7 @@ fn store_batch_results(
     let mut db = host.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut batch_tids: HashMap<String, i64> = HashMap::new();
-    let mut newly_seen: Vec<String> = Vec::new();
-    let mut any_tag_meta_new = false;
+    let mut deferred = stats::StatsBatch::default();
     let mut committed = 0usize;
     let mut item_errors = Vec::new();
     let mut resolved: Vec<(i64, i64)> = Vec::with_capacity(64);
@@ -1082,24 +998,10 @@ fn store_batch_results(
         // Single PK lookup fetches mtime + full PhotoState in one shot.
         let loaded: Option<(i64, stats::PhotoState)> = tx
             .prepare_cached(
-                "select mtime, folder, archived, missing, recycled, favorite, cl_done, imported, thumb_version from photos where id=?",
+                "select id,folder,archived,missing,recycled,favorite,cl_done,imported,thumb_version,mtime
+                 from photos where id=?",
             )?
-            .query_row([item.id], |r| {
-                Ok((
-                    r.get(0)?,
-                    stats::PhotoState {
-                        id: item.id,
-                        folder: r.get(1)?,
-                        archived: r.get(2)?,
-                        missing: r.get(3)?,
-                        recycled: r.get(4)?,
-                        favorite: r.get(5)?,
-                        cl_done: r.get(6)?,
-                        imported: r.get(7)?,
-                        thumb_version: r.get(8)?,
-                    },
-                ))
-            })
+            .query_row([item.id], |r| Ok((r.get(9)?, stats::PhotoState::from_row(r)?)))
             .optional()?;
         let Some((mtime, old_state)) = loaded else {
             continue;
@@ -1138,10 +1040,8 @@ fn store_batch_results(
             let tid = if let Some(&tid) = batch_tids.get(tname) {
                 tid
             } else {
-                let (tid, inserted) = host.register_tag_tracked(&tx, tname, category)?;
+                let (tid, _) = host.register_tag_tracked(&tx, tname, category)?;
                 batch_tids.insert(tname.to_owned(), tid);
-                newly_seen.push(tname.to_owned());
-                any_tag_meta_new |= inserted;
                 tid
             };
             resolved.push((tid, sq));
@@ -1164,29 +1064,49 @@ fn store_batch_results(
 
         let mut new_state = old_state.clone();
         new_state.cl_done = 1;
-        stats::apply_folder_delta(&tx, Some(&old_state), Some(&new_state))?;
+        deferred.edit_folder(Some(&old_state), Some(&new_state));
         if new_state.is_visible() {
             let new_eff = stats::load_effective_photo_tags(&tx, item.id)?;
-            stats::apply_photo_tag_diff(host, &tx, &new_state, &old_eff, &new_eff)?;
+            deferred.edit_photo(host, &tx, &new_state, &old_eff, &new_eff)?;
         }
         committed += 1;
     }
 
+    deferred.flush(&tx)?;
     let new_rev = if committed > 0 {
         Some(bump(&tx)?)
     } else {
         None
     };
     tx.commit()?;
-    if !newly_seen.is_empty() {
-        let _ = host.cache_tags_from_db(&db, &newly_seen);
-    }
-    drop(db);
     if let Some(rev) = new_rev {
         host.note_change(rev, true, false);
     }
-    if any_tag_meta_new {
-        host.note_tag_meta_change();
+    if !batch_tids.is_empty() {
+        let _ = host.cache_tags_from_db(&db, &batch_tids.into_keys().collect::<Vec<_>>());
     }
+    drop(db);
     Ok((committed, item_errors))
+}
+
+#[test]
+fn queue_wraps_and_obeys_source_flags_with_many_folders() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(include_str!("schema.sql"))?;
+    db.execute_batch(
+        "insert into sources(id,path,label,auto_tag,auto_vector,removed) values
+         (1,'a','A',1,0,0),(2,'b','B',0,0,0),(3,'c','C',1,0,1);
+         with recursive ids(i) as (values(1) union all select i+1 from ids where i<33000)
+         insert into folders select i,case when i<4 then i else 1 end,cast(i as text) from ids;
+         insert into photos(id,folder,path,name,width,height,bytes,format,mtime,imported,missing)
+         select id,id,rel,rel,1,1,1,'jpg',1,1,id=4 from folders where id<=5;",
+    )?;
+    let ids = |scope, after| -> Result<Vec<i64>> {
+        Ok(queued_photos(&db, scope, after)?.into_iter().map(|r| r.0).collect())
+    };
+    assert_eq!(ids(TagScope::AutoSources, 0)?, [1, 5]);
+    assert_eq!(ids(TagScope::AllSources, 1)?, [2, 5]);
+    assert_eq!(ids(TagScope::SingleSource(2), 5)?, [2]);
+    assert!(ids(TagScope::SingleSource(3), 0)?.is_empty());
+    Ok(())
 }

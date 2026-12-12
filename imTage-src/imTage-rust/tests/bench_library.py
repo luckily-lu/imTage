@@ -5,6 +5,7 @@ import math
 import sqlite3
 import statistics
 import time
+import uuid
 from http.client import HTTPConnection
 from pathlib import Path
 from urllib.parse import urlencode
@@ -47,6 +48,10 @@ def main():
         ("favorites", "/v1/photos", {"favorites": "true", "limit": 96}),
         ("large folder", "/v1/photos", {"folder": folder, "limit": 96}),
         ("trash", "/v1/photos", {"trash": "true", "limit": 96}),
+        ("common filename", "/v1/photos", lambda i: {"q": ".jpg", "limit": 96 + i % 155}),
+        ("random favorites", "/v1/photos", lambda i: {
+            "favorites": "true", "sort": "random", "seed": f"benchmark{i}", "limit": 96}),
+        ("tag intersection count", "/v1/photos/count", {"include": ",".join(popular)}),
         ("filename miss", "/v1/photos", {"q": "zzimtagebaselinemissingzz", "limit": 96}),
         ("two-character miss", "/v1/photos", {"q": "氙氚", "limit": 96}),
         ("two popular tags", "/v1/photos", {"include": ",".join(popular), "sort": "fit", "limit": 96}),
@@ -60,9 +65,12 @@ def main():
     report = {}
     for name, path, query in scenarios:
         times = []
-        for _ in range(args.runs):
+        for i in range(args.runs):
+            params = dict(query(i) if callable(query) else query)
+            if path in ("/v1/photos", "/v1/photos/count", "/v1/tags"):
+                params["requestId"] = uuid.uuid4().hex
             start = time.perf_counter()
-            result = get(path, **query)
+            result = get(path, **params)
             times.append((time.perf_counter() - start) * 1000)
             ids = [i["id"] for i in result.get("items", [])]
             if len(set(ids)) != len(ids):

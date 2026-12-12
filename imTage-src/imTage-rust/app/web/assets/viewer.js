@@ -33,7 +33,7 @@
     let progressAnim = null, playCycleStart = 0, playCycleMs = 0, consecutivePlayErrors = 0;
     let pendingTarget = null, navDir = 0, confirmDialogOpen = false, panelConfirmClose = null;
     let sessionZoom = { mode: "fit", scale: 1 };
-    let loadMore = options.loadMore, moreRequest, busy = false;
+    let loadMore = options.loadMore, moreRequest, loadedIds, busy = false;
     let loadPrevious, previousRequest;
     let sequence = new AbortController(), refreshing, refreshFailed = false, tagWrite;
     let lastTagsKey = "";
@@ -63,14 +63,14 @@
         if (!isUrlInStage(url)) { URL.revokeObjectURL(url); deferredRevokeUrls.delete(url); }
       }
     }
-    function decodeImageElement(img) {
-      const loadDone = (img.complete && img.naturalWidth > 0)
-        ? Promise.resolve()
-        : new Promise((resolve, reject) => {
-            img.addEventListener("load", resolve, { once: true });
-            img.addEventListener("error", () => reject(new Error("decode_error")), { once: true });
-          });
-      return loadDone.then(() => typeof img.decode === "function" ? img.decode().catch(() => {}) : undefined);
+    async function decodeImageElement(img) {
+      if (typeof img.decode === "function") {
+        try { await img.decode(); return; } catch {}
+      }
+      if (!img.complete) await new Promise(resolve => {
+        img.onload = img.onerror = () => { img.onload = img.onerror = null; resolve(); };
+      });
+      if (!img.naturalWidth) throw new Error("decode_error");
     }
     function touchImageCache(key, entry) {
       imageCache.delete(key);
@@ -126,7 +126,6 @@
             probe.src = blobUrl;
             await decodeImageElement(probe);
             if (ctrl.signal.aborted || currentSession !== session) {
-              URL.revokeObjectURL(blobUrl);
               throw Object.assign(new Error("Aborted"), { name: "AbortError" });
             }
             // Retain the already-decoded HTMLImageElement so mounting onto stage skips a duplicate full-res decode.
@@ -147,39 +146,20 @@
         shared = entryTask;
       }
       shared.refs++;
-      if (!signal) {
-        return shared.promise.finally(() => { shared.refs = Math.max(0, shared.refs - 1); });
-      }
       return new Promise((resolve, reject) => {
-        let detached = false;
-        const onAbort = () => {
-          if (detached) return;
-          detached = true;
+        const finish = (done, value) => {
+          if (!signal) return;
           signal.removeEventListener("abort", onAbort);
-          shared.refs = Math.max(0, shared.refs - 1);
-          if (shared.refs === 0 && !shared.settled) {
+          signal = null;
+          if (--shared.refs === 0 && !shared.settled) {
             if (inflightOriginals.get(key) === shared) inflightOriginals.delete(key);
             shared.ctrl.abort();
           }
-          reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          done(value);
         };
-        signal.addEventListener("abort", onAbort, { once: true });
-        shared.promise.then(
-          val => {
-            if (detached) return;
-            detached = true;
-            signal.removeEventListener("abort", onAbort);
-            shared.refs = Math.max(0, shared.refs - 1);
-            resolve(val);
-          },
-          err => {
-            if (detached) return;
-            detached = true;
-            signal.removeEventListener("abort", onAbort);
-            shared.refs = Math.max(0, shared.refs - 1);
-            reject(err);
-          }
-        );
+        const onAbort = () => finish(reject, new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, {once:true});
+        shared.promise.then(value => finish(resolve, value), error => finish(reject, error));
       });
     }
     function scheduleNeighborPreload(centerIndex) {
@@ -207,7 +187,7 @@
             if (prefetchControllers.get(key) === ctrl) prefetchControllers.delete(key);
           });
         }
-      }, 60);
+      }, 0);
     }
     function releaseOriginals(all = false) {
       clearTimeout(draftTimer);
@@ -332,10 +312,14 @@
       if (!loadMore) return;
       const {signal} = sequence;
       if (!moreRequest) moreRequest = (async () => {
-        const rows = await loadMore(items, signal);
+        const ids = loadedIds ??= new Set(items.map(item => item.id));
+        const rows = await loadMore(items, signal, ids);
         if (signal.aborted) return;
-        const ids = new Set(items.map(item => item.id));
-        items.push(...rows.filter(item => !ids.has(item.id)));
+        for (const row of rows) {
+          if (ids.has(row.id)) continue;
+          ids.add(row.id);
+          items.push(row);
+        }
         if (!rows.length) loadMore = undefined;
         renderTitle();
         renderFilm();
@@ -367,7 +351,7 @@
       }
       if (pendingTarget !== null) pendingTarget = -1;
       items = []; index = -1; totalCount = null;
-      loadMore = moreRequest = undefined;
+      loadMore = moreRequest = loadedIds = undefined;
       loadPrevious = previousRequest = undefined;
       refreshFailed = false;
       clearTimeout(timer);
@@ -1514,6 +1498,7 @@
               if (signal.aborted) return;
               const current = photo(), pending = items[pendingTarget];
               items.unshift(...page.rows);
+              if (loadedIds) for (const row of page.rows) loadedIds.add(row.id);
               index = items.indexOf(current);
               if (pending) pendingTarget = items.indexOf(pending);
               if (!page.hasPrevious) loadPrevious = undefined;
@@ -1590,6 +1575,7 @@
       const pending = pendingTarget === null ? null : items[pendingTarget];
       if (target >= 0) {
         items.splice(target, 1);
+        loadedIds?.delete(item.id);
         if (typeof totalCount === "number") totalCount = Math.max(items.length, totalCount - 1);
       }
       if (!items.length) { dismiss(); return; }

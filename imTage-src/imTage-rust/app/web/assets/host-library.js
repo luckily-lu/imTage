@@ -47,6 +47,10 @@
       return {type:'photos', params, shuffle:params.sort==='random'?state.randomSeed:''};
     }
     if (state.page === 'folders') return {type:'folders', params};
+    return {type:'tags', params:tagParams(state, params)};
+  }
+
+  function tagParams(state, params = {}) {
     if (state.scopeFolder) params.folder = state.scopeFolder;
     if (state.savedTags) params.bookmarked = 'true';
     if (!state.savedTags && state.categoryPath[0]) params.category = state.categoryPath[0];
@@ -54,7 +58,7 @@
     params.sort = state.tagSort === 'name' ? 'name' : 'count';
     params.limit = '240';
     params.offset = '0';
-    return {type:'tags', params};
+    return params;
   }
 
   function create(onChange, visibleWallRows = () => 0, onCountChange = onChange) {
@@ -97,8 +101,7 @@
       if (scope.done) return;
       // The reader keeps its opening query even if the wall changes or evicts it.
       const page = {params:scope.params, cursor:scope.cursor, seed:scope.seed, revision:scope.revision};
-      return async (known, signal) => {
-        const ids = new Set(known.map(item => item.id));
+      return async (known, signal, ids = new Set(known.map(item => item.id))) => {
         while (!page.done) {
           const nextPage = {...page};
           const {result, restarted} = await photoPage(nextPage, signal);
@@ -189,7 +192,7 @@
       scope.totalCountLoading = true;
       const onScopeAbort = () => ctrl.abort();
       scope.abort.signal.addEventListener('abort', onScopeAbort, {once: true});
-      countPhotos(countParamsOf(scope.params), ctrl.signal).then(res => {
+      countPhotos(scope.params, ctrl.signal).then(res => {
         if (ctrl.signal.aborted || scope.abort.signal.aborted) return;
         const n = Number(res?.count);
         if (Number.isFinite(n)) scope.totalCount = n;
@@ -210,8 +213,12 @@
       async function read() {
         if (scope.type === 'photos') {
           const {result, restarted} = await photoPage(scope, scope.abort.signal);
-          if (restarted) scope.rows.length = 0;
-          const added = result.items.map(row => photo(row, scope.records.get(row.id)));
+          if (restarted) {
+            scope.rows = [];
+            scope.records.clear();
+            if (!scope.done && active === scope) fetchTotalCount(scope);
+          }
+          const added = result.items.map(row => photo(row, scope.records.get(row.id) || scope.prior?.get(row.id)));
           added.forEach(row => scope.records.set(row.id, row));
           scope.rows.push(...added);
           scope.revision = result.revision;
@@ -281,7 +288,7 @@
       active = scope;
       scopes.set(scope.id, scope);
       if (scope.type === 'photos') fetchTotalCount(scope);
-      const fresh = {...scope, rows:[], records:new Map(previous.records), loading:null, cursor:null, done:false, error:'', countAbort:null};
+      const fresh = {...scope, rows:[], records:new Map(), prior:previous.records, loading:null, cursor:null, done:false, error:'', countAbort:null};
       const previousTagCount = previous.type === 'tags' ? (previous.catalog?.items?.length || 0) : 0;
       scope.loading = (async () => {
         do {
@@ -414,7 +421,7 @@
           catalog.items.push(tag);
         }
       }
-      catalog.hasMore = Boolean(result.hasMore);
+      catalog.hasMore = Boolean(result.hasMore && catalog.items.length > start);
       catalog.total = result.total ?? catalog.items.length;
       return catalog.items.length - start;
     }
@@ -430,12 +437,8 @@
       return scope.loadingMore;
     }
 
-    async function countPhotos(params = {}, signal) {
-      const clean = {};
-      for (const [k, v] of Object.entries(params)) {
-        if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
-      }
-      return json(endpoint('/v1/photos/count', clean), {signal});
+    function countPhotos(params, signal) {
+      return json(endpoint('/v1/photos/count', countParamsOf(params)), {signal});
     }
 
     function hasCached(state, grid) {
@@ -447,5 +450,5 @@
     return { ensure, hasCached, refreshAfter, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current: () => active };
   }
 
-  window.HostLibrary = {create, json, thumbnail, preview, key, endpoint};
+  window.HostLibrary = {create, json, thumbnail, preview, key, endpoint, tagParams};
 })();

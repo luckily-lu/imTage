@@ -3,16 +3,22 @@ name = "imtage-host"
 version = "1.1.6"
 edition = "2024"
 
+[features]
+rtx4070s = []
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
 csv = "1.3"
+form_urlencoded = "1"
+hashlink = "0.9"
 hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server","http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 image = { version = "0.25", default-features = false, features = ["jpeg","png"] }
+memchr = "2"
 rand = "0.9"
 rcgen = { version = "0.13", default-features = false, features = ["ring","crypto"] }
 rusqlite = { version = "0.32", features = ["bundled", "hooks"] }

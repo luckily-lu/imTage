@@ -1,7 +1,7 @@
 use crate::store::Host;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[inline]
 pub fn score_to_q(score: f64) -> i64 {
@@ -27,63 +27,60 @@ pub struct PhotoState {
 }
 
 impl PhotoState {
+    pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            folder: r.get(1)?,
+            archived: r.get(2)?,
+            missing: r.get(3)?,
+            recycled: r.get(4)?,
+            favorite: r.get(5)?,
+            cl_done: r.get(6)?,
+            imported: r.get(7)?,
+            thumb_version: r.get(8)?,
+        })
+    }
+
     #[inline]
     pub fn is_visible(&self) -> bool {
         self.archived == 0 && self.missing == 0 && self.recycled == 0
     }
 
-    pub(crate) fn counts(&self) -> FolderDelta {
-        let vis = self.is_visible();
-        FolderDelta {
-            active: i64::from(vis),
-            trash: i64::from(self.archived == 0 && self.missing == 0 && self.recycled > 0),
-            missing: i64::from(self.archived == 0 && self.missing == 1),
-            archived: i64::from(self.archived == 1),
-            archived_tagged: i64::from(self.archived == 1 && self.cl_done == 1),
-            archived_fav: i64::from(self.archived == 1 && self.favorite == 1),
-            tagged: i64::from(vis && self.cl_done == 1),
-            pending: i64::from(vis && self.cl_done == 0),
-            failed: i64::from(vis && self.cl_done == -1),
-        }
+    fn folder_cover(&self) -> Option<(i64, i64, i64, i64)> {
+        self.is_visible().then_some((self.folder, self.imported, self.id, self.thumb_version))
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct FolderDelta {
-    pub active: i64,
-    pub trash: i64,
-    pub missing: i64,
-    pub archived: i64,
-    pub archived_tagged: i64,
-    pub archived_fav: i64,
-    pub tagged: i64,
-    pub pending: i64,
-    pub failed: i64,
+#[derive(Default, PartialEq)]
+struct FolderDelta {
+    active: i64,
+    trash: i64,
+    missing: i64,
+    archived: i64,
+    archived_tagged: i64,
+    archived_fav: i64,
+    tagged: i64,
+    pending: i64,
+    failed: i64,
+    cover_changed: bool,
 }
 
 impl FolderDelta {
-    pub(crate) fn add_assign(&mut self, rhs: FolderDelta, sign: i64) {
-        self.active += sign * rhs.active;
-        self.trash += sign * rhs.trash;
-        self.missing += sign * rhs.missing;
-        self.archived += sign * rhs.archived;
-        self.archived_tagged += sign * rhs.archived_tagged;
-        self.archived_fav += sign * rhs.archived_fav;
-        self.tagged += sign * rhs.tagged;
-        self.pending += sign * rhs.pending;
-        self.failed += sign * rhs.failed;
-    }
-
-    pub(crate) fn is_zero(&self) -> bool {
-        self.active == 0
-            && self.trash == 0
-            && self.missing == 0
-            && self.archived == 0
-            && self.archived_tagged == 0
-            && self.archived_fav == 0
-            && self.tagged == 0
-            && self.pending == 0
-            && self.failed == 0
+    fn adjust(&mut self, p: &PhotoState, sign: i64) {
+        if p.archived == 1 {
+            self.archived += sign;
+            self.archived_tagged += sign * i64::from(p.cl_done == 1);
+            self.archived_fav += sign * i64::from(p.favorite == 1);
+        } else if p.missing == 1 {
+            self.missing += sign;
+        } else if p.recycled > 0 {
+            self.trash += sign;
+        } else if p.is_visible() {
+            self.active += sign;
+            self.tagged += sign * i64::from(p.cl_done == 1);
+            self.pending += sign * i64::from(p.cl_done == 0);
+            self.failed += sign * i64::from(p.cl_done == -1);
+        }
     }
 }
 
@@ -93,19 +90,7 @@ pub fn load_photo_state(tx: &Connection, id: i64) -> Result<Option<PhotoState>> 
             "select id, folder, archived, missing, recycled, favorite, cl_done, imported, thumb_version
              from photos where id=?",
         )?
-        .query_row([id], |r| {
-            Ok(PhotoState {
-                id: r.get(0)?,
-                folder: r.get(1)?,
-                archived: r.get(2)?,
-                missing: r.get(3)?,
-                recycled: r.get(4)?,
-                favorite: r.get(5)?,
-                cl_done: r.get(6)?,
-                imported: r.get(7)?,
-                thumb_version: r.get(8)?,
-            })
-        })
+        .query_row([id], PhotoState::from_row)
         .optional()?)
 }
 
@@ -116,8 +101,8 @@ pub fn ensure_folder_stats_row(tx: &Connection, folder: i64) -> Result<()> {
 }
 
 fn update_folder_delta_row(tx: &Connection, folder: i64, d: FolderDelta) -> Result<()> {
-    ensure_folder_stats_row(tx, folder)?;
-    if !d.is_zero() {
+    if d != FolderDelta::default() {
+        ensure_folder_stats_row(tx, folder)?;
         tx.prepare_cached(
             "update folder_stats set
                 active_count = max(0, active_count + ?1),
@@ -143,153 +128,146 @@ fn update_folder_delta_row(tx: &Connection, folder: i64, d: FolderDelta) -> Resu
             d.failed,
             folder,
         ])?;
+        if d.cover_changed {
+            recompute_folder_cover(tx, folder)?;
+        }
     }
     Ok(())
 }
 
-pub fn recompute_folder_cover(tx: &Connection, folder: i64) -> Result<()> {
-    ensure_folder_stats_row(tx, folder)?;
-    let cover: Option<(i64, i64, i64)> = tx
+fn recompute_folder_cover(tx: &Connection, folder: i64) -> Result<()> {
+    let (id, imported, thumb): (Option<i64>, i64, i64) = tx
         .prepare_cached(
-            "select id, imported, thumb_version
-             from photos
+            "select id, imported, thumb_version from photos
              where folder=? and archived=0 and recycled=0 and missing=0 and thumb_version>0
              order by imported desc, id desc limit 1",
         )?
         .query_row([folder], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-    match cover {
-        Some((pid, imported, thumb)) => {
-            tx.prepare_cached(
-                "update folder_stats set cover_photo=?, cover_imported=?, cover_thumb=? where folder=?",
-            )?
-            .execute(params![pid, imported, thumb, folder])?;
+        .optional()?.unwrap_or_default();
+    tx.prepare_cached("update folder_stats set cover_photo=?, cover_imported=?, cover_thumb=? where folder=?")?
+        .execute(params![id, imported, thumb, folder])?;
+    Ok(())
+}
+
+type Cover = (i64, i64, i64); // weight, imported, photo
+
+#[derive(Default)]
+struct TagDelta {
+    count: i64,
+    best: Option<Cover>,
+    demoted: Vec<i64>,
+}
+
+impl TagDelta {
+    fn observe(&mut self, p: &PhotoState, old: Option<i64>, new: Option<i64>) {
+        self.count += i64::from(new.is_some()) - i64::from(old.is_some());
+        let eligible = new.filter(|_| p.thumb_version > 0);
+        if eligible < old {
+            self.demoted.push(p.id);
         }
-        None => {
-            tx.prepare_cached(
-                "update folder_stats set cover_photo=null, cover_imported=0, cover_thumb=0 where folder=?",
-            )?
-            .execute([folder])?;
+        if let Some(weight) = eligible {
+            self.best = self.best.max(Some((weight, p.imported, p.id)));
         }
     }
-    Ok(())
+
+    fn cover(&self, current: Option<Cover>) -> CoverOp {
+        if let Some(best) = self.best.filter(|&b| Some(b) > current)
+            && !self.demoted.contains(&best.2)
+        {
+            return CoverOp::Replace(best);
+        }
+        if current.is_some_and(|c| self.demoted.contains(&c.2))
+            || self.best.is_some_and(|b| self.demoted.contains(&b.2))
+        {
+            return CoverOp::Recompute;
+        }
+        CoverOp::Keep
+    }
+}
+
+enum CoverOp {
+    Keep,
+    Recompute,
+    Replace(Cover),
+}
+
+fn current_cover(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Cover>> {
+    let photo: Option<i64> = row.get(2)?;
+    photo.map(|id| Ok((row.get(0)?, row.get(1)?, id))).transpose()
 }
 
 #[derive(Default)]
-pub struct DeferredCovers {
-    pub tids: HashSet<i64>,
-    pub cats: HashSet<(String, String)>,
-    pub folders: HashSet<i64>,
+pub struct StatsBatch {
+    tags: HashMap<i64, TagDelta>,
+    categories: HashMap<(String, String), TagDelta>,
+    folders: HashMap<i64, FolderDelta>,
 }
 
-impl DeferredCovers {
-    pub fn flush(&mut self, tx: &Connection) -> Result<()> {
-        for folder in self.folders.drain() {
-            recompute_folder_cover(tx, folder)?;
+impl StatsBatch {
+    // Only the final counts and covers are visible when the surrounding transaction commits.
+    pub fn flush(self, tx: &Connection) -> Result<()> {
+        for (folder, delta) in self.folders {
+            update_folder_delta_row(tx, folder, delta)?;
         }
-        for tid in self.tids.drain() {
-            recompute_tag_cover(tx, tid)?;
-        }
-        for (cat, sub) in self.cats.drain() {
-            recompute_category_cover(tx, &cat, &sub)?;
-        }
-        Ok(())
-    }
-}
-
-pub fn apply_folder_delta(
-    tx: &Connection,
-    old: Option<&PhotoState>,
-    new: Option<&PhotoState>,
-) -> Result<()> {
-    apply_folder_delta_deferred(tx, old, new, None)
-}
-
-pub fn apply_folder_delta_deferred(
-    tx: &Connection,
-    old: Option<&PhotoState>,
-    new: Option<&PhotoState>,
-    defer: Option<&mut DeferredCovers>,
-) -> Result<()> {
-    match (old, new) {
-        (Some(o), Some(n)) if o.folder == n.folder => {
-            let mut d = FolderDelta::default();
-            d.add_assign(o.counts(), -1);
-            d.add_assign(n.counts(), 1);
-            update_folder_delta_row(tx, o.folder, d)?;
-        }
-        _ => {
-            if let Some(o) = old {
-                let mut d = FolderDelta::default();
-                d.add_assign(o.counts(), -1);
-                update_folder_delta_row(tx, o.folder, d)?;
-            }
-            if let Some(n) = new {
-                update_folder_delta_row(tx, n.folder, n.counts())?;
-            }
-        }
-    }
-
-    let cover_unchanged = matches!(
-        (old, new),
-        (Some(o), Some(n))
-            if o.folder == n.folder
-                && o.is_visible() == n.is_visible()
-                && o.thumb_version == n.thumb_version
-                && o.imported == n.imported
-    );
-    if cover_unchanged {
-        return Ok(());
-    }
-
-    if let Some(o) = old {
-        let need_recompute = match new {
-            None => true,
-            Some(n) => !n.is_visible() || n.folder != o.folder || n.thumb_version <= 0,
-        };
-        if need_recompute {
-            let cur_cover: Option<i64> = tx
-                .prepare_cached("select cover_photo from folder_stats where folder=?")?
-                .query_row([o.folder], |r| r.get(0))
-                .optional()?
-                .flatten();
-            if cur_cover == Some(o.id) {
-                if let Some(d) = defer {
-                    d.folders.insert(o.folder);
-                } else {
-                    recompute_folder_cover(tx, o.folder)?;
+        if !self.tags.is_empty() {
+            let mut update = tx.prepare_cached(
+                "insert into tag_stats(tid,photo_count) values(?1,max(0,?2))
+                 on conflict(tid) do update set photo_count=max(0,photo_count+?2)
+                 returning cover_weight_q,cover_imported,cover_photo",
+            )?;
+            for (tid, delta) in self.tags {
+                let current = update.query_row(params![tid, delta.count], current_cover)?;
+                match delta.cover(current) {
+                    CoverOp::Keep => {}
+                    CoverOp::Recompute => recompute_tag_cover(tx, tid)?,
+                    CoverOp::Replace((weight, imported, id)) => {
+                        tx.prepare_cached("update tag_stats set cover_photo=?, cover_weight_q=?, cover_imported=? where tid=?")?
+                            .execute(params![id, weight, imported, tid])?;
+                    }
                 }
             }
         }
+        // A category's best photo is derived from its tags, so finish all tags first.
+        if !self.categories.is_empty() {
+            let mut update = tx.prepare_cached(
+                "insert into category_stats(cat,sub,photo_count) values(?1,?2,max(0,?3))
+                 on conflict(cat,sub) do update set photo_count=max(0,photo_count+?3)
+                 returning cover_weight_q,cover_imported,cover_photo",
+            )?;
+            for ((cat, sub), delta) in self.categories {
+                let current = update.query_row(params![cat, sub, delta.count], current_cover)?;
+                match delta.cover(current) {
+                    CoverOp::Keep => {}
+                    CoverOp::Recompute => recompute_category_cover(tx, &cat, &sub)?,
+                    CoverOp::Replace((weight, imported, id)) => {
+                        tx.prepare_cached(
+                            "update category_stats set cover_photo=?, cover_weight_q=?, cover_imported=? where cat=? and sub=?",
+                        )?.execute(params![id, weight, imported, cat, sub])?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
-    if let Some(n) = new.filter(|p| p.is_visible() && p.thumb_version > 0) {
-        tx.prepare_cached(
-            "update folder_stats set cover_photo=?1, cover_imported=?2, cover_thumb=?3 where folder=?4
-             and (cover_photo is null or cover_photo=?1 or (cover_imported,cover_photo)<(?2,?1))",
-        )?
-        .execute(params![n.id, n.imported, n.thumb_version, n.folder])?;
-    }
-    Ok(())
-}
-
-/// Applies aggregated folder count deltas and cover updates for a batch of newly inserted visible photos.
-pub fn apply_fresh_folder_batch(
-    tx: &Connection,
-    counts: &HashMap<i64, (i64, (i64, i64, i64))>, // folder -> (count, (imported, id, thumb_ver))
-) -> Result<()> {
-    for (&folder, &(cnt, (imported, id, thumb))) in counts {
-        let d = FolderDelta { active: cnt, pending: cnt, ..Default::default() };
-        update_folder_delta_row(tx, folder, d)?;
-        if thumb > 0 {
-            tx.prepare_cached(
-                "update folder_stats set cover_photo=?1, cover_imported=?2, cover_thumb=?3 where folder=?4
-                 and (cover_photo is null or cover_photo=?1 or (cover_imported,cover_photo)<(?2,?1))",
-            )?
-            .execute(params![id, imported, thumb, folder])?;
+    // The partial by_active_folder_cover index gives the final cover in one seek per folder.
+    pub fn edit_folder(&mut self, old: Option<&PhotoState>, new: Option<&PhotoState>) {
+        let changed = old.and_then(PhotoState::folder_cover) != new.and_then(PhotoState::folder_cover);
+        for (photo, sign) in [(old, -1), (new, 1)] {
+            if let Some(p) = photo {
+                let d = self.folders.entry(p.folder).or_default();
+                d.adjust(p, sign);
+                d.cover_changed |= changed;
+            }
         }
     }
-    Ok(())
+
+    pub fn add_fresh(&mut self, folder: i64) {
+        let d = self.folders.entry(folder).or_default();
+        d.active += 1;
+        d.pending += 1;
+        d.cover_changed = true;
+    }
 }
 
 pub fn load_effective_photo_tags(tx: &Connection, photo_id: i64) -> Result<Vec<(i64, i64)>> {
@@ -305,7 +283,7 @@ pub fn load_effective_photo_tags(tx: &Connection, photo_id: i64) -> Result<Vec<(
 }
 
 pub fn recompute_tag_cover(tx: &Connection, tid: i64) -> Result<()> {
-    let best: Option<(i64, i64, i64)> = tx
+    let (id, weight, imported): (Option<i64>, i64, i64) = tx
         .prepare_cached(
             "select a.photo, a.weight_q, p.imported
              from assignments a cross join photos p on p.id=a.photo
@@ -314,62 +292,27 @@ pub fn recompute_tag_cover(tx: &Connection, tid: i64) -> Result<()> {
              order by a.weight_q desc, p.imported desc, a.photo desc limit 1",
         )?
         .query_row([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-    match best {
-        Some((pid, wq, imp)) => {
-            tx.prepare_cached(
-                "update tag_stats set cover_photo=?, cover_weight_q=?, cover_imported=? where tid=?",
-            )?
-            .execute(params![pid, wq, imp, tid])?;
-        }
-        None => {
-            tx.prepare_cached(
-                "update tag_stats set cover_photo=null, cover_weight_q=0, cover_imported=0 where tid=?",
-            )?
-            .execute([tid])?;
-        }
-    }
+        .optional()?.unwrap_or_default();
+    tx.prepare_cached("update tag_stats set cover_photo=?, cover_weight_q=?, cover_imported=? where tid=?")?
+        .execute(params![id, weight, imported, tid])?;
     Ok(())
 }
 
 pub fn recompute_category_cover(tx: &Connection, cat: &str, sub: &str) -> Result<()> {
-    let best: Option<(i64, i64, i64)> = if sub.is_empty() {
-        tx.prepare_cached(
+    let (id, weight, imported): (Option<i64>, i64, i64) = tx
+        .prepare_cached(
             "select ts.cover_photo, ts.cover_weight_q, ts.cover_imported
              from tag_stats ts
              cross join tags t on t.tid=ts.tid
              cross join categories c on c.tid=ts.tid
-             where ts.cover_photo is not null and t.hidden=0 and c.cat=?
-             order by ts.cover_weight_q desc, ts.cover_imported desc, ts.cover_photo desc limit 1",
-        )?
-        .query_row([cat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?
-    } else {
-        tx.prepare_cached(
-            "select ts.cover_photo, ts.cover_weight_q, ts.cover_imported
-             from tag_stats ts
-             cross join tags t on t.tid=ts.tid
-             cross join categories c on c.tid=ts.tid
-             where ts.cover_photo is not null and t.hidden=0 and c.cat=? and c.sub=?
+             where ts.cover_photo is not null and t.hidden=0 and c.cat=?1 and (?2='' or c.sub=?2)
              order by ts.cover_weight_q desc, ts.cover_imported desc, ts.cover_photo desc limit 1",
         )?
         .query_row(params![cat, sub], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?
-    };
-    match best {
-        Some((pid, wq, imp)) => {
-            tx.prepare_cached(
-                "update category_stats set cover_photo=?, cover_weight_q=?, cover_imported=? where cat=? and sub=?",
-            )?
-            .execute(params![pid, wq, imp, cat, sub])?;
-        }
-        None => {
-            tx.prepare_cached(
-                "update category_stats set cover_photo=null, cover_weight_q=0, cover_imported=0 where cat=? and sub=?",
-            )?
-            .execute(params![cat, sub])?;
-        }
-    }
+        .optional()?.unwrap_or_default();
+    tx.prepare_cached(
+        "update category_stats set cover_photo=?, cover_weight_q=?, cover_imported=? where cat=? and sub=?",
+    )?.execute(params![id, weight, imported, cat, sub])?;
     Ok(())
 }
 
@@ -379,271 +322,112 @@ fn category_weights(
     tags: &[(i64, i64)],
 ) -> Result<HashMap<(String, String), i64>> {
     let mut weights: HashMap<_, i64> = HashMap::with_capacity(tags.len().min(64));
-    let mut misses: Vec<(i64, i64)> = Vec::new();
+    let mut observe = |cats: &[(String, String)], weight: i64| {
+        for (cat, sub) in cats {
+            for key in [(cat.clone(), String::new()), (cat.clone(), sub.clone())] {
+                weights.entry(key).and_modify(|w| *w = (*w).max(weight)).or_insert(weight);
+            }
+        }
+    };
+    let mut misses = Vec::new();
     {
         let cache = host.tid_cats.read().unwrap();
         for &(tid, weight) in tags {
             if let Some(cats) = cache.get(&tid) {
-                for (cat, sub) in cats.iter() {
-                    for key in [(cat.clone(), String::new()), (cat.clone(), sub.clone())] {
-                        weights
-                            .entry(key)
-                            .and_modify(|w| *w = (*w).max(weight))
-                            .or_insert(weight);
-                    }
-                }
+                observe(cats, weight);
             } else {
                 misses.push((tid, weight));
             }
         }
     }
     for (tid, weight) in misses {
-        for (cat, sub) in host.categories_for_tid(tx, tid)?.iter() {
-            for key in [(cat.clone(), String::new()), (cat.clone(), sub.clone())] {
-                weights
-                    .entry(key)
-                    .and_modify(|w| *w = (*w).max(weight))
-                    .or_insert(weight);
-            }
-        }
+        observe(&host.categories_for_tid(tx, tid)?, weight);
     }
     Ok(weights)
 }
 
-enum CoverOp {
-    Keep,
-    Recompute,
-    UpdateWeight(i64),
-    Replace,
-}
-
-fn decide_cover_op(
-    photo: &PhotoState,
-    cur: (Option<i64>, i64, i64),
-    old_wq: Option<i64>,
-    new_wq: Option<i64>,
-) -> CoverOp {
-    match new_wq {
-        None => if cur.0 == Some(photo.id) { CoverOp::Recompute } else { CoverOp::Keep },
-        Some(_) if photo.thumb_version <= 0 => {
-            if cur.0 == Some(photo.id) { CoverOp::Recompute } else { CoverOp::Keep }
+impl StatsBatch {
+    // Single-tag edits need only the maximum weight among the other tags on this photo
+    // in each affected category. Resolve all SQL before recording a savepoint's changes.
+    pub fn edit_tag(
+        &mut self, host: &Host, tx: &Connection, photo: &PhotoState,
+        tid: i64, old: Option<i64>, new: Option<i64>,
+    ) -> Result<()> {
+        if old == new || !photo.is_visible() {
+            return Ok(());
         }
-        Some(nwq) if cur.0 == Some(photo.id) => {
-            if nwq < old_wq.unwrap_or(0) {
-                CoverOp::Recompute
-            } else if nwq != cur.1 {
-                CoverOp::UpdateWeight(nwq)
-            } else {
-                CoverOp::Keep
+        let hidden: bool = tx.prepare_cached("select hidden!=0 from tags where tid=?")?
+            .query_row([tid], |r| r.get(0))?;
+        if hidden {
+            return Ok(());
+        }
+        let cats = host.categories_for_tid(tx, tid)?;
+        let mut others = HashMap::with_capacity(cats.len() * 2);
+        let mut stmt = tx.prepare_cached(
+            "select max(a.weight_q)
+             from assignments a cross join tags t on t.tid=a.tid cross join categories c on c.tid=a.tid
+             where a.photo=?1 and a.tid!=?2 and a.weight_q is not null and t.hidden=0
+               and c.cat=?3 and (?4='' or c.sub=?4)",
+        )?;
+        for (cat, sub) in cats.iter() {
+            for branch in ["", sub.as_str()] {
+                if let std::collections::hash_map::Entry::Vacant(e) = others.entry((cat.as_str(), branch)) {
+                    let weight: Option<i64> = stmt.query_row(params![photo.id, tid, cat, branch], |r| r.get(0))?;
+                    e.insert(weight);
+                }
             }
         }
-        Some(nwq)
-            if cur.0.is_none()
-                || (nwq, photo.imported, photo.id) > (cur.1, cur.2, cur.0.unwrap_or(0)) =>
-        {
-            CoverOp::Replace
+        self.tags.entry(tid).or_default().observe(photo, old, new);
+        for ((cat, sub), weight) in others {
+            let (before, after) = (weight.max(old), weight.max(new));
+            if before != after {
+                self.categories.entry((cat.to_owned(), sub.to_owned())).or_default().observe(photo, before, after);
+            }
         }
-        Some(_) => CoverOp::Keep,
+        Ok(())
+    }
+
+    pub fn edit_photo(
+        &mut self, host: &Host, tx: &Connection, photo: &PhotoState,
+        old: &[(i64, i64)], new: &[(i64, i64)],
+    ) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        let before = category_weights(host, tx, old)?;
+        let after = category_weights(host, tx, new)?;
+        record_changes(&mut self.categories, photo, before, after);
+        record_changes(&mut self.tags, photo, old.iter().copied().collect(), new.iter().copied());
+        Ok(())
+    }
+
+    pub fn refresh_covers(&mut self, host: &Host, tx: &Connection, photo: &PhotoState) -> Result<()> {
+        if photo.is_visible() && photo.thumb_version > 0 {
+            let tags = load_effective_photo_tags(tx, photo.id)?;
+            for (key, w) in category_weights(host, tx, &tags)? {
+                self.categories.entry(key).or_default().observe(photo, Some(w), Some(w));
+            }
+            for (tid, w) in tags {
+                self.tags.entry(tid).or_default().observe(photo, Some(w), Some(w));
+            }
+        }
+        Ok(())
     }
 }
 
-fn apply_tag_stat_change(
-    tx: &Connection,
-    photo: &PhotoState,
-    tid: i64,
-    old_wq: Option<i64>,
-    new_wq: Option<i64>,
-    defer: Option<&mut DeferredCovers>,
-) -> Result<()> {
-    if old_wq == new_wq {
-        return Ok(());
-    }
-    let delta = i64::from(new_wq.is_some()) - i64::from(old_wq.is_some());
-    let cur: (Option<i64>, i64, i64) = tx
-        .prepare_cached(
-            "insert into tag_stats(tid,photo_count) values(?1,max(0,?2))
-             on conflict(tid) do update set photo_count=max(0,photo_count+?2)
-             returning cover_photo,cover_weight_q,cover_imported",
-        )?
-        .query_row(params![tid, delta], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    match decide_cover_op(photo, cur, old_wq, new_wq) {
-        CoverOp::Keep => {}
-        CoverOp::Recompute => match defer {
-            Some(d) => { d.tids.insert(tid); }
-            None => recompute_tag_cover(tx, tid)?,
-        },
-        CoverOp::UpdateWeight(nwq) => {
-            tx.prepare_cached("update tag_stats set cover_weight_q=? where tid=?")?
-                .execute(params![nwq, tid])?;
-        }
-        CoverOp::Replace => {
-            tx.prepare_cached(
-                "update tag_stats set cover_photo=?, cover_weight_q=?, cover_imported=? where tid=?",
-            )?
-            .execute(params![photo.id, new_wq.unwrap(), photo.imported, tid])?;
+fn record_changes<K: std::hash::Hash + Eq>(
+    changes: &mut HashMap<K, TagDelta>, photo: &PhotoState,
+    mut before: HashMap<K, i64>, after: impl IntoIterator<Item = (K, i64)>,
+) {
+    for (key, weight) in after {
+        let old = before.remove(&key);
+        if old != Some(weight) {
+            changes.entry(key).or_default().observe(photo, old, Some(weight));
         }
     }
-    Ok(())
-}
-
-fn apply_cat_stat_change(
-    tx: &Connection,
-    photo: &PhotoState,
-    cat: &str,
-    sub: &str,
-    old_wq: Option<i64>,
-    new_wq: Option<i64>,
-    defer: Option<&mut DeferredCovers>,
-) -> Result<()> {
-    if old_wq == new_wq {
-        return Ok(());
+    for (key, old) in before {
+        changes.entry(key).or_default().observe(photo, Some(old), None);
     }
-    let delta = i64::from(new_wq.is_some()) - i64::from(old_wq.is_some());
-    let cur: (Option<i64>, i64, i64) = tx
-        .prepare_cached(
-            "insert into category_stats(cat,sub,photo_count) values(?1,?2,max(0,?3))
-             on conflict(cat,sub) do update set photo_count=max(0,photo_count+?3)
-             returning cover_photo,cover_weight_q,cover_imported",
-        )?
-        .query_row(params![cat, sub, delta], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    match decide_cover_op(photo, cur, old_wq, new_wq) {
-        CoverOp::Keep => {}
-        CoverOp::Recompute => match defer {
-            Some(d) => { d.cats.insert((cat.to_owned(), sub.to_owned())); }
-            None => recompute_category_cover(tx, cat, sub)?,
-        },
-        CoverOp::UpdateWeight(nwq) => {
-            tx.prepare_cached("update category_stats set cover_weight_q=? where cat=? and sub=?")?
-                .execute(params![nwq, cat, sub])?;
-        }
-        CoverOp::Replace => {
-            tx.prepare_cached(
-                "update category_stats set cover_photo=?, cover_weight_q=?, cover_imported=? where cat=? and sub=?",
-            )?
-            .execute(params![photo.id, new_wq.unwrap(), photo.imported, cat, sub])?;
-        }
-    }
-    Ok(())
-}
-
-/// Fast O(1)-tag path for single-tag edits (`tag_add`, `tag_block`, `tag_clear`) without scanning
-/// or diffing all 40-60 tags on the photo.
-pub fn apply_single_tag_diff(
-    host: &Host,
-    tx: &Connection,
-    photo: &PhotoState,
-    tid: i64,
-    old_wq: Option<i64>,
-    new_wq: Option<i64>,
-    mut defer: Option<&mut DeferredCovers>,
-) -> Result<()> {
-    if old_wq == new_wq || !photo.is_visible() {
-        return Ok(());
-    }
-    let hidden: bool = tx
-        .prepare_cached("select hidden!=0 from tags where tid=?")?
-        .query_row([tid], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false);
-    if hidden {
-        return Ok(());
-    }
-    apply_tag_stat_change(tx, photo, tid, old_wq, new_wq, defer.as_deref_mut())?;
-
-    let cats = host.categories_for_tid(tx, tid)?;
-    let mut keys: Vec<(&str, &str)> = Vec::with_capacity(cats.len() * 2);
-    for (cat, sub) in cats.iter() {
-        if !keys.contains(&(cat.as_str(), "")) {
-            keys.push((cat.as_str(), ""));
-        }
-        if !keys.contains(&(cat.as_str(), sub.as_str())) {
-            keys.push((cat.as_str(), sub.as_str()));
-        }
-    }
-    for (cat, sub) in keys {
-        // Drive from assignments(photo=?) (~15 rows) via CROSS JOIN instead of categories(cat=?) (up to 71k rows!).
-        let other_max: Option<i64> = if sub.is_empty() {
-            tx.prepare_cached(
-                "select max(a.weight_q)
-                 from assignments a cross join tags t on t.tid=a.tid cross join categories c on c.tid=a.tid
-                 where a.photo=? and a.tid!=? and a.weight_q is not null and t.hidden=0 and c.cat=?",
-            )?
-            .query_row(params![photo.id, tid, cat], |r| r.get(0))?
-        } else {
-            tx.prepare_cached(
-                "select max(a.weight_q)
-                 from assignments a cross join tags t on t.tid=a.tid cross join categories c on c.tid=a.tid
-                 where a.photo=? and a.tid!=? and a.weight_q is not null and t.hidden=0 and c.cat=? and c.sub=?",
-            )?
-            .query_row(params![photo.id, tid, cat, sub], |r| r.get(0))?
-        };
-        let old_cat_wq = match (other_max, old_wq) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        let new_cat_wq = match (other_max, new_wq) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        apply_cat_stat_change(tx, photo, cat, sub, old_cat_wq, new_cat_wq, defer.as_deref_mut())?;
-    }
-    Ok(())
-}
-
-pub fn apply_photo_tag_diff(
-    host: &Host,
-    tx: &Connection,
-    photo: &PhotoState,
-    old_tags: &[(i64, i64)],
-    new_tags: &[(i64, i64)],
-) -> Result<()> {
-    apply_photo_tag_diff_deferred(host, tx, photo, old_tags, new_tags, None)
-}
-
-pub fn apply_photo_tag_diff_deferred(
-    host: &Host,
-    tx: &Connection,
-    photo: &PhotoState,
-    old_tags: &[(i64, i64)],
-    new_tags: &[(i64, i64)],
-    mut defer: Option<&mut DeferredCovers>,
-) -> Result<()> {
-    if old_tags == new_tags {
-        return Ok(());
-    }
-    let old_map: HashMap<i64, i64> = old_tags.iter().copied().collect();
-    let new_map: HashMap<i64, i64> = new_tags.iter().copied().collect();
-    let mut all_tids: HashSet<i64> = old_map.keys().copied().collect();
-    all_tids.extend(new_map.keys().copied());
-
-    let old_cats = category_weights(host, tx, old_tags)?;
-    let new_cats = category_weights(host, tx, new_tags)?;
-
-    for tid in all_tids {
-        apply_tag_stat_change(
-            tx,
-            photo,
-            tid,
-            old_map.get(&tid).copied(),
-            new_map.get(&tid).copied(),
-            defer.as_deref_mut(),
-        )?;
-    }
-
-    let mut all_cat_keys: HashSet<(String, String)> = old_cats.keys().cloned().collect();
-    all_cat_keys.extend(new_cats.keys().cloned());
-    for key in all_cat_keys {
-        apply_cat_stat_change(
-            tx,
-            photo,
-            &key.0,
-            &key.1,
-            old_cats.get(&key).copied(),
-            new_cats.get(&key).copied(),
-            defer.as_deref_mut(),
-        )?;
-    }
-    Ok(())
 }
 
 fn populate_folder_stats(tx: &Connection, source_id: Option<i64>) -> Result<()> {
@@ -728,31 +512,6 @@ pub fn apply_source_remove_stats(tx: &Connection, source_id: i64) -> Result<()> 
     let mut upd_tag = tx.prepare_cached("update tag_stats set photo_count = max(0, photo_count - ?) where tid=?")?;
     for (tid, dec) in &tag_deltas {
         upd_tag.execute(params![dec, tid])?;
-    }
-    Ok(())
-}
-
-pub fn refresh_tag_covers_for_photo(host: &Host, tx: &Connection, photo: &PhotoState) -> Result<()> {
-    if !photo.is_visible() || photo.thumb_version <= 0 {
-        return Ok(());
-    }
-    let tags = load_effective_photo_tags(tx, photo.id)?;
-    let cats = category_weights(host, tx, &tags)?;
-    let mut tag_upd = tx.prepare_cached(
-        "insert into tag_stats(tid,cover_photo,cover_weight_q,cover_imported) values(?1,?2,?3,?4)
-         on conflict(tid) do update set cover_photo=excluded.cover_photo, cover_weight_q=excluded.cover_weight_q, cover_imported=excluded.cover_imported
-         where cover_photo is null or (excluded.cover_weight_q,excluded.cover_imported,excluded.cover_photo) > (cover_weight_q,cover_imported,cover_photo)",
-    )?;
-    for (tid, wq) in tags {
-        tag_upd.execute(params![tid, photo.id, wq, photo.imported])?;
-    }
-    let mut cat_upd = tx.prepare_cached(
-        "insert into category_stats(cat,sub,cover_photo,cover_weight_q,cover_imported) values(?1,?2,?3,?4,?5)
-         on conflict(cat,sub) do update set cover_photo=excluded.cover_photo, cover_weight_q=excluded.cover_weight_q, cover_imported=excluded.cover_imported
-         where cover_photo is null or (excluded.cover_weight_q,excluded.cover_imported,excluded.cover_photo) > (cover_weight_q,cover_imported,cover_photo)",
-    )?;
-    for ((cat, sub), wq) in cats {
-        cat_upd.execute(params![cat, sub, photo.id, wq, photo.imported])?;
     }
     Ok(())
 }
@@ -936,8 +695,33 @@ mod tests {
         let t1_cov: i64 = db.query_row("select cover_photo from tag_stats where tid=1", [], |r| r.get(0)).unwrap();
         assert_eq!(t1_cov, 1);
 
+        // Demote the leading tag while its photo still leads the category via another tag.
+        // A later equal weight from a newer photo must win the category tie.
         let p1 = load_photo_state(&db, 1).unwrap().unwrap();
-        apply_folder_delta(&db, Some(&p1), None).unwrap();
+        let p2 = load_photo_state(&db, 2).unwrap().unwrap();
+        let cat = ("C".to_owned(), "S1".to_owned());
+        let mut batch = StatsBatch::default();
+        batch.tags.entry(1).or_default().observe(&p1, Some(9000), Some(6000));
+        batch.tags.entry(1).or_default().observe(&p2, Some(7000), Some(8000));
+        let delta = batch.categories.entry(cat).or_default();
+        delta.observe(&p1, Some(9000), Some(8000));
+        delta.observe(&p2, Some(7000), Some(8000));
+        db.execute("update assignments set weight_q=case photo when 1 then 6000 else 8000 end where tid=1", []).unwrap();
+        batch.flush(&db).unwrap();
+        let covers = || db.query_row(
+            "select t.photo_count,t.cover_photo,c.photo_count,c.cover_photo,c.cover_weight_q
+             from tag_stats t,category_stats c where t.tid=1 and c.cat='C' and c.sub='S1'",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
+        ).unwrap();
+        let incremental = covers();
+        assert_eq!(incremental, (2, 2, 2, 2, 8000));
+        rebuild_all_stats(&db).unwrap();
+        assert_eq!(incremental, covers());
+        db.execute("update photos set recycled=1 where id=1", []).unwrap();
+        let mut batch = StatsBatch::default();
+        let trashed = load_photo_state(&db, 1).unwrap().unwrap();
+        batch.edit_folder(Some(&p1), Some(&trashed));
+        batch.flush(&db).unwrap();
         let active_cnt: i64 = db.query_row("select active_count from folder_stats where folder=1", [], |r| r.get(0)).unwrap();
         assert_eq!(active_cnt, 1);
     }

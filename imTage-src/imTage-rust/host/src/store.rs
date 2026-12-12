@@ -7,7 +7,7 @@ use rustls::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     fs::File,
     ops::Deref,
     path::{Path, PathBuf},
@@ -21,9 +21,17 @@ use std::{
 pub type Shared = Arc<Host>;
 pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
+const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
+    concat!(env!("CARGO_PKG_VERSION"), "-RTX")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagBackend {
     Cuda,
+    TensorRtMixed,
+    TensorRtFp32,
     DirectMl,
     NvidiaDirectMl,
     AutoDirectMl,
@@ -33,6 +41,8 @@ impl TagBackend {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim() {
             "cuda" => Ok(Self::Cuda),
+            "tensorrt-mixed" => Ok(Self::TensorRtMixed),
+            "tensorrt-fp32" => Ok(Self::TensorRtFp32),
             "directml" => Ok(Self::DirectMl),
             "directml-nvidia" => Ok(Self::NvidiaDirectMl),
             "directml-auto" => Ok(Self::AutoDirectMl),
@@ -43,6 +53,8 @@ impl TagBackend {
     pub fn key(self) -> &'static str {
         match self {
             Self::Cuda => "cuda",
+            Self::TensorRtMixed => "tensorrt-mixed",
+            Self::TensorRtFp32 => "tensorrt-fp32",
             Self::DirectMl => "directml",
             Self::NvidiaDirectMl => "directml-nvidia",
             Self::AutoDirectMl => "directml-auto",
@@ -52,6 +64,7 @@ impl TagBackend {
     pub fn runtime_dir(self) -> &'static str {
         match self {
             Self::Cuda => "runtime",
+            Self::TensorRtMixed | Self::TensorRtFp32 => "runtime-tensorrt",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "runtime-directml",
         }
     }
@@ -59,6 +72,7 @@ impl TagBackend {
     pub fn runtime_available(self, dir: &Path) -> bool {
         let provider = match self {
             Self::Cuda => "onnxruntime_providers_cuda.dll",
+            Self::TensorRtMixed | Self::TensorRtFp32 => "onnxruntime_providers_tensorrt.dll",
             Self::DirectMl | Self::NvidiaDirectMl | Self::AutoDirectMl => "DirectML.dll",
         };
         dir.join("onnxruntime.dll").is_file() && dir.join(provider).is_file()
@@ -181,8 +195,8 @@ fn load_tag_dict_inner(
     };
     let mut dict = HashMap::with_capacity(110_000);
     let mut csv = csv::Reader::from_reader(bytes.as_slice());
-    for record in csv.records() {
-        let r = record?;
+    let mut r = csv::StringRecord::new();
+    while csv.read_record(&mut r)? {
         if r.len() >= 6 {
             dict.insert(
                 r[1].to_owned(),
@@ -420,6 +434,23 @@ pub fn sync_tag_categories_if_needed(
     Ok(true)
 }
 
+#[derive(Default)]
+pub struct PageCache<T, const CAP: usize>(Mutex<hashlink::LinkedHashMap<String, T>>);
+
+impl<T: Clone, const CAP: usize> PageCache<T, CAP> {
+    pub fn get(&self, key: &str) -> Option<T> {
+        self.0.lock().unwrap().to_back(key).map(|value| value.clone())
+    }
+
+    pub fn put(&self, key: String, value: T) {
+        let mut entries = self.0.lock().unwrap();
+        entries.insert(key, value);
+        if entries.len() > CAP {
+            entries.pop_front();
+        }
+    }
+}
+
 pub struct Host {
     db: Mutex<Connection>,
     reads: ReadPool,
@@ -452,16 +483,15 @@ pub struct Host {
     pub pack_readers: RwLock<HashMap<i64, (Arc<File>, u64)>>,
     pub rev: AtomicI64,
     pub tag_rev: AtomicI64,
-    pub tag_meta_rev: AtomicI64,
     pub folder_rev: AtomicI64,
     pub folders_cache: Mutex<Option<(i64, Arc<str>)>>,
     pub folder_subtrees: Mutex<(i64, HashMap<i64, Arc<[i64]>>)>,
     pub tag_catalogs: Mutex<[Option<Arc<crate::browse::TagCatalog>>; 2]>,
-    pub tag_meta_cache: Mutex<Option<(i64, Arc<crate::browse::TagMetaTable>)>>,
+    pub tag_meta_cache: Mutex<Option<Arc<crate::browse::TagIndex>>>,
     pub queries: crate::query_cancel::Registry,
     pub random_ranks: Mutex<Option<(String, Arc<Vec<(u64, i64)>>)>>,
-    pub tags_page_cache: Mutex<VecDeque<(String, Arc<str>)>>,
-    pub response_cache: Mutex<VecDeque<(String, bytes::Bytes)>>,
+    pub tags_page_cache: PageCache<Arc<str>, 24>,
+    pub response_cache: PageCache<bytes::Bytes, 32>,
     pub pack_writer: Mutex<crate::import::PackWriter>,
     pub verified_model_stamp: Mutex<Option<(u64, i64)>>,
     pub preview_cache: crate::preview::PreviewCache,
@@ -714,18 +744,13 @@ impl Host {
     }
 
     pub fn note_change(&self, new_rev: i64, tags_changed: bool, folders_changed: bool) {
-        self.rev.fetch_max(new_rev, Ordering::AcqRel);
         if tags_changed {
             self.tag_rev.fetch_add(1, Ordering::AcqRel);
         }
         if folders_changed {
             self.folder_rev.fetch_add(1, Ordering::AcqRel);
         }
-    }
-
-    pub fn note_tag_meta_change(&self) {
-        self.tag_meta_rev.fetch_add(1, Ordering::AcqRel);
-        self.tag_rev.fetch_add(1, Ordering::AcqRel);
+        self.rev.fetch_max(new_rev, Ordering::AcqRel);
     }
 
     pub fn checkpoint_passive(&self) {
@@ -734,28 +759,30 @@ impl Host {
         }
     }
 
-    fn get_pack_reader(&self, pack: i64, min_end: u64) -> Option<(Arc<File>, u64)> {
-        if let Some(entry) = self.pack_readers.read().unwrap().get(&pack) {
-            if min_end <= entry.1 {
-                return Some(entry.clone());
+    fn get_pack_reader(&self, pack: i64, min_end: u64) -> Option<Arc<File>> {
+        if let Some((file, len)) = self.pack_readers.read().unwrap().get(&pack)
+            && min_end <= *len
+        {
+            return Some(file.clone());
+        }
+        // A writer may have appended to a cached pack. Release the read guard
+        // before taking the write lock, including when refreshing its length.
+        let mut readers = self.pack_readers.write().unwrap();
+        if let Some((file, len)) = readers.get_mut(&pack) {
+            if min_end > *len {
+                *len = file.metadata().ok()?.len();
             }
-            if let Ok(meta) = entry.0.metadata() {
-                let len = meta.len();
-                if min_end <= len {
-                    let f = entry.0.clone();
-                    self.pack_readers.write().unwrap().insert(pack, (f.clone(), len));
-                    return Some((f, len));
-                }
+            if min_end <= *len {
+                return Some(file.clone());
             }
         }
-        let file = File::open(crate::import::pack_path(&self.data, pack)).ok()?;
+        let file = Arc::new(File::open(crate::import::pack_path(&self.data, pack)).ok()?);
         let len = file.metadata().ok()?.len();
         if min_end > len {
             return None;
         }
-        let arc = Arc::new(file);
-        self.pack_readers.write().unwrap().insert(pack, (arc.clone(), len));
-        Some((arc, len))
+        readers.insert(pack, (file.clone(), len));
+        Some(file)
     }
 
     #[cfg(windows)]
@@ -781,7 +808,7 @@ impl Host {
 
     pub fn read_pack_slice(&self, pack: i64, off: u64, len: usize) -> Option<Vec<u8>> {
         let end = off.checked_add(len as u64)?;
-        let (file, _) = self.get_pack_reader(pack, end)?;
+        let file = self.get_pack_reader(pack, end)?;
         let mut buf = vec![0u8; len];
         if !Self::read_exact_at(&file, off, &mut buf) {
             return None;
@@ -796,7 +823,7 @@ impl Host {
         let Some(end) = off.checked_add(len) else {
             return false;
         };
-        let Some((file, _)) = self.get_pack_reader(pack, end) else {
+        let Some(file) = self.get_pack_reader(pack, end) else {
             return false;
         };
         let mut hdr = [0u8; 12];
@@ -988,7 +1015,6 @@ impl Host {
             pack_readers: RwLock::new(HashMap::new()),
             rev: AtomicI64::new(initial_rev),
             tag_rev: AtomicI64::new(1),
-            tag_meta_rev: AtomicI64::new(1),
             folder_rev: AtomicI64::new(1),
             folders_cache: Mutex::new(None),
             folder_subtrees: Mutex::new((0, HashMap::new())),
@@ -996,8 +1022,8 @@ impl Host {
             tag_meta_cache: Mutex::new(None),
             queries: Default::default(),
             random_ranks: Mutex::new(None),
-            tags_page_cache: Mutex::new(VecDeque::with_capacity(24)),
-            response_cache: Mutex::new(VecDeque::with_capacity(32)),
+            tags_page_cache: PageCache::default(),
+            response_cache: PageCache::default(),
             pack_writer: Mutex::new(crate::import::PackWriter::new(initial_next_pack)),
             verified_model_stamp: Mutex::new(None),
             preview_cache,
@@ -1105,41 +1131,6 @@ impl Host {
         Ok(())
     }
 
-    fn lru_get<T: Clone>(cache: &Mutex<VecDeque<(String, T)>>, key: &str) -> Option<T> {
-        let mut guard = cache.lock().unwrap();
-        let pos = guard.iter().position(|(k, _)| k == key)?;
-        let entry = guard.remove(pos).unwrap();
-        let val = entry.1.clone();
-        guard.push_back(entry);
-        Some(val)
-    }
-
-    fn lru_put<T>(cache: &Mutex<VecDeque<(String, T)>>, cap: usize, key: String, val: T) {
-        let mut guard = cache.lock().unwrap();
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
-            guard.remove(pos);
-        } else if guard.len() >= cap {
-            guard.pop_front();
-        }
-        guard.push_back((key, val));
-    }
-
-    pub fn cached_tags_page(&self, key: &str) -> Option<Arc<str>> {
-        Self::lru_get(&self.tags_page_cache, key)
-    }
-
-    pub fn put_tags_page(&self, key: String, val: Arc<str>) {
-        Self::lru_put(&self.tags_page_cache, 24, key, val);
-    }
-
-    pub fn cached_response(&self, key: &str) -> Option<bytes::Bytes> {
-        Self::lru_get(&self.response_cache, key)
-    }
-
-    pub fn put_response(&self, key: String, val: bytes::Bytes) {
-        Self::lru_put(&self.response_cache, 32, key, val);
-    }
-
     pub fn cl_details(&self) -> (bool, bool, bool) {
         let model = self.model.join("model.onnx").is_file()
             && self.model.join("model.onnx.data").is_file()
@@ -1156,17 +1147,23 @@ impl Host {
 
     pub fn status(&self) -> Result<Value> {
         let db = self.read_db()?;
-        let counts: (i64, i64, i64, i64, i64, i64) = db
+        let (photos, sources, trash, archived, scans, missing, tagged, pending, failed) = db
             .prepare_cached(
                 "select coalesce(sum(fs.active_count),0),
                         (select count(*) from sources where removed=0),
                         coalesce(sum(fs.trash_count),0),
                         coalesce((select sum(archived_count) from folder_stats),0),
                         (select count(*) from tasks where state in ('queued','counting','running')),
-                        coalesce(sum(fs.missing_count),0)
+                        coalesce(sum(fs.missing_count),0),
+                        coalesce(sum(fs.tagged_count),0),
+                        coalesce(sum(fs.pending_count),0),
+                        coalesce(sum(fs.failed_count),0)
                  from folder_stats fs join folders f on f.id=fs.folder join sources s on s.id=f.source where s.removed=0",
             )?
-            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+            .query_row([], |r| Ok((
+                r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get(6)?, r.get(7)?, r.get(8)?,
+            )))?;
         let devices = db
             .prepare_cached("select id,name from devices order by rowid desc")?
             .query_map([], |r| {
@@ -1190,9 +1187,10 @@ impl Host {
         .into_iter()
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum::<u64>();
-        let tagging = self.tagger.brief(&db)?;
-        let (missing_reclaimable_count, missing_reclaimable_bytes) = if counts.5 > 0 {
-            crate::missing_thumbs::reclaimable_summary(self, &db)?
+        let tagging = self.tagger.brief(photos, tagged, pending, failed);
+        let (missing_reclaimable_count, missing_reclaimable_bytes) = if missing > 0 {
+            let (by_source, bytes) = crate::missing_thumbs::reclaimable(self, &db)?;
+            (by_source.values().sum::<i64>(), bytes)
         } else {
             (0, 0)
         };
@@ -1202,13 +1200,13 @@ impl Host {
             .map(|p| p.to_json())
             .unwrap_or_else(|_| crate::missing_thumbs::CleanupProgress::default().to_json());
         Ok(json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "photoCount": counts.0,
-            "sourceCount": counts.1,
-            "trashCount": counts.2,
-            "archivedCount": counts.3,
-            "activeScans": counts.4,
-            "missingCount": counts.5,
+            "version": DISPLAY_VERSION,
+            "photoCount": photos,
+            "sourceCount": sources,
+            "trashCount": trash,
+            "archivedCount": archived,
+            "activeScans": scans,
+            "missingCount": missing,
             "missingReclaimableCount": missing_reclaimable_count,
             "missingReclaimableBytes": missing_reclaimable_bytes,
             "missingCleanup": missing_cleanup,

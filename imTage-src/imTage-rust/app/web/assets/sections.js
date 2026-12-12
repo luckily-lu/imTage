@@ -1071,6 +1071,7 @@
     let excMap = new Map(exclude.map(t => [t.id, t]));
     let activePath = [], savedOnly = false;
     let cachedTree = [], cachedTotalTags = 0, cachedBookmarkCount = 0, lastTreeKey = '';
+    const loadedIds = new Set();
     let loadedItems = [], totalMatched = 0, hasMore = false, loadingMore = false;
     let activeQfGrid = null, activeQfMore = null, activeQfObserver = null;
     let generation = 0, focusIndex = -1, closed = false;
@@ -1343,24 +1344,23 @@
         if (res.tree?.length) cachedTree = res.tree;
         if (typeof res.totalTags === 'number') cachedTotalTags = res.totalTags;
         if (Array.isArray(res.bookmarks)) cachedBookmarkCount = res.bookmarks.length;
-        let appendStart = -1;
-        if (append) {
-          appendStart = loadedItems.length;
-          const seen = new Set(loadedItems.map(t => t.id));
-          loadedItems.push(...(res.items || []).filter(t => !seen.has(t.id)));
-        } else {
-          loadedItems = res.items || [];
+        const appendStart = append ? loadedItems.length : -1;
+        if (!append) { loadedItems = []; loadedIds.clear(); }
+        for (const tag of res.items || []) {
+          if (loadedIds.has(tag.id)) continue;
+          loadedIds.add(tag.id);
+          loadedItems.push(tag);
         }
         totalMatched = res.total ?? loadedItems.length;
-        hasMore = Boolean(res.hasMore);
+        hasMore = Boolean(res.hasMore && loadedItems.length > appendStart);
         loadingMore = false;
         ensureCatTree();
         const shouldPulse = !append && (needsSwitchPulse || !loadedItems.length || !lastTreeKey);
         needsSwitchPulse = false;
         renderGrid(shouldPulse, appendStart);
       } catch (err) {
-        loadingMore = false;
         if (token === generation && !closed) {
+          loadingMore = false;
           gridScroll.replaceChildren(node('p', 'tag-picker-empty', err.message || '加载失败'));
         }
       }

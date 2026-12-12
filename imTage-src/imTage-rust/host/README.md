@@ -1,6 +1,6 @@
 # Rust 主机接口
 
-Windows 客户端通过本机 HTTP 端口 48760 连接，用数据目录内的 `local-token` 作 Bearer 凭据。开启手机共享后，主机另开 HTTPS 48761 和 UDP 48762。手机核对主机证书指纹，用一次性配对码取得单设备 Bearer 凭据。主机管理接口仅对本机凭据开放。
+Windows 客户端默认通过 `127.0.0.1:48760` 连接，用数据目录内的 `local-token` 作 Bearer 凭据。程序旁的 `local-port.txt` 可指定本机 HTTP 端口，客户端启动图库主机时会传入同一个端口。开启手机共享后，主机另开 HTTPS 48761 和 UDP 48762。手机核对主机证书指纹，用一次性配对码取得单设备 Bearer 凭据。主机管理接口仅对本机凭据开放。
 
 ## 浏览
 
@@ -16,3 +16,13 @@ Windows 客户端通过本机 HTTP 端口 48760 连接，用数据目录内的 `
 `POST /v1/actions` 接受 `Idempotency-Key` 请求头，JSON 包含 `action`、图片 `ids` 以及按对象 ID 索引的 `versions`。收藏操作增加布尔值 `value`，标签操作传入 `tag`。标签收藏用标签 ID 对应的版本。逐项结果在 `items` 中，检查每项的 `ok` 和 `error`。系统回收站仅接受本机对已移入应用回收站的单图提交的 `confirmed=true` 请求。
 
 `GET /v1/admin/status` 获取共享、继续运行、模型、存储和设备状态。`GET /v1/admin/tasks` 获取 `items` 任务和 `sources` 来源。`POST /v1/admin/import` 传入 `path` 和 `autoTag`，`POST /v1/admin/rescan` 支持已存来源 ID。`POST /v1/admin/settings` 接受 `sharing` 和 `keepRunning`。`POST /v1/admin/pair-code` 返回两分钟内有效的 `code`，手机通过 HTTPS `POST /v1/pair` 提交 `code` 和 `name`。`POST /v1/admin/revoke` 按设备 `id` 撤销授权。`POST /v1/admin/shutdown` 返回 `stopping`，启用关窗继续运行时该值为假。
+
+## RTX 4070 SUPER 本地 TensorRT 版本
+
+个人版输出到 `windows-RTX-x64`，在基础版本号后加上 `-RTX`，例如 `v1.1.0-RTX`。打包时会在 `local-port.txt` 写入 `48763`，以便和使用 `48760` 的标准桌面版同时运行。
+
+用 `package.ps1 -Platform WindowsTensorRT -NativeLibraries <运行库目录> -ModelDir <v2_00 模型目录>` 构建个人版。已验证的组合是 ONNX Runtime GPU 1.29.0、TensorRT 10.16.1.11、CUDA 13 系列运行库和 Windows NVIDIA 驱动 616.92。运行库目录需要包含同一套 ONNX Runtime 的核心和两个 NVIDIA provider、TensorRT 推理库及解析器、CUDA 和 cuDNN DLL。
+
+程序旁的 `tag-backend.txt` 接受 `tensorrt-mixed` 或 `tensorrt-fp32`，重启图库主机后生效。混合模式允许 FP16，两种模式均关闭 TF32。TensorRT 按精度分别缓存引擎，打包版默认使用 `runtime-tensorrt/engine-cache`。可用环境变量 `IMTAGE_TRT_CACHE` 指定其他目录。首次构建需要额外时间。
+
+用 Python 运行 `worker/tools/compare_tensorrt.py`，传入 `--worker`、`--runtime`、`--model`、`--samples` 和一个尚未创建的 `--output` 目录即可复测。脚本先验证 TensorRT 执行跟踪，再以同一图片顺序交叉运行四轮，写出速度、逐图标签和差异明细。脚本计时覆盖图片预处理到接收标签结果，图库导入与 SQLite 写入需另行计时。
