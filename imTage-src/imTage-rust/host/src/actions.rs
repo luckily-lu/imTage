@@ -65,7 +65,9 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
         (None, false)
     };
 
+    let mut works = std::collections::HashSet::new();
     let mut items = Vec::new();
+    let mut pixiv_sync = Vec::new();
     let mut any_bumped = false;
     let mut final_rev = previous_revision;
     if op == "bookmark" {
@@ -102,6 +104,25 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
                     continue;
                 }
             };
+            if let Some(work)=crate::artworks::membership(&tx,pid)? {
+                if op!="system_recycle" {
+                    let save=tx.savepoint()?;
+                    match crate::artworks::change(host,&save,work,pid,body,tid) {
+                        Ok(mut result)=>{
+                            save.commit()?;
+                            any_bumped=true;
+                            works.insert(work);
+                            if let Some(sync) = result.as_object_mut().and_then(|m| m.remove("pixivSync")) {
+                                pixiv_sync.push(sync);
+                            }
+                            items.push(result);
+                        }
+                        Err(err)=>items.push(json!({"id":id,"ok":false,"error":err.to_string()}))
+                    }
+                    continue;
+                }
+                works.insert(work);
+            }
             if op == "favorite" {
                 match mutate_favorite(&tx, id, pid, body) {
                     Ok(ver) => {
@@ -131,13 +152,19 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
             }
         }
         deferred.flush(&tx)?;
+        if op=="system_recycle"{
+            for &work in &works{crate::artworks::project(host,&tx,work)?;tx.execute("update artworks set dirty=1 where id=?",[work])?;}
+        }
         if let Some(r) = already_bumped_rev {
             final_rev = r;
         } else if any_bumped {
             final_rev = bump(&tx)?;
         }
     }
-    let out = json!({"items": items, "previousRevision": previous_revision, "revision": final_rev});
+    let mut out = json!({"items": items, "previousRevision": previous_revision, "revision": final_rev});
+    if !pixiv_sync.is_empty() {
+        out["pixivSync"] = Value::Array(pixiv_sync);
+    }
     tx.prepare_cached("insert into requests values(?,?,?,?)")?
         .execute(params![client, key, hash, serde_json::to_string(&out)?])?;
     tx.commit()?;
@@ -145,6 +172,9 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
     if any_bumped || inserted_new_tag {
         let folders_changed = any_bumped && matches!(op, "trash" | "restore" | "system_recycle");
         host.note_change(final_rev, op != "favorite", folders_changed);
+    }
+    for work in works{
+        if let Err(e)=crate::artworks::export(&db,work){eprintln!("作品索引写入待重试 {e}");}
     }
     if tid.is_some() {
         let _ = host.cache_tags_from_db(&db, &[tag.to_owned()]);

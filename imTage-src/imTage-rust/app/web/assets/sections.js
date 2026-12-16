@@ -27,6 +27,17 @@
     return bindCoverImg(src, extraClass);
   }
 
+  function qfThumbImage(coverId, thumbVersion, extraClass = '') {
+    if (!coverId) return null;
+    const src = window.HostLibrary?.thumbnail
+      ? window.HostLibrary.thumbnail(coverId, thumbVersion)
+      : window.HostLibrary?.preview?.(coverId, thumbVersion);
+    return bindCoverImg(src, extraClass);
+  }
+
+  const qfWarmCache = new Map();
+  let departingQfPop = null;
+
   function button(text, action, className = 'album-section-link') {
     const result = node('button', className, text);
     result.type = 'button';
@@ -507,12 +518,13 @@
       card.dataset.tagId = row.id;
       card._tag = row;
       card.tabIndex = 0;
+      const media = node('div', 'tag-card-media');
       const placeholder = node('span', 'tag-card-ph');
       placeholder.append(icon('tags', 22));
-      card.append(placeholder);
+      media.append(placeholder);
       const img = thumbImage(row.coverId, row.thumbnailVersion, 'tag-card-img');
-      if (img) card.append(img);
-      card.append(node('div', 'tag-card-glass-blur'), node('div', 'tag-card-glass-tint'));
+      if (img) media.append(img);
+      card.append(media, node('div', 'tag-card-glass-tint'));
 
       if (row.bookmarked) {
         const star = node('span', 'tag-card-star');
@@ -1022,8 +1034,16 @@
     return full || names.length <= 3 ? names.join('、') : names.slice(0, 3).join('、') + '...';
   }
 
-  function openQuickFilter({ anchor, align = 'end', include = [], exclude = [], countText = '', loadTags, onChange, onClose }) {
+  function openQuickFilter({ anchor, align = 'end', fromState = null, scopeKey = '__all', include = [], exclude = [], countText = '', loadTags, onChange, onClose }) {
     activeDrawer?.close?.(true);
+    let inheritedState = fromState;
+    let isHandoff = Boolean(fromState);
+    if (!inheritedState && departingQfPop?.isConnected) {
+      inheritedState = window.Glisse?.captureMorphState?.(departingQfPop) || null;
+      isHandoff = false;
+      departingQfPop.remove();
+      departingQfPop = null;
+    }
 
     const isReduced = () => window.albumReducedMotion();
     const getAnchor = () => (anchor?.isConnected ? anchor : document.getElementById('more'));
@@ -1062,10 +1082,46 @@
     const catsCol = node('div', 'tag-qf-cats');
     catsCol.setAttribute('role', 'navigation');
     catsCol.setAttribute('aria-label', '标签分类');
+    const catLens = node('span', 'tag-qf-cat-lens');
+    catLens.setAttribute('aria-hidden', 'true');
     const gridScroll = node('div', 'tag-qf-grid-scroll');
     body.append(catsCol, gridScroll);
-    pop.append(head, pickedStrip, body);
+    const inner = node('div', 'tag-qf-inner');
+    inner.append(head, pickedStrip, body);
+    pop.append(inner);
     document.body.append(pop);
+
+    let catLensReady = false, catLensY = 0, catLensH = 30, catLensBaseH = 30, catLensPrevY = 0;
+    const paintCatLens = () => {
+      const dy = Math.abs(catLensY - catLensPrevY);
+      catLensPrevY = catLensY;
+      const stretch = isReduced() ? 1 : 1 + clamp(dy * 0.01, 0, 0.12);
+      const sy = (catLensH / Math.max(1, catLensBaseH)) * stretch;
+      catLens.style.transform = `translate3d(0, ${catLensY.toFixed(2)}px, 0) scaleY(${sy.toFixed(4)})`;
+    };
+    const catLensYSp = window.Glisse?.createSpring ? window.Glisse.createSpring(0, 520, 33, v => { catLensY = v; paintCatLens(); }, { posEps: 0.08, velEps: 0.8 }) : null;
+    const catLensHSp = window.Glisse?.createSpring ? window.Glisse.createSpring(30, 520, 33, v => { catLensH = v; paintCatLens(); }, { posEps: 0.08, velEps: 0.8 }) : null;
+    function syncCatLens(instant = false) {
+      const activeBtn = catsCol.querySelector('.tag-qf-cat-btn.is-on');
+      if (!activeBtn || !activeBtn.offsetHeight) { catLens.style.opacity = '0'; return; }
+      const top = activeBtn.offsetTop;
+      const h = activeBtn.offsetHeight;
+      const snapNow = instant || !catLensReady || isReduced();
+      if (!catLensReady) {
+        catLensBaseH = h;
+        catLens.style.height = h + 'px';
+        catLens.style.transformOrigin = 'top center';
+      }
+      catLensReady = true;
+      catLensPrevY = snapNow ? top : catLensY;
+      if (catLensYSp && catLensHSp) {
+        catLensYSp.set(top, snapNow);
+        catLensHSp.set(h, snapNow);
+      } else {
+        catLensY = top; catLensH = h; paintCatLens();
+      }
+      catLens.style.opacity = '1';
+    }
 
     let incMap = new Map(include.map(t => [t.id, t]));
     let excMap = new Map(exclude.map(t => [t.id, t]));
@@ -1076,8 +1132,10 @@
     let activeQfGrid = null, activeQfMore = null, activeQfObserver = null;
     let generation = 0, focusIndex = -1, closed = false;
     let searchTimer = 0, posRaf = 0, openAnim = null, needsSwitchPulse = false;
+    let chunkRaf = 0, contentGateOpen = isReduced(), pendingHydrate = null;
     const events = new AbortController();
 
+    let popAlignAbove = false;
     function positionPopover() {
       if (closed || !pop.isConnected) return;
       const anchorEl = getAnchor();
@@ -1089,19 +1147,26 @@
       let left = innerWidth - popW - 14, top = minTop, originX = popW - 36, popH = Math.min(432, maxBottom - minTop), originY = 'top';
       if (anchorEl) {
         const rect = (anchorEl.hidden && align === 'start' ? document.getElementById('heading') : anchorEl).getBoundingClientRect();
-        left = clamp(align === 'start' ? rect.left : rect.right - popW, 14, innerWidth - popW - 14);
-        const belowStart = clamp(rect.bottom + 6, minTop, maxBottom);
-        const aboveEnd = clamp(rect.top - 6, minTop, maxBottom);
+        const pillEl = anchorEl.closest?.('#page-head.is-pill > .title-block')?.querySelector?.('.gh-title-pill');
+        const pillRect = pillEl?.isConnected ? pillEl.getBoundingClientRect() : null;
+        const baseLeft = (align === 'start' && pillRect) ? pillRect.left : rect.left;
+        const baseBottom = pillRect ? Math.max(rect.bottom, pillRect.bottom) : rect.bottom;
+        const baseTop = pillRect ? Math.min(rect.top, pillRect.top) : rect.top;
+        left = clamp(align === 'start' ? baseLeft : rect.right - popW, 14, innerWidth - popW - 14);
+        const belowStart = clamp(baseBottom + 8, minTop, maxBottom);
+        const aboveEnd = clamp(baseTop - 8, minTop, maxBottom);
         const below = maxBottom - belowStart, above = aboveEnd - minTop;
         if (below < 260 && above > below) { popH = Math.min(popH, above); top = aboveEnd - popH; originY = 'bottom'; }
         else { popH = Math.min(popH, below); top = belowStart; }
         originX = clamp(rect.left + rect.width / 2 - left, 24, popW - 24);
       }
+      popAlignAbove = originY === 'bottom';
       pop.style.left = snap(left) + 'px';
       pop.style.top = snap(top) + 'px';
       pop.style.width = snap(popW) + 'px';
       pop.style.height = snap(popH) + 'px';
       pop.style.transformOrigin = `${snap(originX)}px ${originY}`;
+      window.Glisse?.syncMorphShell?.(pop);
     }
 
     function schedulePosition() {
@@ -1184,6 +1249,7 @@
         subWrap.classList.toggle('is-open', open);
         subWrap.inert = !open;
       }
+      requestAnimationFrame(() => syncCatLens(false));
     }
 
     function ensureCatTree() {
@@ -1231,7 +1297,7 @@
         }
         nodes.push(branch);
       }
-      catsCol.replaceChildren(...nodes);
+      catsCol.replaceChildren(catLens, ...nodes);
       syncCatTreeState();
     }
 
@@ -1257,11 +1323,11 @@
       card._tag = item;
       card.setAttribute('aria-pressed', String(inc));
       window.AlbumTooltip?.set(card, item.name);
-      if (staggerIdx >= 0 && staggerIdx < 15) card.style.setProperty('--stagger', String(staggerIdx));
+      if (staggerIdx >= 0 && staggerIdx < 12) card.style.setProperty('--stagger', String(staggerIdx));
       const ph = node('span', 'tag-qf-ph');
       ph.append(icon('tags', 16));
       card.append(ph);
-      const img = thumbImage(item.coverId, item.thumbnailVersion, 'tag-qf-img');
+      const img = qfThumbImage(item.coverId, item.thumbnailVersion, 'tag-qf-img');
       if (img) card.append(img);
       card.append(node('div', 'tag-qf-scrim'));
       const dot = node('span', 'tag-qf-dot');
@@ -1294,14 +1360,38 @@
       activeQfObserver = io;
     }
 
-    function renderGrid(pulse = false, appendStart = -1) {
-      if (appendStart >= 0 && activeQfGrid?.isConnected) {
-        const frag = document.createDocumentFragment();
-        for (let i = appendStart; i < loadedItems.length; i++) {
-          frag.append(createQfCard(loadedItems[i], i - appendStart));
+    function cancelChunkRender() {
+      if (chunkRaf) { cancelAnimationFrame(chunkRaf); chunkRaf = 0; }
+    }
+
+    function appendCardChunks(gridEl, startIdx, endIdx, pulse, batchSize = 12) {
+      cancelChunkRender();
+      let cursor = startIdx;
+      const runBatch = () => {
+        chunkRaf = 0;
+        if (closed || !gridEl.isConnected || activeQfGrid !== gridEl) return;
+        const limit = Math.min(cursor + batchSize, endIdx, loadedItems.length);
+        if (cursor < limit) {
+          const frag = document.createDocumentFragment();
+          for (let i = cursor; i < limit; i++) {
+            frag.append(createQfCard(loadedItems[i], pulse ? i - startIdx : -1));
+          }
+          gridEl.append(frag);
+          cursor = limit;
         }
-        activeQfGrid.append(frag);
-        syncQfMore();
+        if (cursor < Math.min(endIdx, loadedItems.length)) {
+          chunkRaf = requestAnimationFrame(runBatch);
+        } else {
+          syncQfMore();
+        }
+      };
+      runBatch();
+    }
+
+    function renderGrid(pulse = false, appendStart = -1) {
+      cancelChunkRender();
+      if (appendStart >= 0 && activeQfGrid?.isConnected) {
+        appendCardChunks(activeQfGrid, appendStart, loadedItems.length, pulse, 6);
         return;
       }
       focusIndex = -1;
@@ -1314,52 +1404,103 @@
         return;
       }
       const g = node('div', pulse && !isReduced() ? 'tag-qf-grid is-switching' : 'tag-qf-grid');
-      const frag = document.createDocumentFragment();
-      for (const [idx, item] of loadedItems.entries()) frag.append(createQfCard(item, pulse ? idx : -1));
-      g.append(frag);
       activeQfGrid = g;
       gridScroll.replaceChildren(g);
-      syncQfMore();
+      // Hydrate in smooth 6-card rAF batches so even cold first-open frames stay well under 16.7ms
+      appendCardChunks(g, 0, loadedItems.length, pulse, 6);
+    }
+
+    function commitTagPayload(res, append, isInitialDefault) {
+      if (res.tree?.length) cachedTree = res.tree;
+      if (typeof res.totalTags === 'number') cachedTotalTags = res.totalTags;
+      if (Array.isArray(res.bookmarks)) cachedBookmarkCount = res.bookmarks.length;
+      const appendStart = append ? loadedItems.length : -1;
+      if (!append) { loadedItems = []; loadedIds.clear(); }
+      for (const tag of res.items || []) {
+        if (loadedIds.has(tag.id)) continue;
+        loadedIds.add(tag.id);
+        loadedItems.push(tag);
+      }
+      totalMatched = res.total ?? loadedItems.length;
+      hasMore = Boolean(res.hasMore && loadedItems.length > appendStart);
+      loadingMore = false;
+      if (isInitialDefault) {
+        qfWarmCache.set(scopeKey, { res, at: Date.now() });
+      }
+      const runDomHydrate = () => {
+        if (closed) return;
+        ensureCatTree();
+        const shouldPulse = !append && needsSwitchPulse;
+        needsSwitchPulse = false;
+        // Split category-tree layout, catLens measurement, and 6-card grid chunks across frames (eliminates double-layout spike)
+        if (!append) {
+          cancelChunkRender();
+          chunkRaf = requestAnimationFrame(() => {
+            chunkRaf = requestAnimationFrame(() => {
+              chunkRaf = 0;
+              if (!closed) renderGrid(shouldPulse, appendStart);
+            });
+          });
+        } else {
+          renderGrid(shouldPulse, appendStart);
+        }
+      };
+      // Decouple heavy DOM hydration from the active liquid glass opening morph!
+      if (!contentGateOpen && !append) {
+        pendingHydrate = runDomHydrate;
+      } else {
+        pendingHydrate = null;
+        runDomHydrate();
+      }
+    }
+
+    function releaseContentGate() {
+      if (contentGateOpen || closed) return;
+      contentGateOpen = true;
+      if (pendingHydrate) {
+        const fn = pendingHydrate;
+        pendingHydrate = null;
+        requestAnimationFrame(() => { if (!closed) fn(); });
+      }
     }
 
     async function fetchTags(append = false) {
       const token = ++generation;
-      if (append) loadingMore = true;
-      else {
-        activeQfGrid = null;
-        gridScroll.replaceChildren(node('p', 'tag-picker-empty', '正在读取标签…'));
-      }
       const q = input.value.trim();
-      syncCatTreeState();
+      const isInitialDefault = !append && !q && !savedOnly && !activePath.length;
+      const warm = isInitialDefault ? qfWarmCache.get(scopeKey) : null;
+      const warmFresh = warm && (Date.now() - warm.at < 120000);
+
+      if (append) {
+        loadingMore = true;
+      } else if (warmFresh) {
+        commitTagPayload(warm.res, false, false);
+      } else {
+        activeQfGrid = null;
+        if (contentGateOpen) gridScroll.replaceChildren(node('p', 'tag-picker-empty', '正在读取标签…'));
+      }
+      if (contentGateOpen) syncCatTreeState();
+
       try {
         const res = await loadTags({
           q,
           category: !q && !savedOnly ? (activePath[0] || '') : '',
           subcategory: !q && !savedOnly ? (activePath[1] || '') : '',
           bookmarked: savedOnly && !q,
-          sort: 'count', limit: 120,
+          sort: 'count', limit: 48,
           offset: append ? loadedItems.length : 0,
         });
         if (token !== generation || closed) return;
-        if (res.tree?.length) cachedTree = res.tree;
-        if (typeof res.totalTags === 'number') cachedTotalTags = res.totalTags;
-        if (Array.isArray(res.bookmarks)) cachedBookmarkCount = res.bookmarks.length;
-        const appendStart = append ? loadedItems.length : -1;
-        if (!append) { loadedItems = []; loadedIds.clear(); }
-        for (const tag of res.items || []) {
-          if (loadedIds.has(tag.id)) continue;
-          loadedIds.add(tag.id);
-          loadedItems.push(tag);
+        // Skip redundant full DOM rebuild if warm cache already rendered identical top items
+        if (warmFresh && !append && res.total === warm.res.total && res.totalTags === warm.res.totalTags &&
+            (res.items?.length || 0) === (warm.res.items?.length || 0) &&
+            (res.items || []).every((it, i) => it.id === warm.res.items[i]?.id && it.count === warm.res.items[i]?.count)) {
+          qfWarmCache.set(scopeKey, { res, at: Date.now() });
+          return;
         }
-        totalMatched = res.total ?? loadedItems.length;
-        hasMore = Boolean(res.hasMore && loadedItems.length > appendStart);
-        loadingMore = false;
-        ensureCatTree();
-        const shouldPulse = !append && (needsSwitchPulse || !loadedItems.length || !lastTreeKey);
-        needsSwitchPulse = false;
-        renderGrid(shouldPulse, appendStart);
+        commitTagPayload(res, append, isInitialDefault);
       } catch (err) {
-        if (token === generation && !closed) {
+        if (token === generation && !closed && !warmFresh) {
           loadingMore = false;
           gridScroll.replaceChildren(node('p', 'tag-picker-empty', err.message || '加载失败'));
         }
@@ -1414,24 +1555,67 @@
 
     window.addEventListener('resize', schedulePosition, { signal: events.signal });
     document.getElementById('scroller')?.addEventListener('scroll', schedulePosition, { passive: true, signal: events.signal });
+    catsCol.addEventListener('transitionend', () => syncCatLens(false), { signal: events.signal });
+
+    const resolvePillHost = () => {
+      const a = getAnchor();
+      const block = a?.closest?.('#page-head.is-pill > .title-block');
+      return block ? block.querySelector('.gh-title-pill') : null;
+    };
+    const resolveQfHostRect = () => {
+      const pill = resolvePillHost();
+      if (pill?.isConnected) return pill.getBoundingClientRect();
+      const a = getAnchor();
+      return a?.isConnected ? a.getBoundingClientRect() : null;
+    };
+    const initialAnchor = getAnchor();
+    const orbHost = (!resolvePillHost() && initialAnchor?.classList?.contains('liquid-glass')) ? initialAnchor : null;
+    if (orbHost) orbHost.dataset.lgPopOpen = 'true';
+    let morphCtrl = null;
 
     function close(immediate = false, restoreFocus = false) {
       if (closed) return;
       closed = true;
       if (activeDrawer === handle) activeDrawer = null;
       ++generation;
-      clearTimeout(searchTimer); cancelAnimationFrame(posRaf);
+      clearTimeout(searchTimer); cancelAnimationFrame(posRaf); cancelChunkRender();
+      pendingHydrate = null;
       activeQfObserver?.disconnect();
+      catLensYSp?.stop();
+      catLensHSp?.stop();
       events.abort();
+      if (orbHost) delete orbHost.dataset.lgPopOpen;
       onClose?.();
       const anchorEl = getAnchor();
       if (restoreFocus && window.albumKeyboardModality?.()) (anchorEl?.offsetWidth ? anchorEl : document.getElementById('more'))?.focus({ preventScroll: true });
-      if (immediate || isReduced() || !pop.animate) { openAnim?.cancel(); pop.remove(); return; }
+      if (immediate || isReduced()) {
+        morphCtrl?.cancel?.();
+        openAnim?.cancel();
+        if (departingQfPop === pop) departingQfPop = null;
+        pop.remove();
+        return;
+      }
+      pop.inert = true; pop.style.pointerEvents = 'none';
+      if (window.Glisse?.liquidShellOut) {
+        departingQfPop = pop;
+        morphCtrl = window.Glisse.liquidShellOut(pop, inner, anchorEl, {
+          hostRect: resolveQfHostRect(),
+          align,
+          alignAbove: popAlignAbove,
+          omega: 21.5,
+          zeta: 0.91,
+          onDone: () => {
+            if (departingQfPop === pop) departingQfPop = null;
+            pop.remove();
+          },
+        });
+        return;
+      }
+      if (!pop.animate) { pop.remove(); return; }
       const cs = getComputedStyle(pop);
       const rawAlpha = parseFloat(cs.getPropertyValue('--ap-a'));
       const fromAlpha = Number.isFinite(rawAlpha) ? rawAlpha : 1;
       openAnim?.cancel();
-      pop.inert = true; pop.style.pointerEvents = 'none';
       pop.animate(
         [{ '--ap-a': fromAlpha, transform: cs.transform === 'none' ? 'none' : cs.transform },
          { '--ap-a': 0, transform: 'translateY(-6px) scale(.94)' }],
@@ -1457,13 +1641,42 @@
     activeDrawer = handle;
     positionPopover();
     syncChips();
-    if (!isReduced() && pop.animate) {
-      openAnim = pop.animate(
-        [{ '--ap-a': 0, transform: 'translateY(-7px) scale(.94)' }, { '--ap-a': 1, transform: 'none' }],
-        { duration: 210, easing: 'cubic-bezier(.2, .92, .24, 1)' }
-      );
+    const onMorphSettled = () => {
+      releaseContentGate();
+      if (!closed && !pop.contains(document.activeElement)) {
+        input.focus({ preventScroll: true });
+      }
+    };
+    if (!isReduced()) {
+      if (window.Glisse?.liquidShellIn) {
+        morphCtrl = window.Glisse.liquidShellIn(pop, inner, getAnchor(), {
+          hostRect: resolveQfHostRect(),
+          fromState: inheritedState,
+          handoff: isHandoff,
+          align,
+          alignAbove: popAlignAbove,
+          omega: isHandoff ? 17.6 : 18.2,
+          zeta: isHandoff ? 0.83 : 0.81,
+          onContentReady: releaseContentGate,
+          onDone: onMorphSettled,
+        });
+      } else if (pop.animate) {
+        contentGateOpen = true;
+        openAnim = pop.animate(
+          [{ '--ap-a': 0, transform: 'translateY(-7px) scale(.94)' }, { '--ap-a': 1, transform: 'none' }],
+          { duration: 210, easing: 'cubic-bezier(.2, .92, .24, 1)' }
+        );
+        requestAnimationFrame(() => { if (!closed) input.focus({ preventScroll: true }); });
+      } else {
+        contentGateOpen = true;
+        requestAnimationFrame(() => { if (!closed) input.focus({ preventScroll: true }); });
+      }
+    } else if (window.Glisse?.ensureMorphShell) {
+      contentGateOpen = true;
+      const r = pop.getBoundingClientRect();
+      window.Glisse.ensureMorphShell(pop, r.width, r.height, 22);
+      requestAnimationFrame(() => { if (!closed) input.focus({ preventScroll: true }); });
     }
-    requestAnimationFrame(() => { if (!closed) input.focus({ preventScroll: true }); });
     fetchTags(false);
     return handle;
   }

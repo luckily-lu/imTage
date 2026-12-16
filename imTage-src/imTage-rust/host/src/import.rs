@@ -19,8 +19,8 @@ use std::{
 use walkdir::WalkDir;
 
 const PACK_LIMIT: u64 = 512 * 1024 * 1024;
-const BYTE_LIMIT: u64 = 32 * 1024 * 1024;
-const PIXEL_LIMIT: u64 = 40_000_000;
+const BYTE_LIMIT: u64 = 128 * 1024 * 1024;
+const PIXEL_LIMIT: u64 = 100_000_000;
 const BATCH_SIZE: usize = 128;
 
 pub const CURRENT_THUMB_SPEC: i64 = 2;
@@ -439,7 +439,7 @@ pub fn queue(host: Shared, body: &Value) -> Result<Value> {
                 }
             }
         }
-        let tag = tag.unwrap_or(true);
+        let tag = if existing.is_none() && crate::artworks::is_root(&path) {false} else {tag.unwrap_or(true)};
         let default_label = path
             .file_name()
             .filter(|n| !n.is_empty())
@@ -544,7 +544,7 @@ fn parse_source_id(body: &Value) -> Result<i64> {
         .context("缺少来源 ID")
 }
 
-fn ensure_source_idle(tx: &Connection, id: i64, msg: &str) -> Result<()> {
+pub(crate) fn ensure_source_idle(tx: &Connection, id: i64, msg: &str) -> Result<()> {
     ensure!(
         !tx.prepare_cached(
             "select exists(select 1 from tasks where source=? and state in ('queued','counting','running'))",
@@ -555,7 +555,7 @@ fn ensure_source_idle(tx: &Connection, id: i64, msg: &str) -> Result<()> {
     Ok(())
 }
 
-fn meta_mtime_ns(meta: &std::fs::Metadata) -> i64 {
+pub(crate) fn meta_mtime_ns(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -764,7 +764,7 @@ fn is_supported_image(path: &Path) -> bool {
         .is_some_and(|e| {
             e.eq_ignore_ascii_case("jpg")
                 || e.eq_ignore_ascii_case("jpeg")
-                || e.eq_ignore_ascii_case("png")
+                || e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("webp")
         })
 }
 
@@ -791,7 +791,7 @@ pub fn file_stamp(path: &Path) -> Result<(i64, i64)> {
     ))
 }
 
-fn file_sha256(path: &Path) -> Result<String> {
+pub(crate) fn file_sha256(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0_u8; 64 * 1024];
@@ -805,7 +805,7 @@ fn file_sha256(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn ensure_folder(
+pub(crate) fn ensure_folder(
     tx: &Connection,
     cache: &mut HashMap<String, i64>,
     source: i64,
@@ -884,13 +884,21 @@ fn decode_with_limits<D: ImageDecoder>(mut decoder: D, format: &'static str) -> 
     let (raw_w, raw_h) = decoder.dimensions();
     ensure!(
         raw_w > 0 && raw_h > 0 && u64::from(raw_w) * u64::from(raw_h) <= PIXEL_LIMIT,
-        "图片像素超过 4000 万上限"
+        "图片像素超过 1 亿上限"
     );
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     let (w, h) = image.dimensions();
     Ok((w, h, format, image))
+}
+
+// Bound the entire large decode + resize, including the full-resolution intermediate.
+static LARGE_IMAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn decode_budget(bytes: &[u8]) -> Result<Option<std::sync::MutexGuard<'static, ()>>> {
+    let (w,h) = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.into_dimensions()?;
+    Ok((bytes.len() > 32*1024*1024 || u64::from(w)*u64::from(h)>40_000_000)
+        .then(|| LARGE_IMAGE.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
 fn decode_static_image(bytes: &[u8]) -> Result<(u32, u32, &'static str, DynamicImage)> {
@@ -901,12 +909,18 @@ fn decode_static_image(bytes: &[u8]) -> Result<(u32, u32, &'static str, DynamicI
             ensure!(!d.is_apng()?, "跳过动画 PNG");
             decode_with_limits(d, "png")
         }
+        image::ImageFormat::WebP => {
+            let d = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))?;
+            ensure!(!d.has_animation(), "跳过动画 WebP");
+            decode_with_limits(d, "webp")
+        }
         image::ImageFormat::Jpeg => decode_with_limits(reader.into_decoder()?, "jpeg"),
-        _ => bail!("仅支持静态 JPEG/PNG"),
+        _ => bail!("仅支持静态 JPEG/PNG/WebP"),
     }
 }
 
 pub fn decode_and_thumb_from_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static str, Vec<u8>)> {
+    let _budget = decode_budget(bytes)?;
     let (w, h, format, image) = decode_static_image(bytes)?;
     let (tw, th) = calc_waterfall_thumb_dims(w, h);
     let data = resize_and_encode_webp(image, tw, th, THUMB_QUALITY)?;
@@ -914,6 +928,7 @@ pub fn decode_and_thumb_from_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static s
 }
 
 pub fn decode_and_preview_from_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let _budget = decode_budget(bytes)?;
     let (w, h, _, image) = decode_static_image(bytes)?;
     let scale = 1.0f64
         .min(512.0 / f64::from(w.min(h)))
@@ -925,14 +940,14 @@ pub fn decode_and_preview_from_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
 
 pub fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
     let meta = path.metadata()?;
-    ensure!(meta.len() > 0 && meta.len() <= BYTE_LIMIT, "图片体积超过 32 MiB 上限");
+    ensure!(meta.len() > 0 && meta.len() <= BYTE_LIMIT, "图片体积超过 128 MiB 上限");
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     File::open(path)?
         .take(BYTE_LIMIT + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
         !bytes.is_empty() && bytes.len() as u64 <= BYTE_LIMIT,
-        "图片体积超过 32 MiB 上限"
+        "图片体积超过 128 MiB 上限"
     );
     Ok(bytes)
 }
@@ -2214,6 +2229,7 @@ fn scan(
         }
     }
 
+    if crate::artworks::is_root(root) {crate::artworks::restore(host,root,source)?;}
     if tag {
         host.tagger.notify_new_work(host.clone());
     }

@@ -9,8 +9,8 @@ use std::{
 
 pub const SIDE: usize = 384;
 pub const ELEMENTS: usize = 3 * SIDE * SIDE;
-const BYTE_LIMIT: u64 = 32 * 1024 * 1024;
-const PIXEL_LIMIT: u64 = 40_000_000;
+const BYTE_LIMIT: u64 = 128 * 1024 * 1024;
+const PIXEL_LIMIT: u64 = 100_000_000;
 const PRECISION: i32 = 1 << 22;
 
 const NORM_LUT: [f32; 256] = {
@@ -52,7 +52,11 @@ pub fn tensor_into(path: &Path, tensor: &mut [f32]) -> Result<()> {
         );
         let format = image::guess_format(bytes)?;
         match format {
-            ImageFormat::Png => check_png(bytes)?,
+            ImageFormat::Png => {
+                check_png(bytes)?;
+                ensure!(!image::codecs::png::PngDecoder::new(Cursor::new(bytes.as_slice()))?.is_apng()?, "animated_png");
+            }
+            ImageFormat::WebP => ensure!(!image::codecs::webp::WebPDecoder::new(Cursor::new(bytes.as_slice()))?.has_animation(), "animated_webp"),
             ImageFormat::Jpeg => check_jpeg(bytes)?,
             _ => bail!("image_format"),
         }
@@ -62,10 +66,14 @@ pub fn tensor_into(path: &Path, tensor: &mut [f32]) -> Result<()> {
             w > 0 && h > 0 && u64::from(w) * u64::from(h) <= PIXEL_LIMIT,
             "image_pixels_limit"
         );
+        static LARGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _budget = (u64::from(w)*u64::from(h)>40_000_000 || bytes.len()>32*1024*1024)
+            .then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
         let orientation = decoder.orientation()?;
         let mut image = DynamicImage::from_decoder(decoder)?;
         image.apply_orientation(orientation);
         bicubic_chw(&white_background(image), tensor, rows);
+        if bytes.capacity()>32*1024*1024 { *bytes=Vec::new(); }
         Ok(())
     })
 }

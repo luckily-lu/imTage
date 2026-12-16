@@ -11,6 +11,8 @@ path = "src/main.rs"
 rtx4070s = []
 
 [dependencies]
+tokio = {version="1",features=["rt-multi-thread"]}
+imtage-online = {path="../online"}
 anyhow = "1"
 serde_json = "1"
 

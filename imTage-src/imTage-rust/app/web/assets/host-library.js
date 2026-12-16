@@ -72,11 +72,11 @@
       const target = existing || {tags:[]};
       if (target.version !== row.version) target.detailsVersion = undefined;
       return Object.assign(target, row, {
-        w: row.width, h: row.height, title: row.name,
+        w: row.width, h: row.height, title: row.title || row.name,
         sizeLabel: window.AlbumUI.fmtBytes(row.bytes, {emptyZero: true}),
-        src: thumbnail(row.id, row.thumbnailVersion),
-        previewSrc: preview(row.id, row.thumbnailVersion),
-        originalSrc: photoPath(row.id) + '/original?v=' + row.thumbnailVersion
+        src: thumbnail(row.coverId || row.id, row.thumbnailVersion),
+        previewSrc: preview(row.coverId || row.id, row.thumbnailVersion),
+        originalSrc: photoPath(row.coverId || row.id) + '/original?v=' + row.thumbnailVersion
       });
     }
     async function photoPage(scope, signal) {
@@ -362,7 +362,7 @@
           revision = result.revision;
           for (const row of chunk) {
             const response = outcomes.get(row.id);
-            if (response?.ok) succeeded.push({...row, version:response.version});
+            if (response?.ok) succeeded.push({...row, version:response.version, undoPages:response.undoPages});
             else failed.push(response?.error || '主机未确认该项操作');
           }
         } catch (error) {
@@ -375,7 +375,7 @@
 
     async function refreshAfter(change) {
       const scope = active;
-      if (!change || !scope || scope.type !== 'photos' || scope.loading || scope.restoring ||
+      if (!change || change.succeeded?.some(row=>row.undoPages) || !scope || scope.type !== 'photos' || scope.loading || scope.restoring ||
           scope.revision !== change.firstRevision || !Number.isInteger(change.firstRevision) ||
           !change.contiguous || change.failed.length || scope.params.sort === 'random') return refresh();
       const {action, options} = change;
@@ -447,7 +447,7 @@
       return Boolean(scope && (grid ? scope.rows.length > 0 || scope.done : Boolean(scope.catalog)));
     }
 
-    return { ensure, hasCached, refreshAfter, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current: () => active };
+    return { photo, ensure, hasCached, refreshAfter, next, readerPages, readerSequence, detail, apply, loadMoreTags, countPhotos, current: () => active };
   }
 
   window.HostLibrary = {create, json, thumbnail, preview, key, endpoint, tagParams};

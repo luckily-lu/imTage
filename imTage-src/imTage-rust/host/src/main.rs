@@ -1,4 +1,5 @@
 mod actions;
+mod artworks;
 mod browse;
 mod folder_summary;
 mod import;
@@ -363,7 +364,7 @@ fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
                 == mtime,
         "MEDIA_NOT_FOUND"
     );
-    let mime = if format == "png" { "image/png" } else { "image/jpeg" };
+    let mime = if format == "webp" { "image/webp" } else if format == "png" { "image/png" } else { "image/jpeg" };
     let len = meta.len();
     let stream = ReaderStream::new(tokio::fs::File::from_std(file).take(len)).map_ok(Frame::data);
     let cache_ctrl = if cacheable {
@@ -520,6 +521,9 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
         let value = match (method, path) {
             ("POST", "/v1/pair") if pairing => pair_device(host, &data)?,
             ("GET", "/v1/admin/status") => status(host)?,
+            ("GET", "/v1/admin/taste-profile") => browse::taste_profile(host)?,
+            ("POST", "/v1/admin/artwork/ingest") => artworks::ingest(host, &data)?,
+            ("POST", "/v1/admin/artwork") => artworks::api(host, &data)?,
             ("GET", "/v1/admin/tasks") => import::tasks(host)?,
             ("GET", "/v1/admin/tagging") => host.tagger.status(host)?,
             ("POST", "/v1/admin/tasks/clear") => import::clear_finished_tasks(host)?,
@@ -610,6 +614,7 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
                     .context("NOT_FOUND")?;
                 let cacheable = query.get("v").is_some_and(|v| !v.is_empty() && v != "0");
                 match (parts.next(), parts.next()) {
+                    (None, None) if query.get("scope").is_some_and(|s|s=="page") => browse::detail_scope(host,id,true)?,
                     (None, None) => browse::detail(host, id)?,
                     (Some(kind @ ("thumb" | "preview" | "original")), None) => {
                         return media(host, id, kind, cacheable);

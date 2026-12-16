@@ -2,7 +2,8 @@
   'use strict';
 
   const { el, clamp, snap } = window.AlbumUI;
-  let active, departing, sequence = 0;
+  let active, sequence = 0;
+  const departingMenus = new Set();
   const reduce = () => window.albumReducedMotion();
   const stop = event => { event.preventDefault(); event.stopPropagation(); };
   const motionMs = (node, name, fallback) => {
@@ -20,23 +21,61 @@
   }
 
   function dispose(menu) {
+    if (!menu) return;
+    menu.hoverPillCtrl?.destroy?.();
+    menu.morphCtrl?.cancel?.();
+    if (menu.orbAnchor && active?.orbAnchor !== menu.orbAnchor) delete menu.orbAnchor.dataset.lgPopOpen;
     menu.layer.remove();
-    if (departing === menu) departing = undefined;
+    departingMenus.delete(menu);
   }
 
-  function close(restoreFocus = true) {
+  /* Only resolve the left Title Capsule when the anchor actually lives inside .title-block / .ol-title-block.
+   * Never cross-couple right-side #more / #ol-more onto the left Title Capsule. */
+  function resolveTitlePill(anchor) {
+    if (!(anchor instanceof HTMLElement)) return null;
+    const localBlock = anchor.closest('#page-head.is-pill > .title-block');
+    if (localBlock) return localBlock.querySelector('.gh-title-pill');
+    const olBlock = anchor.closest('#ol-head.is-pill > .ol-title-block');
+    if (olBlock) return olBlock.querySelector('.ol-title-pill');
+    return null;
+  }
+
+  function resolveMorphHostRect(anchor, titlePill) {
+    if (!(anchor instanceof HTMLElement) || !anchor.isConnected) return null;
+    const ar = anchor.getBoundingClientRect();
+    if (titlePill?.isConnected) {
+      const pr = titlePill.getBoundingClientRect();
+      return { left: ar.left, top: pr.top, width: Math.max(ar.width, 44), height: pr.height };
+    }
+    return ar;
+  }
+
+  function close(restoreFocus = true, { immediate = false } = {}) {
     if (!active) return;
     const menu = active;
     active = undefined;
     menu.events.abort();
     menu.anchor.setAttribute('aria-expanded', 'false');
     menu.anchor.removeAttribute('aria-controls');
+    if (menu.orbAnchor) delete menu.orbAnchor.dataset.lgPopOpen;
     menu.layer.inert = true;
     menu.layer.style.pointerEvents = 'none';
     if (restoreFocus && window.albumKeyboardModality?.() && menu.anchor.isConnected) menu.anchor.focus({preventScroll: true});
-    departing = menu;
     menu.onClose?.();
-    if (reduce() || !menu.layer.isConnected) { dispose(menu); return; }
+    if (immediate || reduce() || !menu.layer.isConnected) { dispose(menu); return; }
+    departingMenus.add(menu);
+    if (window.Glisse?.liquidShellOut) {
+      menu.morphCtrl = window.Glisse.liquidShellOut(menu.panel, menu.list, menu.anchor, {
+        point: menu.morphFromAnchor ? null : menu.point,
+        hostRect: (menu.morphFromAnchor || !menu.point) ? resolveMorphHostRect(menu.anchor, menu.titlePill) : null,
+        align: menu.align,
+        alignAbove: Boolean(menu.alignAbove),
+        omega: 22.0,
+        zeta: 0.91,
+        onDone: () => dispose(menu),
+      });
+      return;
+    }
     const cs = getComputedStyle(menu.panel);
     const closeMs = motionMs(menu.panel, '--ap-close-ms', 135);
     const rawAlpha = parseFloat(cs.getPropertyValue('--ap-a'));
@@ -51,22 +90,58 @@
     animation.finished.then(() => dispose(menu), () => dispose(menu));
   }
 
+  function handoffClose() {
+    if (!active) return null;
+    const snapshot = window.Glisse?.captureMorphState?.(active.panel) || null;
+    close(false, { immediate: true });
+    return snapshot;
+  }
+
   function position(menu) {
-    const {anchor, panel, point, dialog} = menu;
+    const {anchor, panel, point, dialog, placement} = menu;
     if (!anchor.isConnected || (dialog && !dialog.open)) { close(false); return; }
     const rect = anchor.getBoundingClientRect();
+    const hostRect = menu.titlePill?.isConnected ? menu.titlePill.getBoundingClientRect() : null;
     const bounds = dialog?.getBoundingClientRect();
     const left = Math.max(8, (bounds?.left ?? 0) + 8);
     const right = Math.min(innerWidth - 8, (bounds?.right ?? innerWidth) - 8);
     const top = Math.max(8, (bounds?.top ?? 0) + 8);
     const bottom = Math.min(innerHeight - 8, (bounds?.bottom ?? innerHeight) - 8);
-    const overlap = menu.fullRow ? -5 : 6;
-    const below = point ? point.y + 2 : rect.bottom + overlap;
-    const above = point ? point.y - 2 : rect.top - overlap;
     panel.style.maxWidth = Math.max(1, right - left) + 'px';
     panel.style.maxHeight = '';
     const fullHeight = panel.offsetHeight;
+
+    if (placement === 'right' || placement === 'left') {
+      const clampedHeight = Math.max(32, Math.min(bottom - top, fullHeight));
+      panel.style.maxHeight = clampedHeight + 'px';
+      if (menu.list) {
+        menu.list.style.overflowY = fullHeight > clampedHeight + 0.5 ? 'auto' : 'hidden';
+        menu.list.style.overflowX = 'hidden';
+      }
+      const pw = panel.offsetWidth, ph = panel.offsetHeight;
+      const gap = 10;
+      const placeRight = placement === 'right' ? (rect.right + gap + pw <= right) : (rect.left - gap - pw < left);
+      menu.align = placeRight ? 'start' : 'end';
+      const rawX = placeRight ? rect.right + gap : rect.left - gap - pw;
+      const rawY = clamp(rect.top - 4, top, bottom - ph);
+      menu.alignAbove = (rawY + ph / 2) < (rect.top + rect.height / 2) - 24;
+      const snappedLeft = snap(clamp(rawX, left, right - pw));
+      const snappedTop = snap(rawY);
+      panel.style.left = snappedLeft + 'px';
+      panel.style.top = snappedTop + 'px';
+      panel.style.transformOrigin = (placeRight ? '0px ' : pw + 'px ') + clamp(rect.top + rect.height / 2 - snappedTop, 12, ph - 12) + 'px';
+      panel.style.setProperty('--ap-lift', '0px');
+      window.Glisse?.syncMorphShell?.(panel);
+      return;
+    }
+
+    const overlap = menu.fullRow ? -5 : (hostRect ? 8 : 8);
+    const baseBottom = hostRect ? Math.max(rect.bottom, hostRect.bottom) : rect.bottom;
+    const baseTop = hostRect ? Math.min(rect.top, hostRect.top) : rect.top;
+    const below = point ? point.y + 2 : baseBottom + overlap;
+    const above = point ? point.y - 2 : baseTop - overlap;
     const alignAbove = fullHeight > bottom - below && above - top > bottom - below;
+    menu.alignAbove = alignAbove;
     const room = alignAbove ? above - top : bottom - below;
     const clampedHeight = Math.max(32, Math.min(bottom - top, room));
     panel.style.maxHeight = clampedHeight + 'px';
@@ -83,13 +158,15 @@
     const origin = point ? point.x : (menu.align === 'start' ? rect.left + Math.min(rect.width / 2, 26) : rect.right - Math.min(rect.width / 2, 26));
     panel.style.transformOrigin = clamp(origin - snappedLeft, 12, pw - 12) + 'px ' + (alignAbove ? 'bottom' : 'top');
     panel.style.setProperty('--ap-lift', alignAbove ? '4px' : '-4px');
+    window.Glisse?.syncMorphShell?.(panel);
   }
 
   function option(item, hasIcons) {
     const row = el('button', 'album-menu-option');
     row.type = 'button';
     row.tabIndex = -1;
-    row.setAttribute('role', item.checked === undefined ? 'menuitem' : 'menuitemradio');
+    const isMulti = Boolean(item.multi || item.keepOpen);
+    row.setAttribute('role', item.checked === undefined ? 'menuitem' : isMulti ? 'menuitemcheckbox' : 'menuitemradio');
     if (item.checked !== undefined) row.setAttribute('aria-checked', String(item.checked));
     if (item.icon) row.append(window.albumIconNode(item.icon, 18));
     else if (hasIcons) {
@@ -98,29 +175,63 @@
       row.append(gap);
     }
     row.append(el('span', '', item.label));
-    if (item.checked || item.key || item.submenu) {
-      const end = el('span', 'album-menu-mark');
+    let end = null;
+    if (isMulti || item.checked || item.key || item.submenu) {
+      end = el('span', 'album-menu-mark');
       end.setAttribute('aria-hidden', 'true');
       if (item.checked) end.append(window.albumIconNode('check', 18));
       else if (item.submenu) end.append(window.albumIconNode('right', 16));
-      else end.textContent = item.key;
+      else if (item.key) end.textContent = item.key;
       row.append(end);
     }
     row.addEventListener('click', event => {
       stop(event);
       if (!active || !active.panel.contains(row)) return;
+      if (item.handoff || item.submenu) {
+        const glassState = handoffClose();
+        item.run?.(glassState);
+        return;
+      }
+      if (isMulti) {
+        const res = item.run?.();
+        if (res === null) return;
+        const nextChecked = typeof res === 'boolean' ? res : !item.checked;
+        item.checked = nextChecked;
+        row.setAttribute('aria-checked', String(nextChecked));
+        if (end) {
+          end.replaceChildren();
+          if (nextChecked) end.append(window.albumIconNode('check', 18));
+        }
+        return;
+      }
       close(event.detail === 0);
       item.run?.();
     });
     return row;
   }
 
-  function open({anchor, items, label, container, point, align = 'end', onClose}) {
+  function open({anchor, items, label, container, point, placement = '', align = 'end', onClose, fromState = null, handoff = false, morphFromAnchor = false}) {
     if (!anchor?.isConnected || !items?.length) return;
-    const sameTrigger = active?.anchor === anchor && !point;
-    close(sameTrigger);
-    if (sameTrigger) return;
-    if (departing) dispose(departing);
+    const useAnchorMorph = Boolean(morphFromAnchor || placement || !point);
+    const sameTrigger = active?.anchor === anchor && useAnchorMorph && !fromState;
+    if (sameTrigger) {
+      close(true);
+      return;
+    }
+    if (active) close(false);
+    // If a departing menu from the SAME trigger is still condensing, inherit its exact live contour & velocity!
+    let inheritedState = fromState;
+    let isHandoff = Boolean(handoff || fromState);
+    if (!inheritedState && useAnchorMorph) {
+      for (const dep of [...departingMenus]) {
+        if (dep.anchor === anchor) {
+          inheritedState = window.Glisse?.captureMorphState?.(dep.panel) || null;
+          isHandoff = false;
+          dispose(dep);
+          break;
+        }
+      }
+    }
     const dialog = container ?? anchor.closest('dialog[open]');
     const layer = el('div', 'album-menu-layer');
     layer.setAttribute('popover', 'manual');
@@ -148,25 +259,28 @@
         list.append(row);
       }
     }
-    const moveHover = row => {
-      if (!row) { hoverPill.style.opacity = '0'; return; }
-      const top = row.offsetTop, height = row.offsetHeight;
-      const reveal = hoverPill.style.opacity !== '1';
-      if (reveal) hoverPill.style.transition = 'none';
-      hoverPill.style.setProperty('--hover-y', top + 'px');
-      hoverPill.style.setProperty('--hover-h', height + 'px');
-      if (reveal) { void hoverPill.offsetWidth; hoverPill.style.transition = ''; }
-      hoverPill.style.opacity = '1';
-    };
-    list.addEventListener('pointerover', e => {
-      const r = e.target.closest('.album-menu-option');
-      if (r) moveHover(r);
-    });
-    list.addEventListener('focusin', e => {
-      const r = e.target.closest('.album-menu-option');
-      if (r) moveHover(r);
-    });
-    list.addEventListener('pointerleave', () => { hoverPill.style.opacity = '0'; });
+    const hoverPillCtrl = window.Glisse?.attachSpringHoverPill?.(list, hoverPill, '.album-menu-option');
+    if (!hoverPillCtrl) {
+      const moveHover = row => {
+        if (!row) { hoverPill.style.opacity = '0'; return; }
+        const top = row.offsetTop, height = row.offsetHeight;
+        const reveal = hoverPill.style.opacity !== '1';
+        if (reveal) hoverPill.style.transition = 'none';
+        hoverPill.style.setProperty('--hover-y', top + 'px');
+        hoverPill.style.setProperty('--hover-h', height + 'px');
+        if (reveal) { void hoverPill.offsetWidth; hoverPill.style.transition = ''; }
+        hoverPill.style.opacity = '1';
+      };
+      list.addEventListener('pointerover', e => {
+        const r = e.target.closest('.album-menu-option');
+        if (r) moveHover(r);
+      });
+      list.addEventListener('focusin', e => {
+        const r = e.target.closest('.album-menu-option');
+        if (r) moveHover(r);
+      });
+      list.addEventListener('pointerleave', () => { hoverPill.style.opacity = '0'; });
+    }
     panel.append(list);
     layer.append(panel);
     (dialog ?? document.body).append(layer);
@@ -174,15 +288,37 @@
     anchor.setAttribute('aria-haspopup', 'menu');
     anchor.setAttribute('aria-controls', panel.id);
     anchor.setAttribute('aria-expanded', 'true');
+    const titlePill = resolveTitlePill(anchor);
+    const orbAnchor = (useAnchorMorph && !titlePill && (anchor.classList.contains('liquid-glass') || anchor.classList.contains('av-spine-btn'))) ? anchor : null;
+    if (orbAnchor) orbAnchor.dataset.lgPopOpen = 'true';
     const events = new AbortController(), signal = events.signal;
-    const menu = {anchor, panel, list, rows, point, align: align === 'start' ? 'start' : 'end', dialog, layer, events, onClose, fullRow: anchor.matches('.settings-row')};
+    const menu = {anchor, titlePill, orbAnchor, alignAbove: false, hoverPillCtrl, morphCtrl: null, panel, list, rows, point, placement, morphFromAnchor: useAnchorMorph, align: align === 'start' ? 'start' : 'end', dialog, layer, events, onClose, fullRow: anchor.matches('.settings-row')};
     active = menu;
     position(menu);
     if (active !== menu) return;
-    if (!reduce()) menu.anim = panel.animate([
-      {'--ap-a': 0, transform: 'translateY(var(--ap-lift)) scale(.92)'},
-      {'--ap-a': 1, transform: 'none'}
-    ], {duration: motionMs(panel, '--ap-open-ms', 210), easing: 'cubic-bezier(.2, .92, .24, 1)'});
+    if (!reduce()) {
+      if (window.Glisse?.liquidShellIn) {
+        menu.morphCtrl = window.Glisse.liquidShellIn(panel, list, anchor, {
+          point: useAnchorMorph ? null : point,
+          hostRect: useAnchorMorph ? resolveMorphHostRect(anchor, titlePill) : null,
+          fromState: inheritedState,
+          handoff: isHandoff,
+          align: menu.align,
+          alignAbove: Boolean(menu.alignAbove),
+          omega: 18.6,
+          zeta: 0.81,
+        });
+      } else {
+        menu.anim = panel.animate([
+          {'--ap-a': 0, transform: 'translateY(var(--ap-lift)) scale(.92)'},
+          {'--ap-a': 1, transform: 'none'}
+        ], {duration: motionMs(panel, '--ap-open-ms', 210), easing: 'cubic-bezier(.2, .92, .24, 1)'});
+      }
+    } else if (window.Glisse?.ensureMorphShell) {
+      const r = panel.getBoundingClientRect();
+      const rad = parseFloat(getComputedStyle(panel).borderTopLeftRadius) || 20;
+      window.Glisse.ensureMorphShell(panel, r.width, r.height, rad);
+    }
 
     function outside(event) {
       if (panel.contains(event.target)) return;
@@ -221,7 +357,12 @@
     panel.focus({preventScroll: true});
   }
 
-  window.AlbumPopover = {open, close, isOpen: container => Boolean(active && (!container || active.dialog === container))};
+  window.AlbumPopover = {
+    open,
+    close,
+    handoffClose,
+    isOpen: container => Boolean(active && (!container || active.dialog === container)),
+  };
 
   document.addEventListener('keydown', event => {
     if (active || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;

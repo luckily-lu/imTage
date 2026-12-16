@@ -1,3 +1,4 @@
+/* Glisse Liquid Glass Popover & Context Menu (Light & Dark via [data-theme]) */
 :root { --ap-open-ms: 210; --ap-close-ms: 135; }
 @property --ap-a {
   syntax: '<number>';
@@ -21,31 +22,30 @@
   overscroll-behavior: contain;
   color-scheme: light;
 }
+#viewer .album-menu-layer {
+  color-scheme: dark;
+}
 .album-menu-layer::backdrop { background: transparent; pointer-events: none; }
 .album-menu-list {
   position: absolute;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  padding: 5px;
+  padding: 6px;
   width: max-content;
-  min-width: min(176px, 82%);
+  min-width: min(192px, 82%);
   max-width: calc(100% - 16px);
-  color: #131314;
-  border-radius: 18px;
+  color: var(--lg-foreground, rgb(0 0 0 / 0.88));
+  border-radius: 20px;
   font: 400 14px/1.35 var(--ui-font);
   --ap-a: 1;
-}
-.album-menu-list:focus { outline: none; }
-.album-menu-list.liquid-glass::before,
-.album-menu-list.liquid-glass::after,
-.album-menu-list > .album-menu-options {
   opacity: var(--ap-a);
 }
+.album-menu-list:focus { outline: none; }
 .album-menu-sep {
-  height: 1px;
-  margin: 4px 10px;
-  background: rgb(0 0 0 / .09);
+  height: 0.5px;
+  margin: 6px 11px;
+  background: var(--lg-separator, rgb(60 60 67 / 0.15));
   flex: none;
 }
 .album-menu-icon-gap {
@@ -59,25 +59,26 @@
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  border-radius: 13px;
+  border-radius: 14px;
 }
-.album-menu-options::-webkit-scrollbar { width: 7px; height: 7px; }
+.album-menu-options::-webkit-scrollbar { width: 6px; height: 6px; }
 .album-menu-options::-webkit-scrollbar-track { background: transparent; margin: 4px 0; }
-.album-menu-options::-webkit-scrollbar-thumb { background: rgb(28 32 44 / .22); }
-.album-menu-options::-webkit-scrollbar-thumb:hover { background: rgb(28 32 44 / .40); }
-#viewer .album-menu-options::-webkit-scrollbar-thumb { background: rgb(255 255 255 / .24); }
-#viewer .album-menu-options::-webkit-scrollbar-thumb:hover { background: rgb(255 255 255 / .44); }
+.album-menu-options::-webkit-scrollbar-thumb { background: color-mix(in srgb, currentColor 24%, transparent); border-radius: 999px; }
+.album-menu-options::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, currentColor 42%, transparent); }
 .album-menu-hover {
   position: absolute;
   left: 0; right: 0; top: 0;
-  height: var(--hover-h, 38px);
+  height: var(--hover-h, 34px);
   transform: translateY(var(--hover-y, 0px));
+  transform-origin: top center;
   border-radius: 14px;
-  background: rgb(40 40 49 / .085);
+  background: var(--lg-highlight, rgb(24 28 38 / 0.085));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.45);
   pointer-events: none;
   opacity: 0;
   z-index: 0;
-  transition: transform 160ms var(--motion, ease), height 160ms var(--motion, ease), opacity 120ms ease;
+  will-change: transform;
+  transition: opacity 90ms ease-out;
 }
 /* Both dialogs own button rules. Keep menu rows identical in and out of the top layer. */
 :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option {
@@ -90,9 +91,9 @@
   gap: 10px;
   width: 100%;
   min-width: 0;
-  min-height: 38px;
+  min-height: 34px;
   margin: 0;
-  padding: 8px 12px;
+  padding: 6px 12px;
   border: 0;
   border-radius: 14px;
   outline: none;
@@ -103,57 +104,38 @@
   text-align: start;
   overflow-wrap: anywhere;
   cursor: pointer;
-  transition: background-color 120ms ease, transform 120ms var(--motion, ease);
-  animation: menu-row-in 150ms var(--motion, ease) backwards;
-  animation-delay: calc(var(--row-i, 0) * 7ms);
+  transition: background-color 110ms ease, transform 110ms var(--motion, ease);
 }
-@keyframes menu-row-in {
-  from { opacity: 0; transform: scale(.985); }
-  to { opacity: 1; transform: none; }
-}
-:is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:is(:hover,:focus-visible) {
+:is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:is(:hover, :focus-visible) {
   background: transparent;
 }
 html[data-focus-modality="keyboard"] :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:focus-visible {
-  outline: 1.5px solid #4c4d545e;
+  outline: 2px solid var(--lg-ring, rgb(0 136 255 / 0.55));
   outline-offset: -2px;
 }
-:is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:active { background: #22232b1c; transform: scale(.985); }
-.album-menu-option svg.album-symbol { display: block; flex: none; width: 18px; height: 18px; stroke-width: 1.85; }
+:is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:active {
+  background: var(--lg-selection, rgb(0 0 0 / 0.1));
+  transform: scale(.985);
+}
+.album-menu-option svg.album-symbol { display: block; flex: none; width: 18px; height: 18px; stroke-width: 1.8; }
 .album-menu-option .album-menu-mark {
   display: inline-flex;
   align-items: center;
   flex: none;
   margin-inline-start: auto;
   padding-inline-start: 16px;
-  color: #38383d;
+  color: var(--lg-muted, rgb(60 60 67 / 0.6));
   font-size: 12px;
 }
-.album-menu-mark svg.album-symbol { color: #111113; stroke-width: 2.2; }
+.album-menu-mark svg.album-symbol { color: var(--lg-fill, #0088ff); stroke-width: 2.2; }
 #viewer .album-menu-list {
-  border-radius: 10px;
-  padding: 4px;
-}
-#viewer .album-menu-options {
-  border-radius: 7px;
+  font-size: 13.5px;
 }
 #viewer .album-menu-list .album-menu-option {
   min-height: 32px;
-  padding: 6px 10px;
-  border-radius: 7px;
-  font-size: 13px;
+  padding: 6px 11px;
 }
-#viewer .album-menu-sep { background: rgb(255 255 255 / .08); }
-#viewer .album-menu-hover {
-  border-radius: 7px;
-  background: rgb(255 255 255 / .08);
-}
-#viewer .album-menu-list .album-menu-option:is(:hover,:focus-visible) { background: transparent; }
-html[data-focus-modality="keyboard"] #viewer .album-menu-list .album-menu-option:focus-visible { outline: 1.5px solid #5b9bff; }
-#viewer .album-menu-list .album-menu-option:active { background: rgb(255 255 255 / .14); }
-#viewer .album-menu-option .album-menu-mark { color: rgb(236 236 242 / .55); }
-#viewer .album-menu-mark svg.album-symbol { color: #5b9bff; }
 @media (forced-colors: active) {
   .album-menu-list { background: Canvas; color: CanvasText; outline: 1px solid CanvasText; }
-  :is(#viewer,#settings-modal,body) .album-menu-list .album-menu-option:focus-visible { outline: 2px solid Highlight; }
+  :is(#viewer, #settings-modal, body) .album-menu-list .album-menu-option:focus-visible { outline: 2px solid Highlight; }
 }

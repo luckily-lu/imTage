@@ -58,6 +58,8 @@ struct TaggerState {
     state: &'static str,
     user_paused: bool,
     thread_active: bool,
+    // A download or retag can arrive between an empty poll and worker teardown.
+    pending_scope: Option<TagScope>,
     worker_running: bool,
     scope: TagScope,
     session_started_at: Option<i64>,
@@ -75,6 +77,7 @@ impl Default for TaggerState {
             state: "idle",
             user_paused: false,
             thread_active: false,
+            pending_scope: None,
             worker_running: false,
             scope: TagScope::AutoSources,
             session_started_at: None,
@@ -118,8 +121,10 @@ impl Tagger {
             return;
         }
         {
-            let s = self.state.lock().unwrap();
-            if s.user_paused || s.thread_active {
+            let mut s = self.state.lock().unwrap();
+            if s.user_paused {return;}
+            if s.thread_active {
+                s.pending_scope.get_or_insert(TagScope::AutoSources);
                 return;
             }
         }
@@ -138,7 +143,9 @@ impl Tagger {
         if reset_pause {
             s.user_paused = false;
         }
+        if !reset_pause && s.user_paused {return Ok(())}
         self.stop_requested.store(false, Ordering::SeqCst);
+        if s.thread_active {s.pending_scope=Some(scope);}
         s.scope = scope;
         s.last_error.clear();
         if !s.thread_active {
@@ -870,8 +877,13 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
     s.worker_running = false;
     s.current = None;
     s.thread_active = false;
+    let pending=s.pending_scope.take();
     if !had_fatal {
         s.state = if s.user_paused { "paused" } else { "idle" };
+        if let Some(scope)=pending && !s.user_paused && !*host.shutdown.borrow(){
+            drop(s);
+            let _=tagger.launch(host,scope,false);
+        }
     }
 }
 
@@ -1073,6 +1085,13 @@ fn store_batch_results(
     }
 
     deferred.flush(&tx)?;
+    if crate::artworks::enabled(&tx)? {
+        let mut works=std::collections::HashSet::new();
+        for (item,_) in items {
+            if let Some(work)=crate::artworks::membership(&tx,item.id)? {works.insert(work);}
+        }
+        for work in works {crate::artworks::project(host,&tx,work)?;}
+    }
     let new_rev = if committed > 0 {
         Some(bump(&tx)?)
     } else {

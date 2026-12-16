@@ -67,7 +67,8 @@
   }) {
     return new Promise(resolve => {
       let settled = false;
-      const dialog = el("dialog", dark ? "av-confirm-dialog" : "album-filter-dialog");
+      const dialog = el("dialog", dark ? "av-confirm-dialog liquid-glass" : "album-filter-dialog liquid-glass");
+      if (dark) dialog.setAttribute("data-theme", "dark");
       if (ariaLabel) dialog.setAttribute("aria-label", ariaLabel);
       const panel = el("div", dark ? "av-confirm-panel" : "album-filter-panel");
       const heading = el(dark ? "h3" : "h2", "", title);
@@ -111,52 +112,6 @@
       cancelBtn.focus({ preventScroll: true });
     });
   }
-
-  // Pointer-tracking specular sheen for frosted glass surfaces.
-  const selector = ".liquid-glass, #dock, #commands.search-morph";
-  let current = null, lastX = 0, lastY = 0, raf = 0;
-
-  function resolveTarget(node) {
-    if (!node?.closest) return null;
-    const hit = node.closest(selector);
-    if (!hit) return null;
-    if (hit.id === "dock") {
-      return node.closest("#settings-button")
-        ? hit.querySelector(".dock-settings-surface")
-        : hit.querySelector(".dock-nav-surface");
-    }
-    return hit;
-  }
-
-  function flush() {
-    raf = 0;
-    if (!current || !current.isConnected || reduced()) {
-      if (current) { current.style.setProperty("--glint-o", "0"); current = null; }
-      return;
-    }
-    const r = current.getBoundingClientRect();
-    if (!r.width || !r.height) return;
-    current.style.setProperty("--gx", Math.round(lastX - r.left) + "px");
-    current.style.setProperty("--gy", Math.round(lastY - r.top) + "px");
-  }
-
-  document.addEventListener("pointermove", e => {
-    if (reduced()) return;
-    const next = resolveTarget(e.target);
-    if (next !== current) {
-      if (current) current.style.setProperty("--glint-o", "0");
-      current = next;
-      if (current) current.style.setProperty("--glint-o", "1");
-    }
-    if (!current) return;
-    lastX = e.clientX;
-    lastY = e.clientY;
-    if (!raf) raf = requestAnimationFrame(flush);
-  }, { passive: true });
-
-  document.addEventListener("pointerleave", () => {
-    if (current) { current.style.setProperty("--glint-o", "0"); current = null; }
-  });
 
   window.albumReducedMotion = reduced;
   window.AlbumUI = { el, clamp, snap, fmtNum, fmtBytes, isSrcLoaded, rememberSrc, makeVarSetter, closeDialog, confirmDialog };

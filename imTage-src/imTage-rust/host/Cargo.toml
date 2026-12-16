@@ -17,7 +17,7 @@ hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server","http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-image = { version = "0.25", default-features = false, features = ["jpeg","png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg","png","webp"] }
 memchr = "2"
 rand = "0.9"
 rcgen = { version = "0.13", default-features = false, features = ["ring","crypto"] }

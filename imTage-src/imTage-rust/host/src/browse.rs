@@ -45,7 +45,9 @@ fn photo(r: &Row<'_>) -> rusqlite::Result<Value> {
     photo_row(r, score)
 }
 
-pub fn detail(host: &Host, id: i64) -> Result<Value> {
+pub fn detail(host: &Host, id: i64) -> Result<Value> { detail_scope(host,id,false) }
+
+pub fn detail_scope(host: &Host, id: i64, page:bool) -> Result<Value> {
     let conn = host.read_db()?;
     let db = conn.unchecked_transaction()?;
     let mut item = db
@@ -57,10 +59,14 @@ pub fn detail(host: &Host, id: i64) -> Result<Value> {
         .context("PHOTO_NOT_FOUND")?;
     let tags = db
         .prepare_cached(
-            "select t.tid,t.id,t.name,a.manual,a.score_q,t.bookmark,t.version
+            if page {"select t.tid,t.id,t.name,a.manual,a.score_q,t.bookmark,t.version
+              from assignments a join tags t on t.tid=a.tid where a.photo=? and t.hidden=0
+              and (a.manual=1 or (a.manual=0 and a.score_q is not null))
+              order by a.manual desc,t.bookmark>0 desc,a.score_q desc,t.name,t.id"}
+            else {"select t.tid,t.id,t.name,a.weight_q=10001,a.weight_q,t.bookmark,t.version
              from assignments a join tags t on t.tid=a.tid
              where a.photo=? and a.weight_q is not null and t.hidden=0
-             order by a.manual desc,t.bookmark>0 desc,a.weight_q desc,t.name,t.id",
+             order by a.manual desc,t.bookmark>0 desc,a.weight_q desc,t.name,t.id"},
         )?
         .query_map([id], |r| {
             let tid: i64 = r.get(0)?;
@@ -97,6 +103,9 @@ pub fn detail(host: &Host, id: i64) -> Result<Value> {
     }
     item["tags"] = Value::Array(tag_items);
     item["categoryOrder"] = json!(host.taxonomy.category_order);
+    if let Some(work) = crate::artworks::membership(&db, id)? {
+        item["workId"] = json!(work);
+    }
     Ok(item)
 }
 
@@ -234,6 +243,7 @@ fn seed_to_u64(seed: &str) -> u64 {
 }
 
 struct ScopeSpec {
+    grouped: bool,
     trash: bool,
     favorites: bool,
     folder_ids: Option<Arc<[i64]>>,
@@ -310,6 +320,7 @@ impl ScopeSpec {
         };
 
         Ok(Self {
+            grouped: crate::artworks::enabled(db)?,
             trash: field(q, "trash") == "true",
             favorites: field(q, "favorites") == "true",
             folder_ids,
@@ -322,6 +333,7 @@ impl ScopeSpec {
     }
 
     fn append_base_predicates(&self, conds: &mut Vec<String>, args: &mut Vec<Sql>) {
+        if self.grouped { conds.push("p.id not in (select photo from art_pages where hidden=1)".into()); }
         conds.push("p.archived=0".into());
         conds.push("p.missing=0".into());
         conds.push(if self.trash { "p.recycled>0".into() } else { "p.recycled=0".into() });
@@ -468,9 +480,10 @@ fn require_tags(tags: &[(i64, i64)], conds: &mut Vec<String>, args: &mut Vec<Sql
 
 fn folder_total(db: &Connection, folders: Option<&[i64]>, trash: bool) -> Result<i64> {
     let column = if trash { "trash_count" } else { "active_count" };
+    let hidden=crate::artworks::hidden_count(db, folders, trash)?;
     let sum = format!("select coalesce(sum({column}),0) from folder_stats");
     let Some(folders) = folders else {
-        return Ok(db.prepare_cached(&sum)?.query_row([], |row| row.get(0))?);
+        return Ok(db.prepare_cached(&sum)?.query_row([], |row| row.get::<_,i64>(0))? - hidden);
     };
     let mut total = 0;
     for chunk in folders.chunks(500) {
@@ -479,7 +492,7 @@ fn folder_total(db: &Connection, folders: Option<&[i64]>, trash: bool) -> Result
             .prepare_cached(&sql)?
             .query_row(params_from_iter(chunk), |row| row.get::<_, i64>(0))?;
     }
-    Ok(total)
+    Ok(total-hidden)
 }
 
 fn ordered_rows(
@@ -609,6 +622,9 @@ fn ordered_page_at_floor(
     };
 
     // Search disjoint ID ranges so imports with gaps need not materialize every filename hit.
+    let visible = if spec.grouped {
+        "and id not in (select photo from art_pages where hidden=1)"
+    } else { "" };
     if !spec.trash
         && !spec.favorites
         && spec.folder_ids.is_none()
@@ -631,7 +647,7 @@ fn ordered_page_at_floor(
         ]);
         let sql = format!("with recent(id) as materialized (
                 select id from photos indexed by by_active_import
-                where archived=0 and recycled=0 and missing=0 {keyset} order by imported desc,id desc limit ?),
+                where archived=0 and recycled=0 and missing=0 {visible} {keyset} order by imported desc,id desc limit ?),
             bounds as materialized (select min(id) lo,max(id) hi from recent group by id >> 12),
             hits(id) as materialized (select ft.rowid from bounds b cross join photos_name_fts(?) ft
                 where (select count(*) from bounds)<=16 and ft.rowid between b.lo and b.hi)
@@ -664,7 +680,7 @@ fn ordered_page_at_floor(
             };
             scans.push(format!(
                 "select id,imported from photos indexed by by_active_folder_import
-                where folder=? and archived=0 and missing=0 and recycled=0 {keyset}"
+                where folder=? and archived=0 and missing=0 and recycled=0 {visible} {keyset}"
             ));
         }
         args.push(Sql::Integer(limit as i64 + 1));
@@ -1046,7 +1062,9 @@ pub fn photos(host: &Host, reader: &Connection, q: &Query) -> Result<Value> {
         && field(q, "cursor").is_empty()
         && (!field(q, "anchor").is_empty() || !field(q, "previous").is_empty())
     {
-        return reader_anchor::page(&db, &spec, q, limit, &sig, rev);
+        let mut result=reader_anchor::page(&db, &spec, q, limit, &sig, rev)?;
+        if spec.grouped {crate::artworks::decorate(&db,&mut result)?;}
+        return Ok(result);
     }
     if spec.include_empty {
         return Ok(json!({
@@ -1072,7 +1090,48 @@ pub fn photos(host: &Host, reader: &Connection, q: &Query) -> Result<Value> {
     };
     let mut page = json!({"nextCursor": next, "revision": rev, "seed": seed});
     page["items"] = Value::Array(selected);
+    if spec.grouped {crate::artworks::decorate(&db,&mut page)?;}
     Ok(page)
+}
+
+// A nested primary-key probe per hit on two popular tags can read millions
+// of unrelated assignment pages. Read both covering index ranges sequentially
+// instead. The weight index contains just one row per visible work and tag.
+fn popular_pair_count(db: &Connection, first: i64, second: i64) -> Result<Option<i64>> {
+    let (lo,hi):(i64,i64)=db.prepare_cached(
+        "select coalesce((select min(id) from photos),0),coalesce((select max(id) from photos),0)"
+    )?.query_row([],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    // Bound transient memory to 8 MiB even for sparse historical ids.
+    if lo < 0 || hi > 67_108_863 {return Ok(None)}
+    let mut present=vec![0u64;hi as usize/64+1];
+    let mut hits=db.prepare_cached(
+        "select photo from assignments indexed by assignments_active_fit where tid=? and weight_q is not null"
+    )?;
+    {
+        let mut rows=hits.query([first])?;
+        while let Some(r)=rows.next()? {
+            let id=r.get::<_,usize>(0)?;
+            if let Some(word)=present.get_mut(id/64){*word |= 1 << (id%64);}
+        }
+    }
+    // Archived, missing and recycled photos may still retain tag weights.
+    for sign in ["<",">"] {
+        let mut inactive=db.prepare_cached(&format!(
+            "select id from photos indexed by by_active_import where (archived,recycled,missing){sign}(0,0,0)"
+        ))?;
+        let mut rows=inactive.query([])?;
+        while let Some(r)=rows.next()? {
+            let id=r.get::<_,usize>(0)?;
+            present[id/64] &= !(1 << (id%64));
+        }
+    }
+    let mut count=0;
+    let mut rows=hits.query([second])?;
+    while let Some(r)=rows.next()?{
+        let id=r.get::<_,usize>(0)?;
+        if present.get(id/64).is_some_and(|w|w & (1 << (id%64)) != 0){count+=1;}
+    }
+    Ok(Some(count))
 }
 
 pub fn photo_count_from_db(db: &Connection, q: &Query) -> Result<Value> {
@@ -1087,7 +1146,10 @@ pub fn photo_count_from_db(db: &Connection, q: &Query) -> Result<Value> {
         folder_total(db, spec.folder_ids.as_deref(), spec.trash)?
     } else if plain && global && spec.include.len() == 1 {
         spec.include[0].1
-    } else if global && spec.include.is_empty() && spec.exclude_tids.is_empty()
+    } else if plain && global && spec.include.len()==2 && spec.include[0].1>=50_000
+        && let Some(n)=popular_pair_count(db,spec.include[0].0,spec.include[1].0)? {
+        n
+    } else if !spec.grouped && global && spec.include.is_empty() && spec.exclude_tids.is_empty()
         && spec.matched_tags.is_empty() && !spec.favorites
         && let Some(term) = fts5_trigram_query(&spec.search)
         // Both existence checks are seeks on the visibility prefix of by_active_import.
@@ -1144,11 +1206,12 @@ pub fn folders_bytes(host: &Host) -> Result<Bytes> {
     let rev = revision(&db)?;
     let mut stmt = db.prepare_cached(
         "SELECT f.id, f.source, f.rel, s.label,
-                coalesce(fs.active_count, 0),
+                coalesce(fs.active_count, 0)-coalesce(h.n,0),
                 fs.cover_imported, fs.cover_photo, coalesce(cp.thumb_version, fs.cover_thumb, 0)
          FROM folders f
          JOIN sources s ON s.id=f.source
          LEFT JOIN folder_stats fs ON fs.folder=f.id
+         LEFT JOIN (select p.folder,count(*) n from art_pages a indexed by art_hidden cross join photos p on p.id=a.photo where a.hidden=1 and p.archived=0 and p.missing=0 and p.recycled=0 group by p.folder) h on h.folder=f.id
          LEFT JOIN photos cp ON cp.id=fs.cover_photo
          WHERE s.removed=0
          ORDER BY f.source, f.rel COLLATE BINARY",
@@ -1905,6 +1968,114 @@ pub fn tags_bytes(host: &Host, db: &Connection, q: &Query) -> Result<Bytes> {
     Ok(out)
 }
 
+pub fn taste_profile(host: &Host) -> Result<Value> {
+    let db = host.read_db()?;
+    let total_active: i64 = db
+        .prepare_cached("select coalesce(sum(active_count), 0) from folder_stats")?
+        .query_row([], |r| r.get(0))?;
+    let total_f = (total_active.max(1)) as f64;
+    let mut weights: HashMap<String, f64> = HashMap::new();
+
+    // 1. User-bookmarked local tags carry explicit high interest.
+    {
+        let mut stmt = db.prepare_cached(
+            "select id from tags where hidden=0 and bookmark>0 order by bookmark desc limit 100",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for id in rows.flatten() {
+            if !id.is_empty() {
+                *weights.entry(id).or_insert(0.0) += 4.5;
+            }
+        }
+    }
+
+    // 2. Tags over-represented in favorited local photos (TF-IDF + lift).
+    let fav_total: i64 = db
+        .prepare_cached(
+            "select count(*) from (
+               select id from photos
+               where archived=0 and recycled=0 and missing=0 and favorite=1
+               order by imported desc, id desc
+               limit 1500
+             )",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if fav_total > 0 {
+        let fav_total_f = fav_total as f64;
+        let mut stmt = db.prepare_cached(
+            "select t.id, count(*) as fav_cnt, coalesce(ts.photo_count, 1) as all_cnt
+             from (
+               select id from photos
+               where archived=0 and recycled=0 and missing=0 and favorite=1
+               order by imported desc, id desc
+               limit 1500
+             ) fp
+             join assignments a on a.photo = fp.id and a.weight_q is not null
+             join tags t on t.tid = a.tid and t.hidden = 0
+             left join tag_stats ts on ts.tid = t.tid
+             group by t.tid
+             order by fav_cnt desc
+             limit 400",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let fav_cnt = r.get::<_, i64>(1)?.max(1) as f64;
+            let all_cnt = r.get::<_, i64>(2)?.max(1) as f64;
+            if id.is_empty() {
+                continue;
+            }
+            let tf = (1.0 + fav_cnt).ln();
+            let idf = ((total_f + 10.0) / (all_cnt + 10.0)).ln().clamp(0.25, 4.0);
+            let p_fav = fav_cnt / fav_total_f;
+            let p_all = (all_cnt / total_f).max(0.0001);
+            let lift = (p_fav / p_all).clamp(0.4, 3.0);
+            let score = (tf * idf * lift.sqrt()).min(8.0);
+            *weights.entry(id).or_insert(0.0) += score;
+        }
+    }
+
+    // 3. General library top tags (IDF-damped so generic tags don't drown distinctive tastes).
+    {
+        let mut stmt = db.prepare_cached(
+            "select t.id, ts.photo_count
+             from tag_stats ts
+             join tags t on t.tid = ts.tid
+             where t.hidden = 0 and ts.photo_count > 0
+             order by ts.photo_count desc
+             limit 160",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let cnt = r.get::<_, i64>(1)?.max(1) as f64;
+            if id.is_empty() {
+                continue;
+            }
+            let ratio = cnt / total_f;
+            let spec = if total_f >= 50.0 && ratio > 0.45 {
+                0.2
+            } else {
+                ((total_f + 10.0) / (cnt + 10.0)).ln().clamp(0.3, 3.0)
+            };
+            let score = (0.55 * (1.0 + cnt).ln() * spec).min(3.5);
+            *weights.entry(id).or_insert(0.0) += score;
+        }
+    }
+
+    let mut ranked: Vec<(String, f64)> = weights
+        .into_iter()
+        .filter(|(_, w)| *w > 0.05)
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(160);
+    let tags: Vec<Value> = ranked
+        .into_iter()
+        .map(|(id, w)| json!({"id": id, "weight": (w * 1000.0).round() / 1000.0}))
+        .collect();
+    Ok(json!({"tags": tags}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2175,6 +2346,11 @@ mod tests {
         q_empty.insert("include".into(), "long_hair,indoor".into());
         let c3 = photo_count_from_db(&db, &q_empty)?;
         assert_eq!(c3["count"], 0);
+        assert_eq!(popular_pair_count(&db,1,2)?,Some(2));
+        db.execute("update photos set recycled=1 where id=2",[])?;
+        assert_eq!(popular_pair_count(&db,1,2)?,Some(1));
+        db.execute("update photos set missing=1 where id=1",[])?;
+        assert_eq!(popular_pair_count(&db,2,1)?,Some(0));
         Ok(())
     }
 
@@ -2313,6 +2489,109 @@ mod tests {
         assert_eq!(sparse_ids, std::collections::HashSet::from([1, 2, 3, 4]));
 
         drop(db);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn taste_profile_and_pixiv_sync_hooks_work() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "imtage_taste_pixiv_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        let ol_root = dir.join("imTageOL");
+        std::fs::create_dir_all(ol_root.join(".imtage"))?;
+        std::fs::create_dir_all(ol_root.join("pixiv"))?;
+        let ol_root_canon = ol_root.canonicalize()?;
+
+        let lock = Host::lock_data_dir(&dir)?;
+        let host = Host::open_with_lock(
+            lock,
+            dir.clone(),
+            dir.join("worker.exe"),
+            dir.join("model"),
+            dir.join("runtime"),
+            crate::store::TagBackend::DirectMl,
+            0,
+            0,
+        )?;
+        {
+            let db = host.db()?;
+            db.execute(
+                "insert into sources(id,path,label,auto_tag,auto_vector) values(1,?,'imTageOL',0,0)",
+                [ol_root_canon.to_str().unwrap()],
+            )?;
+            db.execute("insert into folders(id,source,rel) values(1,1,'pixiv')", [])?;
+            db.execute("insert into folder_stats(folder,active_count) values(1,100)", [])?;
+            db.execute(
+                "insert into tags(tid,id,name,bookmark) values(1,'cyberpunk','赛博朋克',10),(2,'1girl','1女孩',0),(3,'blue archive','碧蓝档案',0)",
+                [],
+            )?;
+            db.execute(
+                "insert into photos(id,folder,path,name,width,height,bytes,format,mtime,imported,favorite,version)
+                 values(10,1,'/ol/10.jpg','10.jpg',100,100,1000,'jpeg',1,10,1,1),
+                       (11,1,'/ol/11.jpg','11.jpg',100,100,1000,'jpeg',1,11,0,1)",
+                [],
+            )?;
+            db.execute(
+                "insert into assignments(photo,tid,score_q,manual,weight_q)
+                 values(10,3,9500,0,9500),(10,2,9000,0,9000),(11,2,9000,0,9000)",
+                [],
+            )?;
+            db.execute(
+                "insert into tag_stats(tid,photo_count) values(1,5),(2,95),(3,8)",
+                [],
+            )?;
+            db.execute(
+                "insert into artworks(id,source,site,remote,total,title,author,tags,last,heart,dirty)
+                 values(100,1,'pixiv','123456',1,'T','A','[]',0,0,0)",
+                [],
+            )?;
+            db.execute(
+                "insert into art_pages(photo,work,page,sha,fav,hidden) values(11,100,0,'abc',0,0)",
+                [],
+            )?;
+        }
+
+        // 1. Taste profile promotes bookmarked & favorite-lifted tags over ultra-common tags.
+        let taste = taste_profile(&host)?;
+        let tags = taste["tags"].as_array().unwrap();
+        let weight_of = |id: &str| {
+            tags.iter()
+                .find(|t| t["id"] == id)
+                .and_then(|t| t["weight"].as_f64())
+                .unwrap_or(0.0)
+        };
+        assert!(weight_of("cyberpunk") > 4.0);
+        assert!(weight_of("blue archive") > weight_of("1girl"));
+
+        // 2. actions::apply on a local Pixiv artwork emits pixivSync.
+        let act = crate::actions::apply(
+            &host,
+            "local",
+            true,
+            "k1",
+            &json!({"action": "favorite", "ids": ["11"], "value": true, "versions": {"11": 1}}),
+        )?;
+        assert_eq!(act["pixivSync"], json!([{"remote": "123456", "value": true}]));
+
+        // 3. pixiv_sync_state reports favorite=true and savedPages=[0].
+        let state = crate::artworks::api(&host, &json!({"op": "pixiv_sync_state"}))?;
+        assert_eq!(state["items"][0]["remote"], "123456");
+        assert_eq!(state["items"][0]["favorite"], true);
+        assert_eq!(state["items"][0]["savedPages"], json!([0]));
+
+        // 4. sync_favorite toggles local Pixiv favorite off without touching disk files.
+        let synced = crate::artworks::api(
+            &host,
+            &json!({"op": "sync_favorite", "site": "pixiv", "remote": "123456", "value": false}),
+        )?;
+        assert_eq!(synced["ok"], true);
+        assert_eq!(synced["changed"], true);
+        let state2 = crate::artworks::api(&host, &json!({"op": "pixiv_sync_state"}))?;
+        assert_eq!(state2["items"][0]["favorite"], false);
+
         drop(host);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

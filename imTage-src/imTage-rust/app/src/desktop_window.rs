@@ -155,6 +155,10 @@ fn show_system_menu(window: &Window) {
 }
 
 enum DesktopEvent {
+    Login,
+    LoginCode(u64, String, String),
+    LoginDone(u64, std::result::Result<Option<i64>, String>),
+    LoginCheckCookie(u64),
     HostReady,
     HostFailed(String),
     Close { keep_running: bool },
@@ -165,6 +169,46 @@ enum DesktopEvent {
     Minimize,
     ToggleMaximize,
     RequestClose,
+}
+
+struct LoginSession {
+    view: WebView,
+    window: Window,
+    token: u64,
+    exchanging: bool,
+    awaiting_web: Option<i64>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for LoginSession {
+    fn drop(&mut self) {
+        self.alive
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_capture_pixiv_cookie(view: &WebView, expected_uid: Option<i64>) -> Option<String> {
+    for url in [
+        "https://www.pixiv.net/ajax/discovery/artworks",
+        "https://www.pixiv.net/",
+    ] {
+        let Ok(cookies) = view.cookies_for_url(url) else {
+            continue;
+        };
+        for c in cookies {
+            if c.name() != "PHPSESSID" {
+                continue;
+            }
+            let val = c.value().trim();
+            let Some(cid) = imtage_online::config::web_session_user_id(val) else {
+                continue;
+            };
+            if expected_uid.is_none_or(|uid| uid == cid) {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -293,6 +337,8 @@ fn is_slow_request(req: &Request<Vec<u8>>) -> bool {
 struct Desktop {
     trace: StartupTrace,
     gate: Arc<HostGate>,
+    login: Option<LoginSession>,
+    login_seq: u64,
     startup: Option<std::thread::JoinHandle<()>>,
     events: EventLoopProxy<DesktopEvent>,
     // Destroy the child controller before destroying the parent HWND.
@@ -322,6 +368,8 @@ impl Desktop {
         if self.closing {
             return;
         }
+        crate::online::close();
+        self.login.take();
         self.closing = true;
         let Some(client) = self.gate.get_ready() else {
             return;
@@ -345,8 +393,9 @@ impl Desktop {
             .ok()
             .or_else(|| taskbar_icon.clone());
         let taskbar_icon = taskbar_icon.or_else(|| window_icon.clone());
+        let dev_mode = desktop_transport::dev_web_dir().is_some();
         let attributes = Window::default_attributes()
-            .with_title("imTage")
+            .with_title(if dev_mode { "imTage (源码热载)" } else { "imTage" })
             .with_drag_and_drop(false)
             .with_inner_size(LogicalSize::new(1160, 780))
             .with_min_inner_size(LogicalSize::new(400, 360))
@@ -398,9 +447,9 @@ impl Desktop {
                 position: PhysicalPosition::new(0, 0).into(),
                 size: window.inner_size().into(),
             })
-            .with_devtools(false)
+            .with_devtools(dev_mode)
             .with_browser_accelerator_keys(false)
-            .with_default_context_menus(false)
+            .with_default_context_menus(dev_mode)
             .with_drag_drop_handler(move |event| {
                 if let wry::DragDropEvent::Drop { paths, .. } = event {
                     if let Some(dir) = paths.into_iter().find(|path| path.is_dir()) {
@@ -431,6 +480,7 @@ impl Desktop {
                     "win:sysmenu" => { let _ = proxy.send_event(DesktopEvent::SystemMenu); }
                     "win:minimize" => { let _ = proxy.send_event(DesktopEvent::Minimize); }
                     "win:toggle-max" => { let _ = proxy.send_event(DesktopEvent::ToggleMaximize); }
+                    "online:login" => { let _ = proxy.send_event(DesktopEvent::Login); }
                     "win:close" => { let _ = proxy.send_event(DesktopEvent::RequestClose); }
                     _ => (),
                 }
@@ -446,6 +496,23 @@ impl Desktop {
                 }
                 if let Some(static_resp) = desktop_transport::try_static(&req) {
                     reply.respond(static_resp);
+                    return;
+                }
+                if req.uri().path().starts_with("/desktop/online/") {
+                    let p = req.uri().path();
+                    let online_media = p.starts_with("/desktop/online/media/")
+                        || p.starts_with("/desktop/online/motion/")
+                        || p.starts_with("/desktop/online/ugoira/");
+                    let gate=slow_gate.clone();
+                    let win=slow_window.clone();
+                    let run=move || {
+                        let Some(window)=win.upgrade() else{return};
+                        match gate.wait(){
+                            Ok(client)=>crate::online::dispatch(client,req,reply,window),
+                            Err(msg)=>reply.respond(desktop_transport::error(StatusCode::SERVICE_UNAVAILABLE,&msg))
+                        }
+                    };
+                    if crate::online::ready() && online_media {run();}else{std::thread::spawn(run);}
                     return;
                 }
                 if is_slow_request(&req) {
@@ -489,7 +556,13 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
         }
     }
 
-    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.login.as_ref().is_some_and(|s| s.window.id() == id) {
+            if matches!(event, WindowEvent::CloseRequested) {
+                self.login.take();
+            }
+            return;
+        }
         match event {
             WindowEvent::Resized(size) => {
                 if let Some(view) = &self.view {
@@ -508,10 +581,164 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
 
     fn user_event(&mut self, events: &ActiveEventLoop, message: DesktopEvent) {
         match message {
+            DesktopEvent::Login => {
+                if let Some(session) = &self.login {
+                    session.window.focus_window();
+                    return;
+                }
+                let (url, verifier) = imtage_online::config::login();
+                self.login_seq += 1;
+                let token = self.login_seq;
+                let proxy = self.events.clone();
+                if let Ok(w) = events.create_window(
+                    Window::default_attributes()
+                        .with_title("登录 Pixiv")
+                        .with_inner_size(LogicalSize::new(510., 760.)),
+                ) {
+                    // This window has no app protocol, native IPC or shared cookie store.
+                    let view = WebViewBuilder::new()
+                        .with_url(&url)
+                        .with_incognito(true)
+                        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                        .with_permission_handler(|_| PermissionResponse::Deny)
+                        .with_navigation_handler(move |url| {
+                            if let Some(code) = imtage_online::config::callback(&url) {
+                                let _ = proxy.send_event(DesktopEvent::LoginCode(
+                                    token,
+                                    code,
+                                    verifier.clone(),
+                                ));
+                                return false;
+                            }
+                            if url.starts_with("https://www.pixiv.net/") {
+                                let _ = proxy.send_event(DesktopEvent::LoginCheckCookie(token));
+                            }
+                            url.starts_with("https://")
+                        })
+                        .build(&w);
+                    if let Ok(view) = view {
+                        self.login = Some(LoginSession {
+                            view,
+                            window: w,
+                            token,
+                            exchanging: false,
+                            awaiting_web: None,
+                            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                        });
+                    }
+                }
+            }
+            DesktopEvent::LoginCode(token, code, verifier) => {
+                let Some(session) = self.login.as_mut() else {
+                    return;
+                };
+                if session.token != token || session.exchanging {
+                    return;
+                }
+                session.exchanging = true;
+                session.window.set_title("正在验证 Pixiv 登录…");
+                let proxy = self.events.clone();
+                let client = self.gate.get_ready();
+                crate::online::login(client, code, verifier, move |res| {
+                    let _ = proxy.send_event(DesktopEvent::LoginDone(token, res));
+                });
+            }
+            DesktopEvent::LoginDone(token, res) => {
+                let dispatch_auth = |view: &Option<WebView>, detail: serde_json::Value| {
+                    if let Some(v) = view {
+                        let _ = v.evaluate_script(&format!(
+                            "window.dispatchEvent(new CustomEvent('imtage-online-auth',{{detail:{detail}}}))"
+                        ));
+                    }
+                };
+                match res {
+                    Err(error) => {
+                        if self.login.as_ref().is_some_and(|s| s.token == token) {
+                            self.login.take();
+                        }
+                        dispatch_auth(&self.view, serde_json::json!({"ok": false, "error": error}));
+                    }
+                    Ok(user_id) => {
+                        let captured = self
+                            .login
+                            .as_ref()
+                            .filter(|s| s.token == token)
+                            .and_then(|s| try_capture_pixiv_cookie(&s.view, user_id));
+                        if let Some(phpsessid) = captured {
+                            crate::online::save_web_session(phpsessid);
+                            self.login.take();
+                            dispatch_auth(
+                                &self.view,
+                                serde_json::json!({"ok": true, "webSession": true}),
+                            );
+                        } else if let Some(session) =
+                            self.login.as_mut().filter(|s| s.token == token)
+                        {
+                            // App OAuth succeeded immediately; keep window open for optional web R-18 cookie capture.
+                            dispatch_auth(
+                                &self.view,
+                                serde_json::json!({"ok": true, "webSession": false}),
+                            );
+                            session.awaiting_web = Some(user_id.unwrap_or(0));
+                            session
+                                .window
+                                .set_title("可选：确认网页登录以解锁 R-18 发现（可直接关闭）");
+                            let _ = session.view.load_url(
+                                "https://accounts.pixiv.net/login?return_to=https%3A%2F%2Fwww.pixiv.net%2F",
+                            );
+                            let proxy = self.events.clone();
+                            let alive = session.alive.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("pixiv-cookie-poll".into())
+                                .spawn(move || {
+                                    for _ in 0..200 {
+                                        std::thread::sleep(std::time::Duration::from_millis(600));
+                                        if !alive.load(std::sync::atomic::Ordering::Acquire) {
+                                            break;
+                                        }
+                                        if proxy
+                                            .send_event(DesktopEvent::LoginCheckCookie(token))
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                });
+                        } else {
+                            dispatch_auth(
+                                &self.view,
+                                serde_json::json!({"ok": true, "webSession": false}),
+                            );
+                        }
+                    }
+                }
+            }
+            DesktopEvent::LoginCheckCookie(token) => {
+                let captured = self
+                    .login
+                    .as_ref()
+                    .filter(|s| s.token == token && s.awaiting_web.is_some())
+                    .and_then(|s| {
+                        let expected = s.awaiting_web.filter(|&u| u > 0);
+                        try_capture_pixiv_cookie(&s.view, expected)
+                    });
+                if let Some(phpsessid) = captured {
+                    crate::online::save_web_session(phpsessid);
+                    self.login.take();
+                    if let Some(view) = &self.view {
+                        let detail = serde_json::json!({"ok": true, "webSession": true});
+                        let _ = view.evaluate_script(&format!(
+                            "window.dispatchEvent(new CustomEvent('imtage-online-auth',{{detail:{detail}}}))"
+                        ));
+                    }
+                }
+            }
             DesktopEvent::HostReady => {
                 if self.closing {
                     self.closing = false;
                     self.begin_close();
+                } else if let Some(client) = self.gate.get_ready() {
+                    crate::online::maybe_start_pixiv_sync(client);
                 }
             }
             DesktopEvent::HostFailed(msg) => {
@@ -573,6 +800,8 @@ pub fn run() -> Result<()> {
     let mut desktop = Desktop {
         trace,
         gate: HostGate::new(),
+        login: None,
+        login_seq: 0,
         startup: None,
         events: events.create_proxy(),
         view: None,

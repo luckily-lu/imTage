@@ -1,0 +1,1236 @@
+//! The renderer only receives random media handles. Credentials, URLs and the
+//! local library sink never cross the same-origin protocol boundary.
+pub mod config;
+mod downloads;
+pub mod pixiv_sync;
+pub mod recommend;
+mod sources;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use config::Settings;
+use reqwest::{Client, Url};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
+
+pub type Sink = Arc<dyn Fn(Value) -> Result<Value> + Send + Sync>;
+pub type HostCall = Arc<dyn Fn(&str, &str, Option<Value>) -> Result<Value> + Send + Sync>;
+fn field<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+fn number(v: &Value) -> i64 {
+    v.as_i64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .unwrap_or_default()
+}
+fn site(v: &Value) -> Result<&str> {
+    let s = field(v, "site");
+    ensure!(
+        matches!(s, "pixiv" | "danbooru" | "yandere" | "safebooru"),
+        "图源不存在"
+    );
+    Ok(s)
+}
+pub fn create_root(root: &Path) -> Result<()> {
+    ensure!(
+        root.is_absolute()
+            && root
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("imTageOL")),
+        "请选择下载父目录"
+    );
+    fs::create_dir_all(root)?;
+    let root = root.canonicalize()?;
+    for name in ["pixiv", "safebooru", "yandere", "danbooru", ".imtage"] {
+        let p = root.join(name);
+        fs::create_dir_all(&p)?;
+        ensure!(p.canonicalize()? == p, "下载目录包含重定向");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let path: Vec<u16> = root
+            .join(".imtage")
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            let attr = GetFileAttributesW(path.as_ptr());
+            if attr != INVALID_FILE_ATTRIBUTES {
+                SetFileAttributesW(path.as_ptr(), attr | FILE_ATTRIBUTE_HIDDEN);
+            }
+        }
+    }
+    Ok(())
+}
+fn client(s: &Settings) -> Result<Client> {
+    let mut b = Client::builder()
+        .user_agent("imTage/1.1.6 (Windows; desktop gallery)")
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(7))
+        .timeout(Duration::from_secs(90));
+    if s.route == "direct" {
+        b = b.no_proxy();
+    }
+    if s.route == "custom" {
+        b = b.proxy(
+            reqwest::Proxy::all(field(&config::accounts(s)?, "proxy"))
+                .map_err(|_| anyhow!("代理地址无效"))?,
+        );
+    }
+    Ok(b.build()?)
+}
+#[derive(Clone)]
+struct Resource {
+    url: Url,
+    site: String,
+    original: bool,
+    motion: bool,
+}
+#[derive(Default)]
+struct Cache {
+    handles: HashMap<String, Resource>,
+    reverse: HashMap<String, String>,
+    order: VecDeque<String>,
+    cursors: HashMap<String, Url>,
+    cursor_order: VecDeque<String>,
+    data: VecDeque<(String, Arc<Vec<u8>>)>,
+    used: usize,
+    locks: HashMap<String, Arc<AsyncMutex<()>>>,
+    tags_cache: HashMap<String, (Instant, Value)>,
+}
+const CACHE_BUDGET: usize = 128 << 20;
+const PIXIV_DEFAULT_CLIENT_ID: &str = "MOBrBDS8blbauoSck0ZfDbtuzpyT";
+const PIXIV_DEFAULT_CLIENT_SECRET: &str = "lsACyCD94FhDUtGTXi3QzcFE2uU1hqtDaKeqrdwj";
+const PIXIV_HASH_SECRET: &str = "28c1fdd170a5204386cb1313c7077b34f83e4aaf4aa829ce78c231e05b0bae2c";
+const PIXIV_USER_AGENT: &str = "PixivAndroidApp/5.0.234 (Android 13; Pixel 7)";
+const PIXIV_APP_OS: &str = "Android";
+const PIXIV_APP_OS_VERSION: &str = "Android 13";
+const PIXIV_APP_VERSION: &str = "5.0.234";
+const PIXIV_WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn pixiv_client_headers() -> (String, String) {
+    let ts = time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .ok()
+        .and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok())
+        .unwrap_or_else(|| "2026-01-01T00:00:00Z".into());
+    let hash = md5_hex(format!("{ts}{PIXIV_HASH_SECRET}").as_bytes());
+    (ts, hash)
+}
+
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let next_a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = next_a;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    hex::encode(out)
+}
+struct Limit {
+    slots: Semaphore,
+    next: AsyncMutex<Instant>,
+}
+pub struct Engine {
+    dir: PathBuf,
+    settings: RwLock<Settings>,
+    client: RwLock<Client>,
+    cache: Mutex<Cache>,
+    limits: Mutex<HashMap<String, Arc<Limit>>>,
+    cool: Mutex<HashMap<String, Instant>>,
+    token: AsyncMutex<Option<(String, Instant)>>,
+    epoch: watch::Sender<u64>,
+    queue: Mutex<downloads::Queue>,
+    workers: Arc<Semaphore>,
+    sink: Sink,
+    host: Option<HostCall>,
+    taste: Mutex<recommend::TasteStore>,
+    tag_covers: Mutex<sources::TagCoverStore>,
+    sync: Arc<pixiv_sync::SyncCoordinator>,
+    sync_loop_started: AtomicBool,
+}
+impl Engine {
+    pub fn open(dir: PathBuf, s: Settings, sink: Sink) -> Result<Arc<Self>> {
+        Self::open_with_host(dir, s, sink, None)
+    }
+    pub fn open_with_host(
+        dir: PathBuf,
+        s: Settings,
+        sink: Sink,
+        host: Option<HostCall>,
+    ) -> Result<Arc<Self>> {
+        ensure!(s.consent, "需要确认联网");
+        let queue = downloads::Queue::read(&s.root)?;
+        let taste = recommend::TasteStore::load(&dir);
+        let tag_covers = sources::TagCoverStore::load(&dir);
+        let sync = Arc::new(pixiv_sync::SyncCoordinator::open(&dir));
+        Ok(Arc::new(Self {
+            dir,
+            client: RwLock::new(client(&s)?),
+            settings: RwLock::new(s),
+            cache: Default::default(),
+            limits: Default::default(),
+            cool: Default::default(),
+            token: Default::default(),
+            epoch: watch::channel(0).0,
+            queue: Mutex::new(queue),
+            workers: Arc::new(Semaphore::new(2)),
+            sink,
+            host,
+            taste: Mutex::new(taste),
+            tag_covers: Mutex::new(tag_covers),
+            sync,
+            sync_loop_started: AtomicBool::new(false),
+        }))
+    }
+    pub fn settings(&self) -> Settings {
+        self.settings.read().unwrap().clone()
+    }
+    pub fn cancel(&self) {
+        self.epoch.send_modify(|n| *n = n.wrapping_add(1));
+    }
+    pub async fn update(self: &Arc<Self>, data: &Value) -> Result<Value> {
+        let mut token = self.token.lock().await;
+        let mut s = self.settings.write().unwrap();
+        let only_light_change = data.as_object().is_some_and(|m| {
+            m.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "hoverMotion"
+                        | "save"
+                        | "excludedTags"
+                        | "addExcludedTag"
+                        | "removeExcludedTag"
+                        | "toggleBookmarkedTag"
+                )
+            })
+        });
+        if data["chosenRoot"].is_string() {
+            let mut q = self.queue.lock().unwrap();
+            ensure!(q.finished(), "请先完成当前目录的任务");
+            let other = downloads::Queue::read(Path::new(field(data, "chosenRoot")))?;
+            config::save(&self.dir, &mut s, data)?;
+            *q = other;
+            // Choosing the archive must not invalidate the work just opened.
+            let pub_cfg = config::public(&s)?;
+            drop(s);
+            drop(token);
+            self.spawn_pixiv_sync();
+            return Ok(pub_cfg);
+        } else {
+            config::save(&self.dir, &mut s, data)?;
+        }
+        if only_light_change {
+            if let Some(tag) = data["addExcludedTag"].as_str() {
+                self.taste.lock().unwrap().record_negative(tag);
+            }
+            return config::public(&s);
+        }
+        let pixiv_cleared = data["clearPixiv"] == true;
+        let pixiv_updated = data["token"].is_string() || data["refresh"].is_string();
+        *self.client.write().unwrap() = client(&s)?;
+        *token = None;
+        self.cancel();
+        *self.cache.lock().unwrap() = Cache::default();
+        self.cool.lock().unwrap().clear();
+        let pub_cfg = config::public(&s)?;
+        drop(s);
+        drop(token);
+        if pixiv_cleared {
+            self.sync.reset_account();
+        } else if pixiv_updated {
+            self.spawn_pixiv_sync();
+        }
+        Ok(pub_cfg)
+    }
+    async fn pixiv_token(&self, login: Option<(String, String)>) -> Result<String> {
+        let mut guard = self.token.lock().await;
+        if login.is_none()
+            && let Some((token, expiry)) = &*guard
+            && *expiry > Instant::now()
+        {
+            return Ok(token.clone());
+        }
+        let a = config::accounts(&self.settings())?;
+        if login.is_none() && field(&a, "refresh").is_empty() {
+            ensure!(!field(&a, "token").is_empty(), "请先登录 Pixiv");
+            return Ok(field(&a, "token").to_owned());
+        }
+        let client_id = {
+            let custom = field(&a, "clientId");
+            if custom.is_empty() {
+                PIXIV_DEFAULT_CLIENT_ID
+            } else {
+                custom
+            }
+        };
+        let client_secret = {
+            let custom = field(&a, "clientSecret");
+            if custom.is_empty() {
+                PIXIV_DEFAULT_CLIENT_SECRET
+            } else {
+                custom
+            }
+        };
+        let mut form = vec![
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("include_policy", "true"),
+        ];
+        if let Some((code, verifier)) = &login {
+            form.extend([
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("code_verifier", verifier.as_str()),
+                (
+                    "redirect_uri",
+                    "https://app-api.pixiv.net/web/v1/users/auth/pixiv/callback",
+                ),
+            ]);
+        } else {
+            form.extend([
+                ("get_secure_url", "1"),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", field(&a, "refresh")),
+            ]);
+        }
+        let client = self.client.read().unwrap().clone();
+        let (ts, hash) = pixiv_client_headers();
+        let response = client
+            .post("https://oauth.secure.pixiv.net/auth/token")
+            .header("User-Agent", PIXIV_USER_AGENT)
+            .header("App-OS", PIXIV_APP_OS)
+            .header("App-OS-Version", PIXIV_APP_OS_VERSION)
+            .header("App-Version", PIXIV_APP_VERSION)
+            .header("Accept-Language", "zh-CN")
+            .header("X-Client-Time", ts)
+            .header("X-Client-Hash", hash)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        let data: Value = serde_json::from_slice(&read_body(response, 1024 * 1024).await?)?;
+        let t = data["access_token"]
+            .as_str()
+            .or_else(|| data["response"]["access_token"].as_str())
+            .unwrap_or("");
+        ensure!(!t.is_empty(), "Pixiv 登录未成功");
+        let refreshed = data["refresh_token"]
+            .as_str()
+            .or_else(|| data["response"]["refresh_token"].as_str());
+        let user = if data["user"].is_object() {
+            &data["user"]
+        } else {
+            &data["response"]["user"]
+        };
+        let uid = number(&user["id"]);
+        let uname = field(user, "name");
+        let mut patch = serde_json::Map::new();
+        if let Some(rt) = refreshed
+            && !rt.is_empty()
+        {
+            patch.insert("refresh".into(), json!(rt));
+            patch.insert("token".into(), json!(""));
+        }
+        if uid > 0 {
+            patch.insert("userId".into(), json!(uid.to_string()));
+        }
+        if !uname.is_empty() {
+            patch.insert("userName".into(), json!(uname));
+        }
+        if !patch.is_empty() {
+            config::save(
+                &self.dir,
+                &mut self.settings.write().unwrap(),
+                &Value::Object(patch),
+            )?;
+        }
+        let expires = data["expires_in"]
+            .as_u64()
+            .or_else(|| data["response"]["expires_in"].as_u64())
+            .unwrap_or(3600)
+            .clamp(360, 86400)
+            - 300;
+        *guard = Some((t.into(), Instant::now() + Duration::from_secs(expires)));
+        Ok(t.into())
+    }
+    pub(crate) async fn invalidate_pixiv_token(&self) {
+        *self.token.lock().await = None;
+    }
+    pub(crate) async fn pixiv_user_id(&self) -> Result<i64> {
+        let a = config::accounts(&self.settings())?;
+        let uid = number(&a["userId"]);
+        if uid > 0 {
+            return Ok(uid);
+        }
+        self.invalidate_pixiv_token().await;
+        let _ = self.pixiv_token(None).await?;
+        let a = config::accounts(&self.settings())?;
+        let uid = number(&a["userId"]);
+        ensure!(uid > 0, "无法识别当前登录的 Pixiv 账号 ID");
+        Ok(uid)
+    }
+    pub async fn authorize(self: &Arc<Self>, code: String, verifier: String) -> Result<Option<i64>> {
+        self.pixiv_token(Some((code, verifier))).await?;
+        let a = config::accounts(&self.settings())?;
+        let uid = number(&a["userId"]);
+        self.spawn_pixiv_sync();
+        Ok((uid > 0).then_some(uid))
+    }
+    pub fn save_web_session(&self, session: String) -> Result<()> {
+        let trimmed = session.trim();
+        ensure!(config::web_session_user_id(trimmed).is_some(), "网页会话无效");
+        config::save(
+            &self.dir,
+            &mut self.settings.write().unwrap(),
+            &json!({"webSession": trimmed}),
+        )?;
+        Ok(())
+    }
+    pub fn enqueue_pixiv_bookmark(self: &Arc<Self>, remote: &str, bookmarked: bool) -> Result<()> {
+        self.sync.enqueue_local(remote, bookmarked)?;
+        self.spawn_pixiv_sync();
+        Ok(())
+    }
+    pub fn spawn_pixiv_sync(self: &Arc<Self>) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine.run_pixiv_sync_once().await;
+        });
+    }
+    pub fn ensure_background_loops(self: &Arc<Self>) {
+        if self
+            .sync_loop_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.refresh_local_taste().await;
+                engine.run_pixiv_sync_once().await;
+                let mut tick = tokio::time::interval(Duration::from_secs(600));
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    engine.refresh_local_taste().await;
+                    engine.run_pixiv_sync_once().await;
+                }
+            });
+        }
+    }
+    pub(crate) async fn host_call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
+        let bridge = self.host.clone().context("本地主机桥接不可用")?;
+        let method = method.to_owned();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || bridge(&method, &path, body)).await?
+    }
+    pub(crate) async fn post_pixiv_form(
+        &self,
+        path: &str,
+        form: &[(&str, String)],
+    ) -> Result<Value> {
+        let settings = self.settings();
+        ensure!(!settings.disabled.iter().any(|v| v == "pixiv"), "已停用 Pixiv");
+        let target = "app-api.pixiv.net".to_owned();
+        ensure!(
+            self.cool
+                .lock()
+                .unwrap()
+                .get(&target)
+                .is_none_or(|t| *t <= Instant::now()),
+            "Pixiv 冷却中，请稍后重试"
+        );
+        let limiter = self
+            .limits
+            .lock()
+            .unwrap()
+            .entry(target.clone())
+            .or_insert_with(|| {
+                Arc::new(Limit {
+                    slots: Semaphore::new(4),
+                    next: AsyncMutex::new(Instant::now()),
+                })
+            })
+            .clone();
+        let mut retried_auth = false;
+        loop {
+            let _permit = limiter.slots.acquire().await?;
+            {
+                let mut tick = limiter.next.lock().await;
+                tokio::time::sleep_until((*tick).into()).await;
+                *tick = Instant::now() + Duration::from_millis(450);
+            }
+            let token = self.pixiv_token(None).await?;
+            let (ts, hash) = pixiv_client_headers();
+            let client = self.client.read().unwrap().clone();
+            let url = Url::parse(&format!("https://app-api.pixiv.net{path}"))?;
+            let res = client
+                .post(url)
+                .timeout(Duration::from_secs(20))
+                .header("Referer", "https://www.pixiv.net/")
+                .header("User-Agent", PIXIV_USER_AGENT)
+                .header("App-OS", PIXIV_APP_OS)
+                .header("App-OS-Version", PIXIV_APP_OS_VERSION)
+                .header("App-Version", PIXIV_APP_VERSION)
+                .header("Accept-Language", "zh-CN")
+                .header("X-Client-Time", ts)
+                .header("X-Client-Hash", hash)
+                .bearer_auth(token)
+                .form(form)
+                .send()
+                .await
+                .map_err(|e| {
+                    self.cool
+                        .lock()
+                        .unwrap()
+                        .insert(target.clone(), Instant::now() + Duration::from_secs(5));
+                    e.without_url()
+                })?;
+            let status = res.status().as_u16();
+            if status == 401 && !retried_auth {
+                retried_auth = true;
+                self.invalidate_pixiv_token().await;
+                continue;
+            }
+            if status == 429 || res.status().is_server_error() {
+                self.cool
+                    .lock()
+                    .unwrap()
+                    .insert(target, Instant::now() + Duration::from_secs(45));
+            }
+            let bytes = read_body(res, 1024 * 1024).await?;
+            return Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({"ok": true})));
+        }
+    }
+    pub(crate) async fn fetch_pixiv_web(&self, url: Url) -> Result<Vec<u8>> {
+        let settings = self.settings();
+        ensure!(!settings.disabled.iter().any(|v| v == "pixiv"), "已停用 Pixiv");
+        let a = config::accounts(&settings)?;
+        let session = field(&a, "webSession");
+        ensure!(!session.is_empty(), "缺少 Pixiv 网页会话");
+        let target = url.host_str().context("缺少主机名")?.to_owned();
+        ensure!(
+            self.cool
+                .lock()
+                .unwrap()
+                .get(&target)
+                .is_none_or(|t| *t <= Instant::now()),
+            "图源冷却中，请稍后重试"
+        );
+        let limiter = self
+            .limits
+            .lock()
+            .unwrap()
+            .entry(target.clone())
+            .or_insert_with(|| {
+                Arc::new(Limit {
+                    slots: Semaphore::new(4),
+                    next: AsyncMutex::new(Instant::now()),
+                })
+            })
+            .clone();
+        let _permit = limiter.slots.acquire().await?;
+        {
+            let mut tick = limiter.next.lock().await;
+            tokio::time::sleep_until((*tick).into()).await;
+            *tick = Instant::now() + Duration::from_millis(450);
+        }
+        let client = self.client.read().unwrap().clone();
+        let res = client
+            .get(url)
+            .timeout(Duration::from_secs(20))
+            .header("User-Agent", PIXIV_WEB_USER_AGENT)
+            .header("Referer", "https://www.pixiv.net/")
+            .header("Accept", "application/json")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
+            .header("Cache-Control", "no-cache")
+            .header("Cookie", format!("PHPSESSID={session}"))
+            .send()
+            .await
+            .map_err(|e| {
+                self.cool
+                    .lock()
+                    .unwrap()
+                    .insert(target.clone(), Instant::now() + Duration::from_secs(5));
+                e.without_url()
+            })?;
+        if res.status().as_u16() == 429 || res.status().is_server_error() {
+            self.cool
+                .lock()
+                .unwrap()
+                .insert(target, Instant::now() + Duration::from_secs(30));
+        }
+        read_body(res, 12 << 20).await
+    }
+    async fn fetch(
+        &self,
+        site: &str,
+        mut url: Url,
+        api: bool,
+        max: usize,
+        stage: Option<&Path>,
+    ) -> Result<Vec<u8>> {
+        let download = stage.is_some();
+        let settings = self.settings();
+        ensure!(!settings.disabled.iter().any(|v| v == site), "已停用该图源");
+        let host = url.host_str().context("缺少主机名")?.to_owned();
+        if !api && !settings.mirror.is_empty() && url.query().is_none() {
+            url = Url::parse(&format!("{}/{}{}", settings.mirror, host, url.path()))?;
+        }
+        let target = url.host_str().unwrap().to_owned();
+        ensure!(
+            self.cool
+                .lock()
+                .unwrap()
+                .get(&target)
+                .is_none_or(|t| *t <= Instant::now()),
+            "图源冷却中，请稍后重试"
+        );
+        let limiter = self
+            .limits
+            .lock()
+            .unwrap()
+            .entry(target.clone())
+            .or_insert_with(|| {
+                Arc::new(Limit {
+                    slots: Semaphore::new(6),
+                    next: AsyncMutex::new(Instant::now()),
+                })
+            })
+            .clone();
+        let _permit = limiter.slots.acquire().await?;
+        {
+            let mut tick = limiter.next.lock().await;
+            tokio::time::sleep_until((*tick).into()).await;
+            *tick = Instant::now() + Duration::from_millis(if api { 350 } else { 90 });
+        }
+        let mut request = self
+            .client
+            .read()
+            .unwrap()
+            .get(url)
+            .timeout(Duration::from_secs(if download {
+                120
+            } else if api {
+                18
+            } else {
+                45
+            }));
+        if site == "pixiv" {
+            request = request.header("Referer", "https://www.pixiv.net/");
+            if api && host == "app-api.pixiv.net" {
+                let (ts, hash) = pixiv_client_headers();
+                request = request
+                    .header("User-Agent", PIXIV_USER_AGENT)
+                    .header("App-OS", PIXIV_APP_OS)
+                    .header("App-OS-Version", PIXIV_APP_OS_VERSION)
+                    .header("App-Version", PIXIV_APP_VERSION)
+                    .header("Accept-Language", "zh-CN")
+                    .header("X-Client-Time", ts)
+                    .header("X-Client-Hash", hash)
+                    .bearer_auth(self.pixiv_token(None).await?);
+            }
+        } else if site == "danbooru" && api {
+            let a = config::accounts(&settings)?;
+            if !field(&a, "key").is_empty() {
+                request = request.basic_auth(field(&a, "login"), Some(field(&a, "key")));
+            }
+        } else if site == "yandere" {
+            request = request.header("Referer", "https://yande.re/");
+        }
+        let partial = stage.map(downloads::PartialFile::open).transpose()?;
+        if let Some(file) = &partial {
+            request = file.request(request);
+        }
+        let res = request.send().await.map_err(|e| {
+            self.cool
+                .lock()
+                .unwrap()
+                .insert(target.clone(), Instant::now() + Duration::from_secs(5));
+            e.without_url()
+        })?;
+        if res.status().as_u16() == 429 || res.status().is_server_error() {
+            self.cool
+                .lock()
+                .unwrap()
+                .insert(target, Instant::now() + Duration::from_secs(25));
+        }
+        if let Some(file) = partial {
+            return file.read(res, max).await;
+        }
+        read_body(res, max).await
+    }
+    fn handle(&self, site: &str, url: &str, original: bool) -> Value {
+        self.handle_kind(site, url, original, false)
+    }
+    fn handle_motion(&self, site: &str, url: &str) -> Value {
+        self.handle_kind(site, url, false, true)
+    }
+    fn handle_kind(&self, site: &str, url: &str, original: bool, motion: bool) -> Value {
+        let Ok(url) = Url::parse(url) else {
+            return Value::Null;
+        };
+        let Some(host) = url.host_str() else {
+            return Value::Null;
+        };
+        let suffix = match site {
+            "pixiv" => "pximg.net",
+            "danbooru" => "donmai.us",
+            "yandere" => "yande.re",
+            "safebooru" => "safebooru.org",
+            _ => return Value::Null,
+        };
+        if url.scheme() != "https"
+            || url.port().is_some()
+            || url.password().is_some()
+            || !url.username().is_empty()
+            || !(host == suffix || host.ends_with(&format!(".{suffix}")))
+        {
+            return Value::Null;
+        }
+        let mut c = self.cache.lock().unwrap();
+        let tag = format!("{original}:{motion} {url}");
+        if let Some(key) = c.reverse.get(&tag) {
+            return json!(key);
+        }
+        let key = format!("{:032x}", rand::random::<u128>());
+        if c.order.len() >= 32768
+            && let Some(old) = c.order.pop_front()
+            && let Some(res) = c.handles.remove(&old)
+        {
+            c.reverse
+                .remove(&format!("{}:{} {}", res.original, res.motion, res.url));
+            c.locks.remove(&old);
+        }
+        c.order.push_back(key.clone());
+        c.reverse.insert(tag, key.clone());
+        c.handles.insert(
+            key.clone(),
+            Resource {
+                url,
+                site: site.into(),
+                original,
+                motion,
+            },
+        );
+        json!(key)
+    }
+    fn cursor_handle(&self, raw: &str) -> Value {
+        let Ok(url) = Url::parse(raw) else {
+            return Value::Null;
+        };
+        let host = url.host_str().unwrap_or("");
+        let allowed = host == "app-api.pixiv.net"
+            || (host == "www.pixiv.net" && url.path().starts_with("/ajax/discovery/artworks"));
+        if url.scheme() != "https" || !allowed || url.port().is_some() {
+            return Value::Null;
+        }
+        let mut c = self.cache.lock().unwrap();
+        let key = format!("{:032x}", rand::random::<u128>());
+        if c.cursor_order.len() >= 512
+            && let Some(old) = c.cursor_order.pop_front()
+        {
+            c.cursors.remove(&old);
+        }
+        c.cursor_order.push_back(key.clone());
+        c.cursors.insert(key.clone(), url);
+        json!(key)
+    }
+    fn resolve_cursor(&self, key: &str) -> Option<Url> {
+        if key.is_empty() {
+            return None;
+        }
+        self.cache.lock().unwrap().cursors.get(key).cloned()
+    }
+    pub(crate) fn resolve_handle_url(&self, handle: &str) -> Option<String> {
+        if handle.is_empty() {
+            return None;
+        }
+        self.cache
+            .lock()
+            .unwrap()
+            .handles
+            .get(handle)
+            .map(|r| r.url.to_string())
+    }
+    fn cache_put(&self, key: &str, buf: &Arc<Vec<u8>>) {
+        if buf.len() > 64 << 20 {
+            return;
+        }
+        let mut c = self.cache.lock().unwrap();
+        if let Some(i) = c.data.iter().position(|x| x.0 == key) {
+            if let Some((_, old)) = c.data.remove(i) {
+                c.used = c.used.saturating_sub(old.len());
+            }
+        }
+        c.used += buf.len();
+        c.data.push_back((key.into(), buf.clone()));
+        while c.used > CACHE_BUDGET {
+            if let Some((_, old)) = c.data.pop_front() {
+                c.used = c.used.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+    }
+    fn cache_get(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        let mut c = self.cache.lock().unwrap();
+        let i = c.data.iter().position(|x| x.0 == key)?;
+        let v = c.data.remove(i)?;
+        let b = v.1.clone();
+        c.data.push_back(v);
+        Some(b)
+    }
+    async fn bytes(&self, key: &str, stage: Option<&Path>) -> Result<Arc<Vec<u8>>> {
+        let download = stage.is_some();
+        let (spec, lock) = {
+            let mut c = self.cache.lock().unwrap();
+            (
+                c.handles.get(key).context("资源已过期，请刷新")?.clone(),
+                c.locks.entry(key.into()).or_default().clone(),
+            )
+        };
+        ensure!(!download || spec.original, "此资源不是原图");
+        let _guard = lock.lock().await;
+        if let Some(b) = self.cache_get(key) {
+            return Ok(b);
+        }
+        let buf = Arc::new(
+            self.fetch(&spec.site, spec.url, false, 128 << 20, stage)
+                .await?,
+        );
+        image_info(&buf)?;
+        if !download {
+            self.cache_put(key, &buf);
+        }
+        Ok(buf)
+    }
+    pub async fn media(&self, key: &str) -> Result<(&'static str, Arc<Vec<u8>>)> {
+        let mut rx = self.epoch.subscribe();
+        let data = tokio::select! {v=self.bytes(key,None)=>v?,_=rx.changed()=>bail!("已取消")};
+        Ok((image_info(&data)?.0, data))
+    }
+    async fn motion_bytes(&self, key: &str) -> Result<(&'static str, Arc<Vec<u8>>)> {
+        let (spec, lock) = {
+            let mut c = self.cache.lock().unwrap();
+            (
+                c.handles.get(key).context("资源已过期，请刷新")?.clone(),
+                c.locks.entry(key.into()).or_default().clone(),
+            )
+        };
+        ensure!(spec.motion, "此资源不是动图媒体");
+        let _guard = lock.lock().await;
+        if let Some(b) = self.cache_get(key) {
+            return Ok((motion_mime(&b)?, b));
+        }
+        let buf = Arc::new(
+            self.fetch(&spec.site, spec.url, false, 32 << 20, None)
+                .await?,
+        );
+        let mime = motion_mime(&buf)?;
+        if buf.len() <= 24 << 20 {
+            self.cache_put(key, &buf);
+        }
+        Ok((mime, buf))
+    }
+    pub async fn motion(&self, key: &str) -> Result<(&'static str, Arc<Vec<u8>>)> {
+        let mut rx = self.epoch.subscribe();
+        tokio::select! {v=self.motion_bytes(key)=>v,_=rx.changed()=>bail!("已取消")}
+    }
+    async fn ugoira_bundle(&self, remote: &str) -> Result<Arc<Vec<u8>>> {
+        ensure!(
+            !remote.is_empty() && remote.len() <= 20 && remote.bytes().all(|b| b.is_ascii_digit()),
+            "无效作品编号"
+        );
+        let cache_key = format!("ugoira:{remote}");
+        let lock = {
+            let mut c = self.cache.lock().unwrap();
+            c.locks.entry(cache_key.clone()).or_default().clone()
+        };
+        let _guard = lock.lock().await;
+        if let Some(b) = self.cache_get(&cache_key) {
+            return Ok(b);
+        }
+        let a = config::accounts(&self.settings())?;
+        let public = field(&a, "token").is_empty() && field(&a, "refresh").is_empty();
+        let meta_url = if public {
+            Url::parse(&format!(
+                "https://www.pixiv.net/ajax/illust/{remote}/ugoira_meta"
+            ))?
+        } else {
+            Url::parse(&format!(
+                "https://app-api.pixiv.net/v1/ugoira/metadata?illust_id={remote}"
+            ))?
+        };
+        let meta_bytes = self.fetch("pixiv", meta_url, true, 4 << 20, None).await?;
+        let meta: Value = serde_json::from_slice(&meta_bytes).context("无法解析动图元数据")?;
+        let (zip_raw, frames_val) = if public {
+            (field(&meta["body"], "src"), &meta["body"]["frames"])
+        } else {
+            (
+                field(&meta["ugoira_metadata"]["zip_urls"], "medium"),
+                &meta["ugoira_metadata"]["frames"],
+            )
+        };
+        ensure!(!zip_raw.is_empty(), "无法获取动图数据");
+        let zip_url = Url::parse(zip_raw)?;
+        ensure!(
+            zip_url.scheme() == "https"
+                && zip_url
+                    .host_str()
+                    .is_some_and(|h| h == "pximg.net" || h.ends_with(".pximg.net")),
+            "动图地址不受信任"
+        );
+        let frames_meta = frames_val
+            .as_array()
+            .filter(|v| !v.is_empty() && v.len() <= 1000)
+            .context("动图帧信息无效")?;
+        let plan: Vec<(String, u64)> = frames_meta
+            .iter()
+            .filter_map(|f| {
+                let name = f["file"].as_str()?.to_owned();
+                let delay = f["delay"].as_u64().unwrap_or(60).clamp(16, 5000);
+                Some((name, delay))
+            })
+            .collect();
+        ensure!(!plan.is_empty(), "动图帧列表为空");
+        let zip_bytes = self.fetch("pixiv", zip_url, false, 32 << 20, None).await?;
+        let bundle = tokio::task::spawn_blocking(move || pack_ugoira(&zip_bytes, &plan)).await??;
+        let bundle = Arc::new(bundle);
+        if bundle.len() <= 24 << 20 {
+            self.cache_put(&cache_key, &bundle);
+        }
+        Ok(bundle)
+    }
+    pub async fn ugoira(&self, remote: &str) -> Result<Arc<Vec<u8>>> {
+        let mut rx = self.epoch.subscribe();
+        tokio::select! {v=self.ugoira_bundle(remote)=>v,_=rx.changed()=>bail!("已取消")}
+    }
+    pub async fn call(self: &Arc<Self>, op: &str, data: Value) -> Result<Value> {
+        let mut rx = self.epoch.subscribe();
+        match op {
+            "session/start" => {
+                self.ensure_background_loops();
+                config::public(&self.settings())
+            }
+            "session/cancel" => {
+                self.cancel();
+                Ok(json!({}))
+            }
+            "suggest" => Ok(sources::suggest(field(&data, "q"))),
+            "tags" => {
+                tokio::select! {r=self.tags_catalog(&data)=>r,_=rx.changed()=>bail!("已取消")}
+            }
+            "tags/covers" => {
+                tokio::select! {r=self.resolve_tag_covers(&data)=>r,_=rx.changed()=>bail!("已取消")}
+            }
+            "taste/event" => {
+                self.record_taste_event(&data);
+                Ok(json!({"ok": true}))
+            }
+            "pixiv/bookmark" => {
+                let remote = field(&data, "remote");
+                ensure!(
+                    !remote.is_empty()
+                        && remote.len() <= 20
+                        && remote.bytes().all(|b| b.is_ascii_digit()),
+                    "无效作品编号"
+                );
+                self.enqueue_pixiv_bookmark(remote, data["value"] == true)?;
+                Ok(json!({"ok": true}))
+            }
+            "feed" | "detail" => {
+                let is_discover = op == "feed"
+                    && field(&data, "mode") == "discover"
+                    && field(&data, "q").trim().is_empty()
+                    && number(&data["artistId"]) <= 0;
+                if is_discover {
+                    tokio::select! {r=self.discover_feed(&data)=>r,_=rx.changed()=>bail!("已取消")}
+                } else {
+                    tokio::select! {r=self.source(&data,op=="detail")=>r,_=rx.changed()=>bail!("已取消")}
+                }
+            }
+            _ if op.starts_with("downloads/") => self.jobs(op, &data).await,
+            _ => bail!("未知在线请求"),
+        }
+    }
+}
+async fn read_body(mut res: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    ensure!(
+        res.status().is_success(),
+        "站点返回 HTTP {}",
+        res.status().as_u16()
+    );
+    let len = res.content_length().unwrap_or(0);
+    ensure!(len <= max as u64, "响应超过 {} MiB", max >> 20);
+    let mut out = Vec::with_capacity((len as usize).min(4 << 20));
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.without_url())? {
+        ensure!(out.len() + chunk.len() <= max, "响应超过 {} MiB", max >> 20);
+        out.extend_from_slice(&chunk);
+    }
+    ensure!(
+        !out.is_empty() && (len == 0 || out.len() == len as usize),
+        "数据不完整"
+    );
+    Ok(out)
+}
+fn image_info(buf: &[u8]) -> Result<(&'static str, u32, u32)> {
+    use image::ImageFormat::*;
+    let mime = match image::guess_format(buf)? {
+        Jpeg => {
+            ensure!(
+                buf.windows(2).rev().take(8192).any(|v| v == [255, 217]),
+                "JPEG 不完整"
+            );
+            "image/jpeg"
+        }
+        Png => {
+            ensure!(buf.ends_with(b"IEND\xaeB\x60\x82"), "PNG 不完整");
+            "image/png"
+        }
+        WebP => {
+            ensure!(
+                buf.len() >= 12
+                    && u32::from_le_bytes(buf[4..8].try_into()?) as usize + 8 == buf.len(),
+                "WebP 不完整"
+            );
+            "image/webp"
+        }
+        _ => bail!("仅支持静态 JPEG、PNG 和 WebP"),
+    };
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(buf))
+        .with_guessed_format()?
+        .into_dimensions()?;
+    ensure!(
+        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 100_000_000,
+        "图片超过 1 亿像素"
+    );
+    Ok((mime, w, h))
+}
+fn motion_mime(buf: &[u8]) -> Result<&'static str> {
+    if buf.len() >= 6 && (&buf[..6] == b"GIF87a" || &buf[..6] == b"GIF89a") {
+        return Ok("image/gif");
+    }
+    if buf.len() >= 12 && &buf[..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        return Ok("image/webp");
+    }
+    if buf.len() >= 8 && &buf[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Ok("image/png");
+    }
+    if buf.len() >= 4 && &buf[..4] == b"\x1a\x45\xdf\xa3" {
+        return Ok("video/webm");
+    }
+    if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        return Ok("video/mp4");
+    }
+    bail!("不支持的动图媒体格式")
+}
+fn frame_mime(buf: &[u8]) -> Option<&'static str> {
+    if buf.len() >= 3 && buf[..3] == [0xff, 0xd8, 0xff] {
+        Some("image/jpeg")
+    } else if buf.len() >= 8 && &buf[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if buf.len() >= 12 && &buf[..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+fn unpack_zip(zip: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
+    use std::io::Read;
+    ensure!(zip.len() >= 22, "动图压缩包无效");
+    let min_pos = zip.len().saturating_sub(65557);
+    let mut eocd = None;
+    for pos in (min_pos..=zip.len() - 22).rev() {
+        if &zip[pos..pos + 4] == b"PK\x05\x06" {
+            eocd = Some(pos);
+            break;
+        }
+    }
+    let eocd = eocd.context("动图压缩包结构损坏")?;
+    let count = u16::from_le_bytes(zip[eocd + 10..eocd + 12].try_into()?) as usize;
+    let cd_size = u32::from_le_bytes(zip[eocd + 12..eocd + 16].try_into()?) as usize;
+    let cd_off = u32::from_le_bytes(zip[eocd + 16..eocd + 20].try_into()?) as usize;
+    ensure!(count <= 1024 && cd_off.checked_add(cd_size).is_some_and(|e| e <= zip.len()), "动图帧数超限");
+    let mut entries = HashMap::with_capacity(count);
+    let mut pos = cd_off;
+    let cd_end = cd_off + cd_size;
+    let mut total_unpacked: usize = 0;
+    for _ in 0..count {
+        ensure!(pos + 46 <= cd_end && &zip[pos..pos + 4] == b"PK\x01\x02", "动图索引损坏");
+        let method = u16::from_le_bytes(zip[pos + 10..pos + 12].try_into()?);
+        let comp_size = u32::from_le_bytes(zip[pos + 20..pos + 24].try_into()?) as usize;
+        let uncomp_size = u32::from_le_bytes(zip[pos + 24..pos + 28].try_into()?) as usize;
+        let name_len = u16::from_le_bytes(zip[pos + 28..pos + 30].try_into()?) as usize;
+        let extra_len = u16::from_le_bytes(zip[pos + 30..pos + 32].try_into()?) as usize;
+        let comment_len = u16::from_le_bytes(zip[pos + 32..pos + 34].try_into()?) as usize;
+        let local_off = u32::from_le_bytes(zip[pos + 42..pos + 46].try_into()?) as usize;
+        let name_end = pos + 46 + name_len;
+        ensure!(name_end + extra_len + comment_len <= cd_end, "动图索引越界");
+        let name = String::from_utf8_lossy(&zip[pos + 46..name_end]).into_owned();
+        pos = name_end + extra_len + comment_len;
+        ensure!(local_off + 30 <= zip.len() && &zip[local_off..local_off + 4] == b"PK\x03\x04", "动图本地头损坏");
+        let l_name = u16::from_le_bytes(zip[local_off + 26..local_off + 28].try_into()?) as usize;
+        let l_extra = u16::from_le_bytes(zip[local_off + 28..local_off + 30].try_into()?) as usize;
+        let data_start = local_off + 30 + l_name + l_extra;
+        let data_end = data_start.checked_add(comp_size).context("动图数据越界")?;
+        ensure!(data_end <= zip.len(), "动图数据截断");
+        total_unpacked = total_unpacked.saturating_add(uncomp_size);
+        ensure!(total_unpacked <= 48 << 20, "动图解压超过 48 MiB");
+        let slice = &zip[data_start..data_end];
+        let data = match method {
+            0 => slice.to_vec(),
+            8 => {
+                let mut out = Vec::with_capacity(uncomp_size.min(4 << 20));
+                flate2::read::DeflateDecoder::new(slice)
+                    .take((uncomp_size as u64).min(48 << 20) + 1)
+                    .read_to_end(&mut out)?;
+                ensure!(out.len() <= 48 << 20, "动图解压超限");
+                out
+            }
+            _ => bail!("不支持的动图压缩方式"),
+        };
+        entries.insert(name, data);
+    }
+    Ok(entries)
+}
+fn pack_ugoira(zip: &[u8], plan: &[(String, u64)]) -> Result<Vec<u8>> {
+    let entries = unpack_zip(zip)?;
+    let mut mime = "";
+    let mut frames_meta = Vec::with_capacity(plan.len());
+    let mut payload = Vec::new();
+    for (name, delay) in plan {
+        let data = entries.get(name).context("动图缺少帧文件")?;
+        let detected = frame_mime(data).context("动图帧格式无效")?;
+        if mime.is_empty() {
+            mime = detected;
+        }
+        frames_meta.push(json!({"len": data.len(), "delay": delay}));
+        payload.extend_from_slice(data);
+    }
+    let header = serde_json::to_vec(&json!({"mime": mime, "frames": frames_meta}))?;
+    let mut out = Vec::with_capacity(4 + header.len() + payload.len());
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+    #[test]
+    fn md5_matches_rfc1321() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+    #[test]
+    fn pack_ugoira_store_zip() {
+        let frame = b"\xff\xd8\xff\xe0test\xff\xd9";
+        let name = b"000000.jpg";
+        let mut z = Vec::new();
+        // Local file header
+        z.extend_from_slice(b"PK\x03\x04");
+        z.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(name);
+        z.extend_from_slice(frame);
+        let cd_off = z.len() as u32;
+        // Central directory header
+        z.extend_from_slice(b"PK\x01\x02");
+        z.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(name);
+        let cd_size = z.len() as u32 - cd_off;
+        // EOCD
+        z.extend_from_slice(b"PK\x05\x06");
+        z.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_off.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        let packed = pack_ugoira(&z, &[("000000.jpg".into(), 80)]).unwrap();
+        let hlen = u32::from_le_bytes(packed[..4].try_into().unwrap()) as usize;
+        let hdr: Value = serde_json::from_slice(&packed[4..4 + hlen]).unwrap();
+        assert_eq!(hdr["mime"], "image/jpeg");
+        assert_eq!(hdr["frames"][0]["delay"], 80);
+        assert_eq!(&packed[4 + hlen..], frame);
+    }
+}

@@ -19,7 +19,7 @@ use std::{
 };
 
 pub type Shared = Arc<Host>;
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
     concat!(env!("CARGO_PKG_VERSION"), "-RTX")
@@ -696,6 +696,12 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
             "create index if not exists by_tags_bm_ver on tags(tid) where hidden=0 and (bookmark>0 or version>1);
              create index if not exists by_tag_stats_cover on tag_stats(cover_weight_q desc,cover_imported desc,cover_photo desc,tid) where cover_photo is not null;",
         )?;
+        tx.execute_batch("pragma user_version=6;")?;
+        tx.commit()?;
+    }
+    if user_version < 7 {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(include_str!("schema.sql"))?;
         tx.execute_batch(&format!("pragma user_version={CURRENT_SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -875,6 +881,7 @@ impl Host {
         let mut db = Connection::open_with_flags(&file, flags)?;
         configure_write_db(&db)?;
         migrate_if_needed(&mut db)?;
+        crate::artworks::flush_dirty(&db);
         db.execute(
             "update tasks set state='interrupted', phase='interrupted', error='主机已重启，请重新扫描来源', finished_at=? where state in ('queued','counting','running')",
             [now()],
@@ -1268,6 +1275,7 @@ mod tests {
         let mut db = Connection::open_in_memory()?;
         configure_write_db(&db)?;
         migrate_if_needed(&mut db)?;
+        crate::artworks::flush_dirty(&db);
         db.execute("insert into sources(id,path,label,auto_tag,auto_vector) values(1,'d:/s','s',1,0)", [])?;
         db.execute("insert into folders(id,source,rel) values(1,1,'a')", [])?;
         db.execute(

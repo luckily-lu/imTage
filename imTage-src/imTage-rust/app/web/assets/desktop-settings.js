@@ -7,6 +7,7 @@
   const REPO_URL = "https://github.com/luckily-lu/imTage";
   let pendingDrop, presentDrop;
   window.addEventListener("imtage-folder-drop", event => {
+    if (document.body.classList.contains("online-mode")) return;
     const drop = event.detail;
     if (!drop || typeof drop.id !== "string" || typeof drop.path !== "string") return;
     if (document.querySelector("dialog:modal:not(#settings-modal)")) return;
@@ -18,10 +19,12 @@
   function preferences() {
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem(key)) || {}; } catch {}
+    const rawCols = Number(saved.columns);
     return {
       seconds: [3, 5, 10].includes(saved.seconds) ? saved.seconds : 5,
       reduceMotion: saved.reduceMotion ?? window.albumReducedMotion(),
       density: ["large", "standard", "small"].includes(saved.density) ? saved.density : "standard",
+      columns: Number.isInteger(rawCols) && rawCols >= 1 && rawCols <= 12 ? rawCols : null,
     };
   }
   function savePreference(name, value) {
@@ -140,12 +143,6 @@
     const tagDot = dialog.querySelector("#settings-tagging-tab .settings-tab-dot");
     dialog.classList.add("desktop-settings");
 
-    const feedback = make("p", "host-feedback");
-    feedback.hidden = true;
-    feedback.setAttribute("role", "status");
-    const settingsGroups = dialog.querySelector(".settings-groups");
-    settingsGroups.parentElement.insertBefore(feedback, settingsGroups);
-
     let status, tasks, tagging, pair, revision;
     let busy = false, fetching = false, autoTag = true, checkingUpdate = false;
     let timer, expiry, copyTimer, missingPollTimer;
@@ -160,8 +157,7 @@
     let tagRefs = null, scanRefs = new Map();
 
     function say(message) {
-      feedback.textContent = message;
-      feedback.hidden = !message;
+      window.AlbumSettings?.toast?.(message);
     }
     function action(label, id, run, extraClass = "", disabled = false) {
       const button = make("button", ("host-action " + extraClass).trim(), label);
@@ -844,14 +840,33 @@
           if (!status.sharing) pair = undefined;
         });
       };
+      const copyText = (label, text) => async () => {
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          say("已复制" + label);
+        } catch {
+          say("复制失败，请检查剪贴板权限");
+        }
+      };
       const sharing = [
         switchRow("允许局域网访问", "已配对的手机可以浏览此相册", status.sharing, (value, el) => update("sharing", value, el)),
         switchRow("关窗后继续运行", "保留主机和系统托盘入口（后台扫描与标注继续）", status.keepRunning, (value, el) => update("keepRunning", value, el)),
       ];
       if (status.sharing) {
-        const addrRow = row("主机地址", status.addresses?.join("　") || "等待可用的网络地址");
+        const addrText = status.addresses?.join("  ") || "";
+        const addrRow = row(
+          "主机地址",
+          addrText || "等待可用的网络地址",
+          addrText ? action("复制", "copy-addr", copyText("主机地址", status.addresses[0])) : undefined
+        );
         addrRow.querySelector(".settings-detail")?.classList.add("host-mono");
-        const fpRow = row("证书指纹", status.fingerprint?.replace(/:/g, ":\u200b"));
+        const fpText = status.fingerprint || "";
+        const fpRow = row(
+          "证书指纹",
+          fpText.replace(/:/g, ":\u200b"),
+          fpText ? action("复制", "copy-fp", copyText("证书指纹", fpText)) : undefined
+        );
         fpRow.querySelector(".settings-detail")?.classList.add("host-mono");
         sharing.push(addrRow, fpRow,
           row("配对码", pair ? pair.code + " · 两分钟内有效" : "在 Android 客户端输入一次性配对码",
@@ -876,8 +891,13 @@
           }),
         })
       ));
-      const dirRow = row("图库位置", fmtPath(status.dataDir),
-        action("打开目录", "open-datadir", () => submit(() => request("/desktop/open-folder", { target: "dataDir" }), false)));
+      const dataDirText = fmtPath(status.dataDir);
+      const dirActions = make("div", "host-choices");
+      dirActions.append(
+        action("复制路径", "copy-datadir", copyText("图库位置", dataDirText)),
+        action("打开目录", "open-datadir", () => submit(() => request("/desktop/open-folder", { target: "dataDir" }), false))
+      );
+      const dirRow = row("本地图库数据目录", dataDirText, dirActions);
       dirRow.querySelector(".settings-detail")?.classList.add("host-mono");
       const thumbTotalBytes = (Number(status.packBytes) || 0) + (Number(status.previewBytes) || 0);
       const storageRows = [
@@ -909,15 +929,18 @@
       ];
       const summaryDetail = `${fmtNum(status.sourceCount)} 个来源 · 回收站 ${fmtNum(status.trashCount)} 张`
         + (status.archivedCount ? ` · 归档封存 ${fmtNum(status.archivedCount)} 张` : "");
+      const onlineRootSlot = make("div");
+      onlineRootSlot.id = "settings-host-online-slot";
       host.replaceChildren(
-        group("本机相册", [
-          row("程序版本", "imTage Windows 原生桌面版", "v" + (status.version || FALLBACK_VERSION)),
-          row("照片", summaryDetail, `${fmtNum(status.photoCount)} 张`),
+        group("本机图库概览", [
+          row("已索引照片", summaryDetail, `${fmtNum(status.photoCount)} 张`),
         ]),
-        group("手机共享", sharing),
-        group("已授权设备", devices.length ? devices : [row("尚无已配对设备")]),
-        group("本机存储", storageRows)
+        group("本地存储与缓存", storageRows),
+        onlineRootSlot,
+        group("手机局域网共享", sharing),
+        group("已授权设备", devices.length ? devices : [row("尚无已配对设备")])
       );
+      window.ImtageOnline?.settings?.(dialog, "settings-host-tab");
       syncDisabled();
       restoreFocusKey(host, focusKey);
     }

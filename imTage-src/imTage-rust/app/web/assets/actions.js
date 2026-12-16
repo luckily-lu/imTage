@@ -13,10 +13,10 @@
     api.menuOpen = () => window.AlbumPopover.isOpen();
     api.closeMenu = (restoreFocus = false) => window.AlbumPopover.close(restoreFocus);
 
-    function showMenu(anchor, label, groups, point, align) {
+    function showMenu(anchor, label, groups, point, align, extra = null) {
       const nonEmpty = groups.filter(group => group.length);
       const items = nonEmpty.flatMap((group, index) => index ? [{separator: true}, ...group] : group);
-      window.AlbumPopover.open({anchor, label, items, point, align});
+      window.AlbumPopover.open({anchor, label, items, point, align, ...(extra || {})});
     }
 
     const isTrash = () => state.page === 'trash';
@@ -58,7 +58,7 @@
         browsing.push({label: state.folder ? '文件夹 · ' + state.folder : '文件夹范围', icon: 'folder', run: () => api.selectFilters('folder')});
         if (grid) {
           const totalTags = state.include.length + state.exclude.length;
-          browsing.push({label: '标签筛选' + (totalTags ? ' · ' + totalTags : ''), icon: 'tags', run: () => api.selectFilters('include')});
+          browsing.push({label: '标签筛选' + (totalTags ? ' · ' + totalTags : ''), icon: 'tags', handoff: true, run: glassState => api.selectFilters('include', more, glassState)});
         }
       }
       const customCols = api.customColumns?.();
@@ -74,7 +74,7 @@
         management.push({label: '全选', key: 'Ctrl+A', run: () => api.selectAll()});
       }
       if (density.length) browsing.push({label: customCols != null ? `网格密度 · ${customCols} 列` : '网格密度', icon: 'grid', submenu: true,
-        run: () => showMenu(more, '网格密度', [density])});
+        run: glassState => showMenu(more, '网格密度', [density], undefined, 'end', glassState ? {fromState: glassState, handoff: true} : null)});
       const refresh = {label: '刷新', icon: 'refresh', key: 'Ctrl+R', run: () => {
         if (api.isGrid() && state.sort === 'random' && !isTrash()) changeSort('random', true);
         else api.refresh();
@@ -171,6 +171,7 @@
     };
 
     document.addEventListener('keydown', event => {
+      if (document.body.classList.contains('online-mode')) return;
       if (document.querySelector('dialog[open]') || api.menuOpen() || event.defaultPrevented || event.isComposing || event.altKey) return;
       const key = event.key.toLowerCase();
       const command = event.ctrlKey || event.metaKey;

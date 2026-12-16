@@ -6,6 +6,8 @@ mod desktop_transport;
 mod desktop_window;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod online;
 
 #[cfg(windows)]
 fn main() {

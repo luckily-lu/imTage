@@ -10,11 +10,11 @@ use std::{
     net::{SocketAddr, TcpStream},
     num::NonZeroU16,
     os::windows::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     thread::sleep,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
     Networking::WinHttp::{
@@ -30,7 +30,7 @@ use winit::window::Window;
 use wry::http::{Method, Request, Response, StatusCode};
 
 const JSON: &str = "application/json; charset=utf-8";
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const INDEX: &str = include_str!("../web/index.html");
 const APP_ICON: &[u8] = include_bytes!("../../../../imTage-assets/imTage-icon.png");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -419,6 +419,8 @@ macro_rules! assets {
 }
 
 assets!(
+    "glisse.css",
+    "glisse-engine.js",
     "album.css",
     "sections.css",
     "viewer.css",
@@ -440,7 +442,9 @@ assets!(
     "settings.js",
     "glass-header.js",
     "search-morph.js",
-    "album.js"
+    "album.js",
+    "online.js",
+    "online.css"
 );
 
 fn reply_with_cache(
@@ -460,11 +464,11 @@ fn reply_with_cache(
         .expect("static response headers")
 }
 
-fn reply(status: StatusCode, content_type: &str, body: Vec<u8>) -> Response<Vec<u8>> {
+pub(crate) fn reply(status: StatusCode, content_type: &str, body: Vec<u8>) -> Response<Vec<u8>> {
     reply_with_cache(status, content_type, body, "private, no-store")
 }
 
-fn json_reply(value: Value) -> Response<Vec<u8>> {
+pub(crate) fn json_reply(value: Value) -> Response<Vec<u8>> {
     reply(StatusCode::OK, JSON, value.to_string().into_bytes())
 }
 
@@ -482,7 +486,182 @@ fn proxy_json(res: Result<(u16, Vec<u8>)>) -> Response<Vec<u8>> {
     }
 }
 
+static DEV_WEB_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+pub fn dev_web_dir() -> Option<&'static Path> {
+    DEV_WEB_DIR
+        .get_or_init(|| {
+            let raw = std::env::var_os("IMTAGE_WEB_DIR")?;
+            let dir = PathBuf::from(raw);
+            if dir.join("index.html").is_file() && dir.join("assets").is_dir() {
+                Some(dir)
+            } else {
+                None
+            }
+        })
+        .as_deref()
+}
+
+const DEV_LIVE_JS: &str = r#"(() => {
+  "use strict";
+  const KEY = "__imtage_dev_state";
+  const saveState = () => {
+    try {
+      if (window.ImtageOnline?.isActive?.()) {
+        sessionStorage.setItem(KEY, JSON.stringify({
+          online: true,
+          tab: window.ImtageOnline.tab?.() || "discover",
+        }));
+      } else {
+        sessionStorage.removeItem(KEY);
+      }
+    } catch {}
+  };
+  const reloadNow = () => {
+    saveState();
+    location.reload();
+  };
+  const raw = sessionStorage.getItem(KEY);
+  if (raw) {
+    sessionStorage.removeItem(KEY);
+    try {
+      const saved = JSON.parse(raw);
+      if (saved?.online) {
+        const restore = async () => {
+          try {
+            await window.ImtageOnline?.switchMode?.(true);
+            if (saved.tab && saved.tab !== "discover") {
+              window.ImtageOnline?.navigate?.(saved.tab);
+            }
+          } catch {}
+        };
+        if (document.readyState === "complete") void restore();
+        else window.addEventListener("load", () => { void restore(); }, { once: true });
+      }
+    } catch {}
+  }
+  window.addEventListener("keydown", e => {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "r") {
+      e.preventDefault();
+      reloadNow();
+    }
+  }, true);
+  let lastCss = "", lastCode = "", busy = false;
+  function hotSwapCss(stamp) {
+    const links = [...document.querySelectorAll('link[rel="stylesheet"][href]')];
+    for (const oldLink of links) {
+      const base = oldLink.getAttribute("href").split("?")[0];
+      if (!base.startsWith("/assets/")) continue;
+      const fresh = oldLink.cloneNode(false);
+      fresh.setAttribute("href", base + "?dev=" + stamp);
+      fresh.onload = () => oldLink.remove();
+      fresh.onerror = () => fresh.remove();
+      oldLink.after(fresh);
+    }
+  }
+  async function tick() {
+    if (busy) return;
+    busy = true;
+    try {
+      const res = await fetch("/desktop/dev/version", { cache: "no-store" });
+      if (!res.ok) return;
+      const { css, code } = await res.json();
+      if (!lastCode) {
+        lastCss = css;
+        lastCode = code;
+        return;
+      }
+      if (code !== lastCode) {
+        reloadNow();
+        return;
+      }
+      if (css !== lastCss) {
+        lastCss = css;
+        hotSwapCss(Date.now());
+      }
+    } catch {} finally {
+      busy = false;
+    }
+  }
+  void tick();
+  setInterval(tick, 550);
+})();
+"#;
+
+fn fnv_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn stat_mix(hash: u64, name: &str, path: &Path) -> u64 {
+    let Ok(meta) = fs::metadata(path) else {
+        return hash;
+    };
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_millis());
+    let h = fnv_mix(hash, name.as_bytes());
+    let h = fnv_mix(h, &mtime_ms.to_le_bytes());
+    fnv_mix(h, &meta.len().to_le_bytes())
+}
+
+fn dev_signatures(root: &Path) -> Value {
+    let mut css = 0xcbf29ce484222325u64;
+    let mut code = stat_mix(0xcbf29ce484222325u64, "index.html", &root.join("index.html"));
+    if let Ok(entries) = fs::read_dir(root.join("assets")) {
+        let mut files: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                Some((name, e.path()))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in files {
+            if name.ends_with(".css") {
+                css = stat_mix(css, &name, &path);
+            } else if name.ends_with(".js") {
+                code = stat_mix(code, &name, &path);
+            }
+        }
+    }
+    json!({
+        "css": format!("{css:016x}"),
+        "code": format!("{code:016x}"),
+    })
+}
+
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
 fn index_html() -> Vec<u8> {
+    if let Some(root) = dev_web_dir() {
+        let raw = fs::read_to_string(root.join("index.html")).unwrap_or_else(|_| INDEX.to_owned());
+        let stamp = now_millis();
+        return raw
+            .replace(
+                "<html lang=\"zh-CN\">",
+                &format!(
+                    "<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\" data-app-version=\"{DISPLAY_VERSION}\" data-dev-live=\"true\">"
+                ),
+            )
+            .replace("./assets/", "/assets/")
+            .replace(".css\"", &format!(".css?dev={stamp}\""))
+            .replace(".js\"", &format!(".js?dev={stamp}\""))
+            .replace(
+                "</head>",
+                "  <script defer src=\"/assets/__dev-live.js\"></script>\n</head>",
+            )
+            .into_bytes();
+    }
     INDEX
         .replace(
             "<html lang=\"zh-CN\">",
@@ -491,17 +670,30 @@ fn index_html() -> Vec<u8> {
             ),
         )
         .replace("./assets/", "/assets/")
-        .replace(".css\"", &format!(".css?v={DISPLAY_VERSION}\""))
-        .replace(".js\"", &format!(".js?v={DISPLAY_VERSION}\""))
+        .replace(".css\"", &format!(".css?v={DISPLAY_VERSION}-ol5\""))
+        .replace(".js\"", &format!(".js?v={DISPLAY_VERSION}-ol5\""))
         .into_bytes()
 }
 
 /// Synchronously serves embedded static document and assets with zero thread hops.
+/// When IMTAGE_WEB_DIR is configured for rapid local development, reads HTML/CSS/JS live from disk.
 pub fn try_static(request: &Request<Vec<u8>>) -> Option<Response<Vec<u8>>> {
     if *request.method() != Method::GET {
         return None;
     }
     let path = request.uri().path();
+    if let Some(root) = dev_web_dir() {
+        if path == "/desktop/dev/version" {
+            return Some(json_reply(dev_signatures(root)));
+        }
+        if path == "/assets/__dev-live.js" {
+            return Some(reply(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                DEV_LIVE_JS.as_bytes().to_vec(),
+            ));
+        }
+    }
     if matches!(path, "/" | "/index.html") {
         return Some(reply(StatusCode::OK, "text/html; charset=utf-8", index_html()));
     }
@@ -514,6 +706,32 @@ pub fn try_static(request: &Request<Vec<u8>>) -> Option<Response<Vec<u8>>> {
         ));
     }
     let name = path.strip_prefix("/assets/")?;
+    if let Some(root) = dev_web_dir() {
+        if !name.is_empty()
+            && !name.contains(['/', '\\', ':'])
+            && !name.contains("..")
+            && (name.ends_with(".css")
+                || name.ends_with(".js")
+                || name.ends_with(".png")
+                || name.ends_with(".svg")
+                || name.ends_with(".webp"))
+        {
+            if let Ok(bytes) = fs::read(root.join("assets").join(name)) {
+                let mime = if name.ends_with(".css") {
+                    "text/css; charset=utf-8"
+                } else if name.ends_with(".js") {
+                    "text/javascript; charset=utf-8"
+                } else if name.ends_with(".png") {
+                    "image/png"
+                } else if name.ends_with(".svg") {
+                    "image/svg+xml"
+                } else {
+                    "image/webp"
+                };
+                return Some(reply(StatusCode::OK, mime, bytes));
+            }
+        }
+    }
     let bytes = asset(name)?;
     let mime = if name.ends_with(".css") {
         "text/css"
@@ -528,7 +746,7 @@ pub fn try_static(request: &Request<Vec<u8>>) -> Option<Response<Vec<u8>>> {
     ))
 }
 
-fn pick_folder(owner: &Window, title: &str) -> std::result::Result<Option<PathBuf>, Response<Vec<u8>>> {
+pub(crate) fn pick_folder(owner: &Window, title: &str) -> std::result::Result<Option<PathBuf>, Response<Vec<u8>>> {
     let Ok(_guard) = PICKER.try_lock() else {
         return Err(error(StatusCode::CONFLICT, "目录选择窗口已经打开"));
     };
@@ -569,7 +787,7 @@ fn get(client: &LocalHost, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
             };
             return match client.request_raw("GET", target, None, None, limit, DEFAULT_TIMEOUT) {
                 Ok((200, bytes)) => {
-                    let mime = if matches!(kind, "thumb" | "preview") {
+                    let mime = if matches!(kind, "thumb" | "preview") || bytes.get(8..12) == Some(b"WEBP") {
                         "image/webp"
                     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                         "image/png"
@@ -603,6 +821,7 @@ fn post(client: &LocalHost, request: &Request<Vec<u8>>, owner: &Window) -> Respo
     // Fast zero-reparse pass-through for standard JSON API routes.
     match path {
         "/v1/actions"
+        | "/v1/admin/artwork"
         | "/v1/query/cancel"
         | "/v1/admin/settings"
         | "/v1/admin/pair-code"
@@ -630,14 +849,36 @@ fn post(client: &LocalHost, request: &Request<Vec<u8>>, owner: &Window) -> Respo
             } else {
                 DEFAULT_TIMEOUT
             };
-            return proxy_json(client.request_raw(
+            let res = client.request_raw(
                 "POST",
                 path,
                 key,
                 Some(request.body()),
                 64 * 1024 * 1024,
                 timeout,
-            ));
+            );
+            if path == "/v1/actions" {
+                if let Ok((200, ref body)) = res {
+                    if body.windows(9).any(|w| w == b"pixivSync") {
+                        if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
+                            if let Some(arr) = parsed["pixivSync"].as_array() {
+                                let pairs: Vec<(String, bool)> = arr
+                                    .iter()
+                                    .filter_map(|v| {
+                                        let remote = v["remote"].as_str()?.trim();
+                                        let val = v["value"].as_bool()?;
+                                        (!remote.is_empty()).then(|| (remote.to_owned(), val))
+                                    })
+                                    .collect();
+                                if !pairs.is_empty() {
+                                    crate::online::note_pixiv_bookmarks(client.clone(), pairs);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return proxy_json(res);
         }
         _ => {}
     }

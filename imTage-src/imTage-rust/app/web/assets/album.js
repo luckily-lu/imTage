@@ -57,6 +57,20 @@
     if ($("viewer")?.open && !e.target?.closest?.(".album-menu-list, .av-confirm-dialog, .av-panel-confirm")) return;
     setFocusModality(true);
   }, true);
+  // Native desktop text-selection guard: block accidental UI drag-select & Ctrl+A blue highlight outside inputs.
+  const editableTarget = node => Boolean(node?.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])'));
+  document.addEventListener("selectstart", e => {
+    const elNode = e.target instanceof Element ? e.target : e.target?.parentElement;
+    if (!editableTarget(elNode)) e.preventDefault();
+  }, true);
+  document.addEventListener("keydown", e => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "a") return;
+    if (e.defaultPrevented) return;
+    const elNode = e.target instanceof Element ? e.target : e.target?.parentElement;
+    if (editableTarget(elNode)) return;
+    e.preventDefault();
+    try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+  });
   window.albumKeyboardModality = () => lastInputKeyboard;
 
   // Frameless window caption, edge resize & drag integration
@@ -175,7 +189,7 @@
   const layoutById = new Map();
   let layoutRows, layoutKey, layoutBoxes = [], layoutHeights = [];
   let tallestTile = 0, cachedWallInset = 14;
-  let scrollSyncRaf = 0, sessionColumns = null, quickFilter = null;
+  let scrollSyncRaf = 0, sessionColumns = Number.isInteger(settings.columns) ? settings.columns : null, quickFilter = null;
   let lastTagsCatalog = null, tagsCatalogFetchKey = "", tagsCatalogRequest;
   let renderedWallScopeId = "", pendingWallAnim = "", pendingWallWave = false, pendingSectionAnim = "";
   let wallLoadingTimer = 0, emptyDelayTimer = 0, emptyDelayToken = 0;
@@ -440,7 +454,7 @@
   }
   function closeQuickFilter() { quickFilter?.close?.(); quickFilter = null; }
 
-  async function chooseFilter(kind, anchor = $("more")) {
+  async function chooseFilter(kind, anchor = $("more"), fromState = null) {
     if (kind === "folder") {
       closeQuickFilter();
       let cachedFolders = null;
@@ -468,6 +482,8 @@
     const fromTitle = anchor !== $("more"), inline = isInlineTagPhotos();
     quickFilter = AlbumSections.openQuickFilter({
       anchor, align:fromTitle ? "start" : "end",
+      fromState,
+      scopeKey: state.scopeFolder || "__all",
       include:state.include, exclude:state.exclude, countText:quickFilterCountText(),
       loadTags: params => HostLibrary.json(HostLibrary.endpoint("/v1/tags", {...params, folder:state.scopeFolder || ""})),
       onChange(next) {
@@ -511,6 +527,8 @@
       const error = failed[0] === "VERSION_CONFLICT" ? "照片已变更，请重新选择" : failed[0];
       if (!succeeded.length) { notice(error || "操作未完成"); return false; }
       if (inverse && !meta.isUndo) {
+        const undoPages=Object.fromEntries(succeeded.filter(r=>r.undoPages).map(r=>[r.id,r.undoPages]));
+        if(Object.keys(undoPages).length)inverseOptions={...inverseOptions,undoPages};
         undoStack.push({kind:action, rows:succeeded.map(r => ({...r})), inverse, inverseOptions});
         if (undoStack.length > 50) undoStack.shift();
       }
@@ -520,9 +538,12 @@
     } finally { writing = false; }
   }
 
-  const doubleClickWindow = 220;
-  let previewTimer = 0;
-  function cancelPendingPreview() { clearTimeout(previewTimer); previewTimer = 0; }
+  const doubleClickWindow = 165;
+  let previewTimer = 0, pendingTapTile = null;
+  function cancelPendingPreview() {
+    clearTimeout(previewTimer); previewTimer = 0;
+    if (pendingTapTile) { pendingTapTile.classList.remove("is-tap-pending"); pendingTapTile = null; }
+  }
   const isGrid = () => ["photos","favorites","trash"].includes(state.page) || !!state.tag || state.include.length > 0 || state.exclude.length > 0 || (!!state.folder && state.page === "folders");
   function reshuffle() { state.randomSeed = HostLibrary.key(); }
   const items = () => live.ensure(state, isGrid()).rows;
@@ -612,6 +633,7 @@
     }
   }
   function travelDockDrop(fromBtn, toBtn) {
+    if (window.Glisse) return;
     if (!fromBtn || !toBtn || fromBtn === toBtn || reduce()) return;
     dockDropAnim?.cancel();
     const x1 = fromBtn.offsetLeft, x2 = toBtn.offsetLeft, w = toBtn.offsetWidth;
@@ -696,12 +718,23 @@
     showToast(densityHud, 950, 4, 150);
   }
 
+  function notifyColumnsChanged() {
+    window.dispatchEvent(new CustomEvent("imtage-columns-changed", {
+      detail: { columns: columns(), custom: sessionColumns, density: state.density },
+    }));
+  }
+
   function stepGridColumns(deltaCols, anchorId = "") {
     const [min, max] = columnBounds(), current = columns(), next = clamp(current + deltaCols, min, max);
     if (next === current) { showDensityHud(current); return; }
     sessionColumns = next;
-    arrange(true, anchorId || state.focused);
+    settings.columns = next;
+    window.DesktopSettings?.savePreference("columns", next);
+    if (!document.body.classList.contains("online-mode")) {
+      arrange(true, anchorId || state.focused);
+    }
     showDensityHud(next);
+    notifyColumnsChanged();
   }
   let densityWheelAcc = 0, densityWheelReset = 0;
   scroller.addEventListener("wheel", e => {
@@ -757,8 +790,8 @@
   const recycle = (rows, remove = true) => hostChange(remove ? "trash" : "restore", rows, {}, remove ? "已移入回收站" : "已恢复", remove ? "restore" : "trash");
   function favorite(rows) {
     if (!rows.length) return;
-    const value = !rows.every(p => p.favorite);
-    return hostChange("favorite", rows.filter(p => p.favorite !== value), {value}, value ? "已收藏" : "已取消收藏", "favorite", {value:!value});
+    const value = !rows.every(p => p.favorite && !p.partialFavorite);
+    return hostChange("favorite", rows.filter(p => p.favorite !== value || p.partialFavorite), {value}, value ? "已收藏" : "已取消收藏", "favorite", {value:!value});
   }
   function selectionUI() {
     const mode = state.selectMode, trash = state.page === "trash";
@@ -810,9 +843,38 @@
     if (!clear && !live.current()?.done) notice("已选中当前已加载的 " + all.length + " 张照片");
   }
 
-  function openViewer(photo, play = false) {
+  const artwork = body => HostLibrary.json("/v1/admin/artwork", {method:"POST",body:JSON.stringify(body)});
+  async function expandArtwork(row) {
+    const data = await artwork({op:"info",workId:row.workId});
+    const pages=data.pages.filter(p=>!p.missing && Boolean(p.recycled)===Boolean(row.trashed));
+    return pages.map(p=>live.photo({...row, ...p, coverId:null, title:data.title,
+      expanded:true, pageFavorite:p.favorite, favorite:pages.some(x=>x.favorite),
+      partialFavorite:pages.some(x=>x.favorite)&&!pages.every(x=>x.favorite), repId:pages[0].id,
+      workKey:"local-"+row.workId,workId:row.workId}));
+  }
+  async function workDetail(row,force) {
+    if(!row.workId) return live.detail(row,force);
+    const data=await HostLibrary.json("/v1/photos/"+(row.pageOnly?row.id+"?scope=page":row.repId||row.id));
+    row.tagRecords=data.tags; row.tags=data.tags.map(t=>t.name); row.categoryOrder=data.categoryOrder;
+    row.detailsVersion=data.version;
+    return row;
+  }
+  // Navigation from the download queue shares the same native reader as the library.
+  window.addEventListener("imtage-locate",async event=>{
+    try{
+      const p=await HostLibrary.json("/v1/photos/"+encodeURIComponent(event.detail.id));
+      let row=live.photo(p);
+      const wid=event.detail.workId||p.workId;
+      if(wid){
+        const meta=await artwork({op:"info",workId:wid});
+        Object.assign(row,{workId:meta.workId,total:meta.total,title:meta.title,author:meta.author,site:meta.site,remote:meta.remote,coverId:row.id});
+      }
+      openViewer(row,false,true);
+    }catch(e){notice(e.message);}
+  });
+  function openViewer(photo, play = false, standalone = false) {
     cancelPendingPreview(); closeQuickFilter();
-    const list = items();
+    const list = standalone?[photo]:items();
     const idx = wallIndex(list, photo?.id ?? state.focused);
     const entry = list[Math.max(0, idx)]; if (!entry) return;
     const anchorId = entry.id;
@@ -820,12 +882,29 @@
     api.closeMenu?.();
     const scope = live.current(), origin = navSnapshot();
     let viewerFilterChanged = false;
+    const reading = new Map();
+    function resolveLocalSourceTile(item) {
+      if (!item || wall.hidden) return null;
+      const direct = tiles.get(item.id) || (item.coverId && tiles.get(item.coverId)) || (item.repId && tiles.get(item.repId));
+      if (direct?.isConnected && direct.photo && (direct.photo.id === item.id || direct.photo.id === item.coverId || direct.photo.id === item.repId || (item.workId && direct.photo.workId === item.workId))) {
+        return direct;
+      }
+      if (item.workId) {
+        for (const t of tiles.values()) {
+          if (t.isConnected && t.photo?.workId === item.workId) return t;
+        }
+      }
+      return null;
+    }
     AlbumViewer.open({
-      items:list, index:Math.max(0, idx), play, sourceElement:tiles.get(anchorId), seconds:settings.seconds,
+      items:list, index:Math.max(0, idx), play, sourceElement:tiles.get(anchorId), resolveSourceElement:resolveLocalSourceTile, seconds:settings.seconds,
       totalCount:typeof scope?.totalCount === "number" ? scope.totalCount : (scope?.done ? list.length : null),
       onSeconds:value => { settings.seconds = value; window.DesktopSettings?.savePreference("seconds", value); },
-      loadDetails:(p, force) => live.detail(p, force),
-      loadMore:live.readerPages(scope),
+      expand:expandArtwork,
+      loadDetails:workDetail,
+      onRead:p=>{if(p.workId&&!p.trashed)reading.set(p.workId,p.page);},
+      onPageFavorite:p=>hostChange("favorite",[p],{value:!p.pageFavorite,pageOnly:true},"已更新本页收藏","favorite",{value:p.pageFavorite,pageOnly:true}),
+      loadMore:standalone?undefined:live.readerPages(scope),
       reloadSequence:(current, signal) => live.readerSequence(state, current, signal),
       hasSearchQuery:Boolean(state.query.trim()),
       onTagBookmark:async (p, record) => {
@@ -835,16 +914,22 @@
       onTagEdit:async (p, input, action = "tag_add") => {
         const tag = p.tagRecords?.find(t => t.name === input || t.id === input)?.id || input.trim();
         if (!tag) return false;
-        return hostChange(action, [p], {tag}, "已更新标签");
+        return hostChange(action, [p], {tag,pageOnly:!!p.pageOnly}, "已更新标签",p.workId?"tag_clear":undefined,{tag,pageOnly:!!p.pageOnly});
       },
       activeFilter:{include:state.include, exclude:state.exclude},
       countFilter:(inc, exc, signal) => countTagFilter(inc, exc, signal),
       onApplyFilter:(inc, exc) => { viewerFilterChanged = true; applyTagFilter(inc, exc); },
       isFavorite, onFavorite:p => favorite([p]),
-      onRecycle:p => recycle([p], state.page !== "trash"),
+      onRecycle:(p,single) => single ? hostChange(p.trashed?"restore":"trash",[p],{pageOnly:true},"已更新当前页",p.trashed?"trash":"restore",{pageOnly:true}) : recycle([p], state.page !== "trash"),
       recycleLabel:state.page === "trash" ? "恢复" : "回收",
       onSystemRecycle:state.page === "trash" ? p => hostChange("system_recycle", [p], {confirmed:true}, "已移至系统回收站") : undefined,
-      onClose:async () => {
+      onClose:async (finalPhoto) => {
+        if (reading.size) {
+          for(const [workId,page] of reading) {
+            try { await artwork({op:"read",workId,page}); } catch(e) {if(!e.message.includes("已移除"))notice(e.message);}
+          }
+          await refreshLibrary();
+        }
         if (viewerFilterChanged) {
           const sameTags = (a, b) => a.length === b.length && a.every((t, i) => t.id === b[i].id);
           if (!sameTags(state.include, origin.include) || !sameTags(state.exclude, origin.exclude)) {
@@ -860,7 +945,7 @@
           if (!(await restore(origin))) return;
         } else render();
         scroller.scrollTop = before;
-        const target = tiles.get(anchorId) || wall.children[Math.min(Math.max(idx, 0), wall.children.length - 1)];
+        const target = (finalPhoto && resolveLocalSourceTile(finalPhoto)) || tiles.get(anchorId) || wall.children[Math.min(Math.max(idx, 0), wall.children.length - 1)];
         if (target) { state.focused = target.dataset.id; if (lastInputKeyboard) target.focus({preventScroll:true}); }
       }
     });
@@ -891,8 +976,12 @@
     if (e.detail > 1) { if (e.detail === 2 && !state.selectMode) select(photo, e); return; }
     if (state.selectMode || e.ctrlKey || e.metaKey || e.shiftKey) { select(photo, e); return; }
     if (e.detail === 0) { openViewer(photo); return; }
+    // Immediate cancellable tactile tap feedback while disambiguating double-click selection
+    b.classList.add("is-tap-pending");
+    pendingTapTile = b;
     previewTimer = setTimeout(() => {
       previewTimer = 0;
+      if (pendingTapTile === b) { b.classList.remove("is-tap-pending"); pendingTapTile = null; }
       if (b.isConnected && !state.selectMode && !$("viewer").open && !AlbumSettings.isOpen() && !AlbumPopover.isOpen()) openViewer(photo);
     }, doubleClickWindow);
   });
@@ -936,7 +1025,7 @@
     const img = new Image();
     img.alt = ""; img.loading = "lazy"; img.decoding = "async"; img.draggable = false;
     img.addEventListener("error", () => {
-      img.hidden = true; img.classList.remove("is-loaded");
+      img.hidden = true; img.classList.remove("is-loaded"); b.classList.remove("is-art-ready");
       if (!b._broken) {
         const broken = el("span", "tile-broken");
         broken.setAttribute("aria-hidden", "true");
@@ -947,9 +1036,16 @@
       b._broken.hidden = false;
     });
     img.addEventListener("load", () => {
-      img.hidden = false; img.classList.add("is-loaded");
+      img.hidden = false; img.classList.add("is-loaded"); b.classList.add("is-art-ready");
       rememberSrc(img.getAttribute("src"));
       if (b._broken) b._broken.hidden = true;
+      const p = b.photo;
+      if (p && (!(p.w > 0) || !(p.h > 0)) && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        p.w = img.naturalWidth;
+        p.h = img.naturalHeight;
+        scheduleDimRelayout();
+      }
+      if (b._stack && p?.workId && p.total > 1) syncLocalStackArt(b, p);
     });
     const mark = el("span", "tile-mark");
     mark.setAttribute("aria-hidden", "true");
@@ -957,6 +1053,226 @@
     b.append(img, mark);
     return b;
   }
+
+  // ── Shared Anti-Aliased B-Halo & Physical Sheet Stack Engine (Local + Online) ──
+  const AlbumStack = (() => {
+    const blurCache = new Map();
+    const BLUR_MAX = 96;
+    let scratchCanvas = null, scratchCtx = null;
+
+    function metrics(total, cardW) {
+      const n = Number(total) || 1;
+      const w = Math.max(20, Math.round(cardW || 220));
+      const narrow = w < 170;
+      let base = n <= 1 ? 0 : n === 2 ? 1 : n < 10 ? 2 : 3;
+      if (narrow) base = Math.min(base, 2);
+      const extra = [0, 5, 10, 14][base];
+      const thick = n >= 10 && base === 3;
+      const s1x = Math.max(4, Math.round(w * 0.025));
+      const s2x = Math.max(8, Math.round(w * 0.050));
+      const s3x = Math.max(12, Math.round(w * 0.070));
+      return { n, base, extra, narrow, thick, s1x, s2x, s3x };
+    }
+
+    function sampleArt(imgEl, url) {
+      if (!url) return null;
+      const hit = blurCache.get(url);
+      if (hit) {
+        blurCache.delete(url);
+        blurCache.set(url, hit);
+        return hit;
+      }
+      if (!imgEl || !imgEl.complete || !imgEl.naturalWidth || !imgEl.naturalHeight) return null;
+      try {
+        if (!scratchCanvas) {
+          scratchCanvas = document.createElement("canvas");
+          scratchCanvas.width = 48;
+          scratchCanvas.height = 48;
+          scratchCtx = scratchCanvas.getContext("2d", { willReadFrequently: true });
+        }
+        if (!scratchCtx) return null;
+        scratchCtx.clearRect(0, 0, 48, 48);
+        scratchCtx.filter = "blur(4px) saturate(1.55)";
+        scratchCtx.drawImage(imgEl, -4, -4, 56, 56);
+        scratchCtx.filter = "none";
+        const imageData = scratchCtx.getImageData(0, 0, 48, 48);
+        const d = imageData.data;
+        let satSum = 0, samples = 0;
+        for (let y = 8; y < 44; y += 9) {
+          for (let x = 8; x < 44; x += 9) {
+            const idx = (y * 48 + x) * 4;
+            const r = d[idx], g = d[idx + 1], b = d[idx + 2];
+            const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+            satSum += mx > 12 ? (mx - mn) / mx : 0;
+            samples++;
+          }
+        }
+        const isManga = samples > 0 && (satSum / samples) < 0.14;
+        const dataUrl = scratchCanvas.toDataURL("image/jpeg", 0.68);
+        const entry = { url, imageData, dataUrl, isManga };
+        if (blurCache.size >= BLUR_MAX) blurCache.delete(blurCache.keys().next().value);
+        blurCache.set(url, entry);
+        return entry;
+      } catch {
+        return null;
+      }
+    }
+
+    function createChrome() {
+      const halo = el("div", "stack-halo");
+      halo.setAttribute("aria-hidden", "true");
+      const cA = document.createElement("canvas");
+      const cB = document.createElement("canvas");
+      cA.width = cB.width = 48;
+      cA.height = cB.height = 48;
+      halo.append(cA, cB);
+
+      const mkSheet = cls => {
+        const s = el("span", "stack-sheet " + cls + " is-hidden");
+        s.setAttribute("aria-hidden", "true");
+        const im = new Image();
+        im.alt = ""; im.decoding = "async"; im.draggable = false;
+        s.append(im);
+        return s;
+      };
+      const s3 = mkSheet("s3");
+      const s2 = mkSheet("s2");
+      const s1 = mkSheet("s1");
+
+      const badge = el("span", "stack-badge");
+      badge.setAttribute("aria-hidden", "true");
+      const badgeText = document.createElement("b");
+      badge.append(albumIconNode("vPages", 12), badgeText);
+
+      return {
+        halo, canvases: [cA, cB], haloOn: -1, haloKey: "",
+        sheets: [s1, s2, s3],
+        badge, badgeText,
+      };
+    }
+
+    function paintHalo(host, chrome, sample, instant = false) {
+      if (!chrome || !sample) return;
+      host.classList.toggle("is-manga-tone", Boolean(sample.isManga));
+      if (chrome.haloKey === sample.url && chrome.haloOn >= 0) return;
+      chrome.haloKey = sample.url;
+      const nextSlot = chrome.haloOn === 0 ? 1 : 0;
+      const nextCanvas = chrome.canvases[nextSlot];
+      const prevCanvas = chrome.haloOn >= 0 ? chrome.canvases[chrome.haloOn] : null;
+      try {
+        const ctx = nextCanvas.getContext("2d");
+        if (ctx) ctx.putImageData(sample.imageData, 0, 0);
+      } catch { return; }
+      if (instant) {
+        nextCanvas.style.transition = "none";
+        if (prevCanvas) prevCanvas.style.transition = "none";
+      }
+      nextCanvas.classList.add("is-on");
+      if (prevCanvas && prevCanvas !== nextCanvas) prevCanvas.classList.remove("is-on");
+      chrome.haloOn = nextSlot;
+      if (instant) {
+        void nextCanvas.offsetWidth;
+        nextCanvas.style.removeProperty("transition");
+        if (prevCanvas) prevCanvas.style.removeProperty("transition");
+      }
+    }
+
+    function applyGeometry(host, ih, m) {
+      host.style.setProperty("--ih", Math.round(ih) + "px");
+      host.style.setProperty("--stack-extra", m.extra + "px");
+      host.style.setProperty("--s1-x", m.s1x + "px");
+      host.style.setProperty("--s2-x", m.s2x + "px");
+      host.style.setProperty("--s3-x", m.s3x + "px");
+      host.classList.toggle("is-narrow", m.narrow);
+      host.classList.toggle("is-stack-thick", m.thick);
+    }
+
+    function syncSheets(chrome, { total, index = 0, base = 0, realUrls = null, fallbackUrl = "" }) {
+      if (!chrome) return;
+      const n = Number(total) || 1;
+      for (let k = 0; k < 3; k++) {
+        const sheet = chrome.sheets[k];
+        const p = index + k + 1;
+        const vis = k < base && p < n;
+        sheet.classList.toggle("is-hidden", !vis);
+        if (!vis) continue;
+        const src = (realUrls && realUrls[p]) || fallbackUrl || "";
+        const im = sheet.firstElementChild;
+        if (src && im.getAttribute("src") !== src) im.src = src;
+        sheet.classList.toggle("is-art-ready", Boolean(src));
+      }
+      const label = index > 0 ? (index + 1) + " / " + n : String(n);
+      if (chrome.badgeText.textContent !== label) chrome.badgeText.textContent = label;
+    }
+
+    return { metrics, sampleArt, createChrome, paintHalo, applyGeometry, syncSheets };
+  })();
+  window.AlbumStack = AlbumStack;
+
+  const localWorkPages = new Map();
+  let localStackHoverTimer = 0;
+  function localWorkCacheKey(p) { return p.workId + ":" + (p.version ?? 0) + ":" + (p.trashed ? 1 : 0); }
+
+  function attachLocalStackChrome(b) {
+    if (b._stack) return b._stack;
+    const ch = AlbumStack.createChrome();
+    b._stack = ch;
+    b.append(ch.halo, ch.sheets[2], ch.sheets[1], ch.sheets[0], ch.badge);
+    return ch;
+  }
+
+  function removeLocalStackChrome(b) {
+    const ch = b._stack;
+    if (!ch) return;
+    ch.halo.remove();
+    for (const s of ch.sheets) s.remove();
+    ch.badge.remove();
+    b._stack = null;
+    b.classList.remove("is-local-stack", "is-stack-deep", "is-stack-thick", "is-narrow", "is-manga-tone");
+  }
+
+  function syncLocalStackArt(b, p) {
+    if (!b._stack || !p?.workId || !(p.total > 1)) return;
+    const im = b.firstElementChild;
+    const m = b._layoutBox?.stackMetrics || AlbumStack.metrics(p.total, b._layoutBox?.w || b.clientWidth || 220);
+    const sample = AlbumStack.sampleArt(im, p.src);
+    if (sample) AlbumStack.paintHalo(b, b._stack, sample, true);
+    const cached = localWorkPages.get(localWorkCacheKey(p)) || null;
+    AlbumStack.syncSheets(b._stack, {
+      total: p.total,
+      index: 0,
+      base: m.base,
+      realUrls: cached,
+      fallbackUrl: sample?.dataUrl || "",
+    });
+  }
+
+  wall.addEventListener("pointerover", e => {
+    const b = e.target.closest?.(".tile.is-local-stack");
+    if (!b || b === e.relatedTarget?.closest?.(".tile.is-local-stack")) return;
+    const p = b.photo;
+    if (!p?.workId || !(p.total > 1)) return;
+    const key = localWorkCacheKey(p);
+    if (localWorkPages.has(key)) { syncLocalStackArt(b, p); return; }
+    clearTimeout(localStackHoverTimer);
+    localStackHoverTimer = setTimeout(() => {
+      localStackHoverTimer = 0;
+      if (!b.isConnected || b.photo !== p) return;
+      expandArtwork(p).then(pages => {
+        if (!pages?.length) return;
+        const urls = pages.map(pg => pg.src);
+        if (localWorkPages.size >= 64) localWorkPages.delete(localWorkPages.keys().next().value);
+        localWorkPages.set(key, urls);
+        if (b.isConnected && b.photo === p && b._stack) syncLocalStackArt(b, p);
+      }).catch(() => {});
+    }, 260);
+  });
+  wall.addEventListener("pointerout", e => {
+    const b = e.target.closest?.(".tile.is-local-stack");
+    if (!b || b === e.relatedTarget?.closest?.(".tile.is-local-stack")) return;
+    clearTimeout(localStackHoverTimer);
+    localStackHoverTimer = 0;
+  });
 
   function setTilePriority(b, visible) {
     if (b._visible === visible) return;
@@ -981,6 +1297,7 @@
     }
     const readyNow = (img.complete && img.naturalWidth > 0) || known;
     img.classList.toggle("is-loaded", readyNow);
+    b.classList.toggle("is-art-ready", readyNow);
     b.classList.toggle("tile-known", readyNow);
     if (img.complete && img.naturalWidth > 0) rememberSrc(photo.src);
     return b;
@@ -990,6 +1307,7 @@
     b.remove();
     b._endWave?.();
     b._swapToken = null; b._swapSrc = null; b._layoutBox = null;
+    removeLocalStackChrome(b);
     if (tilePool.length >= 120) return;
     b._selectMode = undefined; b._selected = undefined; b.photo = null;
     b.className = "tile"; b.removeAttribute("aria-pressed"); b.style.cssText = "";
@@ -1042,6 +1360,60 @@
     return firstTileAt(scroller.scrollTop + scroller.clientHeight - wall.offsetTop + 500);
   }
 
+  const EXTREME_MIN_RATIO = 0.22;
+  const EXTREME_MAX_RATIO = 4.5;
+  const MIN_TILE_HEIGHT = 56;
+  let dimRelayoutRaf = 0;
+
+  function scheduleDimRelayout() {
+    if (dimRelayoutRaf) return;
+    dimRelayoutRaf = requestAnimationFrame(() => {
+      dimRelayoutRaf = 0;
+      if (!isGrid() || wall.hidden) return;
+      computeLayout(items(), true);
+      syncVisibleTiles();
+      syncWallScrollbar();
+    });
+  }
+
+  function placeTile(p, width, inset, gap, layoutHeights, extraHeight = 0) {
+    const count = layoutHeights.length;
+    const cardW = Math.round(width);
+    const pw = Number(p?.w);
+    const ph = Number(p?.h);
+    const hasDims = Number.isFinite(pw) && Number.isFinite(ph) && pw > 0 && ph > 0;
+    const rawRatio = hasDims ? ph / pw : 1;
+    const minH = Math.max(MIN_TILE_HEIGHT, Math.round(cardW * EXTREME_MIN_RATIO));
+    const maxH = Math.max(minH, Math.round(cardW * EXTREME_MAX_RATIO));
+    const naturalH = Math.round(cardW * rawRatio);
+    let imageH = naturalH;
+    let fit = "natural";
+    if (naturalH > maxH) {
+      imageH = maxH;
+      fit = "extreme-tall";
+    } else if (naturalH < minH) {
+      imageH = minH;
+      fit = "extreme-wide";
+    }
+    const h = imageH + (Number(extraHeight) || 0);
+    let col = 0;
+    for (let c = 1; c < count; c++) { if (layoutHeights[c] < layoutHeights[col]) col = c; }
+    const x = Math.round(inset + col * (width + gap)), y = Math.round(layoutHeights[col]);
+    layoutHeights[col] += h + gap;
+    return { x, y, h, imageH, fit, missingDims: !hasDims };
+  }
+  window.PhotoWall={
+    placeTile, buildTileShell, columns, columnBounds,
+    stepColumns: stepGridColumns,
+    changeDensity: value => api.changeDensity(value),
+    customColumns: () => sessionColumns,
+    density: () => state.density,
+    syncColumns: () => { if (isGrid() && !wall.hidden) arrange(true, state.focused); },
+    preferences: () => settings,
+    openSettings: tab => openSettings(tab),
+    syncHeader: () => header?.update?.(),
+    expandArtwork, workDetail, artwork, hostChange,
+  };
   function computeLayout(visible, forceFull = false) {
     const inset = cachedWallInset, count = columns(), gap = scroller.clientWidth > 750 ? 6 : 4;
     const width = Math.max(20, (scroller.clientWidth - 2 * inset - (count - 1) * gap) / count);
@@ -1057,12 +1429,10 @@
     const w = Math.round(width);
     for (let i = layoutBoxes.length; i < visible.length; i++) {
       const p = visible[i];
-      const h = Math.round(clamp(width * p.h / p.w, width * .55, width * 1.85));
-      let col = 0;
-      for (let c = 1; c < count; c++) { if (layoutHeights[c] < layoutHeights[col]) col = c; }
-      const x = Math.round(inset + col * (width + gap)), y = Math.round(layoutHeights[col]);
-      layoutHeights[col] += h + gap;
-      const box = {id:p.id, index:i, photo:p, x, y, w, h};
+      const stackMetrics = p.workId && p.total > 1 ? AlbumStack.metrics(p.total, w) : null;
+      const stackExtra = stackMetrics ? stackMetrics.extra : 0;
+      const {x,y,h,imageH,fit}=placeTile(p,width,inset,gap,layoutHeights,stackExtra);
+      const box = {id:p.id, index:i, photo:p, x, y, w, h, imageH, fit, stackMetrics};
       if (h > tallestTile) tallestTile = h;
       layoutBoxes.push(box); layoutById.set(p.id, box);
     }
@@ -1073,7 +1443,10 @@
   function applyTileBox(b, box) {
     if (b._layoutBox === box) return;
     b._layoutBox = box;
+    b.classList.toggle("is-extreme-tall", box.fit === "extreme-tall");
+    b.classList.toggle("is-extreme-wide", box.fit === "extreme-wide");
     b.style.cssText = 'left:' + box.x + 'px;top:' + box.y + 'px;width:' + box.w + 'px;height:' + box.h + 'px;--tile-delay:' + Math.min(200, Math.round((box.y % 520) / 520 * 190)) + 'ms';
+    if (box.stackMetrics) AlbumStack.applyGeometry(b, box.imageH, box.stackMetrics);
   }
 
   function snapshotWall() {
@@ -1122,6 +1495,18 @@
   }
 
   function syncTileSelection(b, p) {
+    const workLabel=p.workId ? [p.total>1?p.savedCount+"/"+p.total:"",p.partialFavorite?"部分收藏":""].filter(Boolean).join(" · ") : "";
+    if (workLabel) b.dataset.work=workLabel; else delete b.dataset.work;
+    const isMulti = Boolean(p.workId && p.total > 1);
+    b.classList.toggle("is-local-stack", isMulti);
+    b.classList.toggle("is-stack-deep", Boolean(p.workId && p.total >= 3));
+    if (isMulti) {
+      attachLocalStackChrome(b);
+      if (b._layoutBox?.stackMetrics) AlbumStack.applyGeometry(b, b._layoutBox.imageH, b._layoutBox.stackMetrics);
+      syncLocalStackArt(b, p);
+    } else if (b._stack) {
+      removeLocalStackChrome(b);
+    }
     const mode = state.selectMode, selected = mode && state.selected.has(p.id);
     if (b._selectMode === mode && b._selected === selected && b.dataset.title === p.title) return;
     b._selectMode = mode; b._selected = selected; b.dataset.title = p.title;
@@ -1145,7 +1530,9 @@
         if (!known) im.classList.remove("is-loaded");
         im.src = p.src;
         if (im.complete && im.naturalWidth > 0) im.classList.add("is-loaded");
-        b.classList.toggle("tile-known", known || im.classList.contains("is-loaded"));
+        const isLoaded = known || im.classList.contains("is-loaded");
+        b.classList.toggle("tile-known", isLoaded);
+        b.classList.toggle("is-art-ready", isLoaded);
       } else {
         b._swapSrc = p.src;
         const swapToken = Symbol("swap"); b._swapToken = swapToken;
@@ -1515,8 +1902,8 @@
     selectionUI();
   }
 
-  function openImportSettings() { openSettings(); $("settings-library-tab")?.click(); }
-  function openSettings() {
+  function openImportSettings() { openSettings("settings-library-tab"); }
+  function openSettings(initialTab) {
     cancelPendingPreview(); closeQuickFilter(); cancelWallTransition();
     const trigger = $("settings-button"), bounds = scroller.getBoundingClientRect();
     const anchor = scroller.scrollTop > 0 && document.elementFromPoint(bounds.left + bounds.width * .4, bounds.top + bounds.height * .45)?.closest(".tile");
@@ -1524,14 +1911,17 @@
     let pendingDensityChange = false;
     api.closeMenu?.();
     AlbumSettings.open({
-      trigger, settings,
+      trigger, settings, initialTab,
       onSetting(key, value) {
         settings[key] = value;
         window.DesktopSettings?.savePreference(key, value);
         if (key === "reduceMotion") document.documentElement.dataset.reduce = String(settings.reduceMotion);
         if (key === "density" && ["large","standard","small"].includes(value)) {
           sessionColumns = null;
+          settings.columns = null;
+          window.DesktopSettings?.savePreference("columns", null);
           if (state.density !== value) { state.density = value; deferredRefresh = true; pendingDensityChange = true; }
+          notifyColumnsChanged();
         }
       },
       onClosed() {
@@ -1548,6 +1938,7 @@
   }
 
   navEl.addEventListener("pointermove", event => {
+    if (window.Glisse) return;
     const button = event.target.closest("#navigation > button[data-page]");
     if (!button || reduce()) { dockLens.style.opacity = "0"; return; }
     const w = button.offsetWidth, x = button.offsetLeft;
@@ -1639,6 +2030,7 @@
   $("nav-back").onclick = back;
   $("tag-heading").onclick = e => chooseFilter("include", e.currentTarget);
   document.addEventListener("keydown", event => {
+    if(document.body.classList.contains("online-mode"))return;
     if (event.key !== "Escape" || event.defaultPrevented || document.querySelector("dialog[open]") || AlbumSettings.isOpen() || AlbumPopover.isOpen() || event.target.matches("input,textarea")) return;
     if (quickFilter?.isOpen()) closeQuickFilter();
     else if (state.selectMode) clearSelection(true);
@@ -1668,9 +2060,14 @@
     customColumns:() => sessionColumns,
     changeDensity(value) {
       if (state.density === value && sessionColumns === null) return;
-      sessionColumns = null; state.density = value; settings.density = value;
+      sessionColumns = null; state.density = value; settings.density = value; settings.columns = null;
       window.DesktopSettings?.savePreference("density", value);
-      arrange(true, state.focused);
+      window.DesktopSettings?.savePreference("columns", null);
+      if (!document.body.classList.contains("online-mode")) {
+        arrange(true, state.focused);
+      }
+      showDensityHud(columns());
+      notifyColumnsChanged();
     },
     play:(photo, play = true) => openViewer(photo, play),
     open:photo => openViewer(photo),

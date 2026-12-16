@@ -1,182 +1,268 @@
+/* Zero-Reflow iOS 26 Liquid Glass Search Capsule & Coordinated Neighbor Choreography
+ * Dual independent edge springs (leftEdge & rightEdge) on an isolated GPU glass shell + SVG rim,
+ * live Snell's-law bezel refraction throughout motion, space-gated input reveal,
+ * and spatially synchronized elastic yielding/re-emergence of #play-btn and #more. */
 (() => {
   'use strict';
-  const { el, clamp, makeVarSetter } = window.AlbumUI;
-  const ns = 'http://www.w3.org/2000/svg';
+  const { clamp, makeVarSetter } = window.AlbumUI;
   const instances = new WeakMap();
-  let serial = 0;
-  const ease = (a, b, t) => { const p = clamp((t - a) / (b - a), 0, 1); return p * p * (3 - 2 * p); };
-  const n = value => String(Math.round(value * 1000) / 1000);
-  function svg(name, attrs, parent) {
-    const element = document.createElementNS(ns, name);
-    for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, value);
-    parent.append(element);
-    return element;
-  }
-  function pill(left, right, r) {
-    return `M${n(left + r)},0H${n(right - r)}a${n(r)},${n(r)} 0 0 1 0,${n(2 * r)}H${n(left + r)}a${n(r)},${n(r)} 0 0 1 0,${n(-2 * r)}Z`;
-  }
-
-  // Equal-radius lobes first meet tangentially. The neck trims progressively more
-  // of each circular cap. At both trim points the cubic shares the circle tangent.
-  function joined(left, right, seams, r, progress) {
-    if (progress >= .99999) return pill(left, right, r);
-    const angle = Math.PI / 2 * progress;
-    const run = r * (1 - Math.cos(angle));
-    const y = r * (1 - Math.sin(angle));
-    const rise = r * Math.tan(angle / 2) * Math.cos(angle);
-    const neckY = y + .64 * rise;
-    function trace(end, centres, sign) {
-      let d = `a${n(r)},${n(r)} 0 0 1 ${n(sign * r)},${n(-sign * r)}`;
-      const py = v => n(sign === 1 ? v : 2 * r - v);
-      for (const x of centres) {
-        d += `H${n(x - sign * r)}A${n(r)},${n(r)} 0 0 1 ${n(x - sign * run)},${py(y)}`;
-        d += `C${n(x - sign * run * .58)},${py(y + .42 * rise)} ${n(x - sign * run * .32)},${py(neckY)} ${n(x)},${py(neckY)}`;
-        d += `C${n(x + sign * run * .32)},${py(neckY)} ${n(x + sign * run * .58)},${py(y + .42 * rise)} ${n(x + sign * run)},${py(y)}`;
-        d += `A${n(r)},${n(r)} 0 0 1 ${n(x + sign * r)},${py(0)}`;
-      }
-      return d + `H${n(end - sign * r)}a${n(r)},${n(r)} 0 0 1 ${n(sign * r)},${n(sign * r)}`;
-    }
-    return `M${n(left)},${n(r)}` + trace(right, seams, 1) + trace(left, [...seams].reverse(), -1) + 'Z';
-  }
-
-  function material(commands) {
-    const id = 'search-lens-' + ++serial;
-    const layer = el('div', 'sm-material');
-    layer.setAttribute('aria-hidden', 'true');
-    const surface = el('div', 'sm-surface');
-    layer.append(surface);
-    const ink = svg('svg', {class: 'sm-outline', 'aria-hidden': 'true', focusable: 'false'}, layer);
-    const defs = svg('defs', {}, ink);
-    const clip = svg('clipPath', {id: id + '-clip', clipPathUnits: 'userSpaceOnUse'}, defs);
-    const shape = svg('path', {id: id + '-shape'}, clip);
-    const shadow = svg('filter', {id: id + '-shadow', filterUnits: 'userSpaceOnUse', x: -24, y: -24, 'color-interpolation-filters': 'sRGB'}, defs);
-    svg('feGaussianBlur', {in: 'SourceAlpha', stdDeviation: 3.4}, shadow);
-    svg('feOffset', {dy: 2.2, result: 'fall'}, shadow);
-    svg('feComposite', {in: 'fall', in2: 'SourceAlpha', operator: 'out'}, shadow);
-    const glint = svg('linearGradient', {id: id + '-light', x1: '0%', y1: '0%', x2: '12%', y2: '100%'}, defs);
-    for (const [offset, color, opacity] of [[0, '#fff', .88], [.3, '#eef5ff', .45], [.66, '#cbd5e1', .18], [1, '#475569', .14]])
-      svg('stop', {offset, 'stop-color': color, 'stop-opacity': opacity}, glint);
-    svg('use', {href: '#' + shape.id, fill: 'black', filter: 'url(#' + shadow.id + ')', opacity: .24}, ink);
-    svg('use', {class: 'sm-glint', href: '#' + shape.id, fill: 'none', stroke: 'url(#' + glint.id + ')', 'stroke-width': 1}, ink);
-    surface.style.clipPath = 'url(#' + clip.id + ')';
-    commands.prepend(layer);
-    return {
-      shape,
-      resize(width, height) {
-        layer.style.width = width + 'px';
-        ink.setAttribute('width', width);
-        ink.setAttribute('height', height);
-        ink.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
-        shadow.setAttribute('width', width + 48);
-        shadow.setAttribute('height', height + 48);
-      },
-    };
-  }
+  const smoothstep = t => {
+    const c = clamp(t, 0, 1);
+    return c * c * (3 - 2 * c);
+  };
 
   function mount(commands, options = {}) {
     if (instances.has(commands)) return instances.get(commands);
-    const field = commands.querySelector('[data-morph-field]'), toggle = field.querySelector('[data-morph-toggle]');
-    const close = field.querySelector('[data-morph-close]'), input = field.querySelector('input');
-    const play = commands.querySelector('#play-btn'), more = commands.querySelector('#more');
-    commands.classList.add('search-morph');
-    const glass = material(commands);
-    const put = makeVarSetter();
-    let geometry, open = false, p = 0, frame = 0, start = null, mergeMs = 380;
+    const field = commands.querySelector('[data-morph-field]');
+    const toggle = field.querySelector('[data-morph-toggle]');
+    const close = field.querySelector('[data-morph-close]');
+    const input = field.querySelector('input');
+    const play = commands.querySelector('#play-btn');
+    const more = commands.querySelector('#more');
 
-    function draw() {
-      if (!geometry) return;
-      const {diameter, width, full, parts, seams} = geometry, first = full - width, r = diameter / 2;
-      const travel = .10 * ease(0, .46, p) + .90 * ease(.36, 1, p);
-      const origin = first * (1 - travel);
-      const right = first + diameter + (width - diameter) * ease(.19, .67, p);
-      let d = '';
-      if (p >= .27) {
-        d = joined(origin, full, seams, r, ease(.27, .62, p));
-      } else {
-        const meet = ease(0, .27, p);
-        parts.forEach(([a, b], i) => {
-          const l = i ? a + (seams[i - 1] - a) * meet : origin;
-          const h = i < seams.length ? b + (seams[i] - b) * meet : b;
-          d += pill(l, h, r);
-        });
-      }
-      glass.shape.setAttribute('d', d);
-      put(field, 'left', n(origin - first) + 'px');
-      put(field, 'width', n(right - origin) + 'px');
-      put(commands.parentElement, '--sm-title-space', n(full - origin + geometry.trailing + 12) + 'px');
-      const ink = String(1 - ease(.22, .60, p));
-      put(play, 'opacity', ink);
-      put(more, 'opacity', ink);
-      const reveal = String(ease(.52, .88, p));
-      put(input, 'opacity', reveal);
-      put(close, 'opacity', reveal);
+    commands.classList.add('search-morph');
+    field.classList.add('liquid-glass');
+    play?.classList.add('liquid-glass');
+    more?.classList.add('liquid-glass');
+
+    const put = makeVarSetter();
+    let geometry = null;
+    let open = false;
+    let morphing = false;
+
+    function syncTitleSpace() {
+      if (!geometry || !commands.parentElement) return;
+      const space = open ? Math.round(geometry.full + geometry.trailing + 12) + 'px' : '0px';
+      put(commands.parentElement, '--sm-title-space', space);
     }
 
-    function measure() {
+    let lastInputVis = '';
+    let lastCloseVis = '';
+    function paintCoordinated({ l, r, w, settled }) {
+      const g = geometry;
+      if (!g) return;
+      const collapsedL = Math.max(0, g.full - g.width);
+      const collapsedR = collapsedL + g.diameter;
+
+      // Search icon glides cleanly inside the leading circular cap of the glass capsule
+      toggle.style.transform = Math.abs(l) > 0.05 ? `translate3d(${l.toFixed(2)}px, 0, 0)` : 'none';
+
+      // Pixel-clearance gated content reveal: moving glass edges NEVER slice opaque placeholder/input text or float × outside!
+      const spanRatio = clamp((w - g.diameter) / Math.max(1, g.full - g.diameter), 0, 1);
+      const edgeShort = Math.max(Math.max(0, l), Math.max(0, g.full - r));
+      const textAlpha = open
+        ? smoothstep(1 - edgeShort / 22) * smoothstep((spanRatio - 0.72) / 0.24)
+        : smoothstep(1 - edgeShort / 10) * smoothstep((spanRatio - 0.84) / 0.14);
+      const closeAlpha = open
+        ? smoothstep((spanRatio - 0.72) / 0.24)
+        : smoothstep((spanRatio - 0.80) / 0.16);
+
+      if (textAlpha < 0.004) {
+        if (lastInputVis !== 'hidden') {
+          input.style.visibility = 'hidden';
+          input.style.opacity = '0';
+          input.style.removeProperty('clip-path');
+          lastInputVis = 'hidden';
+        }
+      } else {
+        if (lastInputVis !== 'visible') {
+          input.style.visibility = 'visible';
+          lastInputVis = 'visible';
+        }
+        input.style.opacity = textAlpha.toFixed(3);
+        input.style.transform = textAlpha < 0.995 ? `translate3d(${(5 * (1 - textAlpha)).toFixed(2)}px, 0, 0)` : 'none';
+        if (!settled && edgeShort > 0.5) {
+          input.style.clipPath = `inset(0 ${Math.max(0, g.full - r).toFixed(1)}px 0 ${Math.max(0, l).toFixed(1)}px)`;
+        } else {
+          input.style.removeProperty('clip-path');
+        }
+      }
+
+      // Close button rides inside the live right circular cap (can NEVER float outside the glass shell!)
+      if (closeAlpha < 0.004) {
+        if (lastCloseVis !== 'hidden') {
+          close.style.visibility = 'hidden';
+          close.style.opacity = '0';
+          lastCloseVis = 'hidden';
+        }
+      } else {
+        if (lastCloseVis !== 'visible') {
+          close.style.visibility = 'visible';
+          lastCloseVis = 'visible';
+        }
+        const closeX = r - g.full;
+        const closeScale = 0.84 + 0.16 * closeAlpha;
+        close.style.opacity = closeAlpha.toFixed(3);
+        close.style.transform = (Math.abs(closeX) > 0.05 || closeAlpha < 0.995)
+          ? `translate3d(${closeX.toFixed(2)}px, 0, 0) scale(${closeScale.toFixed(4)})`
+          : 'none';
+      }
+
+      // Coordinated neighbor wave: #play-btn yields first as rightEdge sweeps rightward,
+      // #more yields right behind it; on collapse #more emerges first, then #play-btn!
+      if (play && !play.hidden) {
+        const playStart = collapsedR + g.gap;
+        const cover = smoothstep((r - (playStart - 12)) / Math.max(24, g.playWidth * 0.78));
+        if (cover < 0.002 && !open && settled) {
+          play.style.removeProperty('opacity');
+          play.style.removeProperty('transform');
+        } else {
+          const op = Math.pow(1 - cover, 1.25);
+          const shiftX = 14 * cover;
+          const sc = 1 - 0.14 * cover;
+          play.style.opacity = op.toFixed(3);
+          play.style.transform = `translate3d(${shiftX.toFixed(2)}px, 0, 0) scale(${sc.toFixed(4)})`;
+        }
+      }
+      if (more && !more.hidden) {
+        const moreStart = g.full - g.diameter;
+        const cover = smoothstep((r - (moreStart - 24)) / Math.max(24, g.diameter * 0.96));
+        if (cover < 0.002 && !open && settled) {
+          more.style.removeProperty('opacity');
+          more.style.removeProperty('transform');
+        } else {
+          const op = Math.pow(1 - cover, 1.35);
+          const shiftX = 10 * cover;
+          const sc = 1 - 0.16 * cover;
+          more.style.opacity = op.toFixed(3);
+          more.style.transform = `translate3d(${shiftX.toFixed(2)}px, 0, 0) scale(${sc.toFixed(4)})`;
+        }
+      }
+    }
+
+    function finishMorph() {
+      if (!morphing) return;
+      morphing = false;
+      window.Glisse?.endMorph?.(field);
+    }
+
+    const capsule = window.Glisse?.createLiquidCapsule
+      ? window.Glisse.createLiquidCapsule(field, {
+          onFrame: paintCoordinated,
+          onRest: finishMorph,
+        })
+      : null;
+
+    // Immediate tactile elastic swell + hover tint on search orb (avoids expensive :has() selector)
+    toggle.addEventListener('pointerenter', () => { field.dataset.toggleHover = ''; }, { passive: true });
+    toggle.addEventListener('pointerleave', () => { delete field.dataset.toggleHover; }, { passive: true });
+    const releasePress = () => capsule?.setPressed(false);
+    toggle.addEventListener('pointerdown', e => {
+      if (!e.isPrimary || e.button !== 0 || open) return;
+      capsule?.setPressed(true);
+      window.addEventListener('pointerup', releasePress, { once: true });
+      window.addEventListener('pointercancel', releasePress, { once: true });
+    });
+
+    function measure(instant = true) {
       const diameter = commands.offsetHeight;
-      if (!diameter || !commands.offsetWidth) return;
-      // Read ALL geometry BEFORE mutating inline width/vars to avoid forced synchronous reflow.
+      if (!diameter || !commands.parentElement) return;
       const style = getComputedStyle(commands);
+      const gap = parseFloat(style.getPropertyValue('--sm-gap')) || 9;
+      const playWidth = parseFloat(style.getPropertyValue('--sm-play')) || 84;
+      const sizes = [diameter, ...(play && !play.hidden ? [playWidth] : []), ...(more && !more.hidden ? [diameter] : [])];
+      const width = sizes.reduce((a, b) => a + b, 0) + gap * (sizes.length - 1);
       const edge = commands.getBoundingClientRect().right;
       const parentRight = commands.parentElement.getBoundingClientRect().right;
-      const rawMs = parseFloat(style.getPropertyValue('--sm-merge-ms'));
-      mergeMs = Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 380;
-      const gap = parseFloat(style.getPropertyValue('--sm-gap')) || 8;
-      const playWidth = parseFloat(style.getPropertyValue('--sm-play')) || 80;
-      const sizes = [diameter, ...(play.hidden ? [] : [playWidth]), ...(more.hidden ? [] : [diameter])];
-      const width = sizes.reduce((a, b) => a + b, 0) + gap * (sizes.length - 1);
-      const trailing = parentRight - edge;
+      const fullCluster = diameter * 2 + playWidth + gap * 2;
+      const trailing = Math.max(0, parentRight - edge);
       const room = Math.max(width, edge - trailing - Math.min(104, innerWidth * .24) - 12);
-      const full = Math.round(Math.min(room, Math.max(width + 40, Math.min(380, Math.max(238, innerWidth * .39)))));
+      const full = Math.round(Math.min(room, Math.max(fullCluster + 40, Math.min(380, Math.max(238, innerWidth * .39)))));
+      const changed = !geometry || geometry.width !== width || geometry.full !== full || geometry.diameter !== diameter || Math.abs(geometry.trailing - trailing) > 0.5;
+      geometry = { diameter, width, full, trailing, gap, playWidth };
+      if (!changed) return;
+
+      if (instant) commands.classList.add('is-instant');
       put(commands, 'width', width + 'px');
       put(commands, '--sm-width', width + 'px');
       put(commands, '--sm-full', full + 'px');
-      const parts = [], seams = [];
-      let x = full - width;
-      for (const size of sizes) {
-        parts.push([x, x + size]);
-        x += size + gap;
-        seams.push(x - gap / 2);
+      syncTitleSpace();
+
+      const collapsedL = Math.max(0, full - width);
+      if (capsule) {
+        capsule.setHostSize(full, diameter);
+        if (open) capsule.jump(0, full);
+        else capsule.jump(collapsedL, collapsedL + diameter);
+      } else {
+        paintCoordinated({ l: open ? 0 : collapsedL, r: open ? full : collapsedL + diameter, w: open ? full : diameter, settled: true });
       }
-      seams.pop();
-      geometry = {diameter, width, full, parts, seams, trailing};
-      glass.resize(full, diameter);
-      draw();
+      if (instant) {
+        void commands.offsetWidth;
+        commands.classList.remove('is-instant');
+      }
+      window.Glisse?.prewarmBackdropLens?.(field, full, diameter, diameter / 2);
     }
 
-    function tick(time) {
-      frame = 0;
-      if (start !== null) p = clamp(p + (time - start) / mergeMs * (open ? 1 : -1), 0, 1);
-      start = time;
-      draw();
-      if (p !== Number(open)) frame = requestAnimationFrame(tick);
-      else start = null;
-    }
-
-    function setOpen(value, {animate = true} = {}) {
-      if (value) measure();
-      open = Boolean(value);
+    function setOpen(value, { animate = true } = {}) {
+      const next = Boolean(value);
+      const instant = !animate || window.albumReducedMotion();
+      if (!geometry) measure(true);
+      if (instant) commands.classList.add('is-instant');
+      open = next;
       commands.dataset.searchOpen = String(open);
       toggle.setAttribute('aria-expanded', String(open));
       toggle.setAttribute('aria-label', open ? '收起搜索' : '搜索当前范围');
-      window.AlbumTooltip?.set(toggle, open ? '收起搜索' : '搜索当前范围', open ? 'Esc' : 'Ctrl+F', {place: 'bottom'});
+      window.AlbumTooltip?.set(toggle, open ? '收起搜索' : '搜索当前范围', open ? 'Esc' : 'Ctrl+F', { place: 'bottom' });
       input.inert = close.inert = !open;
-      more.inert = play.inert = open;
-      if (!animate || window.albumReducedMotion()) {
-        cancelAnimationFrame(frame); frame = 0; start = null; p = Number(open); draw();
-      } else if (!frame) frame = requestAnimationFrame(tick);
+      if (more) more.inert = open;
+      if (play) play.inert = open;
+      syncTitleSpace();
+
+      const g = geometry;
+      if (!g) return;
+      const collapsedL = Math.max(0, g.full - g.width);
+      const collapsedR = collapsedL + g.diameter;
+
+      if (!instant) {
+        morphing = true;
+        window.Glisse?.beginMorph?.(field);
+      } else {
+        morphing = false;
+      }
+
+      if (capsule) {
+        capsule.setPressed(false);
+        if (open) {
+          // Right edge surges across Play & More first; left edge blooms smoothly leftward!
+          capsule.animateTo(0, g.full, {
+            leftOmega: 17.6, leftZeta: 0.80,
+            rightOmega: 21.4, rightZeta: 0.80,
+            kickL: -180, kickR: 260,
+            instant,
+          });
+        } else {
+          // Left edge retracts first; right edge trails with viscous pull, uncovering More then Play!
+          capsule.animateTo(collapsedL, collapsedR, {
+            leftOmega: 22.4, leftZeta: 0.86,
+            rightOmega: 18.8, rightZeta: 0.85,
+            kickL: 160, kickR: -140,
+            instant,
+          });
+        }
+      } else {
+        paintCoordinated({ l: open ? 0 : collapsedL, r: open ? g.full : collapsedR, w: open ? g.full : g.diameter, settled: true });
+      }
+
+      if (instant) {
+        finishMorph();
+        void commands.offsetWidth;
+        commands.classList.remove('is-instant');
+      }
     }
 
     toggle.addEventListener('click', e => options.onToggle?.(!open, e.detail === 0));
     close.addEventListener('click', e => options.onToggle?.(false, e.detail === 0));
-    for (const node of [play, more]) new MutationObserver(measure).observe(node, {attributes: true, attributeFilter: ['hidden']});
-    new ResizeObserver(measure).observe(commands);
-    window.addEventListener('resize', measure);
-    const controller = {setOpen, isOpen: () => open};
+    for (const node of [play, more].filter(Boolean)) {
+      new MutationObserver(() => measure(true)).observe(node, { attributes: true, attributeFilter: ['hidden'] });
+    }
+    window.addEventListener('resize', () => measure(true));
+
+    commands.dataset.searchOpen = 'false';
+    const controller = { setOpen, isOpen: () => open };
     instances.set(commands, controller);
-    measure();
+    measure(true);
     return controller;
   }
 
-  window.SearchMorph = {mount};
+  window.SearchMorph = { mount };
 })();

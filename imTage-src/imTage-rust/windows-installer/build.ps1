@@ -5,7 +5,8 @@ param(
     [string]$ModelDir,
     [string]$Iscc,
     [string]$OutputDir,
-    [string]$ReleaseTag
+    [string]$ReleaseTag,
+    [string]$InstallerCache
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../../..").Path
@@ -23,10 +24,11 @@ $model = (Resolve-Path -LiteralPath $ModelDir).Path
 $compiler = (Get-Item -LiteralPath $Iscc).FullName
 $out = [IO.Directory]::CreateDirectory($OutputDir).FullName
 if (Get-ChildItem -LiteralPath $out -Force) { throw "Choose an empty output directory: $out" }
-$scratch = [IO.Directory]::CreateDirectory("$root/imTage-build-cache/installer/$([guid]::NewGuid())").FullName
+if (!$InstallerCache) { $InstallerCache = "$root/imTage-build-cache/installer" }
+$scratch = [IO.Directory]::CreateDirectory("$InstallerCache/$([guid]::NewGuid())").FullName
 $setupBaseName = "imTage-Setup-x64-v$version"
 $defines = [ordered]@{ AppVer=$version; SetupBaseName=$setupBaseName; Binaries=$binaries; Assets="$root/imTage-assets"; BuildDir=$scratch }
-$webview = "$root/imTage-build-cache/installer/MicrosoftEdgeWebview2Setup.exe"
+$webview = "$InstallerCache/MicrosoftEdgeWebview2Setup.exe"
 if (!(Test-Path -LiteralPath $webview -PathType Leaf)) {
     $download = Join-Path $scratch 'MicrosoftEdgeWebview2Setup.exe'
     Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $download

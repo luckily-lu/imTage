@@ -249,3 +249,26 @@ end;
 create trigger if not exists short_name_au after update of name,id on photos when old.name!=new.name or old.id!=new.id begin
  delete from short_name_blocks where block=(new.id-1)/4096;
 end;
+
+-- Only files imported through a verified imTageOL manifest have membership.
+create table if not exists artworks(
+ id integer primary key, source integer not null references sources(id),
+ site text not null, remote text not null, total integer not null, title text not null,
+ author text not null, tags text not null, last integer not null default 0,
+ heart integer not null default 0, dirty integer not null default 1, unique(source,site,remote)
+);
+create table if not exists art_pages(
+ photo integer primary key references photos(id) on delete cascade,
+ work integer not null references artworks(id) on delete cascade,
+ page integer not null, sha text not null, fav integer not null default 0,
+ hidden integer not null default 0, unique(work,page)
+);
+create index if not exists art_hidden on art_pages(photo) where hidden=1;
+create index if not exists art_duplicates on art_pages(sha);
+create table if not exists art_rules(
+ work integer not null references artworks(id) on delete cascade,
+ tid integer not null references tags(tid), manual integer not null,
+ primary key(work,tid)
+) without rowid;
+create index if not exists dirty_art on artworks(id) where dirty=1;
+create index if not exists art_remote on artworks(site,remote);
