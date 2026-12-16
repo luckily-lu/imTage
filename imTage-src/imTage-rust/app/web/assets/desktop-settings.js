@@ -3,7 +3,7 @@
   "use strict";
   const { el: make, fmtNum, fmtBytes: uiFmtBytes } = window.AlbumUI;
   const key = "imtage.browsing";
-  const FALLBACK_VERSION = document.documentElement.dataset.appVersion || "1.1.6";
+  const FALLBACK_VERSION = document.documentElement.dataset.appVersion || "2.0.0";
   const REPO_URL = "https://github.com/luckily-lu/imTage";
   let pendingDrop, presentDrop;
   window.addEventListener("imtage-folder-drop", event => {

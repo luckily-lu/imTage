@@ -75,7 +75,7 @@ pub fn create_root(root: &Path) -> Result<()> {
 }
 fn client(s: &Settings) -> Result<Client> {
     let mut b = Client::builder()
-        .user_agent("imTage/1.1.6 (Windows; desktop gallery)")
+        .user_agent("imTage/2.0.0 (Windows; desktop gallery)")
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .connect_timeout(Duration::from_secs(7))
