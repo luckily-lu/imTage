@@ -291,6 +291,288 @@
     setTip(b, label, "", { place: tipPlace });
     return b;
   }
+  function liqTool(label, icon, fn, role) {
+    const b = button("", fn, icon, "ol-liq-btn");
+    b.dataset.role = role;
+    b.setAttribute("aria-label", label);
+    setTip(b, label, "", { place: "top" });
+    return b;
+  }
+
+  // ── Online Rating / R18 / R18G / AI Badge Resolver (R18G overrides R18; AI displays independently) ──
+  const OL_GORE_TAGS = new Set([
+    "r-18g", "r18g", "guro", "gore", "ryona", "snuff", "decapitation", "dismemberment",
+    "amputation", "disembowelment", "evisceration", "necrophilia", "severed head",
+    "beheading", "impaled", "cannibalism", "corpse", "dead body", "execution", "hanging",
+    "torture", "entrails", "internal organs", "intestines", "bloodbath", "blood splatter",
+    "extreme violence", "grotesque", "mutilation", "bisection", "flaying", "vivisection",
+    "body horror", "eye trauma", "missing limb", "headless", "slit throat", "skewered",
+    "laceration", "guts", "グロ", "グロテスク", "リョナ", "欠損", "四肢切断", "斬首",
+    "斬首死体", "死体", "猟奇", "残酷", "内臓", "解体", "肢解", "断肢", "分尸",
+    "斩首", "血腥", "猎奇", "尸体", "残酷描写", "尸奸", "尸体奸", "切割",
+  ]);
+  const OL_AI_TAGS = new Set(["ai-generated", "ai generated", "ai生成", "ai-assisted"]);
+
+  function normBadgeTag(raw) {
+    return String(raw || "").trim().toLowerCase().replace(/_/g, " ").replace(/\s+/g, " ");
+  }
+
+  function resolveOnlineBadges(row) {
+    let rating = String(row?.rating || "").toLowerCase();
+    let gore = Boolean(row?.gore);
+    let ai = Boolean(row?.ai);
+    // Fallback for legacy saved works (Online Favorites imported before persisted rating/gore/ai columns)
+    if (!rating) {
+      const tagPool = Array.isArray(row?.siteTags) && row.siteTags.length
+        ? row.siteTags
+        : (Array.isArray(row?.tags) ? row.tags : null);
+      if (tagPool) {
+        for (const entry of tagPool) {
+          const vals = typeof entry === "string"
+            ? [entry]
+            : [entry?.id, entry?.raw, entry?.name];
+          for (const v of vals) {
+            const n = normBadgeTag(v);
+            if (!n) continue;
+            const compact = n.replace(/[-\s]/g, "");
+            if (!gore && (compact.includes("r18g") || OL_GORE_TAGS.has(n))) gore = true;
+            if (!rating && (compact === "r18" || compact === "r18g")) rating = "explicit";
+            if (!ai && OL_AI_TAGS.has(n)) ai = true;
+          }
+        }
+      }
+    }
+    const age = gore ? "R18G" : (rating === "explicit" ? "R18" : "");
+    return { age, ai };
+  }
+
+  // ── Lazy Glisse L1 Dual-Edge Liquid Capsule Physics (0 idle RAF, wakes only on card hover/focus) ──
+  const olLiqActive = new Set();
+  let olLiqRaf = 0, olLiqLastTs = 0;
+
+  function olStepSpring(val, vel, target, stiffness, damping, dt, out) {
+    if (window.Glisse?.stepSpring) {
+      window.Glisse.stepSpring(val, vel, target, stiffness, damping, dt, out);
+      return;
+    }
+    const x = val - target;
+    const half = damping * 0.5;
+    const disc = half * half - stiffness;
+    let nv, nvel;
+    if (Math.abs(disc) < 1e-6) {
+      const decay = Math.exp(-half * dt);
+      const b = vel + half * x;
+      nv = target + decay * (x + b * dt);
+      nvel = decay * (b - half * (x + b * dt));
+    } else if (disc > 0) {
+      const sd = Math.sqrt(disc);
+      const r1 = -half + sd, r2 = -half - sd;
+      const a = (vel - r2 * x) / (r1 - r2), b = x - a;
+      const e1 = Math.exp(r1 * dt), e2 = Math.exp(r2 * dt);
+      nv = target + a * e1 + b * e2;
+      nvel = a * r1 * e1 + b * r2 * e2;
+    } else {
+      const wd = Math.sqrt(-disc);
+      const decay = Math.exp(-half * dt);
+      const cos = Math.cos(wd * dt), sin = Math.sin(wd * dt);
+      const b = (vel + half * x) / wd;
+      nv = target + decay * (x * cos + b * sin);
+      nvel = decay * ((b * wd - half * x) * cos - (x * wd + half * b) * sin);
+    }
+    out.value = nv;
+    out.velocity = nvel;
+  }
+
+  function olLiqWake(ctrl) {
+    olLiqActive.add(ctrl);
+    if (!olLiqRaf) {
+      olLiqLastTs = performance.now();
+      olLiqRaf = requestAnimationFrame(olLiqTick);
+    }
+  }
+  function olLiqTick(ts) {
+    const dt = Math.min(0.05, Math.max(0.001, (ts - olLiqLastTs) / 1000));
+    olLiqLastTs = ts;
+    for (const ctrl of Array.from(olLiqActive)) {
+      if (!ctrl.step(dt)) olLiqActive.delete(ctrl);
+    }
+    olLiqRaf = olLiqActive.size ? requestAnimationFrame(olLiqTick) : 0;
+  }
+  function clearOlLiqSprings() {
+    olLiqActive.clear();
+    if (olLiqRaf) {
+      cancelAnimationFrame(olLiqRaf);
+      olLiqRaf = 0;
+    }
+  }
+
+  function mountCardL1Liquid(card, host, shell, inner, lens, saveBtn, heartBtn) {
+    const wz = (w, z) => [w * w, 2 * z * w];
+    const [kL, dL] = wz(18.5, 0.70);
+    const [kR, dR] = wz(22.0, 0.78);
+    const [kA, dA] = wz(24.0, 0.90);
+    const [kLens, dLens] = wz(24.0, 0.78);
+    const tmp = { value: 0, velocity: 0 };
+
+    const dims = () => {
+      const narrow = card.classList.contains("is-narrow");
+      const single = host.classList.contains("is-single");
+      const H = narrow ? 22 : 25;
+      const W = single ? H : (narrow ? 44 : 52);
+      const restL = single ? H * 0.28 : (W - H * 0.72);
+      return { W, H, single, restL };
+    };
+
+    let d0 = dims();
+    let l = d0.restL, vl = 0;
+    let r = d0.W, vr = 0;
+    let a = 0, va = 0;
+    let open = false;
+
+    const paint = () => {
+      const { W, H, single, restL } = dims();
+      const op = clamp(a, 0, 1);
+      const span = Math.max(H * 0.68, r - l);
+      const speed = Math.abs(vl) + Math.abs(vr);
+      const neckY = 1 - clamp(speed / 1200, 0, 0.14);
+      const drawH = H * neckY;
+      const drawY = (H - drawH) * 0.5;
+      shell.style.width = span.toFixed(2) + "px";
+      shell.style.height = drawH.toFixed(2) + "px";
+      shell.style.transform = `translate3d(${l.toFixed(2)}px, ${drawY.toFixed(2)}px, 0)`;
+      shell.style.opacity = op.toFixed(3);
+      shell.style.visibility = op > 0.002 ? "visible" : "hidden";
+      host.style.pointerEvents = (op > 0.65 && !host.hidden && screen.dataset.selecting !== "true") ? "auto" : "none";
+
+      if (single) {
+        const hOp = smooth(0.08, 0.75, op);
+        heartBtn.style.opacity = hOp.toFixed(3);
+        heartBtn.style.transform = `scale(${(0.78 + 0.22 * hOp).toFixed(3)})`;
+      } else {
+        const ratio = clamp((span - H * 0.72) / Math.max(1, W - H * 0.72), 0, 1);
+        const hOp = smooth(0.18, 0.63, ratio) * op;
+        const sOp = smooth(0.50, 0.92, ratio) * op;
+        heartBtn.style.opacity = hOp.toFixed(3);
+        heartBtn.style.transform = `scale(${(0.76 + 0.24 * hOp).toFixed(3)})`;
+        saveBtn.style.opacity = sOp.toFixed(3);
+        saveBtn.style.transform = `translate3d(${(4 * (1 - sOp)).toFixed(2)}px, 0, 0) scale(${(0.72 + 0.28 * sOp).toFixed(3)})`;
+      }
+    };
+
+    const shellCtrl = {
+      step(dt) {
+        if (!host.isConnected) {
+          card.classList.remove("is-liq-anim");
+          return false;
+        }
+        const { W, restL } = dims();
+        const tl = open ? 0 : restL, tr = W, ta = open ? 1 : 0;
+        olStepSpring(l, vl, tl, kL, dL, dt, tmp); l = tmp.value; vl = tmp.velocity;
+        olStepSpring(r, vr, tr, kR, dR, dt, tmp); r = tmp.value; vr = tmp.velocity;
+        olStepSpring(a, va, ta, kA, dA, dt, tmp); a = tmp.value; va = tmp.velocity;
+        paint();
+        const alive = Math.abs(l - tl) > 0.12 || Math.abs(vl) > 0.8 || Math.abs(r - tr) > 0.12 || Math.abs(a - ta) > 0.008;
+        if (!alive) {
+          l = tl; r = tr; a = ta; vl = vr = va = 0;
+          paint();
+          card.classList.remove("is-liq-anim");
+        }
+        return alive;
+      },
+    };
+
+    // Inner Glisse sliding hover lens
+    let lx = 0, lvx = 0, ltx = 0, lensOn = false;
+    const lensCtrl = {
+      step(dt) {
+        if (!lens.isConnected) return false;
+        olStepSpring(lx, lvx, ltx, kLens, dLens, dt, tmp);
+        const vel = Math.abs(tmp.velocity);
+        lx = tmp.value; lvx = tmp.velocity;
+        const sx = 1 + clamp(vel / 620, 0, 0.24);
+        const sy = 1 - clamp(vel / 1600, 0, 0.10);
+        lens.style.transform = `translate3d(${lx.toFixed(2)}px, 0, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+        const alive = Math.abs(lx - ltx) > 0.15 || Math.abs(lvx) > 1.2;
+        if (!alive) {
+          lx = ltx; lvx = 0;
+          lens.style.transform = `translate3d(${lx.toFixed(2)}px, 0, 0)`;
+        }
+        return alive;
+      },
+    };
+
+    for (const btn of [saveBtn, heartBtn]) {
+      btn.addEventListener("pointerenter", () => {
+        if (btn.hidden || host.hidden) return;
+        const vis = [saveBtn, heartBtn].filter(b => !b.hidden);
+        const idx = vis.indexOf(btn);
+        if (idx < 0) return;
+        const slotW = btn.offsetWidth || ((inner.offsetWidth - 4) / Math.max(1, vis.length));
+        ltx = idx * slotW;
+        if (!lensOn || reduceMotion()) {
+          lx = ltx; lvx = 0;
+          lens.style.transform = `translate3d(${lx.toFixed(2)}px, 0, 0)`;
+        }
+        lensOn = true;
+        lens.style.opacity = "1";
+        if (!reduceMotion()) olLiqWake(lensCtrl);
+      });
+    }
+    inner.addEventListener("pointerleave", () => {
+      lensOn = false;
+      lens.style.opacity = "0";
+    });
+
+    const setOpen = (next, instant = false) => {
+      if (next && (host.hidden || screen.dataset.selecting === "true")) next = false;
+      if (open === next && !instant) return;
+      open = next;
+      const { W, restL, single } = dims();
+      if (instant || reduceMotion()) {
+        olLiqActive.delete(shellCtrl);
+        card.classList.remove("is-liq-anim");
+        l = open ? 0 : restL; r = W; a = open ? 1 : 0; vl = vr = va = 0;
+        if (!open) { lensOn = false; lens.style.opacity = "0"; }
+        paint();
+        return;
+      }
+      if (!open) { lensOn = false; lens.style.opacity = "0"; }
+      else if (single) { vl -= 26; vr += 12; }
+      else { vl -= 42; vr += 18; }
+      card.classList.add("is-liq-anim");
+      olLiqWake(shellCtrl);
+    };
+
+    paint();
+    card.addEventListener("pointerenter", () => setOpen(true));
+    card.addEventListener("pointerleave", () => setOpen(false));
+    card.addEventListener("focusin", e => {
+      if (host.contains(e.target)) setOpen(true);
+    });
+    card.addEventListener("focusout", e => {
+      if (!card.contains(e.relatedTarget) && !card.matches(":hover")) setOpen(false);
+    });
+
+    return {
+      setOpen,
+      sync() {
+        if (host.hidden || screen.dataset.selecting === "true") {
+          setOpen(false, true);
+          return;
+        }
+        if (!olLiqActive.has(shellCtrl)) {
+          const { W, restL } = dims();
+          l = open ? 0 : restL; r = W; a = open ? 1 : 0; vl = vr = va = 0;
+          paint();
+        }
+      },
+      dispose() {
+        olLiqActive.delete(shellCtrl);
+        olLiqActive.delete(lensCtrl);
+        card.classList.remove("is-liq-anim");
+      },
+    };
+  }
 
   // Mount online workspace with the exact 4-layer progressive Gaussian blur header & floating pill scrollbar.
   const screen = el("main", "ol-scroll");
@@ -1244,6 +1526,8 @@
         poll();
         if (state.tab !== "favorites" && state.tab !== "tags") void statuses(state.rows);
       } else {
+        for (const card of cards.values()) card._liq?.setOpen(false, true);
+        clearOlLiqSprings();
         resetTagCoverLoader();
         olTagPill.classList.remove("is-on");
         syncOlScrollbar();
@@ -1290,6 +1574,7 @@
     state.rows = [];
     state.last = "";
     screen.scrollTop = 0;
+    clearOlLiqSprings();
     cards.clear();
     wall.replaceChildren();
     syncContextButtons();
@@ -2154,6 +2439,7 @@
     const isTags = state.tab === "tags";
     const selecting = (state.selectMode || state.selected.size > 0) && !isFav && !isTags;
     const isRank = state.tab === "rank";
+    screen.dataset.selecting = String(selecting);
 
     backBtn.hidden = !(state.q || state.artistId);
     $("ol-title").textContent = selecting
@@ -2330,6 +2616,7 @@
         clearTimeout(card._prefetchTimer);
         card._turnToken = (card._turnToken || 0) + 1;
         stopCardMotion(card);
+        card._liq?.dispose();
         card.remove();
         cards.delete(id);
       }
@@ -2903,7 +3190,7 @@
     // Right half -> next page (+1), Left half -> prev page (-1), wrap-around!
     shell.addEventListener("contextmenu", e => {
       if (row.animated || !(Number(row.total) > 1)) return;
-      if (e.target.closest?.(".ol-card-tools")) return;
+      if (e.target.closest?.(".ol-card-tools, .ol-saved-dot")) return;
       e.preventDefault();
       e.stopPropagation();
       clearTimeout(lastClick);
@@ -2944,28 +3231,55 @@
 
     const motionDot = el("span", "ol-motion-dot");
     motionDot.setAttribute("aria-hidden", "true");
-    motionDot.append(albumIconNode("play", 10));
+    const motionSpin = el("span", "ol-motion-spin");
+    const motionLabel = el("span", "", "GIF");
+    motionDot.append(albumIconNode("play", 9), motionSpin, motionLabel);
     motionDot.hidden = true;
 
-    const savedDot = el("span", "ol-saved-dot");
-    savedDot.setAttribute("aria-hidden", "true");
-    savedDot.append(albumIconNode("check", 12));
+    const savedDot = el("button", "ol-saved-dot");
+    savedDot.type = "button";
+    const icCheck = el("span", "ol-ic-check");
+    icCheck.append(albumIconNode("check", 12));
+    const icFolder = el("span", "ol-ic-folder");
+    icFolder.append(albumIconNode("folder", 12));
+    savedDot.append(icCheck, icFolder);
+    savedDot.setAttribute("aria-label", "已保存 · 点击在本地查看");
+    setTip(savedDot, "已保存 · 点击在本地查看", "", { place: "top" });
+    action(savedDot, () => {
+      if (shell._row?.saved?.id) return locateWork(shell._row.saved);
+    });
     savedDot.hidden = true;
 
-    const save = tool("保存整件作品", "download", async () => { const msg = await saveWork(row, "all"); if (msg) hint(msg); });
-    const heart = tool("保存并收藏", "heart", () => toggle(row));
-    const locate = tool("在本地查看", "folder", () => locateWork(row.saved));
-    const buttons = el("div", "ol-card-tools");
-    buttons.append(locate, save, heart);
+    const blBadges = el("div", "ol-bl-badges");
+    blBadges.setAttribute("aria-hidden", "true");
+    const ageChip = el("span", "ol-badge");
+    ageChip.hidden = true;
+    const aiChip = el("span", "ol-badge ol-badge-ai", "AI");
+    aiChip.hidden = true;
+    blBadges.append(ageChip, aiChip);
+    blBadges.hidden = true;
+
+    const save = liqTool("保存整件作品", "download", async () => { const msg = await saveWork(shell._row, "all"); if (msg) hint(msg); }, "save");
+    const heart = liqTool("保存并收藏", "heart", () => toggle(shell._row), "heart");
+    const toolsHost = el("div", "ol-card-tools");
+    const l1Shell = el("div", "ol-l1-shell");
+    const l1Inner = el("div", "ol-l1-inner");
+    const l1Lens = el("div", "ol-liq-lens");
+    l1Lens.setAttribute("aria-hidden", "true");
+    l1Inner.append(l1Lens, save, heart);
+    l1Shell.append(l1Inner);
+    toolsHost.append(l1Shell);
 
     if (isMulti && window.AlbumStack) {
       const ch = window.AlbumStack.createChrome();
       shell._stack = ch;
-      shell.append(ch.halo, ch.sheets[2], ch.sheets[1], ch.sheets[0], tile, ch.badge, motionDot, savedDot, buttons);
+      blBadges.prepend(ch.badge);
+      shell.append(ch.halo, ch.sheets[2], ch.sheets[1], ch.sheets[0], tile, motionDot, savedDot, blBadges, toolsHost);
     } else {
-      shell.append(tile, motionDot, savedDot, buttons);
+      shell.append(tile, motionDot, savedDot, blBadges, toolsHost);
     }
-    Object.assign(shell, { tile, motionDot, savedDot, save, heart, locate });
+    shell._liq = mountCardL1Liquid(shell, toolsHost, l1Shell, l1Inner, l1Lens, save, heart);
+    Object.assign(shell, { tile, motionDot, motionLabel, savedDot, blBadges, ageChip, aiChip, toolsHost, save, heart });
     cards.set(uid(row), shell);
     wall.append(shell);
   }
@@ -2973,6 +3287,7 @@
   function updateCard(row) {
     const card = cards.get(uid(row));
     if (!card) return;
+    card._row = row;
     const saved = row.saved, n = saved?.saved?.length || 0;
     const selected = state.selected.has(uid(row));
     card.tile.setAttribute("aria-pressed", String(selected));
@@ -2987,21 +3302,57 @@
       card.insertBefore(ch.sheets[2], card.tile);
       card.insertBefore(ch.sheets[1], card.tile);
       card.insertBefore(ch.sheets[0], card.tile);
-      card.insertBefore(ch.badge, card.motionDot);
+      card.blBadges.prepend(ch.badge);
     }
+    if (card._stack?.badge) card._stack.badge.hidden = !isMulti;
     if (isMulti && card._stack) {
       syncCardStackVisual(card, row, { instantHalo: true });
     }
+
+    // Online-only Proposal C bottom-left badges (R18G overrides R18; AI coexists independently)
+    const { age, ai } = resolveOnlineBadges(row);
+    if (age === "R18G") {
+      card.ageChip.textContent = "R18G";
+      card.ageChip.className = "ol-badge ol-badge-r18g";
+      card.ageChip.hidden = false;
+    } else if (age === "R18") {
+      card.ageChip.textContent = "R18";
+      card.ageChip.className = "ol-badge ol-badge-r18";
+      card.ageChip.hidden = false;
+    } else {
+      card.ageChip.hidden = true;
+    }
+    card.aiChip.hidden = !ai;
+    card.blBadges.hidden = !isMulti && !age && !ai;
+
     card.motionDot.hidden = !row.animated;
-    card.savedDot.hidden = Boolean(row.isLocalFav || !n || row.animated);
+    if (row.animated) {
+      const nextMotionLabel = row.motionKind === "video" ? "VID" : "GIF";
+      if (card.motionLabel.textContent !== nextMotionLabel) card.motionLabel.textContent = nextMotionLabel;
+    }
+
+    const canLocate = !row.animated && (row.isLocalFav ? Boolean(saved?.id) : n > 0);
+    card.savedDot.hidden = !canLocate;
+    card.savedDot.classList.toggle("is-fav-locate", Boolean(row.isLocalFav));
+    if (canLocate) {
+      const savedTip = row.isLocalFav ? "在本地查看" : "已保存 · 点击在本地查看";
+      if (card.savedDot.getAttribute("aria-label") !== savedTip) {
+        card.savedDot.setAttribute("aria-label", savedTip);
+        setTip(card.savedDot, savedTip, "", { place: "top" });
+      }
+    }
 
     card.save.hidden = Boolean(row.animated || row.isLocalFav);
     card.heart.hidden = Boolean(row.animated);
-    card.locate.hidden = !saved?.id;
+    card.toolsHost.hidden = Boolean(row.animated);
+    card.toolsHost.classList.toggle("is-single", !card.heart.hidden && card.save.hidden);
     card.heart.classList.toggle("liked", !!saved?.favorite);
     const heartTip = saved?.partialFavorite ? "部分收藏 · 点击全部收藏" : saved?.favorite ? "取消收藏（保留文件）" : "保存并收藏";
-    card.heart.setAttribute("aria-label", heartTip);
-    setTip(card.heart, heartTip, "", { place: "top" });
+    if (card.heart.getAttribute("aria-label") !== heartTip) {
+      card.heart.setAttribute("aria-label", heartTip);
+      setTip(card.heart, heartTip, "", { place: "top" });
+    }
+    card._liq?.sync();
   }
 
   let ticking = false;
@@ -3060,7 +3411,11 @@
           row._pageUrls = null;
           row.total = full.total;
           row.animated = full.animated;
+          if (full.rating) row.rating = full.rating;
+          if (typeof full.gore === "boolean") row.gore = full.gore;
+          if (typeof full.ai === "boolean") row.ai = full.ai;
           if (full.tags.length) row.tags = full.tags;
+          updateCard(row);
           return row;
         }).finally(() => {
           if (resolvingWorks.get(k) === prom) resolvingWorks.delete(k);

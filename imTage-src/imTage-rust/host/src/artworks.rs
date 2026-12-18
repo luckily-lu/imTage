@@ -100,10 +100,11 @@ pub fn hidden_count(db: &Connection, folders: Option<&[i64]>, trash: bool) -> Re
     Ok(n)
 }
 fn info(db: &Connection, work: i64) -> Result<Value> {
-    Ok(db.prepare_cached("select site,remote,total,title,author,last,heart,tags from artworks where id=?")?.query_row([work],|r|Ok(json!({
+    Ok(db.prepare_cached("select site,remote,total,title,author,last,heart,tags,rating,gore,ai from artworks where id=?")?.query_row([work],|r|Ok(json!({
       "workId":work,"site":r.get::<_,String>(0)?,"remote":r.get::<_,String>(1)?,"total":r.get::<_,i64>(2)?,
       "title":r.get::<_,String>(3)?,"author":r.get::<_,String>(4)?,"last":r.get::<_,i64>(5)?,
-      "heart":r.get::<_,bool>(6)?,"siteTags":serde_json::from_str::<Value>(&r.get::<_,String>(7)?).unwrap_or_default()
+      "heart":r.get::<_,bool>(6)?,"siteTags":serde_json::from_str::<Value>(&r.get::<_,String>(7)?).unwrap_or_default(),
+      "rating":r.get::<_,String>(8)?,"gore":r.get::<_,bool>(9)?,"ai":r.get::<_,bool>(10)?
     })))?)
 }
 pub fn decorate(db: &Connection, result: &mut Value) -> Result<()> {
@@ -396,16 +397,19 @@ fn register(host: &Host, db: &Connection, source: i64, data: &Value) -> Result<i
     let total = data["total"].as_i64().context("缺少总页数")?;
     ensure!((1..=5000).contains(&total), "无效总页数");
     let tags = data["siteTags"].as_array().context("缺少标签")?;
-    let inserted=db.execute("insert or ignore into artworks(source,site,remote,total,title,author,tags,last,heart) values(?,?,?,?,?,?,?,?,?)",
-      params![source,site,id,total,text(data,"title"),text(data,"author"),serde_json::to_string(tags)?,data["last"].as_i64().unwrap_or(0),data["heart"].as_bool().unwrap_or(false)])?;
+    let rating = text(data, "rating");
+    let gore = data["gore"].as_bool().unwrap_or(false);
+    let ai = data["ai"].as_bool().unwrap_or(false);
+    let inserted=db.execute("insert or ignore into artworks(source,site,remote,total,title,author,tags,last,heart,rating,gore,ai) values(?,?,?,?,?,?,?,?,?,?,?,?)",
+      params![source,site,id,total,text(data,"title"),text(data,"author"),serde_json::to_string(tags)?,data["last"].as_i64().unwrap_or(0),data["heart"].as_bool().unwrap_or(false),rating,gore,ai])?;
     let work: i64 = db.query_row(
         "select id from artworks where source=? and site=? and remote=?",
         params![source, site, id],
         |r| r.get(0),
     )?;
     db.execute(
-        "update artworks set total=max(total,?) where id=?",
-        params![total, work],
+        "update artworks set total=max(total,?), rating=case when ?!='' then ? else rating end, gore=case when ?!='' then ? else max(gore,?) end, ai=case when ?!='' then ? else max(ai,?) end where id=?",
+        params![total, rating, rating, rating, gore, gore, rating, ai, ai, work],
     )?;
     // A restored manifest already holds the entire set of effective rules.
     // Reapplying raw site strings here would resurrect cleared tags and aliases.
@@ -538,6 +542,10 @@ pub fn api(host: &Host, data: &Value) -> Result<Value> {
                 "total": meta["total"],
                 "title": meta["title"],
                 "author": meta["author"],
+                "rating": meta["rating"],
+                "gore": meta["gore"],
+                "ai": meta["ai"],
+                "siteTags": meta["siteTags"],
                 "last": last,
                 "time": ts,
                 "coverId": cover["id"],
@@ -938,4 +946,82 @@ pub fn restore(host: &Shared, root: &Path, source: i64) -> Result<()> {
         host.note_change(rev, true, true);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{CURRENT_SCHEMA_VERSION, configure_write_db, migrate_if_needed};
+
+    #[test]
+    fn v7_migration_and_local_decorate_isolation() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        configure_write_db(&db)?;
+        // Simulate a v7 database lacking rating/gore/ai columns on artworks
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(
+            "drop table art_rules; drop table art_pages; drop table artworks;
+             create table artworks(
+               id integer primary key, source integer not null references sources(id),
+               site text not null, remote text not null, total integer not null, title text not null,
+               author text not null, tags text not null, last integer not null default 0,
+               heart integer not null default 0, dirty integer not null default 1, unique(source,site,remote)
+             );
+             create table art_pages(
+               photo integer primary key references photos(id) on delete cascade,
+               work integer not null references artworks(id) on delete cascade,
+               page integer not null, sha text not null, fav integer not null default 0,
+               hidden integer not null default 0, unique(work,page)
+             );
+             create table art_rules(
+               work integer not null references artworks(id) on delete cascade,
+               tid integer not null references tags(tid), manual integer not null,
+               primary key(work,tid)
+             ) without rowid;
+             pragma user_version=7;",
+        )?;
+        migrate_if_needed(&mut db)?;
+        let ver: i64 = db.query_row("pragma user_version", [], |r| r.get(0))?;
+        assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+
+        db.execute(
+            "insert into sources(id,path,label,auto_tag,auto_vector) values(1,'d:/ol','imTageOL',0,0)",
+            [],
+        )?;
+        db.execute("insert into folders(id,source,rel) values(1,1,'pixiv')", [])?;
+        db.execute(
+            "insert into photos(id,folder,path,name,width,height,bytes,format,mtime,imported,version,thumb_version)
+             values(10,1,'d:/ol/pixiv/12345_p0.png','12345_p0.png',800,1200,1024,'png',1,100,1,1)",
+            [],
+        )?;
+        db.execute(
+            "insert into artworks(id,source,site,remote,total,title,author,tags,last,heart,rating,gore,ai)
+             values(1,1,'pixiv','12345',6,'Test','Artist','[\"R-18G\",\"AI-generated\"]',0,1,'explicit',1,1)",
+            [],
+        )?;
+        db.execute(
+            "insert into art_pages(photo,work,page,sha,fav,hidden) values(10,1,0,'abc',1,0)",
+            [],
+        )?;
+
+        let meta = info(&db, 1)?;
+        assert_eq!(meta["rating"], "explicit");
+        assert_eq!(meta["gore"], true);
+        assert_eq!(meta["ai"], true);
+        assert_eq!(meta["siteTags"], json!(["R-18G", "AI-generated"]));
+
+        // Local wall decorate() MUST NOT leak rating/gore/ai/siteTags onto local photos
+        let mut local_result = json!({
+            "items": [{ "id": "10", "trashed": false }]
+        });
+        decorate(&db, &mut local_result)?;
+        let item = &local_result["items"][0];
+        assert_eq!(item["workId"], 1);
+        assert_eq!(item["total"], 6);
+        assert!(item.get("rating").is_none());
+        assert!(item.get("gore").is_none());
+        assert!(item.get("ai").is_none());
+        assert!(item.get("siteTags").is_none());
+        Ok(())
+    }
 }

@@ -255,7 +255,9 @@ create table if not exists artworks(
  id integer primary key, source integer not null references sources(id),
  site text not null, remote text not null, total integer not null, title text not null,
  author text not null, tags text not null, last integer not null default 0,
- heart integer not null default 0, dirty integer not null default 1, unique(source,site,remote)
+ heart integer not null default 0, dirty integer not null default 1,
+ rating text not null default '', gore integer not null default 0, ai integer not null default 0,
+ unique(source,site,remote)
 );
 create table if not exists art_pages(
  photo integer primary key references photos(id) on delete cascade,

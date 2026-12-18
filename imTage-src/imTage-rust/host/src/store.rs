@@ -19,7 +19,7 @@ use std::{
 };
 
 pub type Shared = Arc<Host>;
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
     concat!(env!("CARGO_PKG_VERSION"), "-RTX")
@@ -702,8 +702,14 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
     if user_version < 7 {
         let tx = db.unchecked_transaction()?;
         tx.execute_batch(include_str!("schema.sql"))?;
-        tx.execute_batch(&format!("pragma user_version={CURRENT_SCHEMA_VERSION};"))?;
+        tx.execute_batch("pragma user_version=7;")?;
         tx.commit()?;
+    }
+    if user_version < 8 {
+        ensure_column(db, "artworks", "rating", "text not null default ''")?;
+        ensure_column(db, "artworks", "gore", "integer not null default 0")?;
+        ensure_column(db, "artworks", "ai", "integer not null default 0")?;
+        db.execute_batch(&format!("pragma user_version={CURRENT_SCHEMA_VERSION};"))?;
     }
     Ok(())
 }

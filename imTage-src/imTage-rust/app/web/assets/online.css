@@ -1108,47 +1108,134 @@ html.win-frameless:not([data-fullscreen="true"]) #ol-head.ol-glass-header {
   will-change: transform, opacity;
 }
 
-/* Frosted Liquid Glass Page-Count Badge (Shared by Online + Local Multi-Page Cards) */
+/* Concentric Smoked-Glass Page-Count Badge (Shared by Online + Local Multi-Page Cards) */
 .stack-badge {
   position: absolute;
-  top: 8px;
-  left: 8px;
+  left: 6.5px;
+  bottom: calc(var(--stack-extra, 0px) + 6.5px);
   z-index: 6;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 8px 0 6px;
-  border-radius: 999px;
+  justify-content: center;
+  gap: 2.5px;
+  height: 18.5px;
+  padding: 0 5px 0 4.5px;
+  border-radius: 5px;
   corner-shape: round;
-  font-size: 11.5px;
-  font-weight: 650;
+  font-size: 9.5px;
+  font-weight: 680;
+  letter-spacing: .02em;
   line-height: 1;
   color: #fff;
-  background: rgb(18 20 28 / .48);
-  backdrop-filter: blur(12px) saturate(1.65);
+  background: rgb(18 20 28 / .64);
+  backdrop-filter: blur(10px) saturate(1.55);
   box-shadow:
-    0 1px 4px rgb(0 0 0 / .20),
-    inset 0 0 0 0.5px rgb(255 255 255 / .28);
+    0 1px 3.5px rgb(0 0 0 / .22),
+    inset 0 0 0 0.5px rgb(255 255 255 / .26);
+  text-shadow: 0 1px 1.5px rgb(0 0 0 / .28);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
   pointer-events: none;
   user-select: none;
   transition: padding 160ms ease, opacity 160ms ease;
 }
+.stack-badge[hidden] {
+  display: none !important;
+}
 .stack-badge svg {
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   flex: none;
+  opacity: .92;
 }
 .stack-badge > b {
-  font-weight: 650;
+  font-weight: 680;
   letter-spacing: -.01em;
 }
 .is-narrow .stack-badge svg {
   display: none;
 }
 .is-narrow .stack-badge {
-  padding: 0 7px;
+  left: 6px;
+  bottom: calc(var(--stack-extra, 0px) + 6px);
+  height: 16.5px;
+  padding: 0 4.5px;
+  font-size: 9px;
+  border-radius: 4.5px;
+}
+
+/* Online-only Bottom-Left Badges Row (Page count + Original Proposal C: R18 / R18G / AI)
+ * Static single-row geometry guarantees zero hover jump and zero collision down to 148px narrow cards. */
+.ol-bl-badges {
+  position: absolute;
+  left: 6.5px;
+  bottom: calc(var(--stack-extra, 0px) + 6.5px);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  pointer-events: none;
+  user-select: none;
+}
+.ol-bl-badges[hidden] {
+  display: none !important;
+}
+.ol-bl-badges > .stack-badge {
+  position: static;
+  left: auto;
+  bottom: auto;
+}
+.ol-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18.5px;
+  padding: 0 5.5px;
+  border-radius: 5px;
+  corner-shape: round;
+  font-size: 9.5px;
+  font-weight: 750;
+  letter-spacing: .025em;
+  line-height: 1;
+  color: #fff;
+  backdrop-filter: blur(10px) saturate(1.55);
+  text-shadow: 0 1px 1.5px rgb(0 0 0 / .28);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
+}
+.ol-badge[hidden] {
+  display: none !important;
+}
+.ol-badge-r18 {
+  background: rgb(218 39 88 / .88);
+  box-shadow:
+    0 1px 3.5px rgb(0 0 0 / .20),
+    inset 0 0 0 0.5px rgb(255 210 224 / .36);
+}
+.ol-badge-r18g {
+  background: rgb(138 14 42 / .95);
+  box-shadow:
+    0 1px 4.5px rgb(0 0 0 / .32),
+    inset 0 0 0 0.75px rgb(253 164 175 / .52);
+}
+.ol-badge-ai {
+  background: rgb(79 70 229 / .84);
+  box-shadow:
+    0 1px 3.5px rgb(0 0 0 / .20),
+    inset 0 0 0 0.5px rgb(199 210 254 / .36);
+}
+.ol-card.is-narrow .ol-bl-badges {
+  left: 6px;
+  bottom: calc(var(--stack-extra, 0px) + 6px);
+  gap: 2.5px;
+}
+.ol-card.is-narrow .ol-badge {
+  height: 16.5px;
+  padding: 0 4.5px;
+  font-size: 9px;
+  border-radius: 4.5px;
 }
 
 /* Local Wall Multi-Page Halo Stack Appearance (keeps native right-click context menu untouched) */
@@ -1201,108 +1288,287 @@ html.win-frameless:not([data-fullscreen="true"]) #ol-head.ol-glass-header {
   z-index: 4;
 }
 
-/* Hover action buttons on online cards (anchored cleanly inside front cover bottom-right) */
+/* L1 Glisse Dual-Edge Liquid Glass Capsule (Bottom-Right, Pure Cover Edge with Zero Dark Scrim) */
 .ol-card-tools {
   position: absolute;
-  z-index: 6;
-  display: flex;
-  gap: 5px;
-  bottom: calc(var(--stack-extra, 0px) + 9px);
-  right: 9px;
+  right: 6.5px;
+  bottom: calc(var(--stack-extra, 0px) + 6.5px);
+  z-index: 7;
+  width: 52px;
+  height: 25px;
+  pointer-events: none;
+}
+.ol-card-tools[hidden] {
+  display: none !important;
+}
+.ol-card-tools.is-single {
+  width: 25px;
+}
+.ol-card.is-narrow .ol-card-tools {
+  right: 6px;
+  bottom: calc(var(--stack-extra, 0px) + 6px);
+  width: 44px;
+  height: 22px;
+}
+.ol-card.is-narrow .ol-card-tools.is-single {
+  width: 22px;
+}
+#online[data-selecting=true] .ol-card-tools {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+.ol-l1-shell {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  overflow: hidden;
   opacity: 0;
-  transition: opacity .16s ease;
-}
-.ol-card:hover .ol-card-tools,
-.ol-card:focus-within .ol-card-tools {
-  opacity: 1;
-}
-.ol-card.is-narrow .ol-card-tools .ol-button {
-  width: 28px;
-  min-height: 28px;
-}
-.ol-card-tools .ol-button {
-  width: 32px;
-  min-height: 32px;
-  height: 32px;
-  padding: 0;
-  background: var(--lg-field-glass, rgb(252 252 252 / .72));
-  backdrop-filter: blur(12px) saturate(var(--lg-field-saturate, 1.95));
+  visibility: hidden;
+  background:
+    linear-gradient(
+      180deg,
+      rgb(255 255 255 / .78) 0%,
+      rgb(255 255 255 / .52) 42%,
+      rgb(255 255 255 / .46) 68%,
+      rgb(255 255 255 / .68) 100%
+    );
+  backdrop-filter: blur(10px) saturate(1.95) brightness(1.06);
+  -webkit-backdrop-filter: blur(10px) saturate(1.95) brightness(1.06);
   box-shadow:
-    inset 0 0 0 0.5px rgb(255 255 255 / .62),
-    0 0 0 0.5px var(--lg-field-outline, rgb(0 0 0 / .08)),
-    0 4px 12px -2px var(--lg-shadow, rgb(0 0 0 / .20));
-  color: var(--lg-foreground, rgb(0 0 0 / .88));
+    inset 0 1px 0.75px rgb(255 255 255 / .92),
+    inset 0 -0.5px 0.5px rgb(255 255 255 / .42),
+    inset 0 0 0 0.5px rgb(255 255 255 / .46),
+    0 0 0 0.5px rgb(15 23 42 / .14),
+    0 6px 16px -4px rgb(15 23 42 / .24),
+    0 1px 3px rgb(0 0 0 / .08);
 }
-.ol-card-tools .ol-button:hover {
-  background: var(--lg-field-glass-active, rgb(245 245 248 / .92));
+.ol-card.is-liq-anim .ol-l1-shell {
+  will-change: transform, width, height, opacity;
 }
-.ol-card-tools .liked {
+.ol-l1-inner {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 2px;
+  z-index: 2;
+}
+.ol-liq-lens {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: 999px;
+  corner-shape: round;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgb(255 255 255 / .92), rgb(255 255 255 / .56));
+  box-shadow:
+    inset 0 0.75px 0 rgb(255 255 255 / .95),
+    0 1px 4px rgb(15 23 42 / .14),
+    0 0 0 0.5px rgb(15 23 42 / .06);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.ol-card-tools.is-single .ol-liq-lens {
+  width: calc(100% - 4px);
+}
+.ol-liq-btn {
+  position: relative;
+  z-index: 3;
+  flex: 1 1 0;
+  height: 100%;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  display: inline-grid;
+  place-items: center;
+  color: rgb(15 23 42 / .86);
+  cursor: pointer;
+  border-radius: 999px;
+  corner-shape: round;
+  transition: color 140ms ease;
+}
+.ol-liq-btn[hidden] {
+  display: none !important;
+}
+.ol-liq-btn:focus-visible {
+  outline: none;
+}
+.ol-liq-btn svg {
+  width: 12.5px;
+  height: 12.5px;
+  display: block;
+  pointer-events: none;
+  transition: transform 150ms cubic-bezier(.22, 1, .36, 1);
+}
+.ol-card.is-narrow .ol-liq-btn svg {
+  width: 11px;
+  height: 11px;
+}
+.ol-liq-btn:active svg {
+  transform: scale(.84);
+}
+.ol-liq-btn.liked {
   color: var(--lg-destructive, #ff383c);
 }
-.ol-card-tools .liked svg {
+.ol-liq-btn.liked svg {
   fill: currentColor;
 }
 
-/* Subtle saved checkmark orb (cover starts at top: 0 for both single & multi-page cards) */
+/* Interactive Top-Right Saved / Locate Concentric Micro-Badge (rest: check -> hover: emerald folder) */
 .ol-saved-dot {
   position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 6;
-  width: 22px;
-  height: 22px;
-  border-radius: 999px;
+  top: 7px;
+  right: 7px;
+  z-index: 7;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border: 0;
+  border-radius: 5.5px;
   corner-shape: round;
   display: inline-grid;
   place-items: center;
   color: #fff;
-  background: rgb(22 25 34 / .62);
+  background: rgb(18 20 28 / .62);
   backdrop-filter: blur(12px);
-  box-shadow: 0 1px 4px rgb(0 0 0 / .22);
-  pointer-events: none;
+  box-shadow:
+    0 1px 4px rgb(0 0 0 / .22),
+    inset 0 0 0 0.5px rgb(255 255 255 / .24);
+  cursor: pointer;
+  transition: background-color 160ms ease, transform 180ms var(--motion), opacity 140ms ease;
+}
+.ol-saved-dot[hidden] {
+  display: none !important;
 }
 .ol-saved-dot svg {
-  width: 12px;
-  height: 12px;
-  stroke-width: 2.5;
+  width: 11.5px;
+  height: 11.5px;
+  pointer-events: none;
 }
-
-/* Animated hover playback layer & minimal play indicator */
-.ol-motion-dot {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  z-index: 6;
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
+.ol-saved-dot .ol-ic-check {
   display: inline-grid;
   place-items: center;
-  color: #fff;
-  background: rgb(18 20 28 / .58);
-  backdrop-filter: blur(12px);
-  box-shadow: 0 1px 5px rgb(0 0 0 / .24), inset 0 0 0 .5px rgb(255 255 255 / .22);
+}
+.ol-saved-dot .ol-ic-check svg {
+  stroke-width: 2.6;
+}
+.ol-saved-dot .ol-ic-folder {
+  display: none;
+  place-items: center;
+}
+.ol-saved-dot .ol-ic-folder svg {
+  stroke-width: 2.1;
+}
+.ol-saved-dot:hover,
+.ol-saved-dot:focus-visible {
+  background: rgb(16 185 129 / .88);
+  transform: scale(1.08);
+  outline: none;
+}
+.ol-saved-dot:active {
+  transform: scale(.94);
+}
+.ol-saved-dot:hover .ol-ic-check,
+.ol-saved-dot:focus-visible .ol-ic-check {
+  display: none;
+}
+.ol-saved-dot:hover .ol-ic-folder,
+.ol-saved-dot:focus-visible .ol-ic-folder {
+  display: inline-grid;
+}
+.ol-saved-dot.is-fav-locate {
+  opacity: 0;
   pointer-events: none;
+}
+.ol-saved-dot.is-fav-locate .ol-ic-check {
+  display: none;
+}
+.ol-saved-dot.is-fav-locate .ol-ic-folder {
+  display: inline-grid;
+}
+.ol-card:hover .ol-saved-dot.is-fav-locate,
+.ol-card:focus-within .ol-saved-dot.is-fav-locate {
+  opacity: 1;
+  pointer-events: auto;
+}
+#online[data-selecting=true] .ol-saved-dot {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+#online[data-selecting=true] .tile img {
+  clip-path: inset(0 round 8px);
+  transition: opacity 320ms ease, clip-path 220ms var(--motion-wall);
+}
+#online[data-selecting=true] .tile-mark,
+#online .tile[aria-pressed=true] .tile-mark {
+  opacity: 1;
+  transform: scale(1);
+}
+#online .tile[aria-pressed=true] .tile-mark {
+  transform: scale(1.04);
+}
+
+/* Animated Hover Playback Layer & Concentric Top-Left Motion Micro-Badge */
+.ol-motion-dot {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  corner-shape: round;
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  line-height: 1;
+  background: rgb(18 20 28 / .64);
+  backdrop-filter: blur(12px) saturate(1.55);
+  box-shadow:
+    0 1px 4px rgb(0 0 0 / .22),
+    inset 0 0 0 0.5px rgb(255 255 255 / .26);
+  text-shadow: 0 1px 1.5px rgb(0 0 0 / .28);
+  pointer-events: none;
+  user-select: none;
   transition: opacity 180ms ease, transform 180ms var(--motion);
 }
+.ol-motion-dot[hidden] {
+  display: none !important;
+}
 .ol-motion-dot svg {
-  width: 10px;
-  height: 10px;
-  margin-left: 1px;
+  width: 8.5px;
+  height: 8.5px;
+  flex: none;
+}
+.ol-motion-spin {
+  display: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid rgb(255 255 255 / .34);
+  border-top-color: #fff;
+  animation: ol-spin .75s linear infinite;
+  flex: none;
+}
+.ol-card.is-buffering .ol-motion-dot svg {
+  display: none;
+}
+.ol-card.is-buffering .ol-motion-spin {
+  display: inline-block;
 }
 .ol-card.is-playing .ol-motion-dot {
   opacity: 0;
-  transform: scale(.82);
-}
-.ol-card.is-buffering .ol-motion-dot::after {
-  content: "";
-  position: absolute;
-  inset: -2px;
-  border-radius: inherit;
-  corner-shape: inherit;
-  border: 1.5px solid transparent;
-  border-top-color: #fff;
-  animation: ol-spin .75s linear infinite;
+  transform: scale(.86);
 }
 @keyframes ol-spin {
   to { transform: rotate(360deg); }
@@ -1833,12 +2099,17 @@ body:not(.online-mode) #ol-tag-pill {
   .stack-halo,
   .stack-halo > canvas,
   .stack-sheet,
-  .ol-stack-sweep {
+  .ol-stack-sweep,
+  .ol-saved-dot,
+  .ol-motion-dot,
+  .ol-liq-lens,
+  .ol-liq-btn svg {
     animation: none !important;
     transition: none !important;
   }
 }
-html[data-reduce="true"] :is(.ol-card, #online, #scroller, #navigation > button, #ol-nav > button, #mode-switch-button, .dock-mode-icon, .stack-halo, .stack-sheet, .ol-stack-sweep),
+html[data-reduce="true"] :is(.ol-card, #online, #scroller, #navigation > button, #ol-nav > button, #mode-switch-button, .dock-mode-icon, .stack-halo, .stack-sheet, .ol-stack-sweep, .ol-saved-dot, .ol-motion-dot, .ol-liq-lens),
+html[data-reduce="true"] .ol-liq-btn svg,
 html[data-reduce="true"] #dock-nav-shell::after,
 html[data-reduce="true"] .stack-halo > canvas {
   animation: none !important;

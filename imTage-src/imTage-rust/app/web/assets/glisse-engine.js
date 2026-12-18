@@ -881,7 +881,7 @@
   }
 
   function rimPicture(shape, shine, edge, density) {
-    const key = [shape.width, shape.height, Math.round(shape.radius), shape.exponent, shine.toFixed(3), edge ? edge.join(",") : "along", density].join("|");
+    const key = [shape.width, shape.height, Number(shape.radius).toFixed(2), shape.exponent, shine.toFixed(3), edge ? edge.join(",") : "along", density].join("|");
     let url = rimCache.get(key);
     if (!url) {
       const { cols, rows, data } = edge ? rimMap(shape, shine, density, edge) : alongRimMap(shape, shine, density);
@@ -1030,19 +1030,23 @@
     const shine = Number.isFinite(tuned) ? clamp(tuned, 0, 1) : 0.42;
     const isAlong = style.getPropertyValue("--lg-rim-lit").trim() === "along";
     const edge = isAlong ? null : parseColour(paletteCtx, style.getPropertyValue("--lg-edge").trim() || "transparent");
-    const density = 2;
-    const corner = Math.max(8, Math.round(clamp(shape.radius, 0, Math.min(shape.width, shape.height) / 2)));
+    const density = 4;
+    const halfW = shape.width / 2;
+    const halfH = shape.height / 2;
+    const radius = Math.floor(clamp(shape.radius, 0, Math.min(halfW, halfH)) * 2) / 2;
     const pad = isAlong ? 0 : 4;
-    const sliceCss = corner + pad;
-    const tileW = sliceCss * 2 + 4;
-    const tileH = isAlong ? Math.max(shape.height, corner * 2) : sliceCss * 2 + 4;
-    const tileShape = { width: tileW, height: tileH, radius: corner, exponent: shape.exponent };
+    const minSliceH = isAlong ? 8 : 6;
+    const minSliceV = isAlong ? Math.ceil(GLOW_REACH + 1) : 6;
+    const sliceH = Math.max(1, Math.floor(Math.min(Math.max(minSliceH, radius + pad), halfW) * 2) / 2);
+    const sliceV = Math.max(1, Math.floor(Math.min(Math.max(minSliceV, radius + pad), halfH) * 2) / 2);
+    const tileW = sliceH * 2 + 4;
+    const tileH = sliceV * 2 + 4;
+    const tileShape = { width: tileW, height: tileH, radius, exponent: shape.exponent };
     const url = rimPicture(tileShape, shine, edge, density);
     if (!url) return;
-    const sliceV = isAlong ? Math.min(corner, Math.floor(tileH / 2)) : sliceCss;
     el.style.setProperty("--lg-rim-tile", `url("${url}")`);
-    el.style.setProperty("--lg-rim-slice-img", `${sliceV * density} ${sliceCss * density}`);
-    el.style.setProperty("--lg-rim-slice-css", `${sliceV}px ${sliceCss}px`);
+    el.style.setProperty("--lg-rim-slice-img", `${Math.round(sliceV * density)} ${Math.round(sliceH * density)}`);
+    el.style.setProperty("--lg-rim-slice-css", `${sliceV}px ${sliceH}px`);
     el.style.removeProperty("--lg-rim");
     el.setAttribute("data-rim", "");
     el.setAttribute("data-gpu-rim", "");
@@ -3007,7 +3011,7 @@
     if (!(root instanceof Element || root instanceof Document)) return;
     if (root instanceof Element) {
       if (SKIP_SCAN_TAGS.has(root.tagName)) return;
-      if (root.classList.contains("tile") || root.classList.contains("tag-qf-card") || root.classList.contains("tag-qf-grid") || root.classList.contains("album-menu-option") || root.classList.contains("lg-morph-shell") || root.classList.contains("stack-halo") || root.classList.contains("stack-sheet") || root.classList.contains("stack-badge") || root.classList.contains("ol-stack-ghost") || root.classList.contains("ol-stack-sweep")) return;
+      if (root.classList.contains("tile") || root.classList.contains("tag-qf-card") || root.classList.contains("tag-qf-grid") || root.classList.contains("album-menu-option") || root.classList.contains("lg-morph-shell") || root.classList.contains("stack-halo") || root.classList.contains("stack-sheet") || root.classList.contains("stack-badge") || root.classList.contains("ol-stack-ghost") || root.classList.contains("ol-stack-sweep") || root.classList.contains("ol-bl-badges") || root.classList.contains("ol-badge") || root.classList.contains("ol-l1-shell") || root.classList.contains("ol-liq-lens") || root.classList.contains("ol-liq-btn") || root.classList.contains("ol-saved-dot") || root.classList.contains("ol-motion-dot")) return;
     }
     if (root instanceof HTMLElement) {
       if (root.matches(GLASS_SEL)) attachGlass(root);

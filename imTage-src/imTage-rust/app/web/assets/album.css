@@ -444,17 +444,18 @@ html[data-focus-modality="keyboard"] .tile:focus-visible::after { box-shadow: in
 }
 .tile-broken svg { width: 26px; height: 26px; stroke-width: 1.7; }
 .tile-mark {
-  position: absolute; top: 10px; right: 10px; display: grid; place-items: center;
-  width: 23px; height: 23px; border-radius: 50%; border: 1.5px solid white;
-  background: rgb(0 0 0 / .22); box-shadow: 0 1px 3px rgb(0 0 0 / .32);
-  opacity: 0; transform: scale(.76); pointer-events: none;
-  transition: opacity 160ms var(--motion), background-color 160ms var(--motion), transform 200ms var(--motion-spring);
+  position: absolute; top: 7px; right: 7px; z-index: 7; display: grid; place-items: center;
+  width: 21px; height: 21px; border-radius: 5.5px; corner-shape: round; border: 1.5px solid #fff;
+  background: rgb(0 0 0 / .28); backdrop-filter: blur(8px);
+  box-shadow: 0 1px 4px rgb(0 0 0 / .30);
+  opacity: 0; transform: scale(.82); pointer-events: none;
+  transition: opacity 150ms var(--motion), background-color 150ms var(--motion), transform 180ms var(--motion-spring);
 }
-.tile-mark svg { width: 14px; height: 14px; stroke-width: 2.5; visibility: hidden; }
+.tile-mark svg { width: 12px; height: 12px; stroke-width: 2.6; visibility: hidden; }
 #app[data-selecting=true] .tile-mark { opacity: 1; transform: scale(1); }
 .tile[aria-pressed=true] .tile-mark {
   color: #fff; background: var(--accent, #007aff); border-color: #fff;
-  box-shadow: 0 2px 6px rgb(0 122 255 / .4);
+  box-shadow: 0 2px 8px rgb(0 122 255 / .42);
   transform: scale(1.04);
 }
 .tile[aria-pressed=true] .tile-mark svg { visibility: visible; }

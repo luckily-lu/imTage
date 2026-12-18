@@ -295,6 +295,7 @@ impl Engine {
                         let meta = json!({"site":site(row)?,"remote":row["remote"],"page":page,"total":total,
                       "title":field(row,"title"),"author":field(row,"author"),"heart":data["heart"]==true,
                       "selected":data["selected"]==true,"redownload":data["redownload"]==true,
+                      "rating":field(row,"rating"),"gore":row["gore"]==true,"ai":row["ai"]==true,
                       "siteTags":row["tags"].as_array().into_iter().flatten().filter_map(|v|v["raw"].as_str()).collect::<Vec<_>>(),
                       "siteTagIds":row["tags"].as_array().into_iter().flatten().filter_map(|v|v["id"].as_str().or_else(||v["raw"].as_str())).collect::<Vec<_>>()});
                         let id = coordinate(&meta)?;

@@ -1142,7 +1142,7 @@
       const badge = el("span", "stack-badge");
       badge.setAttribute("aria-hidden", "true");
       const badgeText = document.createElement("b");
-      badge.append(albumIconNode("vPages", 12), badgeText);
+      badge.append(albumIconNode("vPages", 10), badgeText);
 
       return {
         halo, canvases: [cA, cB], haloOn: -1, haloKey: "",
@@ -1201,7 +1201,7 @@
         if (src && im.getAttribute("src") !== src) im.src = src;
         sheet.classList.toggle("is-art-ready", Boolean(src));
       }
-      const label = index > 0 ? (index + 1) + " / " + n : String(n);
+      const label = index > 0 ? (index + 1) + "/" + n : String(n);
       if (chrome.badgeText.textContent !== label) chrome.badgeText.textContent = label;
     }
 
@@ -1446,7 +1446,12 @@
     b.classList.toggle("is-extreme-tall", box.fit === "extreme-tall");
     b.classList.toggle("is-extreme-wide", box.fit === "extreme-wide");
     b.style.cssText = 'left:' + box.x + 'px;top:' + box.y + 'px;width:' + box.w + 'px;height:' + box.h + 'px;--tile-delay:' + Math.min(200, Math.round((box.y % 520) / 520 * 190)) + 'ms';
-    if (box.stackMetrics) AlbumStack.applyGeometry(b, box.imageH, box.stackMetrics);
+    if (box.stackMetrics) {
+      AlbumStack.applyGeometry(b, box.imageH, box.stackMetrics);
+    } else {
+      b.classList.toggle("is-narrow", box.w < 170);
+      b.classList.remove("is-stack-thick");
+    }
   }
 
   function snapshotWall() {
