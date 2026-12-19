@@ -1,246 +1,200 @@
 <div align="center">
 
-<img src="imTage-assets/imTage-icon.png" width="76" alt="imTage Logo" />
+<img src="imTage-assets/imTage-icon.png" width="76" alt="imTage" />
 
 <h1>imTage</h1>
 
 <p>
-  <strong>Offline Library &amp; AI Tagging Workspace for Adult (NSFW) Images</strong><br />
-  Zero-Copy Native Rust Indexing · Local CL Tagger v2 Auto-Tagging · Frosted-Glass Gallery &amp; Pure-Black Viewer<br />
-  imTage is built for browsing and organizing adult image collections on your own computer. Automatic tagging and tag search are designed for these collections.
+  <strong>Browse online. Organize locally.</strong><br />
+  Save originals and tags from four sources. Browse, search and run AI tagging offline.
 </p>
 
 <p align="center">
-  <img src="imTage-illustrate/badge-release.svg" alt="Release v2.0.0" height="26" />&nbsp;
-  <img src="imTage-illustrate/badge-stack.svg" alt="Engine Rust WebView2" height="26" />&nbsp;
-  <img src="imTage-illustrate/badge-gpu.svg" alt="DirectML AMD NVIDIA" height="26" />&nbsp;
-  <img src="imTage-illustrate/badge-offline.svg" alt="Windows x64 100% Offline" height="26" />&nbsp;
-  <img src="imTage-illustrate/badge-license.svg" alt="License MIT" height="26" />
+  <a href="https://github.com/luckily-lu/imTage/releases" title="View published releases"><img src="imTage-illustrate/badge-release.svg" width="117" height="23" alt="Release v2.0.0" /></a>&nbsp;
+  <a href="#build" title="Build from source"><img src="imTage-illustrate/badge-stack.svg" width="156" height="23" alt="Engine · Rust · WebView2" /></a>&nbsp;
+  <a href="#start" title="Local AI requirements"><img src="imTage-illustrate/badge-gpu.svg" width="161" height="23" alt="DirectML · AMD · NVIDIA" /></a>&nbsp;
+  <a href="#accounts" title="Offline features and network access"><img src="imTage-illustrate/badge-offline.svg" width="175" height="23" alt="Windows x64 · The local library works 100% offline" /></a>&nbsp;
+  <a href="LICENSE" title="Read the source license"><img src="imTage-illustrate/badge-license.svg" width="101" height="23" alt="License · MIT" /></a>
 </p>
 
 <p>
   <a href="README.md">简体中文</a> · <strong>English</strong> &nbsp;|&nbsp;
-  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>Download Windows Installer (v2.0.0)</strong></a> ·
-  <a href="#visual-tour">Visual Tour</a> ·
-  <a href="#why-imtage">Why imTage</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#faq">FAQ</a> ·
-  <a href="#build-from-source">Build</a>
+  <a href="https://github.com/luckily-lu/imTage/releases"><strong>Windows downloads</strong></a> &nbsp;
+  <a href="#tour">Visual&nbsp;tour</a>&nbsp;·
+  <a href="#start">Get&nbsp;started</a>&nbsp;·
+  <a href="#accounts">Sources&nbsp;&amp;&nbsp;accounts</a>&nbsp;·
+  <a href="#faq">FAQ</a>&nbsp;·
+  <a href="#build">Build</a>
 </p>
 
 </div>
 
----
+<a id="tour"></a>
 
-<a id="visual-tour"></a>
+<p align="center">
+  <a href="imTage-illustrate/03-local-tags.webp">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="imTage-illustrate/03-local-tags.webp" />
+      <img src="imTage-illustrate/03-local-tags.gif" width="780" alt="Filter a local collection by blue sky and explore two levels of tag categories" />
+    </picture>
+  </a>
+</p>
 
-## Visual Tour
+<p align="center"><sub><strong>Filter by tag</strong> · The blue sky tag narrows 100 photos down to 31.</sub></p>
 
-### Masonry Photo Wall × Pure-Black Photo Viewer
+## From discovery to your library
 
-<table width="100%">
+Switch between **Online** and **Local** on the left of the bottom dock. Both modes share a viewer and settings. Each remembers your search and scroll position.
+
+<table>
   <tr>
-    <td colspan="2" align="center">
-      <img src="imTage-illustrate/demo-gallery-viewer.gif" width="100%" alt="imTage masonry photo wall and pure-black viewer demo" />
-      <sub><strong>From Gallery to Pure-Black Viewer</strong> · Smooth masonry browsing with single-click entry to the viewer &amp; tag sidebar</sub>
+    <td width="50%" align="center" valign="top">
+      <a href="imTage-illustrate/01-online-search.gif"><img src="imTage-illustrate/01-online-search.gif" width="100%" alt="Browse Pixiv rankings, switch sources and search for a starry sky using Chinese tag suggestions" /></a><br />
+      <strong>Search online</strong><br />
+      <sub>Switch from Pixiv rankings to Safebooru and search for 星空.</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="imTage-illustrate/02-view-and-save.gif"><img src="imTage-illustrate/02-view-and-save.gif" width="100%" alt="Compare two night skies, save the train image and open its local copy from the online gallery" /></a><br />
+      <strong>Save the original</strong><br />
+      <sub>Save the night train, then open its local copy from the same card.</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center" valign="top">
-      <img src="imTage-illustrate/gallery-wall.webp" width="100%" alt="Masonry photo wall" />
-      <sub><strong>Masonry Wall</strong> · Adjustable density, frosted header &amp; capsule dock</sub>
+      <a href="imTage-illustrate/03-local-tags.webp"><img src="imTage-illustrate/03-local-tags.webp" width="100%" alt="The tag workspace with the sky and weather subcategory open" /></a><br />
+      <strong>Tag categories</strong><br />
+      <sub>Explore sky, weather and time under scenes and objects.</sub>
     </td>
     <td width="50%" align="center" valign="top">
-      <img src="imTage-illustrate/dark-viewer.webp" width="100%" alt="Pure-black photo viewer" />
-      <sub><strong>Pure-Black Viewer</strong> · Cursor zoom, slideshow &amp; AI confidence sidebar</sub>
+      <a href="imTage-illustrate/04-local-viewer.webp"><img src="imTage-illustrate/04-local-viewer.webp" width="100%" alt="The local viewer shows the train image alongside source tags and AI confidence scores" /></a><br />
+      <strong>Local viewer</strong><br />
+      <sub>Zoom in and compare source tags with local AI predictions.</sub>
     </td>
   </tr>
 </table>
 
-- **Keyboard & Batch Ergonomics**: Sort by Latest / Relevance / Random, navigate with `↑` / `↓`, double-click and use `Shift` for batch favorites or recycling, and press `Ctrl+R` to refresh the current view.
-- **Two-Layer Delete Protection**: Move items to the in-app recycle bin (`Delete`, undo with `Ctrl+Z`, originals untouched), or explicitly send files to the Windows Recycle Bin when ready.
+When you save the night train image, imTage keeps its source tags. Add more tags with local AI, then search for both `train` and `starry_sky` across your downloads and existing folders.
 
-### Liquid-Glass Filter × Two-Level Tag Workspace
+### One work, multiple pages
 
-<table width="100%">
-  <tr>
-    <td colspan="2" align="center">
-      <img src="imTage-illustrate/demo-overview.gif" width="100%" alt="imTage liquid-glass tag filter popover and tag workspace demo" />
-      <sub><strong>Live Filtering &amp; Taxonomy Drill-Down</strong> · Anchored liquid-glass filter popover and in-place tag workspace</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <img src="imTage-illustrate/tag-workspace.webp" width="100%" alt="Tag workspace categories" />
-      <sub><strong>Tag Workspace</strong> · v3 category strip &amp; bilingual frosted tag cards</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <img src="imTage-illustrate/tag-subcategories.webp" width="100%" alt="Multi-select subcategory filtering" />
-      <sub><strong>Multi-Select Subcategories</strong> · In-place expansion with cinema spotlight</sub>
-    </td>
-  </tr>
-</table>
+- **Choose what to save.** Save the whole work by default, or open the page menu (选页保存) to save the current page, select several or fill in missing pages. Downloads continue when you switch to Local. Closing the window pauses them. Resume or retry in Download Manager (下载管理).
+- **Pick up where you left off.** A multi-page work downloaded by imTage takes up one tile. Close it on page 7 and the tile shows page 7 the next time you visit. Open it to resume there. Images imported from existing folders stay separate.
+- **Search across pages.** If page 2 has the `train` tag and page 7 has `starry_sky`, searching for both still finds the work. Excluding either tag removes the whole work from the results. Manual additions and blocks survive another AI tagging pass.
 
-- **Multi-Dimensional Filtering**: Combine include/exclude tags, folder scope, and live search across filenames, bilingual tags, and aliases.
-- **Human Edits Always Win**: Manually added or blocked tags are never overwritten by AI re-runs and hold top priority when selecting representative tag covers.
+<a id="start"></a>
 
----
+## Get started
 
-<a id="why-imtage"></a>
-
-## Why imTage
-
-<table width="100%">
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Zero-Copy Indexing · 100% Offline Privacy</strong><br />
-      Originals stay untouched in their real disk paths — each folder maps cleanly to a library directory with zero duplication. Indexing, thumbnails, and AI inference run strictly locally with no accounts, cloud uploads, or telemetry.
-    </td>
-    <td width="50%" valign="top">
-      <strong>One-Click Local AI Tagging · AMD &amp; NVIDIA DirectML</strong><br />
-      The single-file installer bundles CL Tagger v2 and a shared DirectML runtime that auto-selects your Direct3D 12 discrete GPU. The tagging queue supports adaptive <code>8 → 4 → 2 → 1</code> batch backoff.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>106,536 Distinct Tags with CL Tagger</strong><br />
-      CL Tagger v2.00 covers image content, characters, source works, and more. In an NSFW library, you can browse generated tags by category, search in Chinese or English, and combine include and exclude filters to narrow down the results.
-    </td>
-    <td width="50%" valign="top">
-      <strong>Tag Browsing in Million-Image Libraries</strong><br />
-      Browsing stayed responsive in a test library of one million images after tags were injected. Browse by tag category or combine multiple include and exclude filters to narrow down the results.
-    </td>
-  </tr>
-</table>
-
----
-
-<a id="quick-start"></a>
-
-## Quick Start
-
-The single-file Windows installer includes the app, DirectML, and an encrypted copy of the model.
-
-1. **Download the installer.** Get `imTage-Setup-x64-v2.0.0.exe` (about 1.94 GiB) from the [latest release](https://github.com/luckily-lu/imTage/releases/latest). The same page provides `SHA256SUMS.txt`.
-2. **Install and run the GPU check.** Accept the **CL Tagger v2** model license and choose an install folder. Setup extracts and verifies the bundled model, installs the included DirectML runtime, and runs a GPU inference check.
-3. **Import Folders**: Launch `imTage`, click **Import Folder**, and choose your local image directories to browse immediately.
-
-> [!TIP]
-> - **Offline setup.** Setup can run offline if WebView2 is already installed. It downloads the Microsoft runtime when needed.
-> - **No-Model Mode**: Importing, masonry browsing, favorites, manual tagging, and recycle bin workflows all work without AI models configured.
+Check [GitHub Releases](https://github.com/luckily-lu/imTage/releases) for published Windows installers and checksums. This guide covers **v2.0.0**. Check the version on the release page before downloading.
 
 | Requirement | Details |
 | --- | --- |
-| **OS** | Windows 10 / 11 (64-bit x64) |
-| **UI Runtime** | Microsoft Edge WebView2 (pre-installed on Windows 11; bootstrapped automatically if missing) |
-| **GPU (Recommended)** | Direct3D 12 capable AMD Radeon or NVIDIA GeForce discrete GPU (CUDA also supported in source/portable builds) |
-| **Supported Formats** | Static `PNG`, `JPEG` (`.jpg` / `.jpeg`) |
+| System | Windows 10 or 11, x64. Setup downloads WebView2 if it is missing. |
+| Images | Static JPEG, PNG and WebP, up to 128 MiB and 100 megapixels per image. Some animations can be previewed online. Saving the full animation is unsupported. |
+| Local AI | Setup bundles DirectML and CL Tagger v2 and asks you to accept the model license. We recommend an AMD or NVIDIA discrete GPU with Direct3D 12 support. |
 
----
+1. **Open a local library.** imTage starts in Local mode. Drag a folder into the window or select one under Settings → Folders & Import (文件夹与导入). imTage indexes your originals in place.
+2. **Try an online search.** Confirm network access the first time you switch to Online. Under Sources & Filters (图源与筛选), choose sources, ratings and whether to show AI-generated images. Some sources include adult content (NSFW). To follow the demo, select only the general rating (一般内容), choose Safebooru and search for `no_humans starry_sky`.
+3. **Save the original.** Choose Save to Local (保存到本地). The first time, select a parent folder. imTage creates `imTageOL` inside it, stores originals by source and keeps the work details and source tags. Each saved page appears in your library without a manual rescan.
+4. **Add AI tags.** Automatic tagging is off by default for `imTageOL`. Find it in Settings → AI Tagging (AI 标签标注) and select Tag (标注), or enable automatic tagging under Folders & Import. imTage gives source tags the same priority as manual tags. The model runs locally on each image, and the sidebar shows its confidence scores.
 
-<a id="ai-hardware"></a>
+> Local use requires no site account. You can browse, mark favorites, edit tags and use the recycle bin without an AI model.
 
-## AI Auto-Tagging & Hardware
+<a id="accounts"></a>
 
-- **Default Model**: [CL Tagger v2 (`cella110n/cl_tagger_v2`, `v2_00`)](https://huggingface.co/cella110n/cl_tagger_v2) (`model.onnx`, `model.onnx.data`, `model_vocabulary.json`), paired with the bundled Chinese vocabulary table at `imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv`.
-- **GPU Runtime**: Driven by an isolated Rust ONNX Runtime worker (`imtage-worker.exe`), defaulting to shared AMD / NVIDIA DirectML (`directml-auto`); source and portable builds also support NVIDIA CUDA.
-- **Model License**: CL Tagger v2 is independently licensed by **cella110n** under the [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md).
+## Online sources and accounts
 
----
+**Your local library works entirely offline.** Once the model is installed, AI tagging also runs offline. imTage asks for permission the first time you open Online mode.
+
+| Source | What you can do |
+| --- | --- |
+| Pixiv | Browse public daily, weekly and monthly rankings without an account. Sign in for recommendations, recent works, search and artist galleries. |
+| Danbooru | Search by tag, browse popular works and rankings, and optionally set a username and API key. |
+| Yande.re | Browse high-resolution illustrations, search by tag and view rankings. |
+| Safebooru | Browse general-rated images, check recent posts and search by tag. |
+
+> [!IMPORTANT]
+> **Pixiv bookmarks sync both ways.** Once you allow network access, enable Pixiv and sign in, sync can run in the background even while you are in Local mode. Existing local Pixiv favorites may sync to your account. New bookmarks created by imTage on Pixiv are **public** by default. Removing a favorite can also remove the bookmark. Once you set a save location, both public and private Pixiv bookmarks can trigger automatic downloads.
+>
+> To download without adding a favorite, use **Save to Local**. The heart saves and favorites a work. For the other three sources, favorites stay local.
+
+Indexing, thumbnail generation and AI inference run on your computer. Online browsing sends queries and image requests to enabled sources. To personalize recommendations, imTage may send English tags derived from local favorites as search terms to Booru sites. These requests do not include local image files or file paths.
+
+## Controls
+
+| Action | Shortcut |
+| --- | --- |
+| Search the current view / refresh | `Ctrl+F` / `Ctrl+R`. Refresh reshuffles a random sort. |
+| Select multiple items | Double-click to start selecting, then hold `Shift` to select a range. |
+| Turn pages / jump between works | `←` / `→` for pages, `Ctrl+←` / `Ctrl+→` for works. |
+| Inspect details | Zoom around the pointer with the wheel, drag to pan and double-click to toggle fit. |
+| Toggle the tag panel / controls | `M` / `H` |
+| Start a slideshow / pause or resume | `F5` / Space |
+| Move to the in-app bin / undo | `Delete` / `Ctrl+Z`. Sending an item to the Windows Recycle Bin moves the original file on disk. |
 
 <a id="faq"></a>
 
-## Scope & FAQ
+## FAQ
 
 <details>
-<summary><strong>Which file formats are supported? Are videos or cloud sync planned?</strong></summary>
+<summary>Why are only some pages saved?</summary>
 
-imTage focuses exclusively on local static images (`PNG` and `JPEG`). Video playback/transcoding, public internet hosting, and cloud sync are intentionally out of scope.
+Check the task in Download Manager. If you chose specific pages, use the option to save the remaining pages. If a download failed, retry just that page. You can open the pages that have already been saved.
 
 </details>
 
 <details>
-<summary><strong>What happens if I move, replace, or delete original files on disk?</strong></summary>
+<summary>How do I rescan, upgrade or back up my library?</summary>
 
-After adding, replacing, or removing files in Windows Explorer, open Settings → Library & Folders and rescan the affected folder to sync the index. If you have several folders, you can rescan them all from there.
-
-</details>
-
-<details>
-<summary><strong>Will upgrading overwrite my library, favorites, or manual tags?</strong></summary>
-
-No. Running a newer installer pre-fills your existing installation directory, verifies and reuses matching model files, and preserves your database, favorites, and manual tag edits.
+After adding, moving or deleting files in Explorer, rescan the affected source in Settings → Folders & Import. When upgrading, keep the existing install location. Before a backup, quit the app and the tray host. Keep `imTage-rust-data`, the original files in your source folders and the entire `imTageOL` folder, including the hidden `.imtage` directory. Reimporting an intact `imTageOL` can rebuild work groups, reading positions and manual edits offline.
 
 </details>
 
 <details>
-<summary><strong>Can I browse my library from a phone over LAN?</strong></summary>
+<summary>Can I access my library from a phone?</summary>
 
-The Windows host includes LAN HTTPS sharing, UDP discovery, and one-time pairing codes. The companion Android client is not yet built and is planned for a future release.
+The Windows host supports HTTPS sharing over a LAN and one-time pairing codes under Storage & Sharing. The project currently provides no Android installer.
 
 </details>
 
----
+<a id="build"></a>
 
-<a id="roadmap"></a>
-
-## Roadmap
-
-- [x] **Windows x64 Native Desktop App**: Masonry wall, two-level tag workspace, pure-black viewer, incremental rescan, and two-layer recycle bin
-- [x] **Single-File Installer & Multi-Vendor GPU Tagging**: CL Tagger v2 + DirectML (AMD / NVIDIA auto-selection) + post-install self-check
-- [x] **Dual-Channel Storage Pipeline**: `.pack` thumbnail archives + on-demand 300 MB LRU preview cache
-- [ ] **Android LAN Companion App**: Planned for future development and physical-device QA
-
----
-
-<a id="build-from-source"></a>
-
-## Architecture & Build from Source
+## Build from source
 
 <details>
-<summary><strong>Expand repository structure &amp; PowerShell build commands (for developers)</strong></summary>
+<summary>Rust workspace, Windows builds and model files</summary>
 
-### Repository Layout
+The [Rust workspace](imTage-src/imTage-rust/) contains the WebView2 desktop app (`app`), source adapters and downloads (`online`), the SQLite library and thumbnail store (`host`), the local inference process (`worker`) and the LAN client library (`client`).
 
-- `imTage-src/imTage-rust/`: Rust workspace source
-  - `app/`: Windows WebView2 desktop shell (embedded frontend)
-  - `host/`: SQLite library index, `.pack` thumbnail store, on-demand preview cache, and HTTP/HTTPS API (see [host/README.md](imTage-src/imTage-rust/host/README.md))
-  - `worker/`: CL Tagger v2 ONNX Runtime (DirectML / CUDA) inference worker
-  - `client/`: LAN incremental sync and offline cache client library
-  - `package.ps1`: Unified build script for Windows, DirectML, and the Windows installer
-- `imTage-assets/`: App icons, v3 tag categories, tag aliases, and CL Tagger v2 Chinese vocabulary
-
-### Build Commands
-
-From the repository root using PowerShell 7 with Rust / MSVC configured:
+Install Rust, MSVC and the Windows SDK. From the repository root, run the command for your target in PowerShell 7.
 
 ```powershell
-# Build Windows x64 runtime bundle
+# Windows x64 app
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Windows
 
-# Build Windows x64 DirectML runtime component (shared by AMD & NVIDIA)
+# Portable DirectML build for AMD and NVIDIA
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
 
-# Build the Windows installer with the model and DirectML (requires Inno Setup 7.1.1 x64)
+# Installer with model. Requires the model files, original license and Inno Setup 7.1.1 x64.
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 ```
 
-Build outputs are written to `imTage-dist/` (git-ignored). See the [Host API Reference](imTage-src/imTage-rust/host/README.md) and the [Windows Installer and DirectML Guide](imTage-src/imTage-rust/windows-installer/README.md).
+Builds go to `imTage-dist/rust/` by default. For local AI in the portable build, place `model.onnx`, `model.onnx.data` and `model_vocabulary.json` in `models/cl/` next to the executable.
+
+[Host API](imTage-src/imTage-rust/host/README.md) · [Installer and DirectML](imTage-src/imTage-rust/windows-installer/README.md) · [Chinese vocabulary for 106,536 tags](imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv)
 
 </details>
 
----
+## Acknowledgments
 
-## Special Thanks
+[illuTag](https://github.com/YazawaSunrise/illuTag) inspired the original design of imTage, and [PixOwO](https://github.com/Tumber-ZM/PixOwO) inspired the way it brings online browsing and local saving together. Our sincere thanks to the creators of both projects.
 
-This app was made possible by [CL Tagger v2](https://huggingface.co/cella110n/cl_tagger_v2), the excellent tagging model trained by [cella110n](https://huggingface.co/cella110n). My sincere thanks to cella110n.
+Thanks to Kelvin Zhang for [Glisse](https://github.com/0kzh/glisse). imTage adapts its liquid glass styling, navigation animations and switch interactions.
 
-**[illuTag](https://github.com/YazawaSunrise/illuTag)** inspired the original design of imTage and gave me several important ideas for the project. Many thanks to its creator.
+Thanks to [cella110n](https://huggingface.co/cella110n) for training [CL Tagger v2](https://huggingface.co/cella110n/cl_tagger_v2) and granting permission to distribute the model that powers local tagging in imTage.
 
----
+## Licenses and demo images
 
-## License
-
-- **imTage source code** is released under the [MIT License](LICENSE) (Copyright © 2026 luckily-lu).
-- **CL Tagger v2.00** by [cella110n](https://huggingface.co/cella110n/cl_tagger_v2) is subject to the [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md). The free Windows installer includes it under the [author's specific permission](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2). Setup displays the full license and requires acceptance before extracting or enabling the model.
-- **ONNX Runtime DirectML** and other dependencies have their own licenses. The installer includes the applicable notices.
+- imTage source code is available under the [MIT License](LICENSE). Glisse also uses the MIT License. ONNX Runtime DirectML and other dependencies retain their respective licenses.
+- CL Tagger v2.00 is covered by the [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md). The free Windows installer includes it with the [author’s permission](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2).
+- The [night train](https://safebooru.org/index.php?page=post&s=view&id=4197114) and [twilight landscape](https://safebooru.org/index.php?page=post&s=view&id=4197925) in the demo come from Safebooru. Rights to the works shown remain with their respective owners.
