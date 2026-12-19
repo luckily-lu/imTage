@@ -118,22 +118,13 @@ pub fn login(
         Err(msg) => done(Err(msg)),
     }
 }
-pub fn save_web_session(session: String) {
-    if session.trim().is_empty() {
-        return;
-    }
-    if let Some(o) = ONLINE.get() {
-        o.runtime.spawn(async move {
-            if let Err(e) = o.engine.save_web_session(session) {
-                eprintln!("保存 Pixiv 网页会话失败 {e:#}");
-            }
-        });
-    } else if let Ok(dir) = transport::resolve_data_dir() {
-        if let Ok(mut s) = config::read(&dir) {
-            let _ = config::save(&dir, &mut s, &json!({"webSession": session}));
-        }
-    }
+// The settings UI starts the engine before requesting a login. Never create
+// another runtime or load a different profile for the login window.
+pub(crate) fn active() -> Result<(&'static tokio::runtime::Runtime, &'static Arc<Engine>)> {
+    let online = ONLINE.get().ok_or_else(|| anyhow!("请先进入在线模式"))?;
+    Ok((&online.runtime, &online.engine))
 }
+
 pub fn note_pixiv_bookmarks(client: LocalHost, items: Vec<(String, bool)>) {
     if items.is_empty() {
         return;

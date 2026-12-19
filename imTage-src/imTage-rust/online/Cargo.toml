@@ -13,8 +13,11 @@ sha2 = "0.10"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots","system-proxy","gzip","socks","json"] }
-tokio = {version = "1", features = ["rt-multi-thread","time","sync","macros"]}
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots","system-proxy","gzip","socks","json","http3"] }
+tokio = {version = "1", features = ["rt-multi-thread","time","sync","macros","net"]}
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8"
 time = {version = "0.3", features = ["parsing","formatting"]}
 image = { version = "0.25", default-features = false, features = ["jpeg","png","webp"] }
 [target.'cfg(windows)'.dependencies]

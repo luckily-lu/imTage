@@ -83,7 +83,12 @@
   }
   const aiChoices = [["", "全部"], ["exclude", "隐藏 AI 作品"], ["only", "仅显示 AI 作品"]];
   const qualityChoices = [["hd", "高清（推荐）"], ["standard", "标准（省流）"]];
-  const routeChoices = [["", "系统代理设置"], ["direct", "直连"], ["custom", "指定代理"]];
+  const routeChoices = [
+    ["", "系统代理设置"],
+    ["direct", "直连"],
+    ["custom", "指定代理"],
+    ["nosni", "无代理直连（HTTP/3 + 免 SNI）"],
+  ];
   const labelOf = (pairs, value) => (pairs.find(([k]) => k === (value || "")) || pairs[0])[1];
 
   const post = (path, data = {}) => HostLibrary.json(path, {
@@ -4239,6 +4244,14 @@
 
   window.addEventListener("imtage-online-auth", async event => {
     const detail = event.detail || {};
+    if (detail.opened || detail.retrying) {
+      if (activeSettingsDialog?.isConnected) {
+        showSettingsFeedback(activeSettingsDialog, detail.retrying
+          ? "登录页未能连接，正在尝试备用直连线路…"
+          : "请在 Pixiv 登录窗口完成授权");
+      }
+      return;
+    }
     if (detail.ok) {
       try {
         state.cfg = await api("config");
@@ -4249,9 +4262,13 @@
           state.feeds.clear();
         }
       } catch {}
-      const msg = detail.webSession
-        ? "Pixiv 登录成功，已解锁完整推荐与 R-18 发现"
-        : "Pixiv 登录成功，凭据已加密保存";
+      const msg = detail.webError
+        ? "Pixiv 应用已登录，网页会话未保存。" + detail.webError
+        : detail.webSession
+          ? "Pixiv 登录成功，网页会话已加密保存"
+          : detail.awaitingWeb
+            ? "Pixiv 应用已登录，可在登录窗口继续确认网页会话"
+            : "Pixiv 应用已登录";
       if (activeSettingsDialog?.isConnected && ["settings-online-tab", "settings-network-tab"].includes(activeSettingsTabId)) {
         await settings(activeSettingsDialog, activeSettingsTabId);
         showSettingsFeedback(activeSettingsDialog, msg);
@@ -4370,6 +4387,10 @@
       const savePatch = async (patch, successMsg, needsReset = true) => {
         try {
           state.cfg = await api("config", { ...patch, save: true });
+          if ("route" in patch || patch.disabled?.includes("pixiv") || patch.clearPixiv ||
+              "token" in patch || "refresh" in patch || "clientId" in patch || "clientSecret" in patch) {
+            window.ipc?.postMessage("online:cancel-login");
+          }
           if (needsReset) {
             clearMotionCaches();
             clearTagCoverMemory();
@@ -4392,7 +4413,9 @@
         if (!slot) return;
         slot.replaceChildren(
           settingsGroup("在线画质与动图", [
-            settingsSelectRow(dialog, "缩略图清晰度", "高清档可避免高分屏模糊，标准档更节省流量", qualityChoices, cfg.thumbQuality || "hd", value => {
+            settingsSelectRow(dialog, "缩略图清晰度", cfg.route === "nosni"
+              ? "无代理直连时，Yande.re 和 Safebooru 优先使用轻量缩略图，打开作品后再加载大图"
+              : "高清档可避免高分屏模糊，标准档更节省流量", qualityChoices, cfg.thumbQuality || "hd", value => {
               void savePatch({ thumbQuality: value }, "已切换缩略图清晰度为" + labelOf(qualityChoices, value));
             }),
             settingsSwitchRow(
@@ -4573,6 +4596,10 @@
 
         let inToken, inCid, inCsec, inRef;
         const launchPixivWebLogin = async () => {
+          if (cfg.disabled?.includes("pixiv")) {
+            showSettingsFeedback(dialog, "请先在「启用图源」中打开 Pixiv");
+            return;
+          }
           const typedCid = inCid?.value.trim() || "";
           const typedCsec = inCsec?.value.trim() || "";
           if (typedCid) {
@@ -4581,9 +4608,14 @@
             const ok = await savePatch(patch, null, false);
             if (!ok) return;
           }
-          if (await start()) {
-            window.ipc?.postMessage("online:login");
-            showSettingsFeedback(dialog, "已打开 Pixiv 网页登录窗口，完成登录后将自动更新状态");
+          try {
+            if (!await start()) return;
+            showSettingsFeedback(dialog, state.cfg.route === "nosni"
+              ? "正在为 Pixiv 登录页选择直连线路…"
+              : "正在打开 Pixiv 登录窗口…");
+            window.ipc.postMessage("online:login");
+          } catch (error) {
+            showSettingsFeedback(dialog, error.message || "无法打开 Pixiv 登录窗口");
           }
         };
 
@@ -4690,7 +4722,7 @@
       }
 
       const netRows = [
-        settingsSelectRow(dialog, "访问方式", "决定在线列表与图片请求的出站方式", routeChoices, cfg.route, value => {
+        settingsSelectRow(dialog, "访问方式", "无代理直连支持 Pixiv 网页登录。通过加密 DNS 选址，优先使用 HTTP/3 或免 SNI，必要时改用常规 HTTPS（实验）", routeChoices, cfg.route, value => {
           if (value === "custom" && !cfg.proxySet) {
             expandedOnlineCard = "proxy";
             void settings(dialog, id);

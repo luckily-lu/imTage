@@ -1026,7 +1026,7 @@ impl Engine {
         if let Some(tag) = &seed_tag {
             tokens.push(tag.clone());
         }
-        if page % 2 == 1 {
+        if page % 2 == 1 && self.settings.read().unwrap().route != "nosni" {
             tokens.push("sort:score:desc".to_owned());
         }
         if !rating_set.allows_adult() {

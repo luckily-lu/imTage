@@ -2,6 +2,9 @@
 //! local library sink never cross the same-origin protocol boundary.
 pub mod config;
 mod downloads;
+mod login;
+mod nosni;
+pub use login::{LoginAsset, LoginHost};
 pub mod pixiv_sync;
 pub mod recommend;
 mod sources;
@@ -80,7 +83,7 @@ fn client(s: &Settings) -> Result<Client> {
         .https_only(true)
         .connect_timeout(Duration::from_secs(7))
         .timeout(Duration::from_secs(90));
-    if s.route == "direct" {
+    if matches!(s.route.as_str(), "direct" | "nosni") {
         b = b.no_proxy();
     }
     if s.route == "custom" {
@@ -91,6 +94,44 @@ fn client(s: &Settings) -> Result<Client> {
     }
     Ok(b.build()?)
 }
+
+#[derive(Clone)]
+struct Network {
+    base: Client,
+    direct: Option<Arc<nosni::DirectClients>>,
+}
+
+fn clients(s: &Settings) -> Result<Network> {
+    let base = client(s)?;
+    let direct = if s.route == "nosni" {
+        Some(Arc::new(nosni::direct_clients()?))
+    } else {
+        None
+    };
+    Ok(Network { base, direct })
+}
+
+impl Network {
+    fn warm(&mut self, settings: &Settings) {
+        if let Some(direct) = self.direct.as_mut().and_then(Arc::get_mut) {
+            direct.warm(settings);
+        }
+    }
+
+    // Build once so headers, forms and download validators are identical on
+    // every transport. Select using the final URL (including mirror rewrites).
+    async fn send(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let request = builder.build().map_err(|e| e.without_url())?;
+        let host = request.url().host_str().context("缺少主机名")?;
+        if let Some(direct) = &self.direct
+            && (nosni::supports_http3(host) || nosni::supports_nosni_http1(host))
+        {
+            return direct.send(request).await;
+        }
+        Ok(self.base.execute(request).await.map_err(|e| e.without_url())?)
+    }
+}
+
 #[derive(Clone)]
 struct Resource {
     url: Url,
@@ -200,7 +241,7 @@ struct Limit {
 pub struct Engine {
     dir: PathBuf,
     settings: RwLock<Settings>,
-    client: RwLock<Client>,
+    network: RwLock<Network>,
     cache: Mutex<Cache>,
     limits: Mutex<HashMap<String, Arc<Limit>>>,
     cool: Mutex<HashMap<String, Instant>>,
@@ -216,6 +257,13 @@ pub struct Engine {
     sync_loop_started: AtomicBool,
 }
 impl Engine {
+    fn network_for(&self, site: &str, route: &str) -> Result<Network> {
+        let s = self.settings.read().unwrap();
+        ensure!(s.route == route, "访问方式已切换，请重试");
+        ensure!(!s.disabled.iter().any(|v| v == site), "已停用该图源");
+        Ok(self.network.read().unwrap().clone())
+    }
+
     pub fn open(dir: PathBuf, s: Settings, sink: Sink) -> Result<Arc<Self>> {
         Self::open_with_host(dir, s, sink, None)
     }
@@ -230,9 +278,11 @@ impl Engine {
         let taste = recommend::TasteStore::load(&dir);
         let tag_covers = sources::TagCoverStore::load(&dir);
         let sync = Arc::new(pixiv_sync::SyncCoordinator::open(&dir));
+        let mut network = clients(&s)?;
+        network.warm(&s);
         Ok(Arc::new(Self {
             dir,
-            client: RwLock::new(client(&s)?),
+            network: RwLock::new(network),
             settings: RwLock::new(s),
             cache: Default::default(),
             limits: Default::default(),
@@ -271,20 +321,39 @@ impl Engine {
                 )
             })
         });
-        if data["chosenRoot"].is_string() {
-            let mut q = self.queue.lock().unwrap();
+        // Prepare the new client set before persisting the route. If building
+        // one fails, settings on disk and in-flight routing remain consistent.
+        let next = config::patched(&s, data)?;
+        let replace = next.route != s.route || next.disabled != s.disabled
+            || data.get("proxy").is_some() || data["clearProxy"] == true;
+        let replacement = replace.then(|| clients(&next)).transpose()?;
+        let archive = if data["chosenRoot"].is_string() {
+            let q = self.queue.lock().unwrap();
             ensure!(q.finished(), "请先完成当前目录的任务");
             let other = downloads::Queue::read(Path::new(field(data, "chosenRoot")))?;
-            config::save(&self.dir, &mut s, data)?;
+            Some((q, other))
+        } else {
+            None
+        };
+        config::commit(&self.dir, &mut s, next)?;
+        if let Some(mut network) = replacement {
+            let mut active = self.network.write().unwrap();
+            if let Some(old) = &active.direct {
+                old.stop_warmup();
+            }
+            network.warm(&s);
+            *active = network;
+        }
+        if let Some((mut q, other)) = archive {
             *q = other;
+        }
+        if data["chosenRoot"].is_string() && !replace {
             // Choosing the archive must not invalidate the work just opened.
             let pub_cfg = config::public(&s)?;
             drop(s);
             drop(token);
             self.spawn_pixiv_sync();
             return Ok(pub_cfg);
-        } else {
-            config::save(&self.dir, &mut s, data)?;
         }
         if only_light_change {
             if let Some(tag) = data["addExcludedTag"].as_str() {
@@ -294,7 +363,6 @@ impl Engine {
         }
         let pixiv_cleared = data["clearPixiv"] == true;
         let pixiv_updated = data["token"].is_string() || data["refresh"].is_string();
-        *self.client.write().unwrap() = client(&s)?;
         *token = None;
         self.cancel();
         *self.cache.lock().unwrap() = Cache::default();
@@ -360,10 +428,12 @@ impl Engine {
                 ("refresh_token", field(&a, "refresh")),
             ]);
         }
-        let client = self.client.read().unwrap().clone();
+        let route = self.settings.read().unwrap().route.clone();
+        let network = self.network_for("pixiv", &route)?;
         let (ts, hash) = pixiv_client_headers();
-        let response = client
+        let request = network.base
             .post("https://oauth.secure.pixiv.net/auth/token")
+            .timeout(Duration::from_secs(30))
             .header("User-Agent", PIXIV_USER_AGENT)
             .header("App-OS", PIXIV_APP_OS)
             .header("App-OS-Version", PIXIV_APP_OS_VERSION)
@@ -371,10 +441,8 @@ impl Engine {
             .header("Accept-Language", "zh-CN")
             .header("X-Client-Time", ts)
             .header("X-Client-Hash", hash)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| e.without_url())?;
+            .form(&form);
+        let response = network.send(request).await?;
         let data: Value = serde_json::from_slice(&read_body(response, 1024 * 1024).await?)?;
         let t = data["access_token"]
             .as_str()
@@ -445,10 +513,13 @@ impl Engine {
     }
     pub fn save_web_session(&self, session: String) -> Result<()> {
         let trimmed = session.trim();
-        ensure!(config::web_session_user_id(trimmed).is_some(), "网页会话无效");
+        let uid = config::web_session_user_id(trimmed).context("网页会话无效")?;
+        let mut settings = self.settings.write().unwrap();
+        let account = config::accounts(&settings)?;
+        ensure!(number(&account["userId"]) == uid, "Pixiv 网页账号与应用账号不一致");
         config::save(
             &self.dir,
-            &mut self.settings.write().unwrap(),
+            &mut settings,
             &json!({"webSession": trimmed}),
         )?;
         Ok(())
@@ -523,6 +594,7 @@ impl Engine {
                 })
             })
             .clone();
+        let network = self.network_for("pixiv", &settings.route)?;
         let mut retried_auth = false;
         loop {
             let _permit = limiter.slots.acquire().await?;
@@ -533,9 +605,8 @@ impl Engine {
             }
             let token = self.pixiv_token(None).await?;
             let (ts, hash) = pixiv_client_headers();
-            let client = self.client.read().unwrap().clone();
             let url = Url::parse(&format!("https://app-api.pixiv.net{path}"))?;
-            let res = client
+            let request = network.base
                 .post(url)
                 .timeout(Duration::from_secs(20))
                 .header("Referer", "https://www.pixiv.net/")
@@ -547,16 +618,13 @@ impl Engine {
                 .header("X-Client-Time", ts)
                 .header("X-Client-Hash", hash)
                 .bearer_auth(token)
-                .form(form)
-                .send()
-                .await
-                .map_err(|e| {
-                    self.cool
-                        .lock()
-                        .unwrap()
-                        .insert(target.clone(), Instant::now() + Duration::from_secs(5));
-                    e.without_url()
-                })?;
+                .form(form);
+            let res = network.send(request).await.inspect_err(|_| {
+                self.cool
+                    .lock()
+                    .unwrap()
+                    .insert(target.clone(), Instant::now() + Duration::from_secs(5));
+            })?;
             let status = res.status().as_u16();
             if status == 401 && !retried_auth {
                 retried_auth = true;
@@ -606,8 +674,8 @@ impl Engine {
             tokio::time::sleep_until((*tick).into()).await;
             *tick = Instant::now() + Duration::from_millis(450);
         }
-        let client = self.client.read().unwrap().clone();
-        let res = client
+        let network = self.network_for("pixiv", &settings.route)?;
+        let request = network.base
             .get(url)
             .timeout(Duration::from_secs(20))
             .header("User-Agent", PIXIV_WEB_USER_AGENT)
@@ -615,16 +683,13 @@ impl Engine {
             .header("Accept", "application/json")
             .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header("Cache-Control", "no-cache")
-            .header("Cookie", format!("PHPSESSID={session}"))
-            .send()
-            .await
-            .map_err(|e| {
-                self.cool
-                    .lock()
-                    .unwrap()
-                    .insert(target.clone(), Instant::now() + Duration::from_secs(5));
-                e.without_url()
-            })?;
+            .header("Cookie", format!("PHPSESSID={session}"));
+        let res = network.send(request).await.inspect_err(|_| {
+            self.cool
+                .lock()
+                .unwrap()
+                .insert(target.clone(), Instant::now() + Duration::from_secs(5));
+        })?;
         if res.status().as_u16() == 429 || res.status().is_server_error() {
             self.cool
                 .lock()
@@ -675,15 +740,16 @@ impl Engine {
             tokio::time::sleep_until((*tick).into()).await;
             *tick = Instant::now() + Duration::from_millis(if api { 350 } else { 90 });
         }
-        let mut request = self
-            .client
-            .read()
-            .unwrap()
+        let direct_route = settings.route == "nosni";
+        let network = self.network_for(site, &settings.route)?;
+        let mut request = network.base
             .get(url)
-            .timeout(Duration::from_secs(if download {
-                120
-            } else if api {
+            .timeout(Duration::from_secs(if api {
                 18
+            } else if direct_route {
+                180
+            } else if download {
+                120
             } else {
                 45
             }));
@@ -713,12 +779,11 @@ impl Engine {
         if let Some(file) = &partial {
             request = file.request(request);
         }
-        let res = request.send().await.map_err(|e| {
+        let res = network.send(request).await.inspect_err(|_| {
             self.cool
                 .lock()
                 .unwrap()
                 .insert(target.clone(), Instant::now() + Duration::from_secs(5));
-            e.without_url()
         })?;
         if res.status().as_u16() == 429 || res.status().is_server_error() {
             self.cool
@@ -1194,6 +1259,52 @@ mod lib_tests {
     fn md5_matches_rfc1321() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+    #[tokio::test]
+    async fn nosni_route_builds_only_the_direct_clients() {
+        let enabled = Settings {
+            route: "nosni".into(),
+            ..Default::default()
+        };
+        assert!(clients(&enabled).unwrap().direct.is_some());
+        assert!(clients(&Settings::default()).unwrap().direct.is_none());
+    }
+    #[tokio::test]
+    #[ignore = "requires network; validates Engine::fetch through the no-SNI route"]
+    async fn engine_fetch_uses_nosni_route_for_pixiv_cdn() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("imtage-nosni-{:x}", rand::random::<u128>()));
+        fs::create_dir_all(&dir)?;
+        let settings = Settings {
+            route: "nosni".into(),
+            consent: true,
+            ..Default::default()
+        };
+        let engine = Engine::open(dir.clone(), settings, Arc::new(|_| Ok(json!({}))))?;
+        let url = Url::parse(
+            "https://i.pximg.net/c/540x540_70/img-master/img/2026/12/10/20/30/25/153072386_p0_master1200.jpg",
+        )?;
+        let bytes = engine.fetch("pixiv", url, false, 2 << 20, None).await?;
+        assert!(bytes.len() > 1000);
+        assert_eq!(&bytes[..3], &[0xff, 0xd8, 0xff]);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "requires network; validates Engine::fetch over HTTP/3"]
+    async fn engine_fetch_uses_http3_route_for_pixiv_web() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("imtage-h3-{:x}", rand::random::<u128>()));
+        fs::create_dir_all(&dir)?;
+        let settings = Settings {
+            route: "nosni".into(),
+            consent: true,
+            ..Default::default()
+        };
+        let engine = Engine::open(dir.clone(), settings, Arc::new(|_| Ok(json!({}))))?;
+        let url = Url::parse("https://www.pixiv.net/ranking.php?mode=daily&format=json&p=1")?;
+        let bytes = engine.fetch("pixiv", url, false, 2 << 20, None).await?;
+        assert!(String::from_utf8_lossy(&bytes).contains("contents"));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
     #[test]
     fn pack_ugoira_store_zip() {

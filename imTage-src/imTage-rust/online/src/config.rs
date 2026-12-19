@@ -331,6 +331,11 @@ fn push_excluded(list: &mut Vec<String>, raw: &str) -> Result<()> {
 }
 
 pub fn save(dir: &Path, s: &mut Settings, changes: &Value) -> Result<()> {
+    let next = patched(s, changes)?;
+    commit(dir, s, next)
+}
+
+pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
     let mut next = s.clone();
     let mut a = accounts(s)?;
     for key in [
@@ -363,6 +368,13 @@ pub fn save(dir: &Path, s: &mut Settings, changes: &Value) -> Result<()> {
             a[k] = Value::Null;
         }
     }
+    // An OAuth sign-in may switch accounts while a previous web session is
+    // still in storage. Never attach the old cookie to the new account.
+    if changes["userId"].is_string()
+        && web_session_user_id(field(&a, "webSession")).is_some_and(|id| id != number(&a["userId"]))
+    {
+        a["webSession"] = Value::Null;
+    }
     if changes["clearDan"] == true {
         for k in ["login", "key"] {
             a[k] = Value::Null;
@@ -375,7 +387,10 @@ pub fn save(dir: &Path, s: &mut Settings, changes: &Value) -> Result<()> {
         }
     }
     if let Some(route) = changes["route"].as_str() {
-        ensure!(matches!(route, "" | "direct" | "custom"), "无效访问方式");
+        ensure!(
+            matches!(route, "" | "direct" | "custom" | "nosni"),
+            "无效访问方式"
+        );
         next.route = route.into();
     }
     if next.route == "custom" {
@@ -524,6 +539,10 @@ pub fn save(dir: &Path, s: &mut Settings, changes: &Value) -> Result<()> {
     } else {
         next.accounts.clear();
     }
+    Ok(next)
+}
+
+pub(super) fn commit(dir: &Path, s: &mut Settings, next: Settings) -> Result<()> {
     atomic(&dir.join("online.json"), &serde_json::to_vec(&next)?)?;
     *s = next;
     Ok(())
@@ -540,6 +559,9 @@ pub fn login() -> (String, String) {
 }
 pub fn callback(url: &str) -> Option<String> {
     let u = Url::parse(url).ok()?;
+    if !u.username().is_empty() || u.password().is_some() || u.port().is_some() {
+        return None;
+    }
     if !((u.scheme() == "pixiv" && u.host_str() == Some("account") && u.path() == "/login")
         || (u.scheme() == "https"
             && u.host_str() == Some("app-api.pixiv.net")
@@ -550,6 +572,7 @@ pub fn callback(url: &str) -> Option<String> {
     u.query_pairs()
         .find(|(k, _)| k == "code")
         .map(|(_, v)| v.into_owned())
+        .filter(|code| !code.is_empty() && code.len() <= 4096)
 }
 
 #[cfg(test)]
@@ -585,6 +608,8 @@ mod tests {
         );
         assert_eq!(accounts(&read(&dir).unwrap()).unwrap()["token"], val);
         assert!(!public(&s).unwrap().to_string().contains(val));
+        save(&dir, &mut s, &json!({"route":"nosni"})).unwrap();
+        assert_eq!(read(&dir).unwrap().route, "nosni");
         assert!(save(&dir, &mut s, &json!({"mirror":"https://127.0.0.1/m"})).is_err());
         save(
             &dir,

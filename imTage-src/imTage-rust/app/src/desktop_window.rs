@@ -1,4 +1,6 @@
 use crate::desktop_transport::{self, LocalHost};
+#[path = "pixiv_login.rs"]
+mod pixiv_login;
 use anyhow::{Context, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -156,9 +158,15 @@ fn show_system_menu(window: &Window) {
 
 enum DesktopEvent {
     Login,
+    CancelLogin,
+    LoginReady(u64, bool, std::result::Result<Vec<imtage_online::LoginHost>, String>),
+    RetryLogin(u64),
+    LoginAsset(u64, u64, Option<imtage_online::LoginAsset>),
+    LoginNavigationFailed(u64, i32),
     LoginCode(u64, String, String),
     LoginDone(u64, std::result::Result<Option<i64>, String>),
     LoginCheckCookie(u64),
+    LoginSessionSaved(u64, std::result::Result<(), String>),
     HostReady,
     HostFailed(String),
     Close { keep_running: bool },
@@ -172,6 +180,8 @@ enum DesktopEvent {
 }
 
 struct LoginSession {
+    // Drop pending resource callbacks before closing the WebView controller.
+    hooks: Option<pixiv_login::LoginHooks>,
     view: WebView,
     window: Window,
     token: u64,
@@ -187,7 +197,7 @@ impl Drop for LoginSession {
     }
 }
 
-fn try_capture_pixiv_cookie(view: &WebView, expected_uid: Option<i64>) -> Option<String> {
+fn try_capture_pixiv_cookie(view: &WebView, expected_uid: i64) -> Option<String> {
     for url in [
         "https://www.pixiv.net/ajax/discovery/artworks",
         "https://www.pixiv.net/",
@@ -203,7 +213,7 @@ fn try_capture_pixiv_cookie(view: &WebView, expected_uid: Option<i64>) -> Option
             let Some(cid) = imtage_online::config::web_session_user_id(val) else {
                 continue;
             };
-            if expected_uid.is_none_or(|uid| uid == cid) {
+            if expected_uid == cid {
                 return Some(val.to_owned());
             }
         }
@@ -339,6 +349,7 @@ struct Desktop {
     gate: Arc<HostGate>,
     login: Option<LoginSession>,
     login_seq: u64,
+    preparing_login: Option<tokio::task::AbortHandle>,
     startup: Option<std::thread::JoinHandle<()>>,
     events: EventLoopProxy<DesktopEvent>,
     // Destroy the child controller before destroying the parent HWND.
@@ -351,6 +362,47 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn dispatch_auth(&self, detail: serde_json::Value) {
+        if let Some(view) = &self.view {
+            let _ = view.evaluate_script(&format!(
+                "window.dispatchEvent(new CustomEvent('imtage-online-auth',{{detail:{detail}}}))"
+            ));
+        }
+    }
+
+    fn prepare_login(&mut self, retry: bool) {
+        if self.preparing_login.is_some() || self.closing {
+            return;
+        }
+        let Ok((runtime, engine)) = crate::online::active() else {
+            self.dispatch_auth(serde_json::json!({"ok":false, "error":"请先进入在线模式"}));
+            return;
+        };
+        self.login_seq += 1;
+        let token = self.login_seq;
+        let proxy = self.events.clone();
+        // No blocking DoH or TLS work on the window thread.
+        let task = runtime.spawn(async move {
+            let result = engine.pixiv_login_hosts(retry).await.map_err(|e| e.to_string());
+            let _ = proxy.send_event(DesktopEvent::LoginReady(token, retry, result));
+        });
+        self.preparing_login = Some(task.abort_handle());
+    }
+
+    fn save_login_cookie(&mut self, token: u64, cookie: String) {
+        if let Some(session) = self.login.as_mut().filter(|s| s.token == token) {
+            session.awaiting_web = None;
+            session.window.set_title("正在保存 Pixiv 网页会话…");
+        }
+        let proxy = self.events.clone();
+        if let Ok((runtime, engine)) = crate::online::active() {
+            runtime.spawn_blocking(move || {
+                let saved = engine.save_web_session(cookie).map_err(|e| e.to_string());
+                let _ = proxy.send_event(DesktopEvent::LoginSessionSaved(token, saved));
+            });
+        }
+    }
+
     fn sync_maximized(&mut self) {
         let (Some(view), Some(window)) = (&self.view, &self.window) else {
             return;
@@ -369,6 +421,9 @@ impl Desktop {
             return;
         }
         crate::online::close();
+        if let Some(task) = self.preparing_login.take() {
+            task.abort();
+        }
         self.login.take();
         self.closing = true;
         let Some(client) = self.gate.get_ready() else {
@@ -481,6 +536,7 @@ impl Desktop {
                     "win:minimize" => { let _ = proxy.send_event(DesktopEvent::Minimize); }
                     "win:toggle-max" => { let _ = proxy.send_event(DesktopEvent::ToggleMaximize); }
                     "online:login" => { let _ = proxy.send_event(DesktopEvent::Login); }
+                    "online:cancel-login" => { let _ = proxy.send_event(DesktopEvent::CancelLogin); }
                     "win:close" => { let _ = proxy.send_event(DesktopEvent::RequestClose); }
                     _ => (),
                 }
@@ -584,48 +640,58 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
             DesktopEvent::Login => {
                 if let Some(session) = &self.login {
                     session.window.focus_window();
+                    self.dispatch_auth(serde_json::json!({"opened":true}));
                     return;
                 }
-                let (url, verifier) = imtage_online::config::login();
+                self.prepare_login(false);
+            }
+            DesktopEvent::RetryLogin(token) => {
+                if self.login.as_ref().is_some_and(|s| s.token == token && !s.exchanging) {
+                    self.login.take();
+                    self.dispatch_auth(serde_json::json!({"retrying":true}));
+                    self.prepare_login(true);
+                }
+            }
+            DesktopEvent::CancelLogin => {
                 self.login_seq += 1;
-                let token = self.login_seq;
-                let proxy = self.events.clone();
-                if let Ok(w) = events.create_window(
-                    Window::default_attributes()
-                        .with_title("登录 Pixiv")
-                        .with_inner_size(LogicalSize::new(510., 760.)),
-                ) {
-                    // This window has no app protocol, native IPC or shared cookie store.
-                    let view = WebViewBuilder::new()
-                        .with_url(&url)
-                        .with_incognito(true)
-                        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-                        .with_permission_handler(|_| PermissionResponse::Deny)
-                        .with_navigation_handler(move |url| {
-                            if let Some(code) = imtage_online::config::callback(&url) {
-                                let _ = proxy.send_event(DesktopEvent::LoginCode(
-                                    token,
-                                    code,
-                                    verifier.clone(),
-                                ));
-                                return false;
-                            }
-                            if url.starts_with("https://www.pixiv.net/") {
-                                let _ = proxy.send_event(DesktopEvent::LoginCheckCookie(token));
-                            }
-                            url.starts_with("https://")
-                        })
-                        .build(&w);
-                    if let Ok(view) = view {
-                        self.login = Some(LoginSession {
-                            view,
-                            window: w,
-                            token,
-                            exchanging: false,
-                            awaiting_web: None,
-                            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                        });
+                if let Some(task) = self.preparing_login.take() {
+                    task.abort();
+                }
+                self.login.take();
+            }
+            DesktopEvent::LoginReady(token, retry, result) => {
+                if self.closing || token != self.login_seq || self.preparing_login.take().is_none() {
+                    return;
+                }
+                match result.and_then(|hosts| {
+                    pixiv_login::open(events, self.events.clone(), token, hosts, retry).map_err(|e| e.to_string())
+                }) {
+                    Ok(session) => {
+                        self.login = Some(session);
+                        self.dispatch_auth(serde_json::json!({"opened":true}));
                     }
+                    Err(error) => self.dispatch_auth(serde_json::json!({"ok":false, "error":error})),
+                }
+            }
+            DesktopEvent::LoginAsset(token, id, asset) => {
+                if let Some(hooks) = self.login.as_ref().filter(|s| s.token == token)
+                    .and_then(|s| s.hooks.as_ref())
+                {
+                    hooks.complete(id, asset);
+                }
+            }
+            DesktopEvent::LoginNavigationFailed(token, status) => {
+                let Some(session) = self.login.as_ref().filter(|s| s.token == token) else { return };
+                if session.exchanging && session.awaiting_web.is_none() {
+                    return;
+                }
+                let message = format!("Pixiv 网页直连失败（WebView2 错误 {status}），请重新打开登录窗口或切换访问方式");
+                let authorized = session.awaiting_web.is_some();
+                self.login.take();
+                if authorized {
+                    self.dispatch_auth(serde_json::json!({"ok":true, "webError":message}));
+                } else {
+                    self.dispatch_auth(serde_json::json!({"ok":false, "error":message}));
                 }
             }
             DesktopEvent::LoginCode(token, code, verifier) => {
@@ -633,6 +699,15 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
                     return;
                 };
                 if session.token != token || session.exchanging {
+                    return;
+                }
+                if !crate::online::active().is_ok_and(|(_, engine)| {
+                    let cfg = engine.settings();
+                    !cfg.disabled.iter().any(|s| s == "pixiv")
+                        && (cfg.route == "nosni") == session.hooks.is_some()
+                }) {
+                    self.login.take();
+                    self.dispatch_auth(serde_json::json!({"ok":false, "error":"访问设置已更改，请重新登录"}));
                     return;
                 }
                 session.exchanging = true;
@@ -644,48 +719,36 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
                 });
             }
             DesktopEvent::LoginDone(token, res) => {
-                let dispatch_auth = |view: &Option<WebView>, detail: serde_json::Value| {
-                    if let Some(v) = view {
-                        let _ = v.evaluate_script(&format!(
-                            "window.dispatchEvent(new CustomEvent('imtage-online-auth',{{detail:{detail}}}))"
-                        ));
-                    }
-                };
+                if token != self.login_seq || self.closing {
+                    return;
+                }
                 match res {
                     Err(error) => {
-                        if self.login.as_ref().is_some_and(|s| s.token == token) {
-                            self.login.take();
-                        }
-                        dispatch_auth(&self.view, serde_json::json!({"ok": false, "error": error}));
+                        self.login.take();
+                        self.dispatch_auth(serde_json::json!({"ok":false, "error":error}));
                     }
                     Ok(user_id) => {
-                        let captured = self
-                            .login
-                            .as_ref()
-                            .filter(|s| s.token == token)
-                            .and_then(|s| try_capture_pixiv_cookie(&s.view, user_id));
-                        if let Some(phpsessid) = captured {
-                            crate::online::save_web_session(phpsessid);
-                            self.login.take();
-                            dispatch_auth(
-                                &self.view,
-                                serde_json::json!({"ok": true, "webSession": true}),
-                            );
-                        } else if let Some(session) =
-                            self.login.as_mut().filter(|s| s.token == token)
-                        {
-                            // App OAuth succeeded immediately; keep window open for optional web R-18 cookie capture.
-                            dispatch_auth(
-                                &self.view,
-                                serde_json::json!({"ok": true, "webSession": false}),
-                            );
-                            session.awaiting_web = Some(user_id.unwrap_or(0));
+                        let captured = self.login.as_ref().and_then(|s| {
+                            try_capture_pixiv_cookie(&s.view, user_id?)
+                        });
+                        if let Some(cookie) = captured {
+                            self.save_login_cookie(token, cookie);
+                        } else if let (Some(uid), Some(_)) = (user_id, &self.login) {
+                            // The App API works immediately. Only the optional
+                            // web session still needs confirmation.
+                            self.dispatch_auth(serde_json::json!({"ok":true, "awaitingWeb":true}));
+                            let Some(session) = self.login.as_mut() else { return };
+                            session.awaiting_web = Some(uid);
                             session
                                 .window
                                 .set_title("可选：确认网页登录以解锁 R-18 发现（可直接关闭）");
-                            let _ = session.view.load_url(
+                            if session.view.load_url(
                                 "https://accounts.pixiv.net/login?return_to=https%3A%2F%2Fwww.pixiv.net%2F",
-                            );
+                            ).is_err() {
+                                self.login.take();
+                                self.dispatch_auth(serde_json::json!({"ok":true, "webError":"无法打开网页会话确认页"}));
+                                return;
+                            }
                             let proxy = self.events.clone();
                             let alive = session.alive.clone();
                             let _ = std::thread::Builder::new()
@@ -705,32 +768,28 @@ impl ApplicationHandler<DesktopEvent> for Desktop {
                                     }
                                 });
                         } else {
-                            dispatch_auth(
-                                &self.view,
-                                serde_json::json!({"ok": true, "webSession": false}),
-                            );
+                            self.login.take();
+                            self.dispatch_auth(serde_json::json!({"ok":true, "webSession":false}));
                         }
                     }
                 }
             }
             DesktopEvent::LoginCheckCookie(token) => {
-                let captured = self
-                    .login
-                    .as_ref()
-                    .filter(|s| s.token == token && s.awaiting_web.is_some())
-                    .and_then(|s| {
-                        let expected = s.awaiting_web.filter(|&u| u > 0);
-                        try_capture_pixiv_cookie(&s.view, expected)
-                    });
-                if let Some(phpsessid) = captured {
-                    crate::online::save_web_session(phpsessid);
-                    self.login.take();
-                    if let Some(view) = &self.view {
-                        let detail = serde_json::json!({"ok": true, "webSession": true});
-                        let _ = view.evaluate_script(&format!(
-                            "window.dispatchEvent(new CustomEvent('imtage-online-auth',{{detail:{detail}}}))"
-                        ));
-                    }
+                let captured = self.login.as_ref()
+                    .filter(|s| s.token == token)
+                    .and_then(|s| try_capture_pixiv_cookie(&s.view, s.awaiting_web?));
+                if let Some(cookie) = captured {
+                    self.save_login_cookie(token, cookie);
+                }
+            }
+            DesktopEvent::LoginSessionSaved(token, result) => {
+                if token != self.login_seq || self.closing {
+                    return;
+                }
+                self.login.take();
+                match result {
+                    Ok(()) => self.dispatch_auth(serde_json::json!({"ok":true, "webSession":true})),
+                    Err(error) => self.dispatch_auth(serde_json::json!({"ok":true, "webError":error})),
                 }
             }
             DesktopEvent::HostReady => {
@@ -802,6 +861,7 @@ pub fn run() -> Result<()> {
         gate: HostGate::new(),
         login: None,
         login_seq: 0,
+        preparing_login: None,
         startup: None,
         events: events.create_proxy(),
         view: None,

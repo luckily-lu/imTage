@@ -622,6 +622,10 @@ impl Engine {
         let settings = self.settings();
         let rating_set = config::RatingSet::from_settings(&settings);
         let hd = settings.thumb_quality != "standard";
+        // In the proxy-free route, Yande.re/Safebooru "sample" URLs are often full-size
+        // originals (sometimes several MB or more). Use their lightweight preview_url
+        // for the grid; the viewer still receives the larger preview handle on demand.
+        let hd_grid = hd && !(settings.route == "nosni" && matches!(s, "yandere" | "safebooru"));
         if apply_filters {
             if !rating_set.matches(rating, is_gore)
                 || (settings.ai == "exclude" && ai)
@@ -746,7 +750,7 @@ impl Engine {
                 ""
             };
             let orig_img = if is_static_img(original) { original } else { "" };
-            thumb = if hd {
+            thumb = if hd_grid {
                 first_str(&[sample_img, jpeg_img, orig_img, raw_preview])
             } else {
                 first_str(&[raw_preview, sample_img, jpeg_img, orig_img])
@@ -931,7 +935,7 @@ impl Engine {
                 if detail {
                     args.push(("id", id.to_string()));
                 } else {
-                    if query.is_empty() && mode == "discover" {
+                    if settings.route != "nosni" && query.is_empty() && mode == "discover" {
                         search_tokens.push("sort:score:desc".into());
                     }
                     if !has_rating_term && !rating_set.allows_adult() {

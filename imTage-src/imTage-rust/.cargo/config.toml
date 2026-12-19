@@ -1,2 +1,3 @@
 [build]
 target-dir = "../../imTage-build-cache/imTage-rust-target"
+rustflags = ["--cfg", "reqwest_unstable"]
