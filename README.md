@@ -1,246 +1,200 @@
 <div align="center">
 
-<img src="imTage-assets/imTage-icon.png" width="76" alt="imTage Logo" />
+<img src="imTage-assets/imTage-icon.png" width="76" alt="imTage" />
 
 <h1>imTage</h1>
 
 <p>
-  <strong>成人向（NSFW）图片的本地离线图库与 AI 标签工作台</strong><br />
-  Rust 原生零复制索引 · 本地 CL Tagger v2 自动打标 · 通透毛玻璃相册与纯黑看图器<br />
-  imTage 主要用于在本机浏览和整理成人向图片，自动打标与标签检索也围绕这一用途设计。
+  <strong>在线找图，本地整理</strong><br />
+  从 Pixiv 等四个图源保存原图和标签。看图、检索和 AI 打标都能离线完成。
 </p>
 
 <p align="center">
-  <img src="imTage-illustrate/badge-release.svg" alt="Release v2.0.0" height="26" />&nbsp;
-  <img src="imTage-illustrate/badge-stack.svg" alt="Engine Rust WebView2" height="26" />&nbsp;
-  <img src="imTage-illustrate/badge-gpu.svg" alt="DirectML AMD NVIDIA" height="26" />&nbsp;
-  <img src="imTage-illustrate/badge-offline.svg" alt="Windows x64 100% Offline" height="26" />&nbsp;
-  <img src="imTage-illustrate/badge-license.svg" alt="License MIT" height="26" />
+  <a href="https://github.com/luckily-lu/imTage/releases" title="查看已发布的版本"><img src="imTage-illustrate/badge-release.svg" width="117" height="23" alt="Release v2.0.0" /></a>&nbsp;
+  <a href="#build" title="从源码构建"><img src="imTage-illustrate/badge-stack.svg" width="156" height="23" alt="Engine · Rust · WebView2" /></a>&nbsp;
+  <a href="#start" title="本地 AI 硬件要求"><img src="imTage-illustrate/badge-gpu.svg" width="161" height="23" alt="DirectML · AMD · NVIDIA" /></a>&nbsp;
+  <a href="#accounts" title="本地离线功能与联网范围"><img src="imTage-illustrate/badge-offline.svg" width="175" height="23" alt="Windows x64 · 本地图库可完全离线使用" /></a>&nbsp;
+  <a href="LICENSE" title="查看源码许可"><img src="imTage-illustrate/badge-license.svg" width="101" height="23" alt="License · MIT" /></a>
 </p>
 
 <p>
   <strong>简体中文</strong> · <a href="README.en.md">English</a> &nbsp;|&nbsp;
-  <a href="https://github.com/luckily-lu/imTage/releases/latest"><strong>下载 Windows 安装器 (v2.0.0)</strong></a> ·
-  <a href="#功能演示">功能演示</a> ·
-  <a href="#核心优势">核心优势</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#常见问题">常见问题</a> ·
-  <a href="#从源码构建">从源码构建</a>
+  <a href="https://github.com/luckily-lu/imTage/releases"><strong>Windows 下载</strong></a> &nbsp;
+  <a href="#tour">功能演示</a> ·
+  <a href="#start">快速开始</a> ·
+  <a href="#accounts">图源与账号</a> ·
+  <a href="#faq">常见问题</a> ·
+  <a href="#build">从源码构建</a>
 </p>
 
 </div>
 
----
+<a id="tour"></a>
 
-<a id="功能演示"></a>
+<p align="center">
+  <a href="imTage-illustrate/03-local-tags.webp">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="imTage-illustrate/03-local-tags.webp" />
+      <img src="imTage-illustrate/03-local-tags.gif" width="780" alt="按“蓝天”筛选本地照片，展开两级分类并查看对应标签" />
+    </picture>
+  </a>
+</p>
 
-## 功能演示
+<p align="center"><sub><strong>按标签找回</strong> · 用「蓝天」从 100 张照片中筛出 31 张。</sub></p>
 
-### 照片墙瀑布流 × 纯黑沉浸看图器
+## 从在线发现到本地图库
 
-<table width="100%">
+用底部 Dock 左侧的按钮切换**在线**和**本地**。两边共用看图器和设置，各自记住搜索条件和滚动位置。
+
+<table>
   <tr>
-    <td colspan="2" align="center">
-      <img src="imTage-illustrate/demo-gallery-viewer.gif" width="100%" alt="imTage 照片墙浏览与纯黑沉浸看图器演示" />
-      <sub><strong>流畅逛图到沉浸看图</strong> · 瀑布流顺滑滚动，单击直接切入纯黑画布与分类标签侧栏</sub>
+    <td width="50%" align="center" valign="top">
+      <a href="imTage-illustrate/01-online-search.gif"><img src="imTage-illustrate/01-online-search.gif" width="100%" alt="浏览 Pixiv 公开榜、切换图源，再用中文标签检索星空作品" /></a><br />
+      <strong>在线找图</strong><br />
+      <sub>从 Pixiv 日榜切到 Safebooru，搜「星空」。</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="imTage-illustrate/02-view-and-save.gif"><img src="imTage-illustrate/02-view-and-save.gif" width="100%" alt="在胶片栏里切换星空作品，保存列车原图，再从在线卡片打开本地副本" /></a><br />
+      <strong>保存原图</strong><br />
+      <sub>保存后，从同一张卡片打开本地原图。</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center" valign="top">
-      <img src="imTage-illustrate/gallery-wall.webp" width="100%" alt="照片墙瀑布流" />
-      <sub><strong>照片墙瀑布流</strong> · 多档密度、毛玻璃顶栏与双胶囊 Dock</sub>
+      <a href="imTage-illustrate/03-local-tags.webp"><img src="imTage-illustrate/03-local-tags.webp" width="100%" alt="标签工作区展开“场景与物品”下的“天空与天气时间”" /></a><br />
+      <strong>标签分类</strong><br />
+      <sub>在「场景与物品」下浏览天空、天气和时间标签。</sub>
     </td>
     <td width="50%" align="center" valign="top">
-      <img src="imTage-illustrate/dark-viewer.webp" width="100%" alt="纯黑沉浸看图器" />
-      <sub><strong>纯黑沉浸看图器</strong> · 指针中心缩放、幻灯片与 AI 置信度侧栏</sub>
+      <a href="imTage-illustrate/04-local-viewer.webp"><img src="imTage-illustrate/04-local-viewer.webp" width="100%" alt="本地看图器展示列车原图、站点标签和 AI 置信度" /></a><br />
+      <strong>本地看大图</strong><br />
+      <sub>放大原图，对照站点标签和本地 AI 标注。</sub>
     </td>
   </tr>
 </table>
 
-- **高频顺手交互**：支持最新导入 / 匹配度 / 随机排序、方向键 `↑` / `↓` 顺滑翻页、双击多选 + `Shift` 连选批量收藏/回收，以及 `Ctrl+R` 刷新当前页。
-- **双层删除保护**：`Delete` 移入应用内回收站并支持 `Ctrl+Z` 一键撤回（不碰原图），确认清理磁盘时再按需移至 Windows 系统回收站。
+保存星空列车时，站点标签会随原图一起入库。你可以用本地 AI 补充标签，再用「列车」和「星空」同时筛选下载的作品和原有文件夹里的照片。
 
-### 液态玻璃筛选 × 两级中文标签工作区
+### 一件作品，多个页面
 
-<table width="100%">
-  <tr>
-    <td colspan="2" align="center">
-      <img src="imTage-illustrate/demo-overview.gif" width="100%" alt="imTage 液态玻璃标签筛选弹窗与标签工作区演示" />
-      <sub><strong>实时筛选与多级下钻</strong> · 锚定式液态玻璃标签弹窗与标签工作区同屏联动</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <img src="imTage-illustrate/tag-workspace.webp" width="100%" alt="标签工作区一级分类总览" />
-      <sub><strong>标签工作区</strong> · v3 一级分类横条与中英双行毛玻璃信息卡</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <img src="imTage-illustrate/tag-subcategories.webp" width="100%" alt="多选二级子分类筛选" />
-      <sub><strong>二级子分类多选</strong> · 同屏展开叠加筛选，影院聚光微缩高亮</sub>
-    </td>
-  </tr>
-</table>
+- **保存时选页。** 默认保存整件作品。看图器里的「选页保存」可以只存当前页、勾选几页，或补齐未保存的页面。切回本地后下载继续，关窗会暂停任务。重新打开后可在「下载管理」中继续或重试。
+- **接着上次的位置看。** imTage 下载的多页作品在照片墙上只占一格。读到第 7 页退出，下次看到的封面和打开的位置就是第 7 页。原有文件夹里的照片仍按单个文件管理。
+- **跨页筛选。** 比如第 2 页有「列车」，第 7 页有「星空」，同时包含两个标签仍能找到整件作品。排除条件也作用于整件作品。手动添加和屏蔽的标签在重新打标后保留。
 
-- **多维组合检索**：支持包含 / 排除多标签交集筛选、目录范围限定，以及按文件名、中英文标签与别名即时搜索。
-- **人工修正最高优先**：人工添加或屏蔽的标签在 AI 重跑时永不被覆盖，且在标签封面自动选图中享有最高权重。
-
----
-
-<a id="核心优势"></a>
-
-## 核心优势
-
-<table width="100%">
-  <tr>
-    <td width="50%" valign="top">
-      <strong>零复制本地索引 · 100% 离线隐私</strong><br />
-      原图始终留在原始磁盘路径，一个真实文件夹即对应一个图库目录，绝不复制或改动源文件。所有索引、缩略图与推理均在本地完成，无账号、无云上传、无遥测。
-    </td>
-    <td width="50%" valign="top">
-      <strong>一键本地 AI 打标 · AMD / NVIDIA DirectML</strong><br />
-      单文件安装器内置 CL Tagger v2 与 DirectML 运行库，自动优先选用支持 Direct3D 12 的独显。打标队列支持 <code>8 → 4 → 2 → 1</code> 动态缩批。
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>借助 CL Tagger 模型拥有 106,536 个不同标签</strong><br />
-      CL Tagger v2.00 的词表涵盖画面内容、角色和作品等类别。整理 NSFW 图库时，可以用自动生成的标签分类浏览，用中英文关键词搜索，也可以组合包含与排除条件缩小范围。
-    </td>
-    <td width="50%" valign="top">
-      <strong>百万张图库的标签注入浏览</strong><br />
-      在百万张图片的测试图库中，注入标签后依然可以流畅浏览。按标签分类查看，或组合多个包含和排除条件，快速缩小找图范围。
-    </td>
-  </tr>
-</table>
-
----
-
-<a id="快速开始"></a>
+<a id="start"></a>
 
 ## 快速开始
 
-Windows 单文件安装器包含应用、DirectML 和加密模型。
+在 [GitHub Releases](https://github.com/luckily-lu/imTage/releases) 查看已发布的 Windows 安装包和校验文件。本文介绍 **v2.0.0**，下载时请核对版本号。
 
-1. **下载安装器**。从 [最新 Release](https://github.com/luckily-lu/imTage/releases/latest) 下载 `imTage-Setup-x64-v2.0.0.exe`（约 1.94 GiB）。同页提供 `SHA256SUMS.txt`。
-2. **自动部署与自检**。同意 **CL Tagger v2** 模型许可并选择安装路径后，安装器会解包并按 SHA-256 校验随附模型，安装随附的 DirectML，再执行一次 GPU 推理自检。
-3. **导入文件夹即看**：打开 `imTage`，点击「导入文件夹」选择你的本地图库目录即可开始使用。
-
-> [!TIP]
-> - **离线安装**。系统已有 WebView2 时可断网安装。缺少 WebView2 时，安装器会联网获取微软运行库。
-> - **无模型基础模式**：未配置 AI 模型时，图片导入、浏览、收藏、人工标签与回收站均可正常使用。
-
-| 运行环境 | 要求 / 说明 |
+| 环境 | 说明 |
 | --- | --- |
-| **操作系统** | Windows 10 / 11（64 位 x64） |
-| **界面运行库** | Microsoft Edge WebView2（Windows 11 默认自带，缺失时安装器自动补齐） |
-| **GPU 加速（推荐）** | 支持 Direct3D 12 的 AMD Radeon 或 NVIDIA GeForce 独显（源码/便携版亦支持 CUDA） |
-| **支持格式** | 静态 `PNG`、`JPEG`（`.jpg` / `.jpeg`） |
+| 系统 | Windows 10 / 11 x64，使用 WebView2。缺少运行库时，安装器会联网获取 |
+| 图片 | 静态 JPEG、PNG、WebP，每张最多 128 MiB、1 亿像素。部分在线动图可预览，不能保存为完整动图 |
+| 本地 AI | 安装器内含 DirectML 和 CL Tagger v2。接受模型许可后安装，推荐支持 Direct3D 12 的 AMD 或 NVIDIA 独显 |
 
----
+1. **打开本地图库。** 启动后默认进入本地模式。把文件夹拖进窗口，或在「设置 → 文件夹与导入」中选择文件夹。imTage 在原路径建立索引，无需复制原图。
+2. **试试在线搜索。** 首次进入在线模式时确认联网。在「设置 → 图源与筛选」选择站点、内容分级和 AI 作品偏好。图源可能包含成人内容（NSFW）。要复现演示，可只选「一般内容（全年龄）」，在 Safebooru 搜索 `no_humans starry_sky`。
+3. **把原图存进图库。** 点「保存到本地」，首次选择父目录。imTage 会在其中建立 `imTageOL`，按图源存放原图，保留作品信息和站点标签。下载成功后就能在本地查看，无需手动重扫。
+4. **补充 AI 标签。** `imTageOL` 默认关闭自动标注。在「设置 → AI 标签标注」找到这个文件夹，点「标注」。也可以在「文件夹与导入」开启自动标注。站点标签按人工标签处理，AI 推理在本机逐图进行，侧栏会显示置信度。
 
-<a id="ai-自动打标与硬件说明"></a>
+> 整理本地图库无需图源账号。未安装 AI 模型时，仍可浏览、收藏、编辑标签和使用回收站。
 
-## AI 自动打标与硬件说明
+<a id="accounts"></a>
 
-- **默认模型**：[CL Tagger v2 (`cella110n/cl_tagger_v2`, `v2_00`)](https://huggingface.co/cella110n/cl_tagger_v2)（`model.onnx`、`model.onnx.data`、`model_vocabulary.json`），搭配仓库内置中文词表 `imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv`。
-- **推理运行库**：独立 Rust Worker（`imtage-worker.exe`）驱动，默认使用 AMD / NVIDIA 共用的 DirectML（`directml-auto`），源码与便携运行亦支持 NVIDIA CUDA。
-- **独立模型许可**：CL Tagger v2 由 **cella110n** 独立授权，使用与分发遵循 [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md)。
+## 在线图源与账号
 
----
+**本地图库可以完全离线使用。** 安装好模型后，AI 打标也不需要联网。首次进入在线模式时，imTage 会先征求联网许可。
 
-<a id="常见问题"></a>
+| 图源 | 可以做什么 |
+| --- | --- |
+| Pixiv | 匿名查看公开日榜、周榜和月榜。登录后可看推荐、最新作品，搜索并浏览画师作品 |
+| Danbooru | 按标签搜索、浏览热门和排行，可选配用户名与 API 密钥 |
+| Yande.re | 浏览高清插画、标签搜索和排行 |
+| Safebooru | 浏览全年龄图片，查看最新作品和搜索标签 |
 
-## 使用边界与常见问题
+> [!IMPORTANT]
+> **登录 Pixiv 前请留意双向收藏同步。** 同意联网、启用 Pixiv 并登录后，即使停留在本地首页，imTage 也可能在后台同步。已有的本地 Pixiv 收藏可能被上传，新增的远端收藏默认为**公开**。取消收藏也可能同步到账号。配置保存目录后，账号的公开和非公开收藏都可能触发自动下载。
+>
+> 只想下载图片时，选「保存到本地」。爱心会保存并收藏，其他三个图源的收藏只保存在本地。
+
+图库索引、缩略图和 AI 推理在本机完成。在线浏览会向启用的图源发送搜索词和图片请求。个性化推荐可能从本地收藏偏好中选取英文标签，作为查询词发送给 Booru 站点。查询无需上传本地原图或文件路径。
+
+## 常用操作
+
+| 操作 | 快捷方式 |
+| --- | --- |
+| 搜索当前范围 / 刷新视图 | `Ctrl+F` / `Ctrl+R`。随机排序下刷新会重新打乱顺序 |
+| 多选 / 连选 | 双击进入多选，按住 `Shift` 连选 |
+| 翻页 / 跳到相邻作品 | `←` / `→` 翻页，`Ctrl+←` / `Ctrl+→` 按作品切换 |
+| 查看细节 | 滚轮围绕指针缩放，放大后拖动平移，双击切换适屏 |
+| 标签侧栏 / 显隐工具 | `M` / `H` |
+| 幻灯片 / 暂停或继续 | `F5` / 空格 |
+| 本地回收 / 撤销 | `Delete` / `Ctrl+Z`。移至 Windows 系统回收站会改变磁盘上的原文件 |
+
+<a id="faq"></a>
+
+## 常见问题
 
 <details>
-<summary><strong>支持哪些格式？会支持视频或云盘同步吗？</strong></summary>
+<summary>为什么有的作品只保存了部分页面？</summary>
 
-当前专注于本地静态图片（`PNG`、`JPEG`），不包含视频播放/转码、公网访问或云盘同步，确保核心浏览与本地检索足够轻量稳定。
+在「下载管理」查看任务。主动选页时，用「补齐未保存页」追加其余页面。下载失败时可以单独重试失败页，已入库的页面仍能打开。
 
 </details>
 
 <details>
-<summary><strong>导入后原图在资源管理器中被移动、替换或删除怎么办？</strong></summary>
+<summary>如何重扫、升级或备份图库？</summary>
 
-在磁盘上增删改文件后，打开「设置 → 图库与文件夹」，对相应文件夹选择「重新扫描」即可同步索引。导入了多个文件夹时，可以选择「全部重扫」。
-
-</details>
-
-<details>
-<summary><strong>覆盖升级新版本会丢失现有图库、收藏或人工标签吗？</strong></summary>
-
-不会。升级安装会自动预填原有目录，校验复用已下载的模型文件与中文词表，并完整保留图库数据、收藏记录与人工标签修正。
+在资源管理器里增删或移动图片后，前往「设置 → 文件夹与导入」重扫相应来源。升级时沿用原安装目录。备份前请完全退出程序和托盘主机，保存 `imTage-rust-data`、各来源的原图和整个 `imTageOL`，包括隐藏的 `.imtage`。重新导入完整的 `imTageOL` 可以离线重建作品分组、阅读位置和人工修正。
 
 </details>
 
 <details>
-<summary><strong>支持手机局域网看图吗？</strong></summary>
+<summary>可以从手机访问吗？</summary>
 
-Windows 主机已内置局域网 HTTPS 共享、UDP 发现与一次性配对码机制；Android 移动端客户端暂未构建，待后续版本规划实现。
+Windows 主机可在「存储与共享」中开启局域网 HTTPS 共享，并用一次性配对码授权设备。当前项目不提供 Android 安装包。
 
 </details>
 
----
+<a id="build"></a>
 
-<a id="路线图"></a>
-
-## 路线图与跨端状态
-
-- [x] **Windows x64 原生桌面端**：照片墙、两级中文标签工作区、纯黑看图器、增量重扫与双层回收站
-- [x] **单文件安装与跨厂商 GPU 推理**：CL Tagger v2 + DirectML（AMD / NVIDIA 独显自适应）+ 安装期自检
-- [x] **双通道存储架构**：`.pack` 缩略图归档 + 按需中高清封面 300 MB LRU 磁盘缓存
-- [ ] **Android 局域网客户端**：待后续重新规划构建与真机验收
-
----
-
-<a id="从源码构建"></a>
-
-## 架构与从源码构建
+## 从源码构建
 
 <details>
-<summary><strong>展开查看仓库结构与 PowerShell 构建命令（面向开发者）</strong></summary>
+<summary>Rust 工作区、Windows 构建命令与模型文件</summary>
 
-### 仓库结构
+[Rust 工作区](imTage-src/imTage-rust/)包含 WebView2 桌面端 `app`、在线图源与下载引擎 `online`、管理 SQLite 和缩略图包的 `host`、本地推理进程 `worker`，以及局域网客户端库 `client`。
 
-- `imTage-src/imTage-rust/`：Rust 工作区源码
-  - `app/`：Windows WebView2 桌面壳（内嵌前端资源）
-  - `host/`：SQLite 图库索引、`.pack` 缩略图存储、按需高清预览缓存与 HTTP/HTTPS 服务（见 [host/README.md](imTage-src/imTage-rust/host/README.md)）
-  - `worker/`：CL Tagger v2 ONNX Runtime（DirectML / CUDA）推理 Worker
-  - `client/`：局域网增量同步与离线缓存客户端库
-  - `package.ps1`：Windows / DirectML / Windows 安装器统一构建脚本
-- `imTage-assets/`：应用图标、v3 标签分类规则、标签别名及 CL Tagger v2 中文词表
-
-### 构建命令
-
-在已配置 Rust / MSVC 工具链的仓库根目录使用 PowerShell 7 执行：
+在配置好 Rust、MSVC 和 Windows SDK 的仓库根目录，用 PowerShell 7 按需运行以下命令。
 
 ```powershell
-# 构建 Windows x64 运行包
+# Windows x64 应用
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Windows
 
-# 构建 Windows x64 DirectML 组件（AMD / NVIDIA 共用）
+# AMD / NVIDIA 共用的 DirectML 便携版
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
 
-# 构建内置模型和 DirectML 的 Windows 安装器（需 Inno Setup 7.1.1 x64）
+# 带模型的安装器，需另备模型、原始许可和 Inno Setup 7.1.1 x64
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 ```
 
-完整构建产物默认输出至 `imTage-dist/`（已由 `.gitignore` 忽略）。更多细节见 [主机服务文档](imTage-src/imTage-rust/host/README.md) · [Windows 安装器与 DirectML 说明](imTage-src/imTage-rust/windows-installer/README.md)。
+产物默认写入 `imTage-dist/rust/`。便携版运行 AI 时，将 `model.onnx`、`model.onnx.data` 和 `model_vocabulary.json` 放入程序旁的 `models/cl/`。
+
+[主机接口](imTage-src/imTage-rust/host/README.md) · [安装器与 DirectML](imTage-src/imTage-rust/windows-installer/README.md) · [106,536 项中文标签词表](imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv)
 
 </details>
 
----
-
 ## 特别致谢
 
-本项目利用了 [cella110n](https://huggingface.co/cella110n) 训练的优秀标注模型 [CL Tagger v2](https://huggingface.co/cella110n/cl_tagger_v2)。如果没有此模型，这个应用是不可能实现的。在此我衷心感谢。
+[illuTag](https://github.com/YazawaSunrise/illuTag) 启发了 imTage 最初的图库设计，[PixOwO](https://github.com/Tumber-ZM/PixOwO) 则为在线浏览与本地保存的设计提供了灵感。衷心感谢这两个项目的作者。
 
-本项目最初受到 **[illuTag](https://github.com/YazawaSunrise/illuTag)** 的灵感启发构建，它提供很重要的想法与思路，在此非常的感谢。
+感谢 Kelvin Zhang 的 [Glisse](https://github.com/0kzh/glisse)。imTage 的液态玻璃界面、导航选中动效和开关交互参考并改编了该项目的设计与实现。
 
----
+感谢 [cella110n](https://huggingface.co/cella110n) 训练并授权使用 [CL Tagger v2](https://huggingface.co/cella110n/cl_tagger_v2)，让 imTage 能在本地为图片生成标签。
 
-## 开源协议
+## 许可与演示素材
 
-- **imTage 源代码** 采用 [MIT License](LICENSE) 开源许可（Copyright © 2026 luckily-lu）。
-- **CL Tagger v2.00** 模型由 [cella110n](https://huggingface.co/cella110n/cl_tagger_v2) 发布，适用 [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md)，经[作者特别授权](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2)随本项目的 Windows 安装器免费分发。安装器提供许可全文，明确同意后才解包和启用模型。
-- **ONNX Runtime DirectML** 等上游运行库适用各自的许可，随安装包提供声明文件。
+- imTage 源码采用 [MIT 许可](LICENSE)。Glisse 采用 MIT 许可，ONNX Runtime DirectML 等组件遵循各自的许可。
+- CL Tagger v2.00 遵循 [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md)，经[作者特别授权](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2)随 Windows 安装器免费分发。
+- 演示中的[星空列车](https://safebooru.org/index.php?page=post&s=view&id=4197114)和[暮色风景](https://safebooru.org/index.php?page=post&s=view&id=4197925)来自 Safebooru。画面中的作品归各自权利人所有。
