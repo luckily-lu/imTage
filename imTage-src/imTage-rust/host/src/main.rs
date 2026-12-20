@@ -3,6 +3,9 @@ mod artworks;
 mod browse;
 mod folder_summary;
 mod import;
+#[cfg(windows)]
+#[path = "../../large_jpeg.rs"]
+mod large_jpeg;
 mod missing_thumbs;
 #[cfg(feature = "model-consent")]
 #[path = "../../model_consent.rs"]
@@ -306,7 +309,7 @@ fn pair_device(host: &Host, body: &Value) -> Result<Value> {
     Ok(json!({"deviceId": id, "token": token}))
 }
 
-fn webp_response(bytes: Bytes, cacheable: bool) -> Result<Reply> {
+fn image_response(bytes: Bytes, mime: &'static str, cacheable: bool) -> Result<Reply> {
     let len = bytes.len();
     let cache_ctrl = if cacheable {
         "private, max-age=3600"
@@ -314,7 +317,7 @@ fn webp_response(bytes: Bytes, cacheable: bool) -> Result<Reply> {
         "private, no-store"
     };
     Ok(Response::builder()
-        .header("Content-Type", "image/webp")
+        .header("Content-Type", mime)
         .header("Content-Length", len)
         .header("Cache-Control", cache_ctrl)
         .body(
@@ -324,7 +327,8 @@ fn webp_response(bytes: Bytes, cacheable: bool) -> Result<Reply> {
         )?)
 }
 
-fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
+fn media(host: &Host, id: i64, kind: &str, query: &browse::Query) -> Result<Reply> {
+    let cacheable = query.get("v").is_some_and(|v| !v.is_empty() && v != "0");
     if kind == "preview" {
         let (path, expected_bytes, mtime, thumb_version): (String, u64, i64, i64) = host
             .read_db()?
@@ -334,19 +338,28 @@ fn media(host: &Host, id: i64, kind: &str, cacheable: bool) -> Result<Reply> {
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional()?
             .context("MEDIA_NOT_FOUND")?;
-        if let Ok(bytes) = host.preview_cache.get_or_build(
+        let detail = query.get("detail").is_some_and(|v| v == "1");
+        if detail {
+            let path = std::path::Path::new(&path);
+            ensure!(import::verified_source(path) && import::file_stamp(path)? == (expected_bytes as i64, mtime),
+                    "MEDIA_NOT_FOUND");
+        }
+        let preview = host.preview_cache.get_or_build(
             id,
             thumb_version,
             std::path::Path::new(&path),
             expected_bytes,
             mtime,
-        ) {
-            return webp_response(bytes, cacheable);
+        );
+        match preview {
+            Ok(bytes) => return image_response(bytes, "image/webp", cacheable),
+            Err(error) if detail => return Err(error),
+            Err(_) => {}
         }
     }
     if matches!(kind, "thumb" | "preview") {
         let webp = import::load_thumb(host, id).context("MEDIA_NOT_FOUND")?;
-        return webp_response(Bytes::from(webp), cacheable);
+        return image_response(Bytes::from(webp), "image/webp", cacheable);
     }
 
     let (path, format, expected_bytes, mtime): (String, String, u64, i64) = host
@@ -618,12 +631,15 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
                     .next()
                     .and_then(|v| v.parse::<i64>().ok())
                     .context("NOT_FOUND")?;
-                let cacheable = query.get("v").is_some_and(|v| !v.is_empty() && v != "0");
                 match (parts.next(), parts.next()) {
                     (None, None) if query.get("scope").is_some_and(|s|s=="page") => browse::detail_scope(host,id,true)?,
                     (None, None) => browse::detail(host, id)?,
+                    #[cfg(windows)]
+                    (Some("region"), None) if local => {
+                        return image_response(import::jpeg_region(host, id, &query)?.into(), "image/png", false);
+                    }
                     (Some(kind @ ("thumb" | "preview" | "original")), None) => {
-                        return media(host, id, kind, cacheable);
+                        return media(host, id, kind, &query);
                     }
                     _ => bail!("NOT_FOUND"),
                 }

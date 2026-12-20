@@ -40,7 +40,17 @@ pub fn tensor_into(path: &Path, tensor: &mut [f32]) -> Result<()> {
         let mut guard = cell.borrow_mut();
         let (bytes, rows) = &mut *guard;
         bytes.clear();
+        static LARGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let file = File::open(path).context("open image")?;
+        #[cfg(windows)]
+        let mut file = file;
+        #[cfg(windows)]
+        if let Some(header) = crate::large_jpeg::probe(&mut file)? {
+            let _slot = LARGE.lock().unwrap_or_else(|e| e.into_inner());
+            let image = crate::large_jpeg::Decoder::new(file, header)?.reduced()?;
+            bicubic_chw(&image.into_rgb8(), tensor, rows);
+            return Ok(());
+        }
         if let Ok(meta) = file.metadata() {
             let cap = meta.len().min(BYTE_LIMIT + 1) as usize;
             if bytes.capacity() < cap {
@@ -68,7 +78,6 @@ pub fn tensor_into(path: &Path, tensor: &mut [f32]) -> Result<()> {
             w > 0 && h > 0 && u64::from(w) * u64::from(h) <= PIXEL_LIMIT,
             "image_pixels_limit"
         );
-        static LARGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _budget = (u64::from(w)*u64::from(h)>40_000_000 || bytes.len()>32*1024*1024)
             .then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
         let orientation = decoder.orientation()?;

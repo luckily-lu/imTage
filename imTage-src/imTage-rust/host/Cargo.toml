@@ -34,5 +34,9 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 walkdir = "2"
 webp = {version = "0.3",default-features=false}
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Imaging", "Win32_System_Com"] }
+png = "0.18"
+
 [build-dependencies]
 cc = "1"

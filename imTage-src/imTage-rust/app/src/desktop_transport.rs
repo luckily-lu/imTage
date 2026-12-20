@@ -781,8 +781,9 @@ fn get(client: &LocalHost, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         if !kind.is_empty() {
             let limit = match kind {
                 "thumb" => 1024 * 1024,
-                "preview" => 4 * 1024 * 1024,
-                "original" => 128 * 1024 * 1024,
+                "preview" => 12 * 1024 * 1024,
+                "region" => 32 * 1024 * 1024,
+                "original" => 256 * 1024 * 1024,
                 _ => return error(StatusCode::NOT_FOUND, "未知照片资源"),
             };
             return match client.request_raw("GET", target, None, None, limit, DEFAULT_TIMEOUT) {
@@ -799,7 +800,7 @@ fn get(client: &LocalHost, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
                             .filter_map(|p| p.strip_prefix("v="))
                             .any(|v| !v.is_empty() && v != "0")
                     });
-                    let cache_ctrl = if versioned {
+                    let cache_ctrl = if versioned && kind != "region" {
                         "private, max-age=3600"
                     } else {
                         "private, no-store"

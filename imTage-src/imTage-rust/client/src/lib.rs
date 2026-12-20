@@ -181,7 +181,11 @@ impl Client {
     pub fn bytes(&self, path: &str) -> Result<Vec<u8>> {
         self.download(
             path,
-            128 * 1024 * 1024,
+            if path.split('?').next().is_some_and(|p| p.ends_with("/original")) {
+                256 * 1024 * 1024
+            } else {
+                128 * 1024 * 1024
+            },
             path.starts_with("/v1/photos/") && path.ends_with("/thumb"),
         )
     }

@@ -793,6 +793,10 @@ pub fn file_stamp(path: &Path) -> Result<(i64, i64)> {
 
 pub(crate) fn file_sha256(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
+    stream_sha256(&mut file)
+}
+
+fn stream_sha256(file: &mut File) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0_u8; 64 * 1024];
     loop {
@@ -939,10 +943,14 @@ pub fn decode_and_preview_from_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
-    let meta = path.metadata()?;
+    read_small(File::open(path)?)
+}
+
+fn read_small(file: File) -> Result<Vec<u8>> {
+    let meta = file.metadata()?;
     ensure!(meta.len() > 0 && meta.len() <= BYTE_LIMIT, "图片体积超过 128 MiB 上限");
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    File::open(path)?
+    file
         .take(BYTE_LIMIT + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
@@ -952,9 +960,140 @@ pub fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_and_thumb(path: &Path) -> Result<(u32, u32, &'static str, Vec<u8>)> {
-    let bytes = read_image_bytes(path)?;
-    decode_and_thumb_from_bytes(&bytes)
+// Small pictures retain the existing one-read hash/decode fast path. A
+// queued large JPEG holds only an open file and bounded header metadata.
+pub(crate) enum LocalInput {
+    Bytes(Vec<u8>),
+    #[cfg(windows)]
+    Jpeg(File, crate::large_jpeg::Header),
+}
+
+struct LocalThumb {
+    width: u32,
+    height: u32,
+    format: &'static str,
+    webp: Vec<u8>,
+    preview: Option<Vec<u8>>,
+}
+
+impl LocalInput {
+    pub fn open(file: File) -> Result<Self> {
+        #[cfg(windows)]
+        let mut file = file;
+        #[cfg(windows)]
+        if let Some(header) = crate::large_jpeg::probe(&mut file)? {
+            return Ok(Self::Jpeg(file, header));
+        }
+        Ok(Self::Bytes(read_small(file)?))
+    }
+
+    fn sha(&mut self) -> Result<String> {
+        match self {
+            Self::Bytes(bytes) => Ok(hex::encode(Sha256::digest(bytes))),
+            #[cfg(windows)]
+            Self::Jpeg(file, _) => {
+                let sha = stream_sha256(file)?;
+                file.rewind()?;
+                Ok(sha)
+            }
+        }
+    }
+
+    fn thumbnail(self, warm: bool) -> Result<LocalThumb> {
+        match self {
+            Self::Bytes(bytes) => {
+                let (width, height, format, webp) = decode_and_thumb_from_bytes(&bytes)?;
+                Ok(LocalThumb { width, height, format, webp, preview: None })
+            }
+            #[cfg(windows)]
+            Self::Jpeg(file, header) => {
+                let _budget = LARGE_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+                let (width, height) = header.dimensions();
+                let decoder = crate::large_jpeg::Decoder::new(file, header)?;
+                let image = decoder.reduced()?;
+                let (tw, th) = calc_waterfall_thumb_dims(width, height);
+                let thumb = image.thumbnail_exact(tw, th);
+                let webp = jpeg_webp(thumb, THUMB_QUALITY, &decoder.header.icc)?;
+                let preview = if warm { jpeg_webp(image, 90.0, &decoder.header.icc).ok() } else { None };
+                Ok(LocalThumb { width, height, format: "jpeg", webp, preview })
+            }
+        }
+    }
+
+    pub fn preview(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Bytes(bytes) => decode_and_preview_from_bytes(&bytes),
+            #[cfg(windows)]
+            Self::Jpeg(file, header) => {
+                let _budget = LARGE_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+                let decoder = crate::large_jpeg::Decoder::new(file, header)?;
+                jpeg_webp(decoder.reduced()?, 90.0, &decoder.header.icc)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn jpeg_webp(image: DynamicImage, quality: f32, icc: &[u8]) -> Result<Vec<u8>> {
+    let (w, h) = image.dimensions();
+    let webp = resize_and_encode_webp(image, w, h, quality)?;
+    if icc.is_empty() || webp.get(12..16) != Some(b"VP8 ") {
+        return Ok(webp);
+    }
+    // libwebp emits simple opaque VP8 here. Upgrade the container to VP8X
+    // so thumbnail, overview and PNG detail share the same colour space.
+    let mut output = Vec::with_capacity(webp.len() + icc.len() + 27);
+    output.extend_from_slice(&webp[..12]);
+    output.extend_from_slice(b"VP8X\x0a\0\0\0\x20\0\0\0");
+    output.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
+    output.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
+    output.extend_from_slice(b"ICCP");
+    output.extend_from_slice(&(icc.len() as u32).to_le_bytes());
+    output.extend_from_slice(icc);
+    if icc.len() % 2 == 1 { output.push(0); }
+    output.extend_from_slice(&webp[12..]);
+    let size = (output.len() - 8) as u32;
+    output[4..8].copy_from_slice(&size.to_le_bytes());
+    Ok(output)
+}
+
+// A single overscanned rectangle replaces many small reads for JPEGs
+// where WIC cannot seek directly to an arbitrary compressed scanline.
+#[cfg(windows)]
+pub fn jpeg_region(host: &Host, id: i64, query: &crate::browse::Query) -> Result<Vec<u8>> {
+    use crate::large_jpeg::{Decoder, probe};
+    static READER: Mutex<()> = Mutex::new(());
+    let param = |name: &str| -> Result<u32> {
+        query.get(name).and_then(|v| v.parse().ok()).context("缺少图块参数")
+    };
+    let (x, y, w, h, div) = (param("x")?, param("y")?, param("w")?, param("h")?, param("d")?);
+    let version = param("v")?;
+    let _slot = READER.lock().unwrap_or_else(|e| e.into_inner());
+    let (path, size, mtime, width, height): (String, i64, i64, u32, u32) = host.read_db()?
+        .prepare_cached("select path,bytes,mtime,width,height from photos where id=? and thumb_version=?
+                         and format='jpeg' and archived=0 and missing=0")?
+        .query_row(params![id, version], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .optional()?.context("MEDIA_NOT_FOUND")?;
+    let path = Path::new(&path);
+    ensure!(verified_source(path) && file_stamp(path)? == (size,mtime), "MEDIA_NOT_FOUND");
+    let mut file = File::open(path)?;
+    let header = probe(&mut file)?.context("此图片无需分区读取")?;
+    ensure!(header.dimensions() == (width,height), "MEDIA_NOT_FOUND");
+    let decoder = Decoder::new(file, header)?;
+    let region = decoder.region(div,x,y,w,h)?;
+    ensure!(file_stamp(path)? == (size,mtime), "MEDIA_NOT_FOUND");
+    // Do not recompress detail with a lossy codec. Carry the source RGB
+    // profile into the PNG so the browser can apply its colour management.
+    let mut info = png::Info::with_size(w,h);
+    info.color_type = png::ColorType::Rgb;
+    if !decoder.header.icc.is_empty() {
+        info.icc_profile = Some((&decoder.header.icc[..]).into());
+    }
+    let mut data = Vec::with_capacity(region.as_bytes().len()+65536);
+    let mut encoder = png::Encoder::with_info(&mut data, info)?;
+    encoder.set_compression(png::Compression::NoCompression);
+    encoder.write_header()?.write_image_data(region.as_bytes())?;
+    Ok(data)
 }
 
 pub fn valid_pack_record(file: &mut File, off: u64, len: u64) -> bool {
@@ -1199,7 +1338,7 @@ pub fn load_thumb(host: &Host, id: i64) -> Result<Vec<u8>> {
     let path = PathBuf::from(&path_str);
     ensure!(verified_source(&path), "MEDIA_NOT_FOUND");
     ensure!(file_stamp(&path)? == (bytes, mtime), "MEDIA_NOT_FOUND");
-    let (_, _, _, webp) = decode_and_thumb(&path)?;
+    let webp = LocalInput::open(File::open(&path)?)?.thumbnail(false)?.webp;
     ensure!(file_stamp(&path)? == (bytes, mtime), "MEDIA_NOT_FOUND");
 
     let mut db = host.db()?;
@@ -1404,6 +1543,7 @@ enum CommitItem {
         archived: i64,
         sha: String,
         webp: Vec<u8>,
+        preview: Option<Vec<u8>>,
     },
     Tier2 {
         cand_id: i64,
@@ -1428,6 +1568,7 @@ enum CommitItem {
         mtime: i64,
         sha: String,
         webp: Vec<u8>,
+        preview: Option<Vec<u8>>,
     },
     Error {
         path: Option<PathBuf>,
@@ -1466,20 +1607,22 @@ fn run_decode_worker(
                         webp: None,
                     });
                 }
-                let raw = read_image_bytes(&djob.path)?;
-                let (width, height, format, webp) = decode_and_thumb_from_bytes(&raw)?;
+                let mut input = LocalInput::open(File::open(&djob.path)?)?;
+                let unchanged = old.bytes == djob.bytes && old.mtime == djob.mtime;
+                let sha = (!unchanged || old.sha.is_empty()).then(|| input.sha()).transpose()?;
+                let LocalThumb { width, height, format, webp, preview } = input.thumbnail(!unchanged)?;
                 ensure!(
                     file_stamp(&djob.path)? == (djob.bytes, djob.mtime),
                     "生成缩略图期间原图已更改"
                 );
-                if old.bytes == djob.bytes && old.mtime == djob.mtime {
+                if unchanged {
                     return Ok(CommitItem::Unchanged {
                         id: old.id,
                         folder_rel: djob.folder_rel,
                         file_name: djob.file_name,
                         archived: old.archived,
                         cl_done: old.cl_done,
-                        sha: old.sha.is_empty().then(|| hex::encode(Sha256::digest(&raw))),
+                        sha,
                         webp: Some(webp),
                     });
                 }
@@ -1493,13 +1636,14 @@ fn run_decode_worker(
                     format,
                     mtime: djob.mtime,
                     archived: old.archived,
-                    sha: hex::encode(Sha256::digest(&raw)),
+                    sha: sha.context("缺少原图校验值")?,
+                    preview,
                     webp,
                 });
             }
 
-            let raw = read_image_bytes(&djob.path)?;
-            let sha = hex::encode(Sha256::digest(&raw));
+            let mut input = LocalInput::open(File::open(&djob.path)?)?;
+            let sha = input.sha()?;
             if has_arch.load(Ordering::Relaxed) {
                 let db = host.read_db()?;
                 let cands: Vec<(i64, String, Option<i64>, Option<i64>, Option<i64>, i64)> = db
@@ -1520,7 +1664,7 @@ fn run_decode_worker(
                 {
                     let (webp, rebuilt) = match try_read_existing_thumb(host, pack, off, len, tv) {
                         Some(bytes) => (bytes, false),
-                        None => (decode_and_thumb_from_bytes(&raw)?.3, true),
+                        None => (input.thumbnail(false)?.webp, true),
                     };
                     ensure!(
                         file_stamp(&djob.path)? == (djob.bytes, djob.mtime),
@@ -1541,7 +1685,7 @@ fn run_decode_worker(
                 }
             }
 
-            let (width, height, format, webp) = decode_and_thumb_from_bytes(&raw)?;
+            let LocalThumb { width, height, format, webp, preview } = input.thumbnail(true)?;
             ensure!(
                 file_stamp(&djob.path)? == (djob.bytes, djob.mtime),
                 "生成缩略图期间原图已更改"
@@ -1557,6 +1701,7 @@ fn run_decode_worker(
                 mtime: djob.mtime,
                 sha,
                 webp,
+                preview,
             })
         })();
         match res {
@@ -1880,6 +2025,7 @@ fn scan(
 
             let mut existing_err_count: Option<i64> = None;
             let mut skipped_ids: Vec<i64> = Vec::new();
+            let mut previews = Vec::new();
 
             for (index, item) in items.into_iter().enumerate() {
                 match item {
@@ -1933,6 +2079,7 @@ fn scan(
                         mtime,
                         archived,
                         sha,
+                        preview,
                         ..
                     } => {
                         let (pack, offset, len) = next_thumb()?;
@@ -1954,6 +2101,9 @@ fn scan(
                         if let (Some(old_s), Some(new_s)) =
                             (old_state, stats::load_photo_state(&tx, id)?)
                         {
+                            if let Some(data) = preview {
+                                previews.push((id, new_s.thumb_version, bytes, mtime, data));
+                            }
                             deferred.edit_folder(Some(&old_s), Some(&new_s));
                             if new_s.is_visible() {
                                 let new_eff = stats::load_effective_photo_tags(&tx, id)?;
@@ -2030,6 +2180,7 @@ fn scan(
                         format,
                         mtime,
                         sha,
+                        preview,
                         ..
                     } => {
                         let (pack, offset, len) = next_thumb()?;
@@ -2055,6 +2206,9 @@ fn scan(
                             len,
                             CURRENT_THUMB_SPEC,
                         ])?;
+                        if let Some(data) = preview {
+                            previews.push((tx.last_insert_rowid(), 1, bytes, mtime, data));
+                        }
                         deferred.add_fresh(folder_id);
                         any_visible_change = true;
                         any_needs_tag = true;
@@ -2109,6 +2263,9 @@ fn scan(
             };
             tx.commit()?;
             drop(db);
+            for (id, version, bytes, mtime, data) in previews {
+                host.preview_cache.seed(id, version, bytes as u64, mtime, data);
+            }
             if let Some(r) = new_rev {
                 host.note_change(r, true, true);
             }

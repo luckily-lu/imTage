@@ -170,6 +170,17 @@ html.win-frameless:not([data-fullscreen="true"]) #viewer .av-win-drag-strip:acti
 #viewer .av-frame.is-animating {
   will-change: transform, opacity;
 }
+#viewer .av-frame.av-overview { object-fit: fill; }
+#viewer .av-region {
+  position: absolute;
+  left: 0;
+  top: 0;
+  max-width: none;
+  max-height: none;
+  pointer-events: none;
+  transform-origin: 0 0;
+  will-change: transform;
+}
 #viewer .av-frame.av-frame-rounded {
   border-radius: var(--av-frame-rad, 10px);
   box-shadow: 0 28px 80px -18px rgb(0 0 0 / .64);

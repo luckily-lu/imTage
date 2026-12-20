@@ -93,7 +93,7 @@ Choose one **v2.0.1** installer from [GitHub Releases](https://github.com/luckil
 | Requirement | Details |
 | --- | --- |
 | System | Windows 10 or 11, x64. Setup downloads WebView2 if it is missing. |
-| Images | Static JPEG, PNG and WebP, up to 128 MiB and 100 megapixels per image. Some animations can be previewed online. Saving the full animation is unsupported. |
+| Images | The v2.0.1 installers support static JPEG, PNG and WebP up to 128 MiB and 100 megapixels per image. Windows builds from current source raise the limits for local baseline JPEG imports to 256 MiB and 300 megapixels. Limits for other formats and online saves are unchanged. Some animations can be previewed online. Saving the full animation is unsupported. |
 | Local AI | Both installers include DirectML. Automatic tagging requires CL Tagger v2.00. We recommend an AMD or NVIDIA discrete GPU with Direct3D 12 support. |
 
 1. **Open a local library.** imTage starts in Local mode. Drag a folder into the window or select one under Settings → Folders & Import (文件夹与导入). imTage indexes your originals in place.

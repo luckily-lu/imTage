@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock, RwLock},
     time::UNIX_EPOCH,
@@ -41,6 +40,9 @@ fn modified_ns(meta: &fs::Metadata) -> u128 {
 
 fn cache_key(photo_id: i64, thumb_version: i64, expected_bytes: u64, expected_mtime: i64) -> String {
     let mut hasher = Sha256::new();
+    if expected_bytes > 32 * 1024 * 1024 {
+        hasher.update(b"large-overview-v1");
+    }
     hasher.update(expected_mtime.to_le_bytes());
     hasher.update(expected_bytes.to_le_bytes());
     let digest = hasher.finalize();
@@ -399,6 +401,11 @@ impl PreviewCache {
         }
     }
 
+    pub fn seed(&self, id: i64, version: i64, bytes: u64, mtime: i64, data: Vec<u8>) {
+        let _guard = self.maintenance.read().unwrap_or_else(|e| e.into_inner());
+        self.store_cached(id, &cache_key(id, version, bytes, mtime), &Bytes::from(data));
+    }
+
     pub fn get_or_build(
         &self,
         photo_id: i64,
@@ -423,7 +430,7 @@ impl PreviewCache {
             }
 
             ensure!(crate::import::verified_source(source_path), "MEDIA_NOT_FOUND");
-            let mut file = File::open(source_path).context("MEDIA_NOT_FOUND")?;
+            let file = File::open(source_path).context("MEDIA_NOT_FOUND")?;
             let meta = file.metadata()?;
             ensure!(
                 meta.len() == expected_bytes
@@ -432,9 +439,7 @@ impl PreviewCache {
                         == expected_mtime,
                 "MEDIA_NOT_FOUND"
             );
-            let mut raw = Vec::with_capacity(expected_bytes as usize);
-            file.read_to_end(&mut raw)?;
-            let webp = Bytes::from(crate::import::decode_and_preview_from_bytes(&raw)?);
+            let webp = Bytes::from(crate::import::LocalInput::open(file)?.preview()?);
             ensure!(valid_webp_bytes(&webp), "PREVIEW_INVALID_WEBP");
             self.store_cached(photo_id, &key, &webp);
             Ok(webp)
@@ -599,7 +604,17 @@ mod tests {
         assert!(valid_webp_bytes(&first));
         let (pw, ph) = decode_webp_dims(&first);
         assert!(pw > 0 && ph > 0);
-        assert!(pw.min(ph) <= 512 && pw.max(ph) <= 1536);
+        #[cfg(windows)]
+        let overview = crate::large_jpeg::probe(&mut File::open(&path).unwrap())
+            .unwrap()
+            .map(|h| h.dimensions());
+        #[cfg(not(windows))]
+        let overview: Option<(u32, u32)> = None;
+        if let Some((w, h)) = overview {
+            assert_eq!((pw, ph), (w.div_ceil(8), h.div_ceil(8)));
+        } else {
+            assert!(pw.min(ph) <= 512 && pw.max(ph) <= 1536);
+        }
 
         let second = cache.get_or_build(999, 1, &path, meta.len(), mtime).unwrap();
         assert_eq!(first, second);

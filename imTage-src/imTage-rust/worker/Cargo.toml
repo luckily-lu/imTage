@@ -19,4 +19,4 @@ sha2 = "0.10"
 onnx-protobuf = "0.2.3"
 # The generated ONNX bindings require this exact rust-protobuf runtime.
 protobuf = "=3.4.0"
-windows = { version = "0.62.2", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_System_LibraryLoader"] }
+windows = { version = "0.62.2", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_System_LibraryLoader", "Win32_Graphics_Imaging", "Win32_System_Com"] }

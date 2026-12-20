@@ -4,6 +4,9 @@
 mod directml;
 #[cfg(windows)]
 mod directml_graph;
+#[cfg(windows)]
+#[path = "../../large_jpeg.rs"]
+mod large_jpeg;
 mod preprocess;
 mod tags;
 

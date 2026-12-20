@@ -1175,6 +1175,7 @@ dependencies = [
  "hyper-util",
  "image",
  "memchr",
+ "png",
  "rand 0.9.5",
  "rcgen",
  "rusqlite",
@@ -1187,6 +1188,7 @@ dependencies = [
  "tokio-util",
  "walkdir",
  "webp",
+ "windows",
 ]
 
 [[package]]

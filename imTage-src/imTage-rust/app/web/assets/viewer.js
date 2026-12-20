@@ -101,6 +101,8 @@
     const details = new WeakMap();
     const IMAGE_CACHE_MAX = 12;
     const large = p => p && (p.bytes > 32 * 1024 * 1024 || p.w * p.h > 40e6);
+    const useRegions = item => window.ipc && large(item) && item.format === "jpeg" &&
+      item.w > 0 && item.h > 0 && item.previewSrc && !item.hd && item.originalSrc?.startsWith("/v1/photos/");
     const workKey = p => p?.workKey || (p?.workId ? "local-" + p.workId : p?.id);
     const sameWork = (p, q) => workKey(p) === workKey(q);
 
@@ -192,7 +194,9 @@
         entryTask.promise = (async () => {
           let blobUrl = null;
           try {
-            const response = await fetch(item.originalSrc, { signal: ctrl.signal, priority });
+            const regions = Boolean(useRegions(item));
+            const url = regions ? item.previewSrc + "&detail=1" : item.originalSrc;
+            const response = await fetch(url, { signal: ctrl.signal, priority });
             if (!response.ok) {
               const problem = response.status === 404 ? "原图丢失" : (await response.json().catch(() => null))?.error || "暂时无法读取原图";
               throw Object.assign(new Error(problem), { problem });
@@ -208,7 +212,10 @@
             if (ctrl.signal.aborted || currentSession !== session) {
               throw Object.assign(new Error("Aborted"), { name: "AbortError" });
             }
-            const entry = { key, blobUrl, src: blobUrl, img: probe, w: probe.naturalWidth, h: probe.naturalHeight, bytes: item.bytes };
+            // A region-backed frame keeps the original coordinate system.
+            // Never let the fit preview change the 1:1 scale or pan bounds.
+            const entry = { key, blobUrl, src: blobUrl, img: probe, regions, bytes: item.bytes,
+              w: regions ? item.w : probe.naturalWidth, h: regions ? item.h : probe.naturalHeight };
             touchImageCache(key, entry);
             return entry;
           } catch (err) {
@@ -1030,6 +1037,7 @@
       panelChromeRo?.disconnect();
       scrollSoften?.destroy();
       capCapsule?.stop?.();
+      clearRegions();
       releaseOriginals(true);
       if (window.AlbumPopover.isOpen(dialog)) window.AlbumPopover.close(false);
       panelConfirmClose?.();
@@ -1200,13 +1208,151 @@
       }
     }
 
+    // Keep the fit preview behind the detail layer at all times. Each
+    // region is decoded once and only its compositor transform moves.
+    let detail = null, detailJob = null, detailTimer = 0;
+    function clearRegions() {
+      clearTimeout(detailTimer); detailTimer = 0;
+      if (detailJob) {
+        // Removing src does not stop a native JPEG scan. Keep its slot
+        // until it finishes so rapid page turns cannot queue old scans.
+        detailJob.cancelled = true;
+        if (leaving || currentSession !== session) detailJob.loading?.removeAttribute("src");
+      }
+      releaseParts(detail);
+      detail = null;
+    }
+
+    function releaseParts(layer) {
+      if (!layer) return;
+      for (const {img} of layer.parts) {
+        img.remove();
+        img.removeAttribute("src");
+      }
+      layer.parts.length = 0;
+    }
+
+    function positionRegions(settled) {
+      if (!detail) return;
+      const scale = cam.s * detail.d, dpr = window.devicePixelRatio || 1;
+      const align = v => settled && Math.abs(cam.s * dpr - 1) < 0.0001 ? Math.round(v * dpr) / dpr : v;
+      const left = align(cam.x - imageWidth * cam.s / 2);
+      const top = align(cam.y - imageHeight * cam.s / 2);
+      for (const {img, x, y} of detail.parts) {
+        img.style.transform = `translate3d(${left + x * scale}px,${top + y * scale}px,0) scale(${scale})`;
+      }
+    }
+
+    function regionPlan() {
+      // During a spring, fetch the final viewport, not every intermediate
+      // scale. Direct pointer pans follow the live camera instead.
+      const s = cam.running ? cam.ts : cam.s;
+      const cx = cam.running ? cam.tx : cam.x, cy = cam.running ? cam.ty : cam.y;
+      const density = s * (window.devicePixelRatio || 1);
+      if (density <= frame.naturalWidth / imageWidth * 1.005) return null;
+      const d = density <= .125 ? 8 : density <= .25 ? 4 : density <= .5 ? 2 : 1;
+      const scale = s * d;
+      const sw = Math.ceil(imageWidth / d), sh = Math.ceil(imageHeight / d);
+      const l = (imageWidth * s / 2 - cx) / scale;
+      const t = (imageHeight * s / 2 - cy) / scale;
+      const x0 = Math.max(0, Math.floor(l)), y0 = Math.max(0, Math.floor(t));
+      const x1 = Math.min(sw, Math.ceil(l + vw / scale)), y1 = Math.min(sh, Math.ceil(t + vh / scale));
+      if (x1 <= x0 || y1 <= y0) return null;
+      if (detail?.d === d && detail.x <= x0 && detail.y <= y0 && detail.right >= x1 && detail.bottom >= y1)
+        return detail;
+      // Spend spare pixels on overscan, never on a full-size offscreen canvas.
+      const width = x1 - x0, height = y1 - y0;
+      const spare = Math.sqrt((width - height) ** 2 + 4 * 3_600_000) - width - height;
+      const margin = bound(Math.floor(spare / 4), 0, 256);
+      return { d, x: Math.max(0, x0 - margin), y: Math.max(0, y0 - margin),
+        right: Math.min(sw, x1 + margin), bottom: Math.min(sh, y1 + margin), parts: [] };
+    }
+
+    async function refreshRegions() {
+      detailTimer = 0;
+      if (!frame?._regions || leaving || currentSession !== session || detailJob) return;
+      const next = regionPlan();
+      if (!next) { clearRegions(); return; }
+      if (next === detail) return;
+      // Let a page turn settle before asking for full-resolution detail.
+      const wait = lastTurnAt + 165 - performance.now();
+      if (lastTurnAt && wait > 0) {
+        detailTimer = setTimeout(refreshRegions, Math.ceil(wait));
+        return;
+      }
+      const owner = frame;
+      const job = detailJob = { cancelled: false };
+      const width = next.right - next.x, height = next.bottom - next.y;
+      // Match MAX_REGION_PIXELS. A 4K viewport at 1:1 needs a single
+      // JPEG scan. For larger crops keep only one strip in flight.
+      const rows = Math.max(1, Math.floor(9_000_000 / width));
+      const relevant = target => target.d === next.d && target.x < next.right && target.y < next.bottom &&
+        target.right > next.x && target.bottom > next.y;
+      try {
+        for (let y = next.y; y < next.bottom; y += rows) {
+          const h = Math.min(rows, next.bottom - y);
+          const img = job.loading = new Image();
+          img.className = "av-region";
+          img.alt = ""; img.draggable = false; img.decoding = "async";
+          img.src = owner._regions + `&d=${next.d}&x=${next.x}&y=${y}&w=${width}&h=${h}`;
+          await decodeImageElement(img);
+          if (job.cancelled || frame !== owner || leaving) return;
+          if (img.naturalWidth !== width || img.naturalHeight !== h) throw new Error("region_size");
+          next.parts.push({img, x: next.x, y});
+          // A zoom can make a whole set of strips obsolete. Check before
+          // starting another potentially expensive scan of the same JPEG.
+          if (y + h < next.bottom) {
+            const target = regionPlan();
+            if (!target || target === detail) return;
+            if (!relevant(target)) {
+              detailTimer = setTimeout(refreshRegions, 45);
+              return;
+            }
+          }
+        }
+        const current = regionPlan();
+        if (!current || current === detail) return;
+        if (relevant(current)) {
+          releaseParts(detail);
+          detail = next;
+          positionRegions(!cam.running && !drag);
+          for (const part of detail.parts) stage.insertBefore(part.img, error);
+        }
+        if (regionPlan() !== detail) detailTimer = setTimeout(refreshRegions, 45);
+      } catch {
+        if (!job.cancelled && frame === owner && !leaving) report("无法读取原图细节，暂时显示预览图");
+      } finally {
+        if (next !== detail) releaseParts(next);
+        if (detailJob === job) detailJob = null;
+        if (job.cancelled && !leaving && currentSession === session && frame?._regions) {
+          job.loading?.removeAttribute("src");
+          detailTimer = setTimeout(refreshRegions, 0);
+        }
+      }
+    }
+
+    function paintRegions(settled) {
+      if (Math.max(cam.s, cam.running ? cam.ts : 0) * (window.devicePixelRatio || 1) <= frame.naturalWidth / imageWidth * 1.005) {
+        clearRegions();
+        return;
+      }
+      positionRegions(settled);
+      if (detailJob) return;
+      if (settled) {
+        clearTimeout(detailTimer);
+        detailTimer = setTimeout(refreshRegions, 0);
+      } else if (!cam.running && !detailTimer) {
+        detailTimer = setTimeout(refreshRegions, 110);
+      }
+    }
+
     function setupFrameBase(el, scale = fitAbs()) {
       if (!el || !imageWidth || !imageHeight) return;
       // A thumbnail may be a square crop of a portrait, or even a different
       // page of a work. The camera tracks the requested work, but the bitmap
       // always uses its own aspect ratio inside that projected rectangle.
-      const w = el.naturalWidth || el.videoWidth || imageWidth;
-      const h = el.naturalHeight || el.videoHeight || imageHeight;
+      const w = el._regions ? imageWidth : el.naturalWidth || el.videoWidth || imageWidth;
+      const h = el._regions ? imageHeight : el.naturalHeight || el.videoHeight || imageHeight;
       const actual = Math.min(imageWidth / w, imageHeight / h) * scale;
       frameBaseW = w * actual;
       frameBaseH = h * actual;
@@ -1219,6 +1365,7 @@
     // at crisp 1:1 native pixel resolution instead of upscaling a small fit-sized GPU texture!
     function bakeFrameResolution() {
       if (!frame || !imageWidth || !imageHeight || !cam.s) return;
+      if (frame._regions) return;
       if (animation && animation.playState === "running") return;
       const dpr = window.devicePixelRatio || 1;
       const dispW = imageWidth * cam.s;
@@ -1248,6 +1395,7 @@
       }
       stage.classList.toggle("av-zoomed", ready);
       frame.classList.toggle("is-animating", !settled);
+      if (frame._regions) paintRegions(settled);
     }
 
     function stopCamera() {
@@ -1308,6 +1456,10 @@
       const [k, c] = wz(omega, zeta);
       cam.k = k; cam.c = c;
       cam.running = true;
+      if (frame._regions && !detailJob) {
+        clearTimeout(detailTimer);
+        detailTimer = setTimeout(refreshRegions, 85);
+      }
       if (!cam.raf) {
         cam.last = performance.now();
         cam.raf = requestAnimationFrame(stepCameraFrame);
@@ -2153,6 +2305,7 @@
 
     function detachFrame(el) {
       if (!el) return;
+      if (el === frame && el._regions) clearRegions();
       cancelElementAnimations(el);
       if (el._stopMotion) { try { el._stopMotion(); } catch {} el._stopMotion = null; }
       if (el.tagName === "VIDEO") { try { el.pause(); el.removeAttribute("src"); el.load(); } catch {} }
@@ -2168,6 +2321,7 @@
     }
 
     function swapFrame(nextImg, preserveOutgoing) {
+      clearRegions();
       if (preserveOutgoing && frame && frame !== nextImg && frame.isConnected && !reducedMotion()) {
         // Keep at most ONE outgoing frame so rapid switching never piles up ghosts!
         outgoingAnim?.cancel(); outgoingAnim = null;
@@ -2441,6 +2595,7 @@
           decodedImg.style.height = frameBaseH.toFixed(2) + "px";
           stage.insertBefore(decodedImg, error);
           frame = decodedImg;
+          if (decodedImg._regions) setupFrameBase(decodedImg);
           paintCamera(!cam.running);
           maybeAutoUpgrade();
           if (reducedMotion() || !decodedImg.animate) { if (old !== frame) detachFrame(old); flushDeferredRevokes(); return; }
@@ -2525,6 +2680,10 @@
 
       function commitSuccess(entry, decodedImg, activeItem = item) {
         if (committed || token !== request || currentSession !== session) return;
+        if (entry.regions) {
+          decodedImg._regions = activeItem.originalSrc.replace("/original?", "/region?");
+          decodedImg.classList.add("av-overview");
+        }
         committed = true; clearTimeout(draftTimer); consecutivePlayErrors = 0;
         const positionInResults = pendingTarget; pendingTarget = null;
 
@@ -2661,7 +2820,7 @@
         return;
       }
 
-      if (!fromTile && item.originalSrc) {
+      if (!fromTile && item.originalSrc && !useRegions(item)) {
         // Swift 35ms draft fallback keeps rapid continuous flipping instant even on uncached large PNGs
         draftTimer = setTimeout(() => {
           if (committed || token !== request || currentSession !== session) return;
@@ -2879,6 +3038,7 @@
         return;
       }
       leaving = true;
+      clearRegions();
       sourceCard?.classList.remove("av-lifted");
       stopCamera();
       clearTimeout(timer); clearTimeout(clickTimer); clearTimeout(hideTimer);
