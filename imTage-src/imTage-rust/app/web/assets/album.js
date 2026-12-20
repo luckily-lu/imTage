@@ -118,12 +118,13 @@
   const sbEl = $("wall-scrollbar"), sbThumb = sbEl?.querySelector(".wall-sb-thumb");
   let syncWallScrollbar = () => {}, pingSbActive = () => {};
   if (sbEl && sbThumb) {
-    let sbIdle = 0, sbDrag = null;
+    let sbIdle = 0, sbDrag = null, cachedTrackH = 0;
     const metrics = () => {
-      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-      const trackH = sbEl.clientHeight;
+      const sH = scroller.clientHeight;
+      const maxScroll = Math.max(0, scroller.scrollHeight - sH);
+      const trackH = cachedTrackH || sbEl.clientHeight;
       if (maxScroll <= 6 || trackH <= 0) return null;
-      const thumbH = Math.max(36, Math.min(trackH, Math.round(trackH * (scroller.clientHeight / scroller.scrollHeight))));
+      const thumbH = Math.max(36, Math.min(trackH, Math.round(trackH * (sH / scroller.scrollHeight))));
       const travel = Math.max(0, trackH - thumbH);
       const thumbY = travel ? Math.round((scroller.scrollTop / maxScroll) * travel) : 0;
       return {maxScroll, trackH, thumbH, travel, thumbY};
@@ -176,8 +177,12 @@
       if (!dy) return;
       e.preventDefault(); scroller.scrollTop += dy;
     }, {passive:false});
-    window.addEventListener("resize", syncWallScrollbar);
-    const sbObs = new ResizeObserver(syncWallScrollbar);
+    const updateSbMetrics = () => {
+      cachedTrackH = sbEl.clientHeight;
+      syncWallScrollbar();
+    };
+    window.addEventListener("resize", updateSbMetrics);
+    const sbObs = new ResizeObserver(updateSbMetrics);
     sbObs.observe(scroller); sbObs.observe(wall);
     const sec = $("section-body"); if (sec) sbObs.observe(sec);
   }
@@ -273,9 +278,12 @@
   const isFavorite = p => p.favorite;
   const isInlineTagPhotos = () => Boolean(state.page === "tags" && (state.include.length > 0 || state.exclude.length > 0 || !!state.tag));
 
+  let wallScrollVel = 0;
+  const wallScrollTmp = { value: 0, velocity: 0 };
   function stopWallScroll() {
     if (wallScrollRaf) { cancelAnimationFrame(wallScrollRaf); wallScrollRaf = 0; }
     wallScrollLastTs = 0;
+    wallScrollVel = 0;
   }
   function scrollWall(dir, isRepeat = false) {
     const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
@@ -288,9 +296,23 @@
     const tick = ts => {
       const dt = wallScrollLastTs ? clamp((ts - wallScrollLastTs) / 1000, 0.001, 0.05) : 0.016;
       wallScrollLastTs = ts;
-      const cur = scroller.scrollTop, diff = wallScrollTarget - cur;
-      if (Math.abs(diff) < 0.8) { scroller.scrollTop = wallScrollTarget; wallScrollRaf = 0; wallScrollLastTs = 0; return; }
-      scroller.scrollTop = cur + diff * (1 - Math.exp(-13 * dt));
+      const cur = scroller.scrollTop;
+      if (window.Glisse?.stepSpring) {
+        window.Glisse.stepSpring(cur, wallScrollVel, wallScrollTarget, 320, 32, dt, wallScrollTmp);
+        scroller.scrollTop = wallScrollTmp.value;
+        wallScrollVel = wallScrollTmp.velocity;
+        if (Math.abs(wallScrollTarget - wallScrollTmp.value) < 0.8 && Math.abs(wallScrollVel) < 5) {
+          scroller.scrollTop = wallScrollTarget;
+          wallScrollRaf = 0;
+          wallScrollLastTs = 0;
+          wallScrollVel = 0;
+          return;
+        }
+      } else {
+        const diff = wallScrollTarget - cur;
+        if (Math.abs(diff) < 0.8) { scroller.scrollTop = wallScrollTarget; wallScrollRaf = 0; wallScrollLastTs = 0; wallScrollVel = 0; return; }
+        scroller.scrollTop = cur + diff * (1 - Math.exp(-13 * dt));
+      }
       wallScrollRaf = requestAnimationFrame(tick);
     };
     wallScrollRaf = requestAnimationFrame(tick);
@@ -978,6 +1000,7 @@
     if (e.detail === 0) { openViewer(photo); return; }
     // Immediate cancellable tactile tap feedback while disambiguating double-click selection
     b.classList.add("is-tap-pending");
+    AlbumViewer.prepare(b);
     pendingTapTile = b;
     previewTimer = setTimeout(() => {
       previewTimer = 0;
@@ -1500,20 +1523,23 @@
   }
 
   function syncTileSelection(b, p) {
-    const workLabel=p.workId ? [p.total>1?p.savedCount+"/"+p.total:"",p.partialFavorite?"部分收藏":""].filter(Boolean).join(" · ") : "";
-    if (workLabel) b.dataset.work=workLabel; else delete b.dataset.work;
-    const isMulti = Boolean(p.workId && p.total > 1);
-    b.classList.toggle("is-local-stack", isMulti);
-    b.classList.toggle("is-stack-deep", Boolean(p.workId && p.total >= 3));
-    if (isMulti) {
-      attachLocalStackChrome(b);
-      if (b._layoutBox?.stackMetrics) AlbumStack.applyGeometry(b, b._layoutBox.imageH, b._layoutBox.stackMetrics);
-      syncLocalStackArt(b, p);
-    } else if (b._stack) {
-      removeLocalStackChrome(b);
-    }
     const mode = state.selectMode, selected = mode && state.selected.has(p.id);
-    if (b._selectMode === mode && b._selected === selected && b.dataset.title === p.title) return;
+    if (b._selectMode === mode && b._selected === selected && b._photoForStack === p) return;
+    if (b._photoForStack !== p) {
+      b._photoForStack = p;
+      const workLabel = p.workId ? [p.total > 1 ? p.savedCount + "/" + p.total : "", p.partialFavorite ? "部分收藏" : ""].filter(Boolean).join(" · ") : "";
+      if (workLabel) b.dataset.work = workLabel; else delete b.dataset.work;
+      const isMulti = Boolean(p.workId && p.total > 1);
+      b.classList.toggle("is-local-stack", isMulti);
+      b.classList.toggle("is-stack-deep", Boolean(p.workId && p.total >= 3));
+      if (isMulti) {
+        attachLocalStackChrome(b);
+        if (b._layoutBox?.stackMetrics) AlbumStack.applyGeometry(b, b._layoutBox.imageH, b._layoutBox.stackMetrics);
+        syncLocalStackArt(b, p);
+      } else if (b._stack) {
+        removeLocalStackChrome(b);
+      }
+    }
     b._selectMode = mode; b._selected = selected; b.dataset.title = p.title;
     if (mode) b.setAttribute("aria-pressed", String(selected));
     else b.removeAttribute("aria-pressed");
@@ -1566,8 +1592,9 @@
 
   function syncVisibleTiles(allowPool = true, scrolling = false) {
     if (!isGrid() || wall.hidden) return;
-    const wallTop = wall.offsetTop, viewTop = Math.max(0, scroller.scrollTop - wallTop), viewBot = viewTop + scroller.clientHeight;
-    const buffer = Math.max(900, scroller.clientHeight * 1.5);
+    const sH = scroller.clientHeight;
+    const wallTop = wall.offsetTop, viewTop = Math.max(0, scroller.scrollTop - wallTop), viewBot = viewTop + sH;
+    const buffer = Math.max(900, sH * 1.5);
     const minY = Math.max(0, viewTop - buffer), maxY = viewBot + buffer;
     const inBuffer = box => box.y <= maxY && box.y + box.h >= minY;
     for (const [id, b] of tiles) {
@@ -1627,7 +1654,9 @@
         anims.push([b, `translate(${a.left - z.left}px,${a.top - z.top}px) scale(${a.width / z.width},${a.height / z.height})`]);
       }
       for (const [b, from] of anims) {
-        b.animate([{transform:from}, {transform:"none"}], {duration:440, easing:"cubic-bezier(.16, .84, .32, 1)"});
+        b.classList.add("is-flip-moving");
+        b.animate([{transform:from}, {transform:"none"}], {duration:440, easing:"cubic-bezier(.16, .84, .32, 1)"})
+          .finished.then(() => b.classList.remove("is-flip-moving"), () => b.classList.remove("is-flip-moving"));
       }
     }
     syncWallScrollbar();
@@ -1827,9 +1856,15 @@
         wallLoadingTimer = setTimeout(() => {
           const cur = live.current();
           if (cur === scope && cur.loading && !cur.rows.length && $("empty").hidden) {
-            const box = $("empty"); box.replaceChildren(el("strong", "", "正在读取图库…")); box.hidden = false;
+            const box = $("empty");
+            const pill = el("div", "boot-loading-pill");
+            const dot = el("span", "boot-loading-dot");
+            dot.setAttribute("aria-hidden", "true");
+            pill.append(dot, el("span", "", "正在准备图库…"));
+            box.replaceChildren(pill);
+            box.hidden = false;
           }
-        }, 220);
+        }, 340);
       } else {
         clearTimeout(wallLoadingTimer); clearTimeout(emptyDelayTimer); emptyDelayToken++;
         wall.classList.remove("is-updating");
@@ -1911,7 +1946,9 @@
   function openSettings(initialTab) {
     cancelPendingPreview(); closeQuickFilter(); cancelWallTransition();
     const trigger = $("settings-button"), bounds = scroller.getBoundingClientRect();
-    const anchor = scroller.scrollTop > 0 && document.elementFromPoint(bounds.left + bounds.width * .4, bounds.top + bounds.height * .45)?.closest(".tile");
+    const anchor = scroller.scrollTop > 0 && !document.body.classList.contains("online-mode")
+      ? document.elementFromPoint(bounds.left + bounds.width * .4, bounds.top + bounds.height * .45)?.closest(".tile")
+      : null;
     const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
     let pendingDensityChange = false;
     api.closeMenu?.();
@@ -2083,7 +2120,30 @@
   header = GlassHeader.mount();
   searchMorph = SearchMorph.mount($("commands"), {onToggle:setSearch});
   window.installAlbumActions(api);
+  pendingWallWave = true;
   render();
+  let bootRevealed = false;
+  const revealBootWorkspace = () => {
+    if (bootRevealed) return;
+    bootRevealed = true;
+    const body = document.body;
+    if (!body) return;
+    if (reduce()) {
+      body.classList.remove("app-booting", "app-boot-enter");
+      return;
+    }
+    requestAnimationFrame(() => {
+      body.classList.remove("app-booting");
+      body.classList.add("app-boot-enter");
+      setTimeout(() => body.classList.remove("app-boot-enter"), 540);
+    });
+  };
+  if (document.readyState !== "complete") {
+    document.addEventListener("DOMContentLoaded", revealBootWorkspace, { once: true });
+    setTimeout(revealBootWorkspace, 120);
+  } else {
+    revealBootWorkspace();
+  }
   let wallWidth = scroller.clientWidth;
   new ResizeObserver(() => {
     refreshWallInset();

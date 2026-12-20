@@ -1,31 +1,43 @@
 # Windows x64 安装器
 
-用户从 Release 下载 `imTage-Setup-x64-v<应用版本>.exe`。EXE 内含应用、DirectML 和经过 AES-256 加密的 CL Tagger v2.00 模型。安装器内嵌 cella110n 的模型许可全文。用户明确同意并确认安装位置后，安装器才解包、校验并放置三个原始模型文件。AMD 和 NVIDIA 共用一套 DirectML，程序优先使用支持 Direct3D 12 的独显，有多张时优先使用专用显存较大的卡。
+两款安装包使用相同的应用标识、程序和 DirectML 运行库，支持 Windows x64 全新安装和原目录升级。用户只需下载其中一个包。升级前请完全退出程序和托盘主机，保留原目录，无需卸载。
 
-新装和升级都会显示安装位置页，可以直接输入路径或点击“浏览”。升级时会预填原目录。确认页会显示实际路径、随附组件和预计占用空间，点击“更改位置”可返回修改。继续使用现有图库时可沿用原安装目录。安装完成后，会在当前用户的桌面和开始菜单创建 imTage 快捷方式。
+| 文件 | 适用情形 | 安装行为 |
+| --- | --- | --- |
+| `imTage-Setup-NoModel-x64-v<版本>.exe` | 日常升级、已有模型、只需图库功能 | 保留本机模型，不下载、解包或替换模型。没有模型也能浏览、收藏和管理标签。 |
+| `imTage-Setup-Full-x64-v<版本>.exe` | 首次使用自动打标，或需要修复模型 | 内置 AES-256 加密的 CL Tagger v2.00。明确同意模型许可后复用通过校验的模型，或解包并校验随附的模型。 |
 
-缺少 WebView2 时，安装器会通过随附的微软引导程序联网获取。升级时会校验三个模型文件，匹配后直接复用。安装器在模型就位后写入对应模型许可的同意记录。随安装器交付的 worker 在执行模型前会检查这条记录。安装结束前会在自动选中的显卡上运行一次推理检查。检查结果显示在结束页，具体诊断写入安装日志。程序安装到当前用户目录，保留图库数据。
+两款安装包均按当前用户安装，默认选择原目录，并在桌面和开始菜单创建快捷方式。电脑上缺少 WebView2 时，微软引导程序需要联网安装该运行库。
+
+### 已有模型的处理
+
+程序包检查安装目录下 `models/cl/` 中的 `model.onnx`、`model.onnx.data` 和 `model_vocabulary.json`，用 SHA-256 验证文件。中文标签词典属于程序资源，可随两个包更新。
+
+- 文件完整且已有对应的 `licenses/model-consent.txt` 时，直接复用，无需再次同意。
+- 文件完整但没有有效记录时，显示可选的许可页。勾选同意后启用自动打标，跳过则保留文件，日后可再次运行程序包启用。
+- 模型缺失或校验失败时，程序包保留原文件，跳过模型许可和 GPU 自检。需要补装或修复模型时，请将完整版安装到相同目录。
+
+安装版的图库主机和推理进程都会核对模型许可记录。启用模型后，安装器使用 DirectML 自动选择显卡并执行推理自检。优先使用支持 Direct3D 12 的独显，多张独显时优先选择专用显存较大的卡。
 
 ## 构建
 
-使用 PowerShell 7、项目的 Windows Rust/MSVC 工具链、支持 AES ZIP 的 Windows 系统 `tar.exe`，以及 Inno Setup 7.1.1 x64。默认编译器路径为 `imTage-tools/imTage-inno/compiler/ISCC.exe`，其他位置用 `-Iscc` 指定。准备 CL Tagger v2_00 模型目录及其上一级的作者原始 `LICENSE.md`。构建会编译主程序并提取固定版本的 DirectML 运行库。
+使用 PowerShell 7、Rust/MSVC 工具链、支持 AES ZIP 的 Windows 系统 `tar.exe` 和 Inno Setup 7.1.1 x64。默认编译器路径为 `imTage-tools/imTage-inno/compiler/ISCC.exe`，其他位置用 `-Iscc` 指定。默认模型目录为 `imTage-models/imTage-cl-tagger-v2/v2_00`，可用 `-ModelDir` 指定。两款安装包均需要其上级目录的作者原始 `LICENSE.md`。单独构建 NoModel 不读取三个模型文件。
 
 ```powershell
+# 一次编译，生成两款安装包和一份校验清单
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
+
+# 仅构建程序包。仅构建完整版时把 NoModel 改为 Full
+pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller -InstallerVariant NoModel
 ```
 
-用 `-ModelDir` 和 `-DirectMlWheel` 指定本地模型目录和所需版本的 DirectML wheel。构建产物默认放入 `imTage-dist/rust/installer/` 下的新目录，也可用 `-InstallerOutputDir` 指定一个空目录。
+用 `-DirectMlWheel` 指定本地的固定版本 DirectML wheel。构建产物默认放到 `imTage-dist/rust/installer/` 下的新目录，可用 `-InstallerOutputDir` 指定空目录。构建脚本在输出前检查每个 EXE 小于 2 GiB，并生成 `SHA256SUMS.txt`。分发时只提供 EXE 和校验清单。加密载荷、含密码的清单及隔离测试版本仅限本地使用。
 
-## 分发
+## 无人值守安装
 
-按作者的书面许可，将以下文件免费发布到 `luckily-lu/imTage` 的 GitHub Releases。
+程序包可直接传入 `/VERYSILENT`，无同意记录时默认不启用模型。只有在阅读并同意模型许可后才可传入 `/ACCEPTMODELLICENSE=1`。此参数对完整版的静默安装是必需的，对程序包仅在本机模型校验通过时生效。
 
-- `imTage-Setup-x64-v<应用版本>.exe`
-- `SHA256SUMS.txt`
-
-构建脚本检查单文件 EXE 小于 2 GiB，再移入最终产物目录。加密载荷和带构建密码的清单只留在忽略的本机编译缓存。
-
-使用无人值守安装时，先阅读模型许可，明确同意后传 `/VERYSILENT /ACCEPTMODELLICENSE=1`。返回码 0 表示安装及模型推理检查成功。返回码 10 表示程序已安装，显卡检查失败。`/LOG="路径"` 可保存诊断信息。
+返回码 0 表示安装成功，包含无需执行自检的情况。返回码 10 表示程序已安装但推理自检未通过。用 `/LOG="路径"` 保存诊断信息。
 
 ## DirectML 便携构建与诊断
 

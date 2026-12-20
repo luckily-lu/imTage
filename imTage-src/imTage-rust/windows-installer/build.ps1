@@ -6,7 +6,8 @@ param(
     [string]$Iscc,
     [string]$OutputDir,
     [string]$ReleaseTag,
-    [string]$InstallerCache
+    [string]$InstallerCache,
+    [ValidateSet('Both','Full','NoModel')] [string]$Variant = 'Both'
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../../..").Path
@@ -20,14 +21,13 @@ if (!$Iscc) { $Iscc = "$root/imTage-tools/imTage-inno/compiler/ISCC.exe" }
 if (!$OutputDir) { $OutputDir = "$root/imTage-dist/rust/installer/$ReleaseTag-$(Get-Date -Format yyyyMMdd-HHmmss)" }
 $desktop = (Resolve-Path -LiteralPath $DesktopDir).Path
 $binaries = (Resolve-Path -LiteralPath $BinaryDir).Path
-$model = (Resolve-Path -LiteralPath $ModelDir).Path
+$model = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ModelDir)
 $compiler = (Get-Item -LiteralPath $Iscc).FullName
 $out = [IO.Directory]::CreateDirectory($OutputDir).FullName
 if (Get-ChildItem -LiteralPath $out -Force) { throw "Choose an empty output directory: $out" }
 if (!$InstallerCache) { $InstallerCache = "$root/imTage-build-cache/installer" }
 $scratch = [IO.Directory]::CreateDirectory("$InstallerCache/$([guid]::NewGuid())").FullName
-$setupBaseName = "imTage-Setup-x64-v$version"
-$defines = [ordered]@{ AppVer=$version; SetupBaseName=$setupBaseName; Binaries=$binaries; Assets="$root/imTage-assets"; BuildDir=$scratch }
+$defines = [ordered]@{ AppVer=$version; Binaries=$binaries; Assets="$root/imTage-assets"; BuildDir=$scratch }
 $webview = "$InstallerCache/MicrosoftEdgeWebview2Setup.exe"
 if (!(Test-Path -LiteralPath $webview -PathType Leaf)) {
     $download = Join-Path $scratch 'MicrosoftEdgeWebview2Setup.exe'
@@ -96,16 +96,10 @@ function Write-LicensePage([string]$Markdown, [string]$Destination) {
     [IO.File]::WriteAllText($Destination, $rtf.ToString(), [Text.Encoding]::ASCII)
 }
 
-$modelBytes = 0L
-foreach ($name in $modelHashes.Keys) {
-    $file = Get-Item -LiteralPath "$model/$name"
-    if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne $modelHashes[$name]) { throw "Unexpected v2_00 file: $name" }
-    $modelBytes += $file.Length
-}
 $defines.GraphHash = $modelHashes['model.onnx']
 $defines.WeightsHash = $modelHashes['model.onnx.data']
 $defines.VocabHash = $modelHashes['model_vocabulary.json']
-$license = Get-Item -LiteralPath "$model/../LICENSE.md"
+$license = Get-Item -LiteralPath (Join-Path (Split-Path -Parent $model) 'LICENSE.md')
 $defines.LicenseHash = (Get-FileHash -LiteralPath $license.FullName).Hash.ToLowerInvariant()
 if ($defines.LicenseHash -ne '8251b26d8ffa77f159465216715f2f43bd06a28b9ef3c996f8c2cfcfca75cd69') { throw 'Model license differs from the reviewed copy; review before building.' }
 Copy-Item -LiteralPath $license.FullName -Destination "$scratch/model-license.txt"
@@ -118,8 +112,6 @@ imTage 源代码采用 MIT 许可 https://github.com/luckily-lu/imTage/blob/main
 
 '@
 Write-LicensePage ($licensePage + "`n" + [IO.File]::ReadAllText($license.FullName)) "$scratch/model-license.rtf"
-$defines.ModelArchiveSize = $modelBytes.ToString($invariant)
-$defines.ModelDisplay = ($modelBytes / 1GB).ToString('0.00', $invariant) + ' GiB'
 $runtimeBytes = 0L
 $runtimeEntries = foreach ($name in $directMlFiles) {
     $file = Get-Item -LiteralPath "$desktop/runtime-amd/$name"
@@ -142,32 +134,57 @@ $crtEntries = foreach ($name in $crt) {
     'Source: "' + $dll.FullName + '"; DestDir: "{app}"; Flags: ignoreversion'
 }
 $crtEntries | Set-Content -LiteralPath "$scratch/crt.iss" -Encoding utf8BOM
-$payload = Join-Path $scratch 'model-payload.zip'
-$archivePassword = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
-$defines.ModelPassword = $archivePassword
-$tar = Join-Path $env:SystemRoot 'System32/tar.exe'
-Write-Output 'Packing the embedded AES-256 model archive'
-& $tar -cf $payload --format zip --options 'zip:encryption=aes256,zip:compression=deflate' --passphrase $archivePassword -C $model model.onnx model.onnx.data model_vocabulary.json
-if ($LASTEXITCODE -ne 0) { throw "Windows tar could not create the encrypted ZIP ($LASTEXITCODE)" }
-$payloadBytes = (Get-Item -LiteralPath $payload).Length
-if ($payloadBytes -ge 2GB) { throw "The encrypted model alone exceeds the GitHub Release limit: $payloadBytes bytes" }
-$defines.ModelPayloadBytes = $payloadBytes.ToString($invariant)
-$installedBytes = $programBytes + $modelBytes + $runtimeBytes
-$defines.InstalledGiB = ($installedBytes / 1GB).ToString('0.00', $invariant)
 [IO.File]::WriteAllText("$scratch/tag-backend.txt", 'directml-auto')
-$defines.GetEnumerator() | ForEach-Object { '#define ' + $_.Key + ' "' + $_.Value + '"' } | Set-Content -LiteralPath "$scratch/components.iss" -Encoding utf8BOM
 $candidate = [IO.Directory]::CreateDirectory("$scratch/compiled").FullName
-& $compiler /Qp "/O$candidate" "/DBuildManifest=$scratch/components.iss" "$PSScriptRoot/setup.iss"
-if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE); prepared components: $scratch" }
-$setupName = "$setupBaseName.exe"
-$built = Get-Item -LiteralPath (Join-Path $candidate $setupName)
-if ($built.Length -ge 2GB) {
-    throw "Installer exceeds the GitHub Release per-asset limit ($($built.Length) bytes). Candidate: $($built.FullName)"
+$variants = switch ($Variant) {
+    'Both' { 'NoModel'; 'Full' }
+    'Full' { 'Full' }
+    'NoModel' { 'NoModel' }
 }
-$exe = Join-Path $out $setupName
-Move-Item -LiteralPath $built.FullName -Destination $exe
-$installerHash = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
-"$installerHash  $setupName" | Set-Content -LiteralPath "$out/SHA256SUMS.txt" -Encoding ascii
-Write-Output "Installer: $exe"
-Write-Output "GitHub Release size: $($built.Length) / 2147483648 bytes"
-Write-Output "Build manifest: $scratch/components.iss"
+# Compile both variants from the same allowlisted binaries. Keep the model
+# password and archive out of the NoModel manifest as well as its executable.
+$checksums = foreach ($kind in $variants) {
+    $manifest = [ordered]@{}
+    foreach ($entry in $defines.GetEnumerator()) { $manifest[$entry.Key] = $entry.Value }
+    $manifest.SetupBaseName = "imTage-Setup-$kind-x64-v$version"
+    $installedBytes = $programBytes + $runtimeBytes
+    if ($kind -eq 'Full') {
+        $modelBytes = 0L
+        foreach ($name in $modelHashes.Keys) {
+            $file = Get-Item -LiteralPath "$model/$name"
+            if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne $modelHashes[$name]) { throw "Unexpected v2_00 file: $name" }
+            $modelBytes += $file.Length
+        }
+        $manifest.ModelArchiveSize = $modelBytes.ToString($invariant)
+        $manifest.ModelDisplay = ($modelBytes / 1GB).ToString('0.00', $invariant) + ' GiB'
+        $payload = Join-Path $scratch 'model-payload.zip'
+        $manifest.ModelPassword = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+        $tar = Join-Path $env:SystemRoot 'System32/tar.exe'
+        Write-Host 'Packing the embedded AES-256 model archive'
+        & $tar -cf $payload --format zip --options 'zip:encryption=aes256,zip:compression=deflate' --passphrase $manifest.ModelPassword -C $model model.onnx model.onnx.data model_vocabulary.json | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Windows tar could not create the encrypted ZIP ($LASTEXITCODE)" }
+        $payloadBytes = (Get-Item -LiteralPath $payload).Length
+        if ($payloadBytes -ge 2GB) { throw 'Encrypted model exceeds 2 GiB' }
+        $manifest.ModelPayloadBytes = $payloadBytes.ToString($invariant)
+        $installedBytes += $modelBytes
+        $manifest.InstalledSize = ($installedBytes / 1GB).ToString('0.00', $invariant) + ' GiB'
+    } else {
+        $manifest.NoModel = '1'
+        $manifest.InstalledSize = ($installedBytes / 1MB).ToString('0.0', $invariant) + ' MiB'
+    }
+    $manifestPath = "$scratch/components-$kind.iss"
+    $manifest.GetEnumerator() | ForEach-Object { '#define ' + $_.Key + ' "' + $_.Value + '"' } | Set-Content -LiteralPath $manifestPath -Encoding utf8BOM
+    Write-Host "Build manifest: $manifestPath"
+    & $compiler /Q "/O$candidate" "/DBuildManifest=$manifestPath" "$PSScriptRoot/setup.iss" | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE); prepared components: $scratch" }
+    $built = Get-Item -LiteralPath "$candidate/$($manifest.SetupBaseName).exe"
+    if ($built.Length -ge 2GB) { throw "Installer exceeds the 2 GiB per-asset limit: $($built.FullName)" }
+    Write-Host "Built $($built.Name) ($($built.Length) bytes)"
+    (Get-FileHash -LiteralPath $built.FullName).Hash.ToLowerInvariant() + '  ' + $built.Name
+}
+# Publish the set only after every requested installer compiled successfully.
+$checksums | Set-Content -LiteralPath "$candidate/SHA256SUMS.txt" -Encoding ascii
+foreach ($file in Get-ChildItem -LiteralPath $candidate -File) {
+    Move-Item -LiteralPath $file.FullName -Destination $out
+    Write-Output (Join-Path $out $file.Name)
+}

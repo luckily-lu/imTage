@@ -1,3 +1,5 @@
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 use anyhow::{Context, Result, bail, ensure};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use std::{
@@ -142,7 +144,9 @@ fn white_background(image: DynamicImage) -> RgbImage {
             let mut out = Vec::with_capacity(raw.len() * 3);
             for &px in raw {
                 let v = px.min(255) as u8;
-                out.extend_from_slice(&[v, v, v]);
+                out.push(v);
+                out.push(v);
+                out.push(v);
             }
             return RgbImage::from_raw(w, h, out).expect("rgb buffer size");
         }
@@ -154,9 +158,13 @@ fn white_background(image: DynamicImage) -> RgbImage {
     for px in rgba.as_raw().chunks_exact(4) {
         let alpha = u32::from(px[3]);
         if alpha == 255 {
-            out.extend_from_slice(&px[..3]);
+            out.push(px[0]);
+            out.push(px[1]);
+            out.push(px[2]);
         } else if alpha == 0 {
-            out.extend_from_slice(&[255, 255, 255]);
+            out.push(255);
+            out.push(255);
+            out.push(255);
         } else {
             let bg = 255 * (255 - alpha) + 127;
             out.push(((u32::from(px[0]) * alpha + bg) / 255) as u8);
@@ -211,7 +219,14 @@ fn kernels(length: usize) -> FlatKernels {
 fn horizontal_pixel(first: usize, weights: &[i32], pixels: &[u8]) -> [u8; 3] {
     // Max possible intermediate sum <= 1.15 * 255 * 2^22 + 2^21 ~= 1.23e9 < i32::MAX (2.14e9).
     let (mut r, mut g, mut b) = (PRECISION / 2, PRECISION / 2, PRECISION / 2);
-    for (px, &w) in pixels[first * 3..].chunks_exact(3).zip(weights) {
+    let start = first * 3;
+    let end = start + weights.len() * 3;
+    let slice = if end <= pixels.len() {
+        &pixels[start..end]
+    } else {
+        &pixels[start..]
+    };
+    for (px, &w) in slice.chunks_exact(3).zip(weights) {
         r += i32::from(px[0]) * w;
         g += i32::from(px[1]) * w;
         b += i32::from(px[2]) * w;

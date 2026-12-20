@@ -121,13 +121,26 @@ html[data-focus-modality="keyboard"] :is(#viewer, #settings-modal, body) .album-
 .album-menu-option .album-menu-mark {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   flex: none;
   margin-inline-start: auto;
   padding-inline-start: 16px;
   color: var(--lg-muted, rgb(60 60 67 / 0.6));
   font-size: 12px;
 }
+.album-menu-option .album-menu-mark.is-check-slot {
+  min-inline-size: 18px;
+}
 .album-menu-mark svg.album-symbol { color: var(--lg-fill, #0088ff); stroke-width: 2.2; }
+.album-menu-mark.is-check-slot svg.album-symbol {
+  opacity: 0;
+  transform: scale(0.72);
+  transition: opacity 110ms ease, transform 140ms var(--motion, ease);
+}
+.album-menu-mark.is-check-slot.is-checked svg.album-symbol {
+  opacity: 1;
+  transform: none;
+}
 #viewer .album-menu-list {
   font-size: 13.5px;
 }

@@ -35,10 +35,12 @@ DisableWelcomePage=no
 DisableDirPage=no
 AppendDefaultDirName=no
 AllowNoIcons=yes
+Compression=lzma2/fast
+#ifndef NoModel
 LicenseFile={#BuildDir}\model-license.rtf
 ArchiveExtraction=full
-Compression=lzma2/fast
 ExtraDiskSpaceRequired={#ModelPayloadBytes}
+#endif
 RestartApplications=no
 SetupLogging=yes
 #ifdef IsolatedSmoke
@@ -50,7 +52,11 @@ UsePreviousAppDir=no
 Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Messages]
-zh.WelcomeLabel1=安装 imTage
+#ifdef NoModel
+zh.WelcomeLabel1=安装或更新 imTage
+#else
+zh.WelcomeLabel1=安装 imTage 完整版
+#endif
 zh.WizardLicense=模型许可
 zh.LicenseLabel=CL Tagger v2 的作者 cella110n 提供了以下许可。
 zh.LicenseLabel3=请阅读原文并确认是否同意。
@@ -61,7 +67,11 @@ zh.WizardReady=确认安装
 zh.ReadyLabel1=请确认安装位置和随附组件。
 zh.ButtonInstall=开始安装(&I)
 zh.WizardInstalling=正在安装 imTage
+#ifdef NoModel
+zh.InstallingLabel=正在更新应用和运行库，保留原有模型和图库。
+#else
 zh.InstallingLabel=安装器正在准备应用、模型和运行库。
+#endif
 zh.StatusExtractFiles=正在解压并写入文件…
 zh.FinishedHeadingLabel=安装完成
 zh.ExitSetupTitle=退出安装
@@ -78,8 +88,12 @@ Source: "{#BuildDir}\model-license.txt"; DestDir: "{app}\licenses"; DestName: "C
 Source: "{#MitLicense}"; DestDir: "{app}\licenses"; DestName: "imTage-MIT.txt"; Flags: ignoreversion
 Source: "{#Dictionary}"; DestDir: "{app}\models\cl"; Flags: ignoreversion
 #include BuildDir + "\directml.iss"
+#ifdef NoModel
+Source: "{#BuildDir}\model-license.rtf"; Flags: dontcopy
+#else
 Source: "{#BuildDir}\model-payload.zip"; DestDir: "{tmp}"; Flags: nocompression deleteafterinstall; Check: NeedsModel
 Source: "{tmp}\model-payload.zip"; DestDir: "{app}\models\cl"; ExtractArchivePassword: "{code:ModelPassword}"; ExternalSize: {#ModelArchiveSize}; Flags: external extractarchive ignoreversion; Check: NeedsModel
+#endif
 Source: "{#BuildDir}\tag-backend.txt"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: RecordModelConsent
 
 [UninstallDelete]
@@ -95,9 +109,16 @@ Filename: "{app}\imtage.exe"; Description: "打开 imTage"; Flags: postinstall n
 [Code]
 var
   ProbeError: String;
+  ReadyPath: TNewEdit;
+#ifdef NoModel
+  ConsentPage: TWizardPage;
+  ConsentCheck: TNewCheckBox;
+  ModelVerified, HasReceipt, ModelEnabled, ModelFound: Boolean;
+  CheckedDir: String;
+  ReviewNote: TNewStaticText;
+#else
   CheckedModelDir: String;
   FetchModel: Boolean;
-  ReadyPath: TNewEdit;
 
 function InitializeSetup: Boolean;
 begin
@@ -120,6 +141,7 @@ begin
     RaiseException('必须先明确同意 CL Tagger v2 模型许可。');
   Result := '{#ModelPassword}';
 end;
+#endif
 
 function MatchesFile(Path, Expected: String): Boolean;
 begin
@@ -133,6 +155,101 @@ begin
     MatchesFile(Dir + 'model.onnx.data', '{#WeightsHash}');
 end;
 
+#ifdef NoModel
+function ConsentRecorded(Dir: String): Boolean;
+var
+  Receipt: AnsiString;
+begin
+  Result := LoadStringFromFile(Dir + 'licenses\model-consent.txt', Receipt) and
+    (Trim(String(Receipt)) = '{#LicenseHash}');
+end;
+
+procedure InspectExistingModel;
+var
+  Dir, ModelDir, Description: String;
+begin
+  Dir := AddBackslash(WizardDirValue);
+  if Dir = CheckedDir then Exit;
+  CheckedDir := Dir;
+  ConsentCheck.Checked := False;
+  ModelDir := Dir + 'models\cl\';
+  ModelFound := FileExists(ModelDir + 'model.onnx') or
+    FileExists(ModelDir + 'model.onnx.data') or FileExists(ModelDir + 'model_vocabulary.json');
+  ModelVerified := False;
+  HasReceipt := False;
+  Description := WizardForm.PageDescriptionLabel.Caption;
+  if ModelFound and not WizardSilent then begin
+    WizardForm.PageDescriptionLabel.Caption := '正在校验已有模型，文件约 2 GiB，请稍候…';
+    WizardForm.PageDescriptionLabel.Update;
+  end;
+  try
+    if ModelFound then begin
+      try
+        ModelVerified := ModelMatches(ModelDir);
+        if ModelVerified then HasReceipt := ConsentRecorded(Dir);
+      except
+        Log('Existing model inspection: ' + GetExceptionMessage);
+      end;
+    end;
+  finally
+    WizardForm.PageDescriptionLabel.Caption := Description;
+  end;
+  if not ModelFound then Log('No model installed. No model will be downloaded.')
+  else if not ModelVerified then Log('Existing model failed verification. Preserving files.')
+  else if HasReceipt then Log('Reusing SHA-256 verified installed model and consent.')
+  else Log('Verified model requires optional consent.');
+end;
+
+function OptionalConsentGiven: Boolean;
+begin
+  if WizardSilent then Result := ExpandConstant('{param:ACCEPTMODELLICENSE|0}') = '1'
+  else Result := ConsentCheck.Checked;
+end;
+
+function ModelSummary: String;
+begin
+  if not ModelFound then Result := '未安装模型。如需自动打标，请将完整版安装到同一目录。'
+  else if not ModelVerified then Result := '模型校验未通过。文件已保留，请用完整版修复后再打标。'
+  else if HasReceipt then Result := '已校验本机模型和许可记录，将沿用现有模型。'
+  else if OptionalConsentGiven then Result := '你已同意许可，将启用本机模型。'
+  else Result := '保留模型，暂不启用打标。可重新运行本安装包同意许可。';
+end;
+
+procedure CreateConsentPage;
+var
+  Viewer: TRichEditViewer;
+  LicenseText: AnsiString;
+begin
+  ConsentPage := CreateCustomPage(wpSelectDir, '启用已有模型（可选）',
+    '已校验 CL Tagger v2.00。请阅读许可，或保持未勾选并继续安装。');
+  Viewer := TRichEditViewer.Create(ConsentPage);
+  Viewer.Parent := ConsentPage.Surface;
+  Viewer.SetBounds(0, 0, ConsentPage.SurfaceWidth, ConsentPage.SurfaceHeight - ScaleY(50));
+  Viewer.Anchors := [akLeft, akTop, akRight, akBottom];
+  Viewer.ReadOnly := True;
+  Viewer.ScrollBars := ssVertical;
+  Viewer.UseRichEdit := True;
+  ExtractTemporaryFile('model-license.rtf');
+  if not LoadStringFromFile(ExpandConstant('{tmp}\model-license.rtf'), LicenseText) then
+    RaiseException('无法读取 CL Tagger v2 模型许可。');
+  Viewer.RTFText := LicenseText;
+  ConsentCheck := TNewCheckBox.Create(ConsentPage);
+  ConsentCheck.Parent := ConsentPage.Surface;
+  ConsentCheck.SetBounds(0, ConsentPage.SurfaceHeight - ScaleY(39), ConsentPage.SurfaceWidth, ScaleY(30));
+  ConsentCheck.Anchors := [akLeft, akRight, akBottom];
+  ConsentCheck.Caption := '我已阅读并同意上述模型许可，启用本机 AI 打标';
+  ConsentCheck.Checked := False;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if PageID <> ConsentPage.ID then Exit;
+  InspectExistingModel;
+  Result := WizardSilent or not ModelVerified or HasReceipt;
+  if not Result then Log('Displaying the optional model license page.');
+end;
+#else
 function NeedsModel: Boolean;
 var
   Dir: String;
@@ -151,12 +268,23 @@ begin
   Result := FetchModel;
 end;
 
+#endif
+
 procedure RecordModelConsent;
 begin
+#ifdef NoModel
+  ModelEnabled := ModelVerified and (HasReceipt or OptionalConsentGiven);
+  if not ModelEnabled then begin
+    Log('Automatic tagging not enabled. Skipping inference check.');
+    Exit;
+  end;
+  if HasReceipt then Exit;
+#else
   if not ModelLicenseAccepted then
     RaiseException('必须先明确同意 CL Tagger v2 模型许可。');
   if FetchModel and not ModelMatches(ExpandConstant('{app}\models\cl\')) then
     RaiseException('随附的 CL Tagger v2 模型 SHA-256 校验失败。');
+#endif
   if not SaveStringToFile(ExpandConstant('{app}\licenses\model-consent.txt'), '{#LicenseHash}', False) then
     RaiseException('无法记录 CL Tagger v2 模型许可同意。');
 end;
@@ -230,7 +358,11 @@ begin
   WizardForm.DirBrowseButton.SetBounds(Page.ClientWidth - ButtonWidth, ScaleY(63), ButtonWidth, ScaleY(29));
   PageDivider(Page, 119);
   PageText(Page, 137, 24, 11, '磁盘空间', True);
-  PageText(Page, 163, 45, 10, '全新安装后，应用和打标组件约占 {#InstalledGiB} GiB。联网下载还会占用系统临时目录中的空间。', False);
+#ifdef NoModel
+  PageText(Page, 163, 45, 10, '程序和运行库约占 {#InstalledSize}。本包不会下载或替换模型。', False);
+#else
+  PageText(Page, 163, 45, 10, '全新安装约占 {#InstalledSize}。解包模型还需要约 2 GiB 临时空间。', False);
+#endif
   PageText(Page, 228, 24, 11, '已有图库', True);
   PageText(Page, 254, 39, 10, '升级时，沿用原安装目录即可继续使用现有图库。', False);
 end;
@@ -238,6 +370,10 @@ end;
 procedure ChangeInstallLocation(Sender: TObject);
 begin
   WizardForm.BackButton.OnClick(WizardForm.BackButton);
+#ifdef NoModel
+  if WizardForm.CurPageID = ConsentPage.ID then
+    WizardForm.BackButton.OnClick(WizardForm.BackButton);
+#endif
   WizardForm.ActiveControl := WizardForm.DirEdit;
 end;
 
@@ -283,20 +419,37 @@ begin
   PageDivider(Page, 79);
   PageText(Page, 93, 23, 11, '应用和组件', True);
   AddComponentRow(Page, 119, 'imTage Windows 应用', '浏览、整理图库与管理图片标签。', '已包含');
+#ifdef NoModel
+  AddComponentRow(Page, 165, 'CL Tagger v2 模型', '不下载、不替换模型。未启用模型时仍可浏览和手动整理。', '未随附');
+#else
   AddComponentRow(Page, 165, 'CL Tagger v2 模型', '由 cella110n 提供，同意模型许可后在本机解包。', '{#ModelDisplay}');
+#endif
   AddComponentRow(Page, 211, 'DirectML 运行库', '适用于支持 Direct3D 12 的 AMD 和 NVIDIA 显卡，运行时自动选卡。', '{#DirectMLDisplay}');
   PageDivider(Page, 263);
-  PageText(Page, 277, 22, 11, '安装后约占用 {#InstalledGiB} GiB', True);
+#ifdef NoModel
+  PageText(Page, 277, 22, 11, '程序和运行库约占 {#InstalledSize}', True);
+  ReviewNote := PageText(Page, 303, 34, 9, '', False);
+#else
+  PageText(Page, 277, 22, 11, '安装后约占用 {#InstalledSize}', True);
   PageText(Page, 303, 34, 9, '模型和 DirectML 均已随附。升级时会复用校验通过的模型。', False);
+#endif
 end;
 
 procedure InitializeWizard;
 begin
   LayoutIntro(WizardForm.WizardBitmapImage, WizardForm.WelcomeLabel1, WizardForm.WelcomeLabel2);
+#ifdef NoModel
+  CreateConsentPage;
+  WizardForm.WelcomeLabel2.Caption :=
+    '程序包内含 imTage 和 DirectML，不含打标模型。' + #13#10 + #13#10 +
+    '更新时请选择原安装目录，保留已有模型和图库。' + #13#10 +
+    '没有模型也可浏览、收藏和手动整理图片。';
+#else
   WizardForm.WelcomeLabel2.Caption :=
     '浏览和整理图库，在本机为图片生成标签。' + #13#10 + #13#10 +
     '同意模型许可后，选择安装位置。' + #13#10 +
     '安装器将解包并校验随附的模型和 DirectML 运行库。';
+#endif
   LayoutIntro(WizardForm.WizardBitmapImage2, WizardForm.FinishedHeadingLabel, WizardForm.FinishedLabel);
   WizardForm.RunList.Left := WizardForm.FinishedLabel.Left;
   WizardForm.RunList.Top := ScaleY(260);
@@ -324,10 +477,14 @@ var
   Status: Integer;
 begin
   Result := '';
+#ifdef NoModel
+  InspectExistingModel;
+#else
   if not ModelLicenseAccepted then begin
     Result := '必须先明确同意 CL Tagger v2 模型许可。';
     Exit;
   end;
+#endif
   if WebViewInstalled(HKLM32) or WebViewInstalled(HKCU) then Exit;
   ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
   if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install', '',
@@ -343,6 +500,9 @@ var
   Output: TExecOutput;
 begin
   if CurStep <> ssPostInstall then Exit;
+#ifdef NoModel
+  if not ModelEnabled then Exit;
+#endif
   Dir := ExpandConstant('{app}');
   Params := '--check-backend --backend directml-auto --runtime-dir "' + Dir + '\runtime-directml" --model-root "' + Dir + '\models\cl" --profile-prefix "' + ExpandConstant('{tmp}\imtage-gpu-check') + '"';
   WizardForm.StatusLabel.Caption := '正在验证模型和 DirectML 推理…';
@@ -362,8 +522,19 @@ begin
     WizardForm.ReadyMemo.Visible := False;
     WizardForm.ReadyLabel.Visible := False;
     ReadyPath.Text := WizardDirValue;
+#ifdef NoModel
+    InspectExistingModel;
+    ReviewNote.Caption := ModelSummary;
+#endif
   end;
   if CurPageID = wpFinished then begin
+#ifdef NoModel
+    if not ModelEnabled then begin
+      WizardForm.FinishedLabel.Caption := ModelSummary + #13#10 + #13#10 +
+        '现在可以打开 imTage，浏览和整理图库。';
+      Exit;
+    end;
+#endif
     if ProbeError = '' then
       WizardForm.FinishedLabel.Caption := '模型完整性和显卡推理检查均已通过。你可以打开 imTage，导入需要整理的图片文件夹。'
     else begin

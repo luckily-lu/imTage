@@ -279,12 +279,11 @@ impl Taxonomy {
         let mut model_categories: HashMap<String, (String, String)> = HashMap::new();
         if let Some(obj) = doc["model_categories"].as_object() {
             for (k, v) in obj {
-                if let Some(arr) = v.as_array() {
-                    if arr.len() >= 2 {
-                        if let (Some(cat), Some(sub)) = (arr[0].as_str(), arr[1].as_str()) {
-                            model_categories.insert(k.clone(), (cat.to_owned(), sub.to_owned()));
-                        }
-                    }
+                if let Some(arr) = v.as_array()
+                    && arr.len() >= 2
+                    && let (Some(cat), Some(sub)) = (arr[0].as_str(), arr[1].as_str())
+                {
+                    model_categories.insert(k.clone(), (cat.to_owned(), sub.to_owned()));
                 }
             }
         }
@@ -308,10 +307,10 @@ impl Taxonomy {
     }
 
     pub fn subcategory_rank<'a>(&self, cat: &str, sub: &'a str) -> (usize, &'a str) {
-        if let Some(list) = self.subcategory_order.get(cat) {
-            if let Some(idx) = list.iter().position(|s| s == sub) {
-                return (idx, sub);
-            }
+        if let Some(list) = self.subcategory_order.get(cat)
+            && let Some(idx) = list.iter().position(|s| s == sub)
+        {
+            return (idx, sub);
         }
         (usize::MAX, sub)
     }
@@ -331,10 +330,11 @@ impl Taxonomy {
         model_category: &str,
         dict: &HashMap<String, TagDictEntry>,
     ) -> Vec<(String, String)> {
-        if let Some(entry) = lookup_dict(dict, tag_id) {
-            if !entry.category.is_empty() && !entry.subcategory.is_empty() {
-                return vec![(entry.category.clone(), entry.subcategory.clone())];
-            }
+        if let Some(entry) = lookup_dict(dict, tag_id)
+            && !entry.category.is_empty()
+            && !entry.subcategory.is_empty()
+        {
+            return vec![(entry.category.clone(), entry.subcategory.clone())];
         }
         if let Some((a, b)) = self.model_categories.get(model_category) {
             return vec![(a.clone(), b.clone())];
@@ -398,10 +398,11 @@ pub fn sync_tag_categories_if_needed(
         let mut upd_name =
             tx.prepare_cached("update tags set name=?, version=version+1 where tid=?")?;
         for (tid, id, old_name) in &all_tags {
-            if let Some(entry) = lookup_dict(dict, id) {
-                if !entry.zh.is_empty() && entry.zh != *old_name {
-                    upd_name.execute(params![entry.zh, tid])?;
-                }
+            if let Some(entry) = lookup_dict(dict, id)
+                && !entry.zh.is_empty()
+                && entry.zh != *old_name
+            {
+                upd_name.execute(params![entry.zh, tid])?;
             }
         }
     }
@@ -451,6 +452,10 @@ impl<T: Clone, const CAP: usize> PageCache<T, CAP> {
     }
 }
 
+pub type RandomRanksCache = Option<(String, Arc<Vec<(u64, i64)>>)>;
+pub type TidCategoriesMap = HashMap<i64, Arc<[(String, String)]>>;
+pub type FolderSubtreesCache = (i64, HashMap<i64, Arc<[i64]>>);
+
 pub struct Host {
     db: Mutex<Connection>,
     reads: ReadPool,
@@ -478,18 +483,18 @@ pub struct Host {
     pub taxonomy: Taxonomy,
     pub aliases: HashMap<String, Vec<String>>,
     pub tag_cache: RwLock<HashMap<String, i64>>,
-    pub tid_cats: RwLock<HashMap<i64, Arc<[(String, String)]>>>,
+    pub tid_cats: RwLock<TidCategoriesMap>,
     pub device_tokens: RwLock<HashMap<String, String>>,
     pub pack_readers: RwLock<HashMap<i64, (Arc<File>, u64)>>,
     pub rev: AtomicI64,
     pub tag_rev: AtomicI64,
     pub folder_rev: AtomicI64,
     pub folders_cache: Mutex<Option<(i64, Arc<str>)>>,
-    pub folder_subtrees: Mutex<(i64, HashMap<i64, Arc<[i64]>>)>,
+    pub folder_subtrees: Mutex<FolderSubtreesCache>,
     pub tag_catalogs: Mutex<[Option<Arc<crate::browse::TagCatalog>>; 2]>,
     pub tag_meta_cache: Mutex<Option<Arc<crate::browse::TagIndex>>>,
     pub queries: crate::query_cancel::Registry,
-    pub random_ranks: Mutex<Option<(String, Arc<Vec<(u64, i64)>>)>>,
+    pub random_ranks: Mutex<RandomRanksCache>,
     pub tags_page_cache: PageCache<Arc<str>, 24>,
     pub response_cache: PageCache<bytes::Bytes, 32>,
     pub pack_writer: Mutex<crate::import::PackWriter>,
@@ -870,6 +875,7 @@ impl Host {
         Ok(lock)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open_with_lock(
         lock: File,
         data: PathBuf,
@@ -1144,18 +1150,22 @@ impl Host {
         Ok(())
     }
 
-    pub fn cl_details(&self) -> (bool, bool, bool) {
+    pub fn cl_details(&self) -> (bool, bool, bool, bool) {
         let model = self.model.join("model.onnx").is_file()
             && self.model.join("model.onnx.data").is_file()
             && self.model.join("model_vocabulary.json").is_file();
         let runtime = self.tag_backend.runtime_available(&self.runtime);
         let worker = self.worker.is_file();
-        (model, runtime, worker)
+        #[cfg(feature = "model-consent")]
+        let consent = model && crate::model_consent::accepted(&self.worker);
+        #[cfg(not(feature = "model-consent"))]
+        let consent = true;
+        (model, runtime, worker, consent)
     }
 
     pub fn cl_ready(&self) -> bool {
-        let (model, runtime, worker) = self.cl_details();
-        model && runtime && worker
+        let (model, runtime, worker, consent) = self.cl_details();
+        model && runtime && worker && consent
     }
 
     pub fn status(&self) -> Result<Value> {

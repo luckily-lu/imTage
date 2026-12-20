@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/luckily-lu/imTage/releases" title="查看已发布的版本"><img src="imTage-illustrate/badge-release.svg" width="117" height="23" alt="Release v2.0.0" /></a>&nbsp;
+  <a href="https://github.com/luckily-lu/imTage/releases" title="查看已发布的版本"><img src="imTage-illustrate/badge-release.svg" width="117" height="23" alt="Release v2.0.1" /></a>&nbsp;
   <a href="#build" title="从源码构建"><img src="imTage-illustrate/badge-stack.svg" width="156" height="23" alt="Engine · Rust · WebView2" /></a>&nbsp;
   <a href="#start" title="本地 AI 硬件要求"><img src="imTage-illustrate/badge-gpu.svg" width="161" height="23" alt="DirectML · AMD · NVIDIA" /></a>&nbsp;
   <a href="#accounts" title="本地离线功能与联网范围"><img src="imTage-illustrate/badge-offline.svg" width="175" height="23" alt="Windows x64 · 本地图库可完全离线使用" /></a>&nbsp;
@@ -85,13 +85,16 @@
 
 ## 快速开始
 
-在 [GitHub Releases](https://github.com/luckily-lu/imTage/releases) 查看已发布的 Windows 安装包和校验文件。本文介绍 **v2.0.0**，下载时请核对版本号。
+在 [GitHub Releases](https://github.com/luckily-lu/imTage/releases) 下载适用的 **v2.0.1** 安装包。两个包任选一个，校验值见 `SHA256SUMS.txt`。
+
+- **已有模型或暂时不用 AI**，选 `imTage-Setup-NoModel-x64-v2.0.1.exe`。新装或升级都可以。升级时选择原目录，无需重新下载模型。
+- **首次安装并使用 AI，或要修复模型**，选 `imTage-Setup-Full-x64-v2.0.1.exe`。接受许可后安装 CL Tagger v2.00。
 
 | 环境 | 说明 |
 | --- | --- |
 | 系统 | Windows 10 / 11 x64，使用 WebView2。缺少运行库时，安装器会联网获取 |
 | 图片 | 静态 JPEG、PNG、WebP，每张最多 128 MiB、1 亿像素。部分在线动图可预览，不能保存为完整动图 |
-| 本地 AI | 安装器内含 DirectML 和 CL Tagger v2。接受模型许可后安装，推荐支持 Direct3D 12 的 AMD 或 NVIDIA 独显 |
+| 本地 AI | 两款安装包均内含 DirectML。自动打标需要 CL Tagger v2.00，推荐支持 Direct3D 12 的 AMD 或 NVIDIA 独显 |
 
 1. **打开本地图库。** 启动后默认进入本地模式。把文件夹拖进窗口，或在「设置 → 文件夹与导入」中选择文件夹。imTage 在原路径建立索引，无需复制原图。
 2. **试试在线搜索。** 首次进入在线模式时确认联网。在「设置 → 图源与筛选」选择站点、内容分级和 AI 作品偏好。图源可能包含成人内容（NSFW）。要复现演示，可只选「一般内容（全年龄）」，在 Safebooru 搜索 `no_humans starry_sky`。
@@ -175,7 +178,7 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Windows
 # AMD / NVIDIA 共用的 DirectML 便携版
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
 
-# 带模型的安装器，需另备模型、原始许可和 Inno Setup 7.1.1 x64
+# 同时构建两款安装包，需另备模型、原始许可和 Inno Setup 7.1.1 x64
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 ```
 
@@ -196,5 +199,5 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 ## 许可与演示素材
 
 - imTage 源码采用 [MIT 许可](LICENSE)。Glisse 采用 MIT 许可，ONNX Runtime DirectML 等组件遵循各自的许可。
-- CL Tagger v2.00 遵循 [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md)，经[作者特别授权](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2)随 Windows 安装器免费分发。
+- CL Tagger v2.00 遵循 [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md)，经[作者特别授权](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2)随 Windows 完整版安装包免费分发。
 - 演示中的[星空列车](https://safebooru.org/index.php?page=post&s=view&id=4197114)和[暮色风景](https://safebooru.org/index.php?page=post&s=view&id=4197925)来自 Safebooru。画面中的作品归各自权利人所有。

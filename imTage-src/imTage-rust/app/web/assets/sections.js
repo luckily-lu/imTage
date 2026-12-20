@@ -4,6 +4,12 @@
   const { el: node, clamp, snap, fmtNum, isSrcLoaded, rememberSrc, closeDialog } = window.AlbumUI;
   const normalize = text => text.normalize('NFKC').toLocaleLowerCase().trim();
 
+  function markCoverHostReady(img) {
+    img.classList.add('is-loaded');
+    const host = img.closest('.tag-card, .tag-cat-card, .tag-qf-card, .album-section-cover');
+    if (host) host.classList.add('is-art-ready');
+  }
+
   function bindCoverImg(src, extraClass = '') {
     if (!src) return null;
     const img = node('img', extraClass);
@@ -12,7 +18,7 @@
     img.decoding = 'async';
     img.draggable = false;
     if (isSrcLoaded(src)) img.classList.add('is-loaded');
-    img.addEventListener('load', () => { rememberSrc(src); img.classList.add('is-loaded'); }, { once: true });
+    img.addEventListener('load', () => { rememberSrc(src); markCoverHostReady(img); }, { once: true });
     img.addEventListener('error', () => { img.hidden = true; }, { once: true });
     img.src = src;
     if (img.complete && img.naturalWidth > 0) { rememberSrc(src); img.classList.add('is-loaded'); }
@@ -36,6 +42,11 @@
   }
 
   const qfWarmCache = new Map();
+  const QF_WARM_CACHE_MAX = 24;
+  function setQfWarmCache(key, val) {
+    if (qfWarmCache.size >= QF_WARM_CACHE_MAX) qfWarmCache.delete(qfWarmCache.keys().next().value);
+    qfWarmCache.set(key, val);
+  }
   let departingQfPop = null;
 
   function button(text, action, className = 'album-section-link') {
@@ -58,7 +69,13 @@
     const openButton = button(undefined, () => open(item.key), 'album-section-card-button');
     const cover = node('span', `album-section-cover${wide ? ' is-wide' : ''}`);
     cover.append(icon(coverIcon, 28));
-    if (item.cover?.src) cover.append(bindCoverImg(item.cover.src));
+    if (item.cover?.src) {
+      const img = bindCoverImg(item.cover.src);
+      if (img) {
+        cover.append(img);
+        if (img.classList.contains('is-loaded')) cover.classList.add('is-art-ready');
+      }
+    }
     const details = node('span', 'album-section-card-details');
     const name = node('span', 'album-section-card-name', item.name);
     window.AlbumTooltip?.set(name, item.name, '', { overflow: true });
@@ -164,7 +181,8 @@
     rightBtn.append(window.albumIconNode('right', 14));
     wrapEl.append(leftBtn, rightBtn);
 
-    let target = railEl.scrollLeft, current = railEl.scrollLeft;
+    let target = railEl.scrollLeft, current = railEl.scrollLeft, currentVel = 0;
+    const springTmp = { value: current, velocity: 0 };
     let raf = 0, lastTs = 0, cachedMaxScroll = 0;
 
     function updateEdges(knownMax) {
@@ -183,17 +201,32 @@
     }
 
     function step(ts) {
-      if (!railEl.isConnected) { raf = 0; lastTs = 0; return; }
+      if (!railEl.isConnected) { raf = 0; lastTs = 0; currentVel = 0; return; }
       const dt = lastTs ? Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000)) : 0.016;
       lastTs = ts;
-      current += (target - current) * (1 - Math.exp(-6.8 * dt));
-      if (Math.abs(target - current) < 0.35) {
-        current = target;
-        raf = 0;
-        lastTs = 0;
-        railEl.scrollLeft = target;
-        updateEdges(cachedMaxScroll);
-        return;
+      if (window.Glisse?.stepSpring) {
+        window.Glisse.stepSpring(current, currentVel, target, 340, 34, dt, springTmp);
+        current = springTmp.value;
+        currentVel = springTmp.velocity;
+        if (Math.abs(target - current) < 0.35 && Math.abs(currentVel) < 4) {
+          current = target;
+          currentVel = 0;
+          raf = 0;
+          lastTs = 0;
+          railEl.scrollLeft = target;
+          updateEdges(cachedMaxScroll);
+          return;
+        }
+      } else {
+        current += (target - current) * (1 - Math.exp(-6.8 * dt));
+        if (Math.abs(target - current) < 0.35) {
+          current = target;
+          raf = 0;
+          lastTs = 0;
+          railEl.scrollLeft = target;
+          updateEdges(cachedMaxScroll);
+          return;
+        }
       }
       railEl.scrollLeft = current;
       updateEdges(cachedMaxScroll);
@@ -204,7 +237,7 @@
       const maxScroll = Math.max(0, railEl.scrollWidth - railEl.clientWidth);
       cachedMaxScroll = maxScroll;
       if (maxScroll <= 2) return;
-      if (!raf) { current = railEl.scrollLeft; lastTs = 0; }
+      if (!raf) { current = railEl.scrollLeft; currentVel = 0; lastTs = 0; }
       target = clamp((raf ? target : current) + deltaPx, 0, maxScroll);
       if (window.albumReducedMotion()) {
         railEl.scrollLeft = target;
@@ -523,7 +556,10 @@
       placeholder.append(icon('tags', 22));
       media.append(placeholder);
       const img = thumbImage(row.coverId, row.thumbnailVersion, 'tag-card-img');
-      if (img) media.append(img);
+      if (img) {
+        media.append(img);
+        if (img.classList.contains('is-loaded')) card.classList.add('is-art-ready');
+      }
       card.append(media, node('div', 'tag-card-glass-tint'));
 
       if (row.bookmarked) {
@@ -1328,7 +1364,10 @@
       ph.append(icon('tags', 16));
       card.append(ph);
       const img = qfThumbImage(item.coverId, item.thumbnailVersion, 'tag-qf-img');
-      if (img) card.append(img);
+      if (img) {
+        card.append(img);
+        if (img.classList.contains('is-loaded')) card.classList.add('is-art-ready');
+      }
       card.append(node('div', 'tag-qf-scrim'));
       const dot = node('span', 'tag-qf-dot');
       dot.append(window.albumIconNode('check', 11));
@@ -1425,7 +1464,7 @@
       hasMore = Boolean(res.hasMore && loadedItems.length > appendStart);
       loadingMore = false;
       if (isInitialDefault) {
-        qfWarmCache.set(scopeKey, { res, at: Date.now() });
+        setQfWarmCache(scopeKey, { res, at: Date.now() });
       }
       const runDomHydrate = () => {
         if (closed) return;
@@ -1495,7 +1534,7 @@
         if (warmFresh && !append && res.total === warm.res.total && res.totalTags === warm.res.totalTags &&
             (res.items?.length || 0) === (warm.res.items?.length || 0) &&
             (res.items || []).every((it, i) => it.id === warm.res.items[i]?.id && it.count === warm.res.items[i]?.count)) {
-          qfWarmCache.set(scopeKey, { res, at: Date.now() });
+          setQfWarmCache(scopeKey, { res, at: Date.now() });
           return;
         }
         commitTagPayload(res, append, isInitialDefault);

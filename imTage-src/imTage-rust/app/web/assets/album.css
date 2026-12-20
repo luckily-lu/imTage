@@ -3,6 +3,7 @@
   color-scheme: light;
   --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
   font-family: var(--ui-font);
+  text-rendering: geometricPrecision;
   background: white;
   color: var(--lg-foreground, rgb(0 0 0 / 0.88));
   --motion: cubic-bezier(.22, 1, .36, 1);
@@ -26,6 +27,7 @@ input, textarea, [contenteditable]:not([contenteditable="false"]) {
 }
 [hidden] { display: none !important; }
 button, input { font: inherit; color: inherit; }
+button, input, textarea, select { text-rendering: inherit; }
 button { appearance: none; background: transparent; border: 0; padding: 0; cursor: pointer; }
 button:disabled { cursor: default; opacity: .42; }
 :focus-visible { outline: none; }
@@ -60,6 +62,7 @@ svg[data-ssaa] > .album-ink {
   overflow-x: hidden; overflow-y: auto;
   scrollbar-width: none;
   overscroll-behavior: contain; outline: none; overflow-anchor: none;
+  contain: layout paint;
 }
 #scroller::-webkit-scrollbar { display: none; }
 /* 共享滚动条滑块形状；各上下文的颜色在后续样式表中覆盖 */
@@ -124,6 +127,8 @@ body.settings-visible #wall-scrollbar {
   grid-template-columns: 1fr var(--dock-size); gap: var(--dock-gap);
   width: var(--dock-width); height: var(--dock-size);
   pointer-events: none;
+  contain: layout;
+  will-change: width, left, transform;
   transition: width 300ms var(--motion), left 300ms var(--motion), opacity var(--chrome-time) var(--motion);
 }
 #dock .dock-nav-surface, #dock .dock-settings-surface {
@@ -156,7 +161,7 @@ body.settings-visible #wall-scrollbar {
 }
 .dock-mode-divider {
   flex: none;
-  width: 0.5px;
+  width: 1px;
   height: 26px;
   margin: 0 var(--dock-mode-gap-r) 0 var(--dock-mode-gap-l);
   border-radius: 1px;
@@ -229,7 +234,7 @@ html[data-focus-modality="keyboard"] #settings-button:focus-visible {
 }
 .dock-label {
   display: block; width: 100%; white-space: nowrap; text-align: center;
-  font: 500 12px/16px var(--ui-font);
+  font: 460 14px/16px var(--ui-font);
 }
 #mode-switch-button {
   position: relative;
@@ -299,9 +304,11 @@ body:not(.online-mode) #mode-switch-button:hover .dock-mode-icon.is-local {
 #selection-actions {
   grid-area: navigation; position: relative; z-index: 1; display: flex; align-items: center;
   justify-content: center; gap: 2px; padding: 6px; pointer-events: auto;
+  contain: layout style;
 }
 #selection-actions:not([hidden]), #batch:not([hidden]) {
   animation: mode-in 220ms var(--motion);
+  will-change: transform, opacity;
 }
 @keyframes mode-in {
   from { opacity: 0; transform: scale(.93); }
@@ -324,6 +331,7 @@ body:not(.online-mode) #mode-switch-button:hover .dock-mode-icon.is-local {
   position: relative;
   z-index: 0;
   isolation: isolate;
+  contain: layout;
   transform-origin: center top;
   transition:
     opacity 220ms var(--motion-wall),
@@ -332,6 +340,7 @@ body:not(.online-mode) #mode-switch-button:hover .dock-mode-icon.is-local {
 }
 #wall.is-updating { pointer-events: none; }
 #wall.is-transitioning {
+  will-change: transform, opacity;
   opacity: .42;
   transform: scale(.988) translateY(4px);
   filter: blur(2.5px) saturate(.92);
@@ -371,7 +380,11 @@ body:not(.online-mode) #mode-switch-button:hover .dock-mode-icon.is-local {
 .tile {
   position: absolute; display: block; border-radius: 8px; corner-shape: round; background: #f1f1f2;
   overflow: clip; overflow-anchor: none; transform-origin: 0 0; isolation: isolate; z-index: 1;
-  contain: layout style paint;
+  contain: layout style;
+}
+.tile.tile-wave-in,
+.tile.is-flip-moving {
+  will-change: transform, opacity;
 }
 .tile.is-art-ready {
   background: transparent;
@@ -386,11 +399,12 @@ body:not(.online-mode) #mode-switch-button:hover .dock-mode-icon.is-local {
 }
 .tile img {
   width: 100%; height: 100%; display: block; object-fit: cover;
-  border-radius: inherit; corner-shape: round;
+  border-radius: 0;
   opacity: 0;
   transition: opacity 320ms ease, transform 150ms cubic-bezier(.22, 1, .36, 1), filter 150ms ease;
 }
 .tile.is-tap-pending > img {
+  border-radius: inherit;
   transform: scale(.972);
   filter: brightness(.95);
 }
@@ -410,18 +424,18 @@ body:not(.online-mode) #mode-switch-button:hover .dock-mode-icon.is-local {
   animation: tile-reveal 500ms var(--motion-wall) backwards;
   animation-delay: var(--tile-delay, 0ms);
 }
+:is(html[data-reduce="true"]) .tile:not(.tile-known) img.is-loaded,
+:is(html[data-reduce="true"]) .tile.tile-wave-in { animation: none; }
+:is(html[data-reduce="true"]) #wall.is-transitioning { transform: none; filter: none; opacity: .72; }
 @media (prefers-reduced-motion: reduce) {
   .tile:not(.tile-known) img.is-loaded,
   .tile.tile-wave-in { animation: none; }
   #wall.is-transitioning { transform: none; filter: none; opacity: .72; }
 }
-html[data-reduce="true"] .tile:not(.tile-known) img.is-loaded,
-html[data-reduce="true"] .tile.tile-wave-in { animation: none; }
-html[data-reduce="true"] #wall.is-transitioning { transform: none; filter: none; opacity: .72; }
 .tile[aria-pressed=true] img { clip-path: inset(4px round 5px); }
 .tile::after {
-  content: ""; position: absolute; pointer-events: none; inset: 0; border-radius: inherit; corner-shape: round;
-  box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / .055);
+  content: ""; position: absolute; pointer-events: none; inset: 0; z-index: 3; border-radius: inherit; corner-shape: round;
+  box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / .065);
   transition: box-shadow 150ms var(--motion), background-color 140ms ease;
 }
 .tile:focus-visible { outline: none; }
@@ -509,7 +523,10 @@ html[data-focus-modality="keyboard"] .tile:focus-visible::after { box-shadow: in
   transition: opacity var(--chrome-time) var(--motion);
 }
 #flash, #empty { transition: opacity var(--chrome-time) var(--motion); }
-#batch { pointer-events: auto; }
+#batch {
+  pointer-events: auto;
+  contain: layout style;
+}
 #batch button {
   min-height: var(--gh-button-size, 44px); border-radius: 999px; padding: 0 18px;
   color: var(--lg-foreground, rgb(0 0 0 / .88)); font-size: 14px; font-weight: 600;
@@ -526,6 +543,7 @@ html[data-focus-modality="keyboard"] .tile:focus-visible::after { box-shadow: in
   box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / .14), 0 12px 36px -8px rgb(0 0 0 / .36);
   border-radius: 20px; padding: 11px 18px; color: #fff; font-size: 13px;
   animation: flash-in 220ms var(--motion);
+  will-change: transform, opacity;
 }
 #density-hud {
   position: fixed; z-index: 9; bottom: 100px; left: 50%; transform: translateX(-50%);
@@ -538,6 +556,7 @@ html[data-focus-modality="keyboard"] .tile:focus-visible::after { box-shadow: in
   font-variant-numeric: tabular-nums;
   pointer-events: none;
   animation: flash-in 180ms var(--motion);
+  will-change: transform, opacity;
 }
 #density-hud svg { opacity: .82; }
 @keyframes flash-in {
@@ -554,8 +573,8 @@ body.settings-visible #section-body :is(.album-section-card-details,.album-secti
   .wall-sb-thumb { width: 4px; }
   #wall-scrollbar:is(:hover, .is-dragging) .wall-sb-thumb { width: 5px; }
   #dock { --dock-size: 60px; --dock-mode-btn: 40px; --dock-mode-inset: 10px; --dock-mode-gap-l: 7px; --dock-mode-gap-r: 3px; --dock-item: round(nearest, clamp(42px, 8.6vw, 56px), var(--ui-pixel, 1px)); --dock-padding: round(nearest, 6px, var(--ui-pixel, 1px)); --dock-gap: 8px; --dock-bottom: 12px; }
-  #navigation { --dock-row-icon: 22px; --dock-row-label: 15px; }
-  .dock-label { font-size: 12px; line-height: 15px; }
+  #navigation { --dock-row-icon: 22px; --dock-row-label: 16px; }
+  .dock-label { font-size: 13px; line-height: 16px; }
   #batch button { padding: 0 12px; font-size: 13px; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -564,9 +583,74 @@ body.settings-visible #section-body :is(.album-section-card-details,.album-secti
     transition-duration: .01ms !important; transition-delay: 0s !important;
   }
 }
-html[data-reduce=true] *, html[data-reduce=true] *::before, html[data-reduce=true] *::after {
+html[data-reduce=true] :is(*, *::before, *::after) {
   animation-duration: .01ms !important; animation-delay: 0s !important;
   transition-duration: .01ms !important; transition-delay: 0s !important;
+}
+
+/* ── Glisse Spatial Startup Entrance Choreography ──────────────────── */
+body.app-booting :is(#win-titlebar, #page-head > .title-block, #page-head > #commands, #dock, #wall, #section-body) {
+  opacity: 0 !important;
+  transition: none !important;
+}
+body.app-boot-enter #win-titlebar {
+  animation: app-boot-fade 220ms ease-out both;
+}
+body.app-boot-enter #page-head > .title-block {
+  animation: app-boot-head 380ms cubic-bezier(.18, .88, .26, 1) both;
+}
+body.app-boot-enter #page-head > #commands {
+  animation: app-boot-cmds 380ms cubic-bezier(.18, .88, .26, 1) 30ms both;
+}
+body.app-boot-enter #dock {
+  animation: app-boot-dock 430ms cubic-bezier(.16, .88, .26, 1) 45ms both;
+}
+#page-head #commands.search-morph:not(.is-instant) > #play-btn:not([hidden]) {
+  animation: app-boot-play 200ms cubic-bezier(.2, .88, .28, 1) backwards;
+}
+.boot-loading-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  background: rgb(244 245 248 / .86);
+  box-shadow: inset 0 0 0 0.5px rgb(15 23 42 / .07), 0 4px 14px -6px rgb(15 23 42 / .08);
+  color: rgb(60 60 67 / .72);
+  font-size: 13px;
+  font-weight: 500;
+  animation: app-boot-fade 240ms ease-out both;
+}
+.boot-loading-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent, #007aff);
+  animation: boot-dot-pulse 1.25s ease-in-out infinite;
+}
+@keyframes app-boot-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes app-boot-head {
+  from { opacity: 0; transform: translate3d(0, -8px, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes app-boot-cmds {
+  from { opacity: 0; transform: translate3d(0, -6px, 0) scale(.96); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes app-boot-dock {
+  from { opacity: 0; transform: translate3d(0, 20px, 0) scale(.955); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes app-boot-play {
+  from { opacity: 0; scale: .92; }
+  to { opacity: 1; scale: 1; }
+}
+@keyframes boot-dot-pulse {
+  0%, 100% { opacity: .35; transform: scale(.86); }
+  50% { opacity: 1; transform: scale(1.08); }
 }
 @media (forced-colors: active) {
   .tile:focus-visible { outline: 2px solid Highlight; outline-offset: -3px; }

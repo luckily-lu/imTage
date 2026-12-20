@@ -12,10 +12,10 @@
 
   const sources = { pixiv: "Pixiv", danbooru: "Danbooru", yandere: "Yande.re", safebooru: "Safebooru" };
   const sourceDescriptions = {
-    pixiv: "公开日/周/月榜；网页登录后解锁推荐、最新、搜索、画师与 R-18 发现",
-    danbooru: "高人气插画推荐、最新、三档排行与多标签组合检索",
-    yandere: "高分辨率插画推荐、最新、三档排行与标签搜索",
-    safebooru: "全年龄安全分级图源推荐、最新与标签搜索（不含成人内容）",
+    pixiv: "可浏览公开榜单。登录后可看推荐、最新和画师作品，也可搜索",
+    danbooru: "热门插画，支持多标签搜索",
+    yandere: "高分辨率插画，支持标签搜索",
+    safebooru: "仅全年龄作品，支持标签搜索",
   };
   const tabs = {
     discover: ["推荐", "compass"],
@@ -26,10 +26,10 @@
   };
   const periodChoices = [["day", "日榜"], ["week", "周榜"], ["month", "月榜"]];
   const ratingTiers = [
-    ["general", "一般内容（全年龄）"],
-    ["sensitive", "敏感 / 擦边"],
-    ["r18", "成人内容（R-18）"],
-    ["r18g", "血腥内容（R-18G）"],
+    ["general", "全年龄"],
+    ["sensitive", "敏感"],
+    ["r18", "成人（R-18）"],
+    ["r18g", "血腥（R-18G）"],
   ];
   const ratingOrder = ["general", "sensitive", "r18", "r18g"];
   const normRating = value => value === "nonExplicit" ? "general" : (["", "adult", "general", "strict"].includes(value) ? value : "");
@@ -49,44 +49,61 @@
     const g = set.has("general"), s = set.has("sensitive"), r = set.has("r18"), x = set.has("r18g");
     if (g && s && r && x) return "全部内容";
     if (g && s && r && !x) return "不含血腥";
-    if (g && s && !r && !x) return "仅一般内容";
+    if (g && s && !r && !x) return "全年龄 · 敏感";
     if (g && !s && !r && !x) return "仅全年龄";
-    if (!g && !s && r && !x) return "仅 R-18（无血腥）";
+    if (!g && !s && r && !x) return "仅 R-18";
     if (!g && !s && r && x) return "仅成人内容";
     if (!g && !s && !r && x) return "仅 R-18G";
-    const short = { general: "一般", sensitive: "敏感", r18: "R-18", r18g: "R-18G" };
+    const short = { general: "全年龄", sensitive: "敏感", r18: "R-18", r18g: "R-18G" };
     return ratingOrder.filter(k => set.has(k)).map(k => short[k]).join(" · ") || "全部内容";
   }
   const ratingsKey = cfg => normRatings(cfg).join(",");
   const isAdultOnlyRatings = list => !list.includes("general") && !list.includes("sensitive") && (list.includes("r18") || list.includes("r18g"));
-  let ratingSaveSeq = 0;
-  async function commitRatingsChange(nextList, { onToast } = {}) {
-    const seq = ++ratingSaveSeq;
+  // Serialize quick choices from both menus so a late response cannot undo
+  // a newer choice. Only refresh the gallery once the last write settles.
+  let filterSave = Promise.resolve();
+  let filterChanged = false;
+  async function commitFilterChange(patch, onToast, refresh = true) {
+    const pending = filterSave.then(() => {
+      // Source switches are independent controls but share one disabled list.
+      const changes = typeof patch === "function" ? patch(state.cfg) : patch;
+      return api("config", { ...changes, save: true });
+    });
+    const saved = pending.catch(() => {});
+    filterSave = saved;
     try {
-      const updated = await api("config", { ratings: nextList, save: true });
-      if (seq !== ratingSaveSeq) return true;
-      state.cfg = { ...state.cfg, ...updated };
-      clearMotionCaches();
-      clearTagCoverMemory();
-      if (state.active) {
-        if (state.tab === "tags") void loadOnlineTags(true);
-        else reset();
-      } else {
-        state.feeds.clear();
+      const updated = await pending;
+      if (!state.cfg.disabled?.includes("pixiv") && updated.disabled?.includes("pixiv")) {
+        window.ipc?.postMessage("online:cancel-login");
       }
-      onToast?.("内容分级已更新为：" + ratingSummary(normRatings(state.cfg)));
+      state.cfg = { ...state.cfg, ...updated };
+      if (refresh) filterChanged = true;
+      if (patch.ratings) onToast?.("内容分级 · " + ratingSummary(normRatings(state.cfg)));
       return true;
     } catch (err) {
       onToast?.(err.message);
       return false;
+    } finally {
+      if (saved === filterSave && filterChanged) {
+        filterChanged = false;
+        refreshFilteredWorks();
+      }
     }
   }
-  const aiChoices = [["", "全部"], ["exclude", "隐藏 AI 作品"], ["only", "仅显示 AI 作品"]];
-  const qualityChoices = [["hd", "高清（推荐）"], ["standard", "标准（省流）"]];
+
+  function refreshFilteredWorks() {
+    clearMotionCaches();
+    clearTagCoverMemory();
+    if (!state.active) state.feeds.clear();
+    else if (state.tab === "tags") void loadOnlineTags(true);
+    else reset();
+  }
+  const aiChoices = [["", "全部"], ["exclude", "隐藏"], ["only", "只看"]];
+  const qualityChoices = [["hd", "高清"], ["standard", "标准"]];
   const routeChoices = [
-    ["", "系统代理设置"],
+    ["", "跟随系统"],
     ["direct", "直连"],
-    ["custom", "指定代理"],
+    ["custom", "自定义代理"],
     ["nosni", "无代理直连（HTTP/3 + 免 SNI）"],
   ];
   const labelOf = (pairs, value) => (pairs.find(([k]) => k === (value || "")) || pairs[0])[1];
@@ -360,32 +377,10 @@
       window.Glisse.stepSpring(val, vel, target, stiffness, damping, dt, out);
       return;
     }
-    const x = val - target;
-    const half = damping * 0.5;
-    const disc = half * half - stiffness;
-    let nv, nvel;
-    if (Math.abs(disc) < 1e-6) {
-      const decay = Math.exp(-half * dt);
-      const b = vel + half * x;
-      nv = target + decay * (x + b * dt);
-      nvel = decay * (b - half * (x + b * dt));
-    } else if (disc > 0) {
-      const sd = Math.sqrt(disc);
-      const r1 = -half + sd, r2 = -half - sd;
-      const a = (vel - r2 * x) / (r1 - r2), b = x - a;
-      const e1 = Math.exp(r1 * dt), e2 = Math.exp(r2 * dt);
-      nv = target + a * e1 + b * e2;
-      nvel = a * r1 * e1 + b * r2 * e2;
-    } else {
-      const wd = Math.sqrt(-disc);
-      const decay = Math.exp(-half * dt);
-      const cos = Math.cos(wd * dt), sin = Math.sin(wd * dt);
-      const b = (vel + half * x) / wd;
-      nv = target + decay * (x * cos + b * sin);
-      nvel = decay * ((b * wd - half * x) * cos - (x * wd + half * b) * sin);
-    }
-    out.value = nv;
-    out.velocity = nvel;
+    const cur = val + vel * dt;
+    const diff = target - cur;
+    out.value = cur + diff * Math.min(1, 12 * dt);
+    out.velocity = (out.value - val) / dt;
   }
 
   function olLiqWake(ctrl) {
@@ -422,7 +417,7 @@
     const dims = () => {
       const narrow = card.classList.contains("is-narrow");
       const single = host.classList.contains("is-single");
-      const H = narrow ? 22 : 25;
+      const H = narrow ? 22 : 26;
       const W = single ? H : (narrow ? 44 : 52);
       const restL = single ? H * 0.28 : (W - H * 0.72);
       return { W, H, single, restL };
@@ -444,7 +439,7 @@
       const drawY = (H - drawH) * 0.5;
       shell.style.width = span.toFixed(2) + "px";
       shell.style.height = drawH.toFixed(2) + "px";
-      shell.style.transform = `translate3d(${l.toFixed(2)}px, ${drawY.toFixed(2)}px, 0)`;
+      shell.style.transform = l || drawY ? `translate3d(${l.toFixed(2)}px, ${drawY.toFixed(2)}px, 0)` : "";
       shell.style.opacity = op.toFixed(3);
       shell.style.visibility = op > 0.002 ? "visible" : "hidden";
       host.style.pointerEvents = (op > 0.65 && !host.hidden && screen.dataset.selecting !== "true") ? "auto" : "none";
@@ -452,15 +447,15 @@
       if (single) {
         const hOp = smooth(0.08, 0.75, op);
         heartBtn.style.opacity = hOp.toFixed(3);
-        heartBtn.style.transform = `scale(${(0.78 + 0.22 * hOp).toFixed(3)})`;
+        heartBtn.style.transform = hOp === 1 ? "" : `scale(${(0.78 + 0.22 * hOp).toFixed(3)})`;
       } else {
         const ratio = clamp((span - H * 0.72) / Math.max(1, W - H * 0.72), 0, 1);
         const hOp = smooth(0.18, 0.63, ratio) * op;
         const sOp = smooth(0.50, 0.92, ratio) * op;
         heartBtn.style.opacity = hOp.toFixed(3);
-        heartBtn.style.transform = `scale(${(0.76 + 0.24 * hOp).toFixed(3)})`;
+        heartBtn.style.transform = hOp === 1 ? "" : `scale(${(0.76 + 0.24 * hOp).toFixed(3)})`;
         saveBtn.style.opacity = sOp.toFixed(3);
-        saveBtn.style.transform = `translate3d(${(4 * (1 - sOp)).toFixed(2)}px, 0, 0) scale(${(0.72 + 0.28 * sOp).toFixed(3)})`;
+        saveBtn.style.transform = sOp === 1 ? "" : `translate3d(${(4 * (1 - sOp)).toFixed(2)}px, 0, 0) scale(${(0.72 + 0.28 * sOp).toFixed(3)})`;
       }
     };
 
@@ -535,6 +530,7 @@
       const { W, restL, single } = dims();
       if (instant || reduceMotion()) {
         olLiqActive.delete(shellCtrl);
+        olLiqActive.delete(lensCtrl);
         card.classList.remove("is-liq-anim");
         l = open ? 0 : restL; r = W; a = open ? 1 : 0; vl = vr = va = 0;
         if (!open) { lensOn = false; lens.style.opacity = "0"; }
@@ -560,6 +556,9 @@
 
     return {
       setOpen,
+      collapse() {
+        if (open || olLiqActive.has(shellCtrl) || olLiqActive.has(lensCtrl)) setOpen(false, true);
+      },
       sync() {
         if (host.hidden || screen.dataset.selecting === "true") {
           setOpen(false, true);
@@ -613,7 +612,7 @@
     <div id="ol-errors"></div>
     <section id="ol-tags-ws" class="album-sections tag-ws-root" hidden></section>
     <div id="ol-wall" aria-label="在线照片墙"></div>
-    <div id="ol-more-footer"></div>`;
+    <div id="ol-more-footer" role="status"></div>`;
   $("app").insertBefore(screen, $("wall-scrollbar"));
 
   const olTagPill = el("div", "tag-multi-pill");
@@ -746,7 +745,7 @@
     const auxOffset = hasFilters ? olCachedAuxOffset : 0;
     const auxWidth = hasFilters ? olCachedAuxWidth : 0;
     const labelText = (olTitleEl?.textContent || "").trim();
-    const compactSize = d.actionSize >= 40 ? 15.5 : 14;
+    const compactSize = d.actionSize >= 40 ? 16 : 14;
     const rawTitleW = measureOlText(labelText, compactSize, d.fontFamily) + 4;
     const textInset = !backBtn.hidden ? d.actionSize + 10 : 0;
     const availW = Math.max(88, olCachedTitleBlockW - textInset - 6);
@@ -1358,8 +1357,27 @@
               curRatings = has
                 ? curRatings.filter(k => k !== val)
                 : ratingOrder.filter(k => k === val || curRatings.includes(k));
-              void commitRatingsChange(curRatings, { onToast: hint });
+              void commitFilterChange({ ratings: curRatings }, hint);
               return !has;
+            },
+          })),
+        }),
+      });
+      const ai = state.cfg.ai || "";
+      filterGroup.push({
+        label: "AI 作品 · " + labelOf(aiChoices, ai),
+        icon: "sparkles",
+        submenu: true,
+        run: glassState => window.AlbumPopover.open({
+          anchor: moreBtn,
+          label: "AI 作品",
+          fromState: glassState || null,
+          handoff: Boolean(glassState),
+          items: aiChoices.map(([value, text]) => ({
+            label: value ? text + " AI" : text,
+            checked: value === ai,
+            run() {
+              if (value !== ai) void commitFilterChange({ ai: value }, hint);
             },
           })),
         }),
@@ -1520,7 +1538,7 @@
           render();
           screen.scrollTop = state.scroll;
           for (const f of state.feeds.values()) {
-            if (f.busy) { f.busy = false; load(f); }
+            if (f.pending) load(f);
           }
         }
         for (const img of wall.querySelectorAll("img")) {
@@ -1617,7 +1635,7 @@
         && (adultOnly || state.tab === "latest" || Boolean(state.q) || Boolean(state.artistId));
       const safebooruUnsupported = site === "safebooru" && !activeRatings.includes("general");
       if (state.cfg.disabled?.includes(site) || (state.source && site !== state.source) || (state.artistId && site !== "pixiv") || pixivAnonUnsupported || safebooruUnsupported) continue;
-      const f = { site, page: 1, cursor: "", items: [], more: true, emptyStreak: 0 };
+      const f = { site, page: 1, cursor: "", items: [], more: true, pending: null };
       state.feeds.set(site, f);
       load(f);
     }
@@ -1650,12 +1668,32 @@
     }
   }
 
-  async function load(f) {
-    if (f.busy || !f.more || !state.active || state.tab === "favorites" || state.tab === "tags") return;
+  // Scrolling, an underfilled wall and the viewer can all ask for the same
+  // page. Keep one promise per source through the entire empty-page scan.
+  const canLoadNext = f => f.more && !f.pending && !f.error;
+
+  function load(f) {
+    if (!state.active || !f.more || state.feeds.get(f.site) !== f) return;
     const epoch = state.epoch;
-    f.busy = true;
+    if (f.pending && f.epoch === epoch) return f.pending;
+    f.epoch = epoch;
     f.error = "";
-    try {
+    f.pending = fetchNextWorks(f, epoch).catch(err => {
+      if (epoch === state.epoch) f.error = err?.message || "加载失败";
+    }).finally(() => {
+      if (epoch !== state.epoch) return;
+      f.pending = null;
+      merge();
+      render();
+    });
+    return f.pending;
+  }
+
+  async function fetchNextWorks(f, epoch) {
+    const seen = new Set(f.items.map(uid));
+    // Site pagination is computed before rating, AI and tag filtering.
+    // Skip sparse pages, but bound requests even if a site repeats a cursor.
+    for (let attempt = 0; attempt < 3; attempt++) {
       const result = await api("feed", {
         site: f.site,
         mode: state.tab,
@@ -1674,29 +1712,24 @@
         f.unsupportedReason = result.reason || "";
         return;
       }
-      const seen = new Set(f.items.map(uid));
-      const fresh = (result.items || []).filter(w => !seen.has(uid(w)));
+      const fresh = [];
+      for (const work of result.items || []) {
+        if (!work?.remote || !coverUrlOf(work)) continue;
+        const key = uid(work);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fresh.push(work);
+      }
+      if (fresh.length) harvestTagCoversFromWorks(fresh);
       f.items.push(...fresh);
       f.page++;
       f.cursor = result.nextCursor || "";
-      f.more = Boolean(result.more) && (!(result.items || []).length || fresh.length > 0);
-      f.emptyStreak = fresh.length ? 0 : (f.emptyStreak || 0) + 1;
-      f.filtered = !fresh.length && f.more && f.emptyStreak >= 3;
+      f.more = Boolean(result.more);
       void statuses(fresh);
-      if (!fresh.length && f.more && f.emptyStreak < 3) {
-        f.busy = false;
-        void load(f);
-        return;
-      }
-    } catch (e) {
-      if (epoch === state.epoch) f.error = e.message;
-    } finally {
-      if (epoch === state.epoch) {
-        f.busy = false;
-        merge();
-        render();
-      }
+      if (fresh.length || !f.more) return;
     }
+    f.more = false;
+    f.filtered = true;
   }
 
   function merge() {
@@ -1742,7 +1775,7 @@
   }
 
   // ── Online Tags Workspace ───────────────────────────────────────────
-  const currentTagsKey = () => [state.source, state.tagsState.q.trim(), ratingsKey(state.cfg), (state.cfg.disabled || []).join(",")].join("|");
+  const currentTagsKey = () => [state.source, state.tagsState.q.trim(), ratingsKey(state.cfg), state.cfg.ai || "", (state.cfg.disabled || []).join(",")].join("|");
   let olTagsUi = null, olTagsSearchTimer = 0;
 
   function openTagsQuery(queryStr) {
@@ -1918,6 +1951,74 @@
   ].join("|");
 
   const olTagCoverCache = new Map(); // cacheKey -> { thumb, fallback } | null
+  const OL_TAG_COVER_MAX = 600;
+  function setOlTagCoverCache(key, val) {
+    if (olTagCoverCache.size >= OL_TAG_COVER_MAX) olTagCoverCache.delete(olTagCoverCache.keys().next().value);
+    olTagCoverCache.set(key, val);
+  }
+  const olFeedTagThumbs = new Map(); // normalized tag token -> { thumb, fallback }
+  const olLexiconAliasCache = new Map(); // raw/zh query -> ascii booru tag | ""
+  function harvestTagCoversFromWorks(works) {
+    if (!Array.isArray(works)) return;
+    for (const w of works) {
+      if (!w?.thumb || w.animated || !Array.isArray(w.tags)) continue;
+      const val = { thumb: w.thumb, fallback: w.thumbFallback || "" };
+      for (const t of w.tags) {
+        for (const token of [t?.id, t?.raw, t?.name]) {
+          if (!token) continue;
+          const k = normTagKey(token).replace(/\s+/g, "_");
+          if (k && !olFeedTagThumbs.has(k)) {
+            if (olFeedTagThumbs.size >= 800) olFeedTagThumbs.delete(olFeedTagThumbs.keys().next().value);
+            olFeedTagThumbs.set(k, val);
+          }
+        }
+      }
+    }
+  }
+  function lookupFeedHarvestedCover(tag) {
+    for (const token of [tag?.id, tag?.raw, tag?.name]) {
+      if (!token) continue;
+      const hit = olFeedTagThumbs.get(normTagKey(token).replace(/\s+/g, "_"));
+      if (hit?.thumb) return hit;
+    }
+    return null;
+  }
+  const isAsciiBooruTag = s => typeof s === "string" && s.length > 0 && /^[\x21-\x7e]+$/.test(s.trim());
+  async function resolveAsciiBooruAlias(tag) {
+    for (const direct of [tag?.id, tag?.raw, tag?.name]) {
+      if (typeof direct === "string" && /^[\x20-\x7e]+$/.test(direct.trim()) && /[a-z0-9]/i.test(direct)) {
+        return direct.trim().toLowerCase().replace(/\s+/g, "_");
+      }
+    }
+    for (const term of [tag?.name, tag?.raw]) {
+      const q = typeof term === "string" ? term.trim() : "";
+      if (!q) continue;
+      if (olLexiconAliasCache.has(q)) {
+        const cached = olLexiconAliasCache.get(q);
+        if (cached) return cached;
+        continue;
+      }
+      try {
+        const res = await api("suggest", { q });
+        const list = Array.isArray(res) ? res : (res?.items || []);
+        const exact = list.find(it => (it?.name === q || it?.raw === q) && typeof it?.id === "string" && /^[\x20-\x7e]+$/.test(it.id));
+        const alias = exact ? exact.id.trim().toLowerCase().replace(/\s+/g, "_") : "";
+        if (olLexiconAliasCache.size >= 400) olLexiconAliasCache.delete(olLexiconAliasCache.keys().next().value);
+        olLexiconAliasCache.set(q, alias);
+        if (alias) return alias;
+      } catch {
+        break;
+      }
+    }
+    return "";
+  }
+  function pickFallbackBooruSite(excludeSite = "") {
+    const disabled = new Set(state.cfg.disabled || []);
+    const ratings = normRatings(state.cfg);
+    const hasGeneral = ratings.includes("general");
+    const order = hasGeneral ? ["danbooru", "safebooru", "yandere"] : ["danbooru", "yandere"];
+    return order.find(s => s !== excludeSite && !disabled.has(s)) || "";
+  }
   const olTagCoverCards = new Map(); // cacheKey -> Set<HTMLElement>
   const olTagCoverQueued = new Map(); // cacheKey -> { tag, cacheKey }
   const olTagCoverInflight = new Set();
@@ -1957,8 +2058,13 @@
     img.hidden = false;
     img.classList.remove("is-loaded");
     img.dataset.thumbKey = thumb;
+    delete img.dataset.fellBack;
     const fallbackUrl = fallback ? media(fallback) : "";
-    img.onload = () => img.classList.add("is-loaded");
+    const markReady = () => {
+      img.classList.add("is-loaded");
+      card.classList.add("has-cover", "is-art-ready");
+    };
+    img.onload = markReady;
     img.onerror = () => {
       if (fallbackUrl && !img.dataset.fellBack && fallbackUrl !== primaryUrl) {
         img.dataset.fellBack = "1";
@@ -1966,9 +2072,41 @@
         return;
       }
       img.hidden = true;
+      card.classList.remove("has-cover", "is-art-ready");
     };
     img.src = primaryUrl;
-    if (img.complete && img.naturalWidth > 0) img.classList.add("is-loaded");
+    if (img.complete && img.naturalWidth > 0) markReady();
+  }
+
+  function scheduleCoverRetry(entry, delayMs) {
+    const gen = olTagCoverGen;
+    setTimeout(() => {
+      if (gen !== olTagCoverGen || !state.active || state.tab !== "tags") return;
+      const { cacheKey } = entry;
+      if (olTagCoverCache.has(cacheKey) || olTagCoverInflight.has(cacheKey) || olTagCoverQueued.has(cacheKey)) return;
+      const holders = olTagCoverCards.get(cacheKey);
+      if (!holders || ![...holders].some(c => c.isConnected)) return;
+      olTagCoverQueued.set(cacheKey, entry);
+      if (!olTagCoverFlushTimer) olTagCoverFlushTimer = setTimeout(flushTagCoverQueue, 40);
+    }, delayMs);
+  }
+
+  function settleTagCoverMiss(cacheKey, permanent = false) {
+    if (permanent) setOlTagCoverCache(cacheKey, null);
+    const holders = olTagCoverCards.get(cacheKey);
+    if (holders) {
+      for (const c of holders) c.classList.remove("is-cover-loading");
+    }
+  }
+
+  function applyResolvedTagCover(tag, cacheKey, val) {
+    setOlTagCoverCache(cacheKey, val);
+    tag.thumb = val.thumb;
+    tag.thumbFallback = val.fallback;
+    const holders = olTagCoverCards.get(cacheKey);
+    if (holders) {
+      for (const c of holders) attachTagCardCover(c, val.thumb, val.fallback);
+    }
   }
 
   function flushTagCoverQueue() {
@@ -1982,50 +2120,80 @@
         // Skip cards that already scrolled off or detached.
         const holders = olTagCoverCards.get(k);
         if (!holders || ![...holders].some(c => c.isConnected)) continue;
+        const harvested = !entry.overrideSite ? lookupFeedHarvestedCover(entry.tag) : null;
+        if (harvested?.thumb) {
+          applyResolvedTagCover(entry.tag, k, harvested);
+          continue;
+        }
         olTagCoverInflight.add(k);
         batch.push(entry);
-        if (batch.length >= 8) break;
+        // Keep batch <= 6 so even a prebuilt backend with pending cap 8 never silently drops tail items!
+        if (batch.length >= 6) break;
       }
       if (!batch.length) break;
       const gen = olTagCoverGen;
       olTagCoverActiveBatches++;
       const payload = {
-        items: batch.map(({ tag, cacheKey }) => ({
-          key: cacheKey,
-          site: primaryTagSite(tag),
-          sites: Array.isArray(tag.sites) ? tag.sites : [],
-          raw: tag.raw || tag.id || tag.name,
-          id: tag.id || tag.raw || tag.name,
-        })),
+        items: batch.map(entry => {
+          const { tag, cacheKey, overrideSite, overrideTerm } = entry;
+          const site = overrideSite || primaryTagSite(tag);
+          const raw = overrideTerm || tag.raw || tag.id || tag.name;
+          const id = overrideTerm || (isAsciiBooruTag(tag.id) ? tag.id : (tag.id || tag.raw || tag.name));
+          return {
+            key: cacheKey,
+            site,
+            sites: Array.isArray(tag.sites) ? tag.sites : [],
+            raw,
+            id,
+            name: tag.name || "",
+          };
+        }),
       };
-      api("tags/covers", payload).then(res => {
+      api("tags/covers", payload).then(async res => {
         if (gen !== olTagCoverGen) return;
         const map = res?.covers || {};
-        for (const { tag, cacheKey } of batch) {
+        const misses = Array.isArray(res?.misses) ? new Set(res.misses) : null;
+        for (const entry of batch) {
+          const { tag, cacheKey } = entry;
           const hit = map[cacheKey];
           if (hit?.thumb) {
-            const val = { thumb: hit.thumb, fallback: hit.fallback || "" };
-            olTagCoverCache.set(cacheKey, val);
-            tag.thumb = val.thumb;
-            tag.thumbFallback = val.fallback;
-            const holders = olTagCoverCards.get(cacheKey);
-            if (holders) {
-              for (const c of holders) attachTagCardCover(c, val.thumb, val.fallback);
+            applyResolvedTagCover(tag, cacheKey, { thumb: hit.thumb, fallback: hit.fallback || "" });
+            continue;
+          }
+          // Try cross-site Booru alias fallback when primary site (e.g. Pixiv) had no cover!
+          const curSite = entry.overrideSite || primaryTagSite(tag);
+          if (!entry.triedBooru) {
+            const fbSite = pickFallbackBooruSite(curSite);
+            const alias = fbSite ? await resolveAsciiBooruAlias(tag) : "";
+            if (gen !== olTagCoverGen) return;
+            if (fbSite && alias) {
+              scheduleCoverRetry({
+                ...entry,
+                triedBooru: true,
+                overrideSite: fbSite,
+                overrideTerm: alias,
+                retries: 0,
+              }, 80);
+              continue;
             }
+          }
+          // If backend reported a transient failure (key not in explicit misses) and retries remain, backoff & retry!
+          const isExplicitMiss = misses ? misses.has(cacheKey) : false;
+          const retries = entry.retries || 0;
+          if (!isExplicitMiss && retries < 1) {
+            scheduleCoverRetry({ ...entry, retries: retries + 1 }, 950);
           } else {
-            olTagCoverCache.set(cacheKey, null);
-            const holders = olTagCoverCards.get(cacheKey);
-            if (holders) {
-              for (const c of holders) c.classList.remove("is-cover-loading");
-            }
+            settleTagCoverMiss(cacheKey, isExplicitMiss);
           }
         }
       }).catch(() => {
         if (gen !== olTagCoverGen) return;
-        for (const { cacheKey } of batch) {
-          const holders = olTagCoverCards.get(cacheKey);
-          if (holders) {
-            for (const c of holders) c.classList.remove("is-cover-loading");
+        for (const entry of batch) {
+          const retries = entry.retries || 0;
+          if (retries < 2) {
+            scheduleCoverRetry({ ...entry, retries: retries + 1 }, 900 * (retries + 1));
+          } else {
+            settleTagCoverMiss(entry.cacheKey, false);
           }
         }
       }).finally(() => {
@@ -2229,6 +2397,7 @@
   async function loadOnlineTags(resetPage = true) {
     if (!state.started) return;
     const ts = state.tagsState;
+    if (!resetPage && (ts.busy || !ts.more)) return;
     const reqSeq = ++ts.reqSeq;
     const key = currentTagsKey();
     if (resetPage) {
@@ -2249,11 +2418,12 @@
       });
       if (reqSeq !== ts.reqSeq) return;
       const incoming = Array.isArray(res.items) ? res.items : [];
+      const previousCount = ts.items.length;
       const seen = new Set(ts.items.map(t => primaryTagSite(t) + ":" + normTagKey(t.raw || t.id)));
       for (const item of incoming) {
         const k = primaryTagSite(item) + ":" + normTagKey(item.raw || item.id);
         if (item.thumb) {
-          olTagCoverCache.set(tagCoverCacheKey(item), { thumb: item.thumb, fallback: item.thumbFallback || "" });
+          setOlTagCoverCache(tagCoverCacheKey(item), { thumb: item.thumb, fallback: item.thumbFallback || "" });
         }
         if (!seen.has(k)) {
           seen.add(k);
@@ -2261,7 +2431,7 @@
         }
       }
       ts.page += 1;
-      ts.more = Boolean(res.more);
+      ts.more = Boolean(res.more) && ts.items.length > previousCount;
       ts.error = "";
     } catch (e) {
       if (reqSeq === ts.reqSeq) ts.error = e.message || "加载在线标签失败";
@@ -2390,22 +2560,26 @@
     ui.moreSlot.replaceChildren();
     if (ts.busy && sorted.length) {
       ui.moreSlot.append(el("span", "ol-muted", "正在加载更多标签…"));
-    } else if (ts.more) {
-      ui.moreSlot.append(button("加载更多标签", () => loadOnlineTags(false)));
+    } else if (ts.error && sorted.length) {
+      ui.moreSlot.append(button("标签加载失败 · 重试", () => loadOnlineTags(false)));
+    } else if (ts.more && !ts.busy) {
+      schedulePagination();
     }
     syncTagMultiPill();
   }
 
   async function statuses(rows) {
+    const epoch = state.epoch;
     const onlineRows = rows.filter(r => !r.isLocalFav);
     if (!onlineRows.length) return;
     try {
       for (let i = 0; i < onlineRows.length; i += 250) {
         const slice = onlineRows.slice(i, i + 250);
         const v = await local({ op: "status", keys: slice.map(({ site, remote }) => ({ site, remote })) });
+        if (epoch !== state.epoch) return;
         slice.forEach((w, idx) => { w.saved = v[idx]; updateCard(w); });
       }
-    } catch (e) { hint(e.message); }
+    } catch (e) { if (epoch === state.epoch) hint(e.message); }
   }
 
   function syncDownloadIndicators() {
@@ -2515,13 +2689,22 @@
     }
 
     const feeds = [...state.feeds.values()];
-    const visibleErrors = feeds.filter(f => f.error && !(f.site === "pixiv" && /请先登录/.test(f.error)));
-    errBox.replaceChildren(...visibleErrors.map(f => button(sources[f.site] + " · " + f.error + " · 重试", () => load(f))));
-    if (feeds.some(f => f.busy)) {
-      moreFooter.textContent = "正在加载…";
-    } else if (feeds.some(f => f.more && !f.error)) {
-      moreFooter.append(button("加载更多", () => feeds.filter(f => !f.error).forEach(f => { f.emptyStreak = 0; f.filtered = false; load(f); })));
-    } else if (!state.rows.length) {
+    const failed = feeds.filter(f => f.error);
+    const retries = failed.map(f => button(sources[f.site] + " · " + f.error + " · 重试", () => {
+      load(f);
+      render();
+    }));
+    errBox.replaceChildren(...(state.rows.length ? [] : retries));
+    const loading = feeds.some(f => f.pending);
+    const hasMore = feeds.some(canLoadNext);
+    if (loading || hasMore) {
+      if (loading) moreFooter.textContent = "正在加载…";
+      if (hasMore) schedulePagination();
+    } else if (failed.length) {
+      if (!state.rows.length) moreFooter.textContent = "暂时无法加载作品";
+    } else if (state.rows.length) {
+      moreFooter.textContent = feeds.some(f => f.filtered) ? "连续几页没有新作品，试试调整筛选" : "已到底";
+    } else {
       const allDisabled = Object.keys(sources).every(s => state.cfg.disabled?.includes(s));
       const activeRatings = normRatings(state.cfg);
       const adultOnly = isAdultOnlyRatings(activeRatings);
@@ -2544,10 +2727,12 @@
               ? "Pixiv 成人内容需先在设置中完成网页登录。"
               : "请启用支持成人分级的图源（Danbooru、Yande.re 或登录后的 Pixiv），或切换内容分级。")
           : unsupportedFeed ? unsupportedFeed.unsupportedReason
+          : feeds.some(f => f.filtered) ? "连续几页没有新作品，试试调整筛选。"
           : "可以切换筛选条件，或稍后刷新重试。")
       );
       moreFooter.append(empty);
     }
+    if (state.rows.length && retries.length) moreFooter.append(...retries);
     layout();
     updateOlHeader();
   }
@@ -2561,6 +2746,7 @@
     });
   }
 
+  let olLayoutRows = null, olLayoutKey = "", olPlaced = [], olHeights = [];
   function layout() {
     if (!state.active || wall.hidden) return;
     const width = wall.clientWidth;
@@ -2569,52 +2755,77 @@
     const count = PhotoWall.columns();
     const gap = width > 750 ? 12 : 8;
     const inset = width > 750 ? 20 : 10;
-    const w = Math.max(20, (width - inset * 2 - (count - 1) * gap) / count), heights = Array(count).fill(0);
-    const placed = new Array(state.rows.length);
+    const w = Math.max(20, (width - inset * 2 - (count - 1) * gap) / count);
+    const roundW = Math.round(w);
+    const nextKey = [count, width, gap, inset].join(":");
+    const rows = state.rows;
+
     let anchorNewY = null;
     const anchor = pendingColumnAnchor;
     pendingColumnAnchor = null;
-    for (let i = 0; i < state.rows.length; i++) {
-      const row = state.rows[i];
-      const stackMetrics = !row.animated && Number(row.total) > 1 ? window.AlbumStack?.metrics(row.total, w) : null;
-      const stackExtra = stackMetrics ? stackMetrics.extra : 0;
-      const box = PhotoWall.placeTile({ w: row.width, h: row.height }, w, inset, gap, heights, stackExtra);
-      box.stackMetrics = stackMetrics;
-      placed[i] = box;
-      if (anchor && uid(row) === anchor.key) anchorNewY = box.y;
+
+    if (olLayoutRows !== rows || olLayoutKey !== nextKey || anchor) {
+      olLayoutRows = rows;
+      olLayoutKey = nextKey;
+      olHeights = Array(count).fill(0);
+      olPlaced = new Array(rows.length);
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const stackMetrics = !row.animated && Number(row.total) > 1 ? window.AlbumStack?.metrics(row.total, w) : null;
+        const stackExtra = stackMetrics ? stackMetrics.extra : 0;
+        const box = PhotoWall.placeTile({ w: row.width, h: row.height }, w, inset, gap, olHeights, stackExtra);
+        box.stackMetrics = stackMetrics;
+        box.row = row;
+        olPlaced[i] = box;
+        if (anchor && uid(row) === anchor.key) anchorNewY = box.y;
+      }
+      wall.style.height = Math.max(0, ...olHeights) + "px";
     }
-    wall.style.height = Math.max(0, ...heights) + "px";
+
     if (anchor && anchorNewY !== null) {
       screen.scrollTop = Math.max(0, wall.offsetTop + anchorNewY - anchor.offset);
     }
-    const min = screen.scrollTop - wall.offsetTop - 600, max = min + screen.clientHeight + 1250;
+    const wallTop = wall.offsetTop;
+    const min = screen.scrollTop - wallTop - 600, max = min + screen.clientHeight + 1250;
     const keep = new Set();
-    for (let i = 0; i < state.rows.length; i++) {
-      const { x, y, h, imageH, fit, stackMetrics } = placed[i];
+    for (let i = 0; i < olPlaced.length; i++) {
+      const box = olPlaced[i];
+      if (!box) continue;
+      const { x, y, h, imageH, fit, stackMetrics, row } = box;
       if (y + h < min || y > max) continue;
-      const row = state.rows[i];
       const id = uid(row);
       keep.add(id);
       if (!cards.has(id)) createCard(row);
       const card = cards.get(id);
-      card._cardW = Math.round(w);
-      card._imageH = imageH;
-      card._stackMetrics = stackMetrics;
-      const isTall = fit === "extreme-tall", isWide = fit === "extreme-wide";
-      card.classList.toggle("is-extreme-tall", isTall);
-      card.classList.toggle("is-extreme-wide", isWide);
-      card.tile.classList.toggle("is-extreme-tall", isTall);
-      card.tile.classList.toggle("is-extreme-wide", isWide);
-      Object.assign(card.style, { left: x + "px", top: y + "px", width: Math.round(w) + "px", height: h + "px" });
-      if (stackMetrics) {
-        window.AlbumStack?.applyGeometry(card, imageH, stackMetrics);
-      } else {
-        card.style.setProperty("--ih", Math.round(imageH) + "px");
-        card.style.setProperty("--stack-extra", "0px");
-        card.classList.toggle("is-narrow", w < 170);
-        card.classList.remove("is-stack-thick");
+      if (card._layoutBox !== box) {
+        card._layoutBox = box;
+        card._cardW = roundW;
+        card._imageH = imageH;
+        card._stackMetrics = stackMetrics;
+        const isTall = fit === "extreme-tall", isWide = fit === "extreme-wide";
+        card.classList.toggle("is-extreme-tall", isTall);
+        card.classList.toggle("is-extreme-wide", isWide);
+        card.tile.classList.toggle("is-extreme-tall", isTall);
+        card.tile.classList.toggle("is-extreme-wide", isWide);
+        card.style.left = x + "px";
+        card.style.top = y + "px";
+        card.style.width = roundW + "px";
+        card.style.height = h + "px";
+        if (stackMetrics) {
+          window.AlbumStack?.applyGeometry(card, imageH, stackMetrics);
+        } else {
+          card.style.setProperty("--ih", Math.round(imageH) + "px");
+          card.style.setProperty("--stack-extra", "0px");
+          card.classList.toggle("is-narrow", roundW < 170);
+          card.classList.remove("is-stack-thick");
+        }
       }
-      updateCard(row);
+      const sel = state.selected.has(id);
+      if (card._row !== row || card._selected !== sel || card._favVer !== state.favVersion) {
+        card._selected = sel;
+        card._favVer = state.favVersion;
+        updateCard(row);
+      }
     }
     for (const [id, card] of cards) {
       if (!keep.has(id)) {
@@ -2670,10 +2881,55 @@
     window.PhotoWall?.stepColumns?.(stepDir);
   }, { passive: false });
 
-  window.addEventListener("imtage-columns-changed", () => {
+  function arrangeOnline(animate = true) {
     if (!state.active || wall.hidden || state.tab === "tags") return;
+    if (!animate || window.albumReducedMotion?.()) {
+      layout();
+      return;
+    }
+    const before = new Map();
+    for (const [id, card] of cards) {
+      for (const anim of card.getAnimations()) anim.cancel();
+      card.classList.remove("is-flip-moving");
+      before.set(id, card.getBoundingClientRect());
+    }
     if (!pendingColumnAnchor) pendingColumnAnchor = captureVisibleOnlineAnchor();
     layout();
+    const anims = [];
+    const entering = [];
+    for (const [id, card] of cards) {
+      const z = card.getBoundingClientRect();
+      if (!z.width || !z.height) continue;
+      const a = before.get(id);
+      if (a && a.width > 0 && a.height > 0) {
+        if (Math.abs(a.left - z.left) + Math.abs(a.top - z.top) + Math.abs(a.width - z.width) < 0.3) continue;
+        anims.push([
+          card,
+          `translate(${(a.left - z.left).toFixed(2)}px, ${(a.top - z.top).toFixed(2)}px) scale(${(a.width / z.width).toFixed(5)}, ${(a.height / z.height).toFixed(5)})`,
+        ]);
+      } else {
+        entering.push(card);
+      }
+    }
+    for (const [card, from] of anims) {
+      card.classList.add("is-flip-moving");
+      card.animate(
+        [{ transform: from }, { transform: "none" }],
+        { duration: 440, easing: "cubic-bezier(.16, .84, .32, 1)" }
+      ).finished.then(() => card.classList.remove("is-flip-moving"), () => card.classList.remove("is-flip-moving"));
+    }
+    for (const card of entering) {
+      card.classList.add("is-flip-moving");
+      card.animate(
+        [{ opacity: 0, transform: "translateY(8px) scale(.94)" }, { opacity: 1, transform: "none" }],
+        { duration: 380, easing: "cubic-bezier(.16, .84, .32, 1)" }
+      ).finished.then(() => card.classList.remove("is-flip-moving"), () => card.classList.remove("is-flip-moving"));
+    }
+  }
+
+  window.addEventListener("imtage-columns-changed", () => {
+    if (!state.active || wall.hidden || state.tab === "tags") return;
+    arrangeOnline(true);
   });
 
   // Hover-to-play animation controller (video / gif / apng / animated webp / Pixiv ugoira).
@@ -2693,7 +2949,12 @@
     card.classList.remove("is-buffering", "is-playing");
   }
   function stopAllHoverMotion() {
-    for (const card of cards.values()) stopCardMotion(card);
+    // A modal sends pointerleave to the tile under the mouse. Settle its
+    // controls first so their width spring won't lay out the wall behind it.
+    for (const card of cards.values()) {
+      card._liq?.collapse();
+      stopCardMotion(card);
+    }
   }
 
   async function fetchUgoiraFrames(remote, signal) {
@@ -2842,7 +3103,7 @@
   }
 
   function coverUrlOf(row) {
-    return row.isLocalFav ? row.localThumb : media(row.thumb || row.pages?.[0]?.preview);
+    return row.isLocalFav ? row.localThumb : media(row.thumb || row.pages?.[0]?.preview || row.thumbFallback);
   }
 
   function pageUrlsOf(row) {
@@ -3107,15 +3368,14 @@
     });
     if (initialIdx > 0 && savedUrls?.[initialIdx]) {
       img.src = savedUrls[initialIdx];
-    } else if (row.isLocalFav) {
-      img.src = row.localThumb;
     } else {
-      const primary = media(row.thumb || row.pages[0]?.preview);
+      const primary = coverUrlOf(row);
       const fallback = row.thumbFallback ? media(row.thumbFallback) : "";
       if (fallback && fallback !== primary) {
         img.addEventListener("error", () => {
           if (img.dataset.fellBack) return;
           img.dataset.fellBack = "1";
+          img.hidden = false;
           img.src = fallback;
         });
       }
@@ -3154,6 +3414,7 @@
         const waitMs = !row.isLocalFav && e.detail ? 165 : 0;
         if (waitMs > 0) {
           tile.classList.add("is-tap-pending");
+          AlbumViewer.prepare(tile);
           pendingOlTap = tile;
           // Pre-warm online work metadata during the short double-click disambiguation window!
           void resolve(row).catch(() => {});
@@ -3360,31 +3621,53 @@
     card._liq?.sync();
   }
 
-  let ticking = false;
-  screen.onscroll = () => {
-    if (!headRaf) headRaf = requestAnimationFrame(paintOlHeader);
-    if (ticking) return;
-    ticking = true;
-    requestAnimationFrame(() => {
-      ticking = false;
-      layout();
-      pingOlSbActive();
-      if (state.active && !wall.hidden && state.tab !== "favorites" && state.tab !== "tags" && screen.scrollHeight - screen.scrollTop - screen.clientHeight < 720) {
-        for (const f of state.feeds.values()) if (!f.error && !f.filtered) load(f);
+  let paginationFrame = 0;
+  function schedulePagination() {
+    if (paginationFrame) return;
+    paginationFrame = requestAnimationFrame(() => {
+      paginationFrame = 0;
+      if (!state.active || !screen.clientHeight || state.tab === "favorites") return;
+      // Include the dock clearance when checking whether the first page
+      // fills the window. Subsequent pages prefetch just before the bottom.
+      const remaining = screen.scrollHeight - screen.scrollTop - screen.clientHeight;
+      if (remaining > (screen.scrollTop > 0 ? 600 : 170)) return;
+      if (state.tab === "tags") {
+        if (!state.tagsState.error) void loadOnlineTags(false);
+        return;
       }
+      // A slow or unavailable site must not stall the remaining sources.
+      const next = [...state.feeds.values()].filter(canLoadNext);
+      if (!next.length) return;
+      for (const f of next) load(f);
+      render();
     });
+  }
+
+  let olScrollRaf = 0;
+  screen.onscroll = () => {
+    if (!olScrollRaf) {
+      olScrollRaf = requestAnimationFrame(() => {
+        olScrollRaf = 0;
+        paintOlHeader();
+        layout();
+        pingOlSbActive();
+        schedulePagination();
+      });
+    }
   };
-  new ResizeObserver(() => { layout(); syncOlScrollbar(); }).observe(screen);
+  new ResizeObserver(() => { olLayoutKey = ""; layout(); syncOlScrollbar(); schedulePagination(); }).observe(screen);
+  new ResizeObserver(schedulePagination).observe(wall);
 
   function makePage(row, p) {
-    const preview = media(p.preview || row.thumb);
+    const cover = coverUrlOf(row);
+    const preview = media(p.preview) || cover;
     return {
       id: uid(row) + "/" + p.page,
       workKey: uid(row),
       row,
       page: p.page,
       total: row.total,
-      thumb: media(p.page === 0 ? row.thumb : p.preview),
+      thumb: p.page === 0 ? cover : preview,
       title: row.title,
       artistId: row.artistId,
       author: row.author,
@@ -3395,19 +3678,19 @@
       motionKind: row.motionKind || "",
       w: p.width || row.width,
       h: p.height || row.height,
-      src: p.page === 0 ? (media(row.thumb) || preview) : (preview || media(row.thumb)),
+      src: p.page === 0 ? cover || preview : preview,
       originalSrc: preview,
       previewSrc: preview,
       hd: media(p.original),
-      tags: row.tags.map(t => t.name),
-      tagRecords: row.tags,
+      tags: row._tagNames ??= (row.tags || []).map(t => t.name),
+      tagRecords: row.tags || [],
       detailsVersion: 1,
       expanded: true,
     };
   }
 
   function resolve(row) {
-    if (!row.animated && (row.pages.length !== row.total || !row.pages[0]?.original)) {
+    if (!row.animated && (row.pages?.length !== row.total || !row.pages?.[0]?.original)) {
       const k = uid(row);
       let prom = resolvingWorks.get(k);
       if (!prom) {
@@ -3419,8 +3702,15 @@
           if (full.rating) row.rating = full.rating;
           if (typeof full.gore === "boolean") row.gore = full.gore;
           if (typeof full.ai === "boolean") row.ai = full.ai;
-          if (full.tags.length) row.tags = full.tags;
-          updateCard(row);
+          if (full.tags?.length) {
+            row.tags = full.tags;
+            row._tagNames = null;
+          }
+          if (document.getElementById("viewer")?.classList.contains("av-opening")) {
+            setTimeout(() => updateCard(row), 260);
+          } else {
+            updateCard(row);
+          }
           return row;
         }).finally(() => {
           if (resolvingWorks.get(k) === prom) resolvingWorks.delete(k);
@@ -3820,9 +4110,18 @@
     left.append(head);
     if (detail) left.append(el("span", "settings-detail", detail));
     toggleBtn.append(left, el("span", "settings-switch"));
-    toggleBtn.onclick = e => {
+    toggleBtn.onclick = async e => {
       if (e.detail > 0) toggleBtn.blur();
-      onChange(toggleBtn.getAttribute("aria-checked") !== "true", toggleBtn);
+      if (toggleBtn.hasAttribute("aria-busy")) return;
+      const wasOn = toggleBtn.getAttribute("aria-checked") === "true";
+      // Keep the mounted thumb and its focus while the host saves.
+      toggleBtn.setAttribute("aria-checked", String(!wasOn));
+      toggleBtn.setAttribute("aria-busy", "true");
+      try {
+        if (!await onChange(!wasOn)) toggleBtn.setAttribute("aria-checked", String(wasOn));
+      } finally {
+        toggleBtn.removeAttribute("aria-busy");
+      }
     };
     return toggleBtn;
   }
@@ -3918,111 +4217,62 @@
     const dupTasks = state.tasks.filter(t => t.state === "duplicate").length;
     const failedTasks = state.tasks.filter(t => t.state === "failed").length;
     const unfetchableTasks = state.tasks.filter(isUnfetchableTask).length;
-    const retryableTasks = failedTasks - unfetchableTasks;
     const trashTasks = state.tasks.filter(t => t.state === "trash").length;
     const issueTasks = dupTasks + failedTasks + trashTasks;
     const clearableIssues = dupTasks + unfetchableTasks;
     const finishedCount = doneTasks + skippedTasks;
 
-    // 1. Overview hero card with multi-segment progress & batch controls
     const hero = el("div", "settings-row ol-dl-hero");
-    const mGrid = el("div", "metric-grid");
-    const mkMetric = (label, val, sub = "") => {
-      const cell = el("div", "metric-cell");
-      cell.append(el("span", "metric-label", label), el("span", "metric-val host-num", String(val)));
-      if (sub) cell.append(el("span", "metric-label", sub));
+    const stats = el("div", "ol-dl-stats host-num");
+    const metric = (label, count, tone) => {
+      const cell = el("div", count ? tone : "");
+      cell.append(el("span", "", label), el("strong", "", String(count)));
       return cell;
     };
-    const issueSub = issueTasks
-      ? [dupTasks ? `重复 ${dupTasks}` : "", unfetchableTasks ? `不可获取 ${unfetchableTasks}` : "", retryableTasks ? `可重试 ${retryableTasks}` : "", trashTasks ? `已回收 ${trashTasks}` : ""].filter(Boolean).join(" · ")
-      : "一切正常";
-    mGrid.append(
-      mkMetric("进行中", activeTasks, activeTasks ? "并发 2 页" : "空闲"),
-      mkMetric("已暂停", pausedTasks, pausedTasks ? "可一键继续" : "无暂停"),
-      mkMetric("异常与重复", issueTasks, issueSub),
-      mkMetric("已完成", doneTasks, skippedTasks ? `已放弃 ${skippedTasks}` : "入库成功")
+    stats.append(
+      metric("进行中", activeTasks, "is-active"),
+      metric("已暂停", pausedTasks, ""),
+      metric("待处理", issueTasks, "is-warn"),
+      metric("已完成", doneTasks, "")
     );
-    hero.append(mGrid);
+    hero.append(stats);
 
-    if (totalTasks > 0) {
-      const track = el("div", "progress-track is-large");
-      const donePct = (doneTasks / totalTasks) * 100;
-      const warnPct = ((dupTasks + pausedTasks) / totalTasks) * 100;
-      const failPct = ((failedTasks + trashTasks) / totalTasks) * 100;
-      const fDone = el("div", "progress-fill");
-      fDone.style.width = (activeTasks && doneTasks === 0 ? 10 : donePct).toFixed(2) + "%";
-      if (activeTasks && doneTasks === 0) fDone.classList.add("is-indeterminate");
-      const fWarn = el("div", "progress-fill-warn");
-      fWarn.style.width = warnPct.toFixed(2) + "%";
-      const fFail = el("div", "progress-fill-fail");
-      fFail.style.width = failPct.toFixed(2) + "%";
-      track.append(fDone, fWarn, fFail);
-      hero.append(track);
-    }
+    // Only show progress while work is pending. Terminal results are listed
+    // once in the summary and in the corresponding work's page list.
+    const progress = (done, count) => {
+      const bar = el("progress", "ol-dl-progress");
+      bar.max = count;
+      bar.value = done;
+      bar.setAttribute("aria-label", "已完成页数");
+      return bar;
+    };
+    if (activeTasks || pausedTasks) hero.append(progress(doneTasks, totalTasks - skippedTasks));
 
     const toolbar = el("div", "ol-dl-toolbar");
-    const retryBtn = hostAction(
-      failedTasks > 0 ? `重试全部失败 (${failedTasks})` : "重试全部失败",
-      async () => {
-        if (!await start()) return;
-        const res = await api("downloads/retry-failed", {});
-        await poll();
-        refresh();
-        const n = Number(res?.retried) || 0;
-        toast(n > 0 ? `已重新加入 ${n} 项失败任务` : "当前没有失败任务需要重试");
-      },
-      failedTasks > 0 ? "is-primary" : ""
-    );
-    retryBtn.disabled = failedTasks === 0;
-
-    const clearIssuesBtn = hostAction(
-      clearableIssues > 0 ? `清理重复与不可获取 (${clearableIssues})` : "清理重复与不可获取",
-      async () => {
-        if (!await start()) return;
-        const res = await api("downloads/clear-issues", {});
-        await poll();
-        refresh();
-        const cleared = Number(res?.cleared) || 0;
-        const d = Number(res?.duplicates) || 0;
-        const u = Number(res?.unfetchable) || 0;
-        const kept = Number(res?.keptRetryable) || 0;
-        if (!cleared) {
-          toast(kept > 0 ? `无可清理项，已保留 ${kept} 项网络失败待重试` : "当前没有重复或不可获取的任务");
-        } else {
-          const detail = [d ? `重复 ${d}` : "", u ? `不可获取 ${u}` : ""].filter(Boolean).join(" · ");
-          toast(`已清理 ${cleared} 项（${detail}）` + (kept > 0 ? `，保留 ${kept} 项可重试失败` : ""));
-        }
-      },
-      clearableIssues > 0 ? "is-danger" : ""
-    );
-    clearIssuesBtn.disabled = clearableIssues === 0;
-
-    const pauseBtn = hostAction("全部暂停", async () => {
-      if (!await start()) return;
-      await job("pause");
-      refresh();
-      toast("已暂停全部进行中的任务");
-    });
-    pauseBtn.disabled = activeTasks === 0;
-
-    const resumeBtn = hostAction(pausedTasks > 0 ? `继续暂停 (${pausedTasks})` : "继续暂停", async () => {
-      if (!await start()) return;
-      await job("resume");
-      refresh();
-      toast("已继续已暂停的任务");
-    });
-    resumeBtn.disabled = pausedTasks === 0;
-
-    const clearDoneBtn = hostAction(finishedCount > 0 ? `清理已完成 (${finishedCount})` : "清理已完成", async () => {
-      if (!await start()) return;
+    const batch = (label, count, fn, tone = "") => {
+      if (!count) return;
+      const b = hostAction(label, fn, tone);
+      b.title = label + "（" + count + " 项）";
+      toolbar.append(b);
+    };
+    batch("全部暂停", activeTasks, () => job("pause"));
+    batch("全部继续", pausedTasks, () => job("resume"));
+    batch("重试失败", failedTasks, async () => {
+      const res = await api("downloads/retry-failed", {});
+      await poll();
+      toast("已重新加入 " + (Number(res?.retried) || 0) + " 项任务");
+    }, "is-primary");
+    const clearLabel = dupTasks && unfetchableTasks ? "清理重复和失效项" : dupTasks ? "清理重复项" : "清理失效项";
+    batch(clearLabel, clearableIssues, async () => {
+      const res = await api("downloads/clear-issues", {});
+      await poll();
+      toast("已清理 " + (Number(res?.cleared) || 0) + " 条记录");
+    }, "is-danger");
+    batch(skippedTasks ? "清理历史记录" : "清理已完成", finishedCount, async () => {
       await job("clear");
-      refresh();
-      toast("已清理完成与放弃的任务记录");
+      toast("已清理下载记录");
     });
-    clearDoneBtn.disabled = finishedCount === 0;
-
-    toolbar.append(retryBtn, clearIssuesBtn, pauseBtn, resumeBtn, clearDoneBtn);
-    hero.append(toolbar);
+    if (toolbar.childElementCount) hero.append(toolbar);
 
     const sections = [settingsGroup("队列总览", [hero])];
 
@@ -4061,72 +4311,30 @@
       const trash = list.filter(x => x.state === "trash").length;
       const running = list.filter(live).length;
       const paused = list.filter(x => x.state === "paused").length;
-      const failTotal = unfetch + retryFail + trash;
-      const hasIssues = dup > 0 || failTotal > 0;
+      const hasIssues = dup + unfetch + retryFail + trash > 0;
 
-      let statusText, tone;
-      if (running > 0) { statusText = "下载中"; tone = "active"; }
-      else if (paused > 0) { statusText = "已暂停"; tone = "warn"; }
-      else if (failTotal > 0 && dup > 0) { statusText = "重复且有失败"; tone = "danger"; }
-      else if (unfetch > 0 && retryFail === 0 && trash === 0) { statusText = "无法获取"; tone = "danger"; }
-      else if (failTotal > 0) { statusText = done > 0 ? "部分失败" : "下载失败"; tone = "danger"; }
-      else if (dup > 0) { statusText = done > 0 ? "部分重复" : "内容重复"; tone = "warn"; }
-      else if (skipped === submitted) { statusText = "已放弃"; tone = "neutral"; }
-      else if (done < t.total) { statusText = "选页完成"; tone = "ok"; }
-      else { statusText = "已完成"; tone = "ok"; }
+      const card = el("div", "settings-row ol-dl-work");
+      const top = el("button", "ol-dl-summary");
+      top.type = "button";
+      const info = el("span", "ol-dl-info");
+      const title = el("span", "settings-label", t.title || ("#" + t.remote));
+      title.title = title.textContent;
+      const pages = submitted < t.total ? "已选 " + submitted + " / " + t.total + " 页" : submitted + " 页";
+      const source = sources[t.site] || t.site;
+      info.append(title, el("span", "ol-dl-source host-num", source + " · " + pages));
+      const details = el("span", "ol-dl-status host-num");
+      for (const [label, count, tone] of [
+        ["完成", done, "ok"], ["下载中", running, "active"], ["暂停", paused, "warn"],
+        ["重复", dup, "warn"], ["失效", unfetch, "danger"], ["失败", retryFail, "danger"],
+        ["已回收", trash, "warn"], ["已放弃", skipped, "neutral"],
+      ]) {
+        if (count) details.append(el("span", "is-" + tone, submitted === 1 ? label : label + " " + count));
+      }
+      top.append(info, details, albumIconNode("chevron", 16));
+      card.append(top);
+      if ((running || paused) && submitted > 1) card.append(progress(done, submitted));
 
-      const card = el("div", "settings-row scan-card");
-      const top = el("div", "scan-card-top");
-      const titleWrap = el("div", "scan-card-title");
-      titleWrap.append(
-        el("span", "settings-label", t.title || ("#" + t.remote)),
-        statusBadge(sources[t.site] || t.site, "neutral"),
-        statusBadge(statusText, tone)
-      );
-      const expanded = openQueueKeys.has(key) || (defaultExpand && !openQueueKeys.has("closed:" + key));
-      const rightCtrl = el("div", "source-card-actions");
-      const pageSummary = submitted < t.total ? `${done} / ${submitted} 页（共 ${t.total}）` : `${done} / ${submitted} 页`;
-      rightCtrl.append(
-        el("span", "source-stats host-num", pageSummary),
-        hostAction(expanded ? "收起" : "详情", () => {
-          if (expanded) {
-            openQueueKeys.delete(key);
-            if (defaultExpand) openQueueKeys.add("closed:" + key);
-          } else {
-            openQueueKeys.delete("closed:" + key);
-            openQueueKeys.add(key);
-          }
-          refresh();
-        })
-      );
-      top.append(titleWrap, rightCtrl);
-
-      // Multi-segment work progress bar: Blue = Done, Amber = Duplicate/Paused, Red = Failed/Trash
-      const track = el("div", "progress-track");
-      const denom = Math.max(1, submitted);
-      const fDone = el("div", "progress-fill");
-      fDone.style.width = (running > 0 && done === 0 ? 12 : (done / denom) * 100).toFixed(2) + "%";
-      if (running > 0 && done === 0) fDone.classList.add("is-indeterminate");
-      const fWarn = el("div", "progress-fill-warn");
-      fWarn.style.width = (((dup + paused) / denom) * 100).toFixed(2) + "%";
-      const fFail = el("div", "progress-fill-fail");
-      fFail.style.width = ((failTotal / denom) * 100).toFixed(2) + "%";
-      track.append(fDone, fWarn, fFail);
-
-      const metaLine = el("div", "ol-dl-card-meta host-num");
-      const legend = el("div", "ol-dl-legend");
-      if (done > 0) legend.append(el("span", "ol-dl-dot is-ok", `完成 ${done}`));
-      if (running > 0) legend.append(el("span", "ol-dl-dot is-ok", `进行中 ${running}`));
-      if (paused > 0) legend.append(el("span", "ol-dl-dot is-warn", `暂停 ${paused}`));
-      if (dup > 0) legend.append(el("span", "ol-dl-dot is-warn", `重复 ${dup}`));
-      if (unfetch > 0) legend.append(el("span", "ol-dl-dot is-danger", `无法获取 ${unfetch}`));
-      if (retryFail > 0) legend.append(el("span", "ol-dl-dot is-danger", `网络失败 ${retryFail}`));
-      if (trash > 0) legend.append(el("span", "ol-dl-dot is-danger", `已回收 ${trash}`));
-      if (skipped > 0) legend.append(el("span", "", `已放弃 ${skipped}`));
-      metaLine.append(legend);
-      card.append(top, track, metaLine);
-
-      if (expanded) {
+      const renderPages = () => {
         const pageBox = el("div", "ol-task-pages");
         for (const item of list) {
           const line = el("div", "ol-task-page-row");
@@ -4138,8 +4346,7 @@
           else if (live(item)) stTone = "active";
           else if (item.state === "duplicate" || item.state === "paused" || item.state === "trash") stTone = "warn";
           else if (item.state === "failed") { stText = itemUnfetch ? "无法获取" : "网络失败"; stTone = "danger"; }
-          meta.append(el("span", "host-num", "第 " + (item.page + 1) + " 页"), statusBadge(stText, stTone));
-          if (item.error) meta.append(el("span", "ol-task-page-err", item.error));
+          meta.append(el("span", "host-num", "第 " + (item.page + 1) + " 页"), el("span", "is-" + stTone, stText));
           const acts = el("div", "ol-task-page-actions");
           if (live(item)) acts.append(hostAction("暂停", () => job("pause", item.id)));
           if (["paused", "failed"].includes(item.state)) {
@@ -4166,10 +4373,30 @@
             acts.append(hostAction("放弃", () => job("skip", item.id), "is-danger"));
           }
           line.append(meta, acts);
+          if (item.error && item.error !== stText) line.append(el("span", "ol-task-page-err", item.error));
           pageBox.append(line);
         }
-        card.append(pageBox);
-      }
+        return pageBox;
+      };
+
+      const expanded = openQueueKeys.has(key) || (defaultExpand && !openQueueKeys.has("closed:" + key));
+      top.setAttribute("aria-expanded", String(expanded));
+      if (expanded) card.append(renderPages());
+      top.onclick = () => {
+        const show = top.getAttribute("aria-expanded") !== "true";
+        top.setAttribute("aria-expanded", String(show));
+        openQueueKeys.delete(key);
+        openQueueKeys.delete("closed:" + key);
+        if (show) {
+          openQueueKeys.add(key);
+          const pages = renderPages();
+          card.append(pages);
+          if (!reduceMotion()) pages.animate([{ opacity: 0, transform: "translateY(-4px)" }, { opacity: 1, transform: "none" }], { duration: 180, easing: "ease-out" });
+        } else {
+          if (defaultExpand) openQueueKeys.add("closed:" + key);
+          card.querySelector(".ol-task-pages")?.remove();
+        }
+      };
 
       if (running > 0 || paused > 0) activeCards.push(card);
       else if (hasIssues) issueCards.push(card);
@@ -4183,10 +4410,10 @@
     }
 
     if (activeCards.length) {
-      sections.push(settingsGroup(`进行中与已暂停 (${activeCards.length} 件)`, activeCards));
+      sections.push(settingsGroup(`下载队列 · ${activeCards.length}`, activeCards));
     }
     if (issueCards.length) {
-      sections.push(settingsGroup(`异常与重复 · 需处理 (${issueCards.length} 件)`, issueCards));
+      sections.push(settingsGroup(`待处理 · ${issueCards.length}`, issueCards));
     }
     if (doneCards.length) {
       const limit = 4;
@@ -4194,7 +4421,7 @@
       if (!dlDoneExpanded && doneCards.length > limit + 1) {
         shown = [
           ...doneCards.slice(0, limit),
-          settingsRow(`还有 ${doneCards.length - limit} 件已完成记录已折叠`, "", hostAction(`展开全部 (${doneCards.length})`, () => {
+          settingsRow(`还有 ${doneCards.length - limit} 条记录`, "", hostAction("展开全部", () => {
             dlDoneExpanded = true;
             refresh();
           })),
@@ -4202,13 +4429,13 @@
       } else if (dlDoneExpanded && doneCards.length > limit + 1) {
         shown = [
           ...doneCards,
-          settingsRow(`已展开全部 ${doneCards.length} 件已完成记录`, "", hostAction("收起列表", () => {
+          settingsRow(`共 ${doneCards.length} 条记录`, "", hostAction("收起列表", () => {
             dlDoneExpanded = false;
             refresh();
           })),
         ];
       }
-      sections.push(settingsGroup(`已完成与已放弃 (${doneCards.length} 件)`, shown));
+      sections.push(settingsGroup(`已结束 · ${doneCards.length}`, shown));
     }
     container.replaceChildren(...sections);
   }
@@ -4326,10 +4553,7 @@
     btn.setAttribute("aria-haspopup", "menu");
     btn.setAttribute("aria-expanded", "false");
     const left = el("div");
-    left.append(
-      el("span", "settings-label", "内容分级"),
-      el("span", "settings-detail", "可多选叠加：自由勾选一般、敏感、R-18 成人与 R-18G 血腥内容（取消勾选 R-18G 即排除血腥）")
-    );
+    left.append(el("span", "settings-label", "内容分级"));
     const right = el("span", "settings-current");
     const valSpan = el("span", "", ratingSummary(cur));
     const chev = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -4359,13 +4583,44 @@
               ? cur.filter(k => k !== value)
               : ratingOrder.filter(k => k === value || cur.includes(k));
             valSpan.textContent = ratingSummary(cur);
-            void commitRatingsChange(cur, { onToast: msg => showSettingsFeedback(dialog, msg) });
+            const requested = cur;
+            commitFilterChange({ ratings: cur }, msg => showSettingsFeedback(dialog, msg)).then(ok => {
+              if (ok || cur !== requested) return;
+              cur = normRatings(state.cfg);
+              valSpan.textContent = ratingSummary(cur);
+              if (btn.getAttribute("aria-expanded") === "true") window.AlbumPopover.close(false);
+            });
             return !has;
           },
         })),
       });
     };
     return btn;
+  }
+
+  function settingsAiRow(dialog, cfg) {
+    const group = el("div", "ol-ai-options");
+    group.setAttribute("role", "radiogroup");
+    group.setAttribute("aria-label", "AI 作品");
+    for (const [value, text] of aiChoices) {
+      const label = el("label");
+      const radio = el("input");
+      radio.type = "radio";
+      radio.name = "ol-ai-filter";
+      radio.value = value;
+      radio.checked = value === (cfg.ai || "");
+      radio.onchange = async () => {
+        const ok = await commitFilterChange({ ai: value }, msg => showSettingsFeedback(dialog, msg));
+        if (!ok && radio.checked) {
+          for (const opt of group.querySelectorAll("input")) opt.checked = opt.value === (state.cfg.ai || "");
+        }
+      };
+      label.append(radio, el("span", "", text));
+      group.append(label);
+    }
+    const row = settingsRow("AI 作品", "", group);
+    row.title = "以图源标记为准";
+    return row;
   }
 
   async function settings(dialog, id) {
@@ -4380,6 +4635,7 @@
     ];
     if (!handledTabs.includes(id)) return;
     try {
+      await filterSave;
       const cfg = await api("config");
       state.cfg = { ...state.cfg, ...cfg };
       if (!dialog.isConnected) return;
@@ -4392,9 +4648,7 @@
             window.ipc?.postMessage("online:cancel-login");
           }
           if (needsReset) {
-            clearMotionCaches();
-            clearTagCoverMemory();
-            if (state.active) reset(); else state.feeds.clear();
+            refreshFilteredWorks();
           } else if (state.tab === "tags") {
             renderTagsWorkspace();
           }
@@ -4413,16 +4667,16 @@
         if (!slot) return;
         slot.replaceChildren(
           settingsGroup("在线画质与动图", [
-            settingsSelectRow(dialog, "缩略图清晰度", cfg.route === "nosni"
+            settingsSelectRow(dialog, "缩略图画质", cfg.route === "nosni"
               ? "无代理直连时，Yande.re 和 Safebooru 优先使用轻量缩略图，打开作品后再加载大图"
-              : "高清档可避免高分屏模糊，标准档更节省流量", qualityChoices, cfg.thumbQuality || "hd", value => {
-              void savePatch({ thumbQuality: value }, "已切换缩略图清晰度为" + labelOf(qualityChoices, value));
+              : "标准画质更省流量", qualityChoices, cfg.thumbQuality || "hd", value => {
+              void savePatch({ thumbQuality: value }, "缩略图画质 · " + labelOf(qualityChoices, value));
             }),
             settingsSwitchRow(
               "悬停播放动图",
-              "鼠标停留在动图卡片上时自动加载并循环播放预览",
+              "鼠标移到动图上时循环播放",
               cfg.hoverMotion !== false,
-              value => { void savePatch({ hoverMotion: value }, value ? "已开启悬停播放动图" : "已关闭悬停播放动图", false); }
+              value => commitFilterChange({ hoverMotion: value }, msg => showSettingsFeedback(dialog, msg), false)
             ),
           ])
         );
@@ -4450,8 +4704,8 @@
         const storageGroup = settingsGroup("保存位置与规则", [
           buildOnlineRootRow(dialog, cfg, () => settings(dialog, id)),
           settingsRow(
-            "下载并发与入库规则",
-            "同时下载 2 页原图；关闭窗口自动暂停，重启后手动继续；可在「文件夹与导入」中为 imTageOL 开启 AI 自动标注"
+            "下载与入库",
+            "同时下载 2 页原图。关闭窗口后暂停，重启后可手动继续。在「文件夹与导入」中可开启自动标注"
           ),
         ]);
         panel.replaceChildren(queueContainer, storageGroup);
@@ -4469,18 +4723,17 @@
           let extra = null;
           if (key === "pixiv") extra = statusBadge(cfg.pixiv ? "已登录" : "公开排行", cfg.pixiv ? "ok" : "neutral");
           else if (key === "danbooru" && cfg.danbooru) extra = statusBadge("已配密钥", "ok");
-          return settingsSwitchRow(name, sourceDescriptions[key], !disabled.has(key), enabled => {
-            const next = new Set(cfg.disabled || []);
+          const toggleSource = enabled => commitFilterChange(current => {
+            const next = new Set(current.disabled || []);
             if (enabled) next.delete(key); else next.add(key);
-            void savePatch({ disabled: [...next] }, (enabled ? "已启用 " : "已停用 ") + name);
-          }, extra);
+            return { disabled: [...next] };
+          }, msg => showSettingsFeedback(dialog, msg));
+          return settingsSwitchRow(name, sourceDescriptions[key], !disabled.has(key), toggleSource, extra);
         });
 
         const filterRows = [
           settingsMultiRatingRow(dialog, cfg),
-          settingsSelectRow(dialog, "AI 作品", "按站点标记筛选 AI 生成作品", aiChoices, cfg.ai, value => {
-            void savePatch({ ai: value }, "已更新 AI 作品筛选");
-          }),
+          settingsAiRow(dialog, cfg),
         ];
 
         {
@@ -4488,27 +4741,27 @@
           const exclCard = el("div", "settings-row source-card ol-excl-card");
           const head = el("div", "source-card-head");
           const titleWrap = el("div", "source-card-title");
-          titleWrap.append(
-            el("span", "settings-label", "全局排除标签"),
-            statusBadge(excludedList.length ? excludedList.length + " 个已排除" : "未设置", excludedList.length ? "warn" : "neutral")
-          );
+          titleWrap.append(el("span", "settings-label", "屏蔽标签"));
+          if (excludedList.length) titleWrap.append(el("span", "ol-excl-count host-num", String(excludedList.length)));
           const acts = el("div", "source-card-actions");
           if (excludedList.length) {
-            acts.append(hostAction("全部清空", () => savePatch({ excludedTags: [] }, "已清空全局排除标签"), "is-danger"));
+            acts.append(hostAction("清空", () => savePatch({ excludedTags: [] }, "已清空屏蔽标签"), "is-danger"));
           }
           head.append(titleWrap, acts);
-          exclCard.append(head, el("span", "settings-detail", "加入排除的标签会在推荐、最新、排行、搜索与画师浏览中自动隐藏；也可在大图右侧标签栏右键快捷排除"));
+          exclCard.append(head);
 
           if (excludedList.length) {
             const chips = el("div", "ol-excl-chips");
             for (const tag of excludedList) {
               const chip = el("span", "ol-excl-chip");
-              chip.append(el("span", "", tag));
+              const name = el("span", "", tag);
+              name.title = tag;
+              chip.append(name);
               const rem = el("button");
               rem.type = "button";
-              rem.setAttribute("aria-label", "移除排除标签「" + tag + "」");
-              rem.append(albumIconNode("x", 11));
-              action(rem, () => savePatch({ removeExcludedTag: tag }, "已取消排除标签：" + tag, false));
+              rem.setAttribute("aria-label", "取消屏蔽「" + tag + "」");
+              rem.append(albumIconNode("x", 12));
+              action(rem, () => savePatch({ removeExcludedTag: tag }, "已取消屏蔽「" + tag + "」"));
               chip.append(rem);
               chips.append(chip);
             }
@@ -4519,27 +4772,33 @@
           const addInput = el("input", "ol-settings-input");
           addInput.type = "text";
           addInput.autocomplete = "off";
-          addInput.placeholder = "输入要排除的标签（中/英文），按回车添加";
+          addInput.placeholder = "输入标签，按回车添加";
+          addInput.setAttribute("aria-label", "添加屏蔽标签");
           const sugBox = el("div", "ol-excl-suggest");
           sugBox.hidden = true;
           let exclSugTimer = 0;
 
           const commitAdd = async rawVal => {
             const term = String(rawVal ?? addInput.value).trim();
-            if (!term) return;
+            if (!term || addInput.readOnly) return;
+            clearTimeout(exclSugTimer);
             sugBox.hidden = true;
-            addInput.value = "";
-            const ok = await savePatch({ addExcludedTag: term }, "已全局排除标签：" + term, false);
+            addInput.readOnly = true;
+            const ok = await savePatch({ addExcludedTag: term }, "已屏蔽「" + term + "」", false);
+            addInput.readOnly = false;
             if (ok) pruneExcludedWorks();
           };
+          const addButton = hostAction("添加", () => commitAdd(), "is-primary");
+          addButton.disabled = true;
           addInput.addEventListener("input", () => {
             clearTimeout(exclSugTimer);
             const q = addInput.value.trim();
+            addButton.disabled = !q;
             if (!q || !state.started) { sugBox.hidden = true; return; }
             exclSugTimer = setTimeout(async () => {
               try {
                 const list = await api("suggest", { q });
-                if (!dialog.isConnected || document.activeElement !== addInput) return;
+                if (document.activeElement !== addInput || q !== addInput.value.trim() || addInput.readOnly) return;
                 sugBox.replaceChildren();
                 for (const t of list.slice(0, 8)) {
                   const b = el("button");
@@ -4554,6 +4813,7 @@
             }, 150);
           });
           addInput.addEventListener("keydown", e => {
+            if (e.isComposing) return;
             if (e.key === "Enter") {
               e.preventDefault();
               void commitAdd();
@@ -4562,12 +4822,12 @@
             }
           });
           addInput.addEventListener("blur", () => setTimeout(() => { sugBox.hidden = true; }, 140));
-          addWrap.append(addInput, hostAction("添加", () => commitAdd(), "is-primary"), sugBox);
+          addWrap.append(addInput, addButton, sugBox);
           exclCard.append(addWrap);
           filterRows.push(exclCard);
         }
 
-        const goAccountBtn = hostAction("管理账号与网络 →", () => window.AlbumSettings?.switchTab?.("settings-network-tab"));
+        const goAccountBtn = hostAction("账号与网络 →", () => window.AlbumSettings?.switchTab?.("settings-network-tab"));
         panel.replaceChildren(
           settingsGroup("内容筛选", filterRows),
           settingsGroup("启用图源", sourceRows, goAccountBtn)
@@ -4722,7 +4982,7 @@
       }
 
       const netRows = [
-        settingsSelectRow(dialog, "访问方式", "无代理直连支持 Pixiv 网页登录。通过加密 DNS 选址，优先使用 HTTP/3 或免 SNI，必要时改用常规 HTTPS（实验）", routeChoices, cfg.route, value => {
+        settingsSelectRow(dialog, "连接方式", "无代理直连支持 Pixiv 网页登录。通过加密 DNS 选址，优先使用 HTTP/3 或免 SNI，必要时改用常规 HTTPS（实验）", routeChoices, cfg.route, value => {
           if (value === "custom" && !cfg.proxySet) {
             expandedOnlineCard = "proxy";
             void settings(dialog, id);

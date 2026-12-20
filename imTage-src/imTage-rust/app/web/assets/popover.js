@@ -176,10 +176,13 @@
     }
     row.append(el('span', '', item.label));
     let end = null;
-    if (isMulti || item.checked || item.key || item.submenu) {
-      end = el('span', 'album-menu-mark');
+    const hasCheckSlot = isMulti || item.checked !== undefined;
+    if (hasCheckSlot || item.key || item.submenu) {
+      end = el('span', hasCheckSlot
+        ? (item.checked ? 'album-menu-mark is-check-slot is-checked' : 'album-menu-mark is-check-slot')
+        : 'album-menu-mark');
       end.setAttribute('aria-hidden', 'true');
-      if (item.checked) end.append(window.albumIconNode('check', 18));
+      if (hasCheckSlot) end.append(window.albumIconNode('check', 18));
       else if (item.submenu) end.append(window.albumIconNode('right', 16));
       else if (item.key) end.textContent = item.key;
       row.append(end);
@@ -198,9 +201,10 @@
         const nextChecked = typeof res === 'boolean' ? res : !item.checked;
         item.checked = nextChecked;
         row.setAttribute('aria-checked', String(nextChecked));
-        if (end) {
-          end.replaceChildren();
-          if (nextChecked) end.append(window.albumIconNode('check', 18));
+        end?.classList.toggle('is-checked', nextChecked);
+        if (active) {
+          position(active);
+          window.Glisse?.syncMorphShell?.(active.panel);
         }
         return;
       }

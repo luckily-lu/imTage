@@ -8,7 +8,8 @@ param(
     [string]$MsvcRuntime,
     [string]$Iscc,
     [string]$ReleaseTag,
-    [string]$InstallerOutputDir
+    [string]$InstallerOutputDir,
+    [ValidateSet('Both', 'Full', 'NoModel')] [string]$InstallerVariant = 'Both'
 )
 $ErrorActionPreference = 'Stop'
 if ($DesktopOutputDir) { $DesktopOutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DesktopOutputDir) }
@@ -69,7 +70,7 @@ try {
             $cargoArgs += @('--features','imtage-app/rtx4070s,imtage-host/rtx4070s')
         }
         if ($Platform -eq 'WindowsInstaller') {
-            $cargoArgs += @('--features','imtage-worker/model-consent')
+            $cargoArgs += @('--features','imtage-host/model-consent,imtage-worker/model-consent')
         }
         Run cargo $cargoArgs
         foreach ($name in 'imtage','imtage-host','imtage-worker') {
@@ -126,7 +127,7 @@ try {
         if ($Platform -eq 'WindowsInstaller') {
             $installerArgs = @{
                 DesktopDir = $desktop; ModelDir = $ModelDir
-                Iscc = $Iscc; ReleaseTag = $ReleaseTag; OutputDir = $InstallerOutputDir
+                Iscc = $Iscc; ReleaseTag = $ReleaseTag; OutputDir = $InstallerOutputDir; Variant = $InstallerVariant
             }
             & (Join-Path $PSScriptRoot 'windows-installer/build.ps1') @installerArgs
         }

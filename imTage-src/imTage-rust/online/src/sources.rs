@@ -257,7 +257,7 @@ pub(crate) fn is_gore_tag_str(raw: &str) -> bool {
     if n.is_empty() {
         return false;
     }
-    let compact = n.replace('-', "").replace(' ', "");
+    let compact = n.replace(['-', ' '], "");
     if compact == "r18g" || compact.contains("r18g") {
         return true;
     }
@@ -1234,9 +1234,20 @@ impl Engine {
             if q.is_empty() && is_maintenance_meta_tag(cat_override, raw_t) {
                 return;
             }
-            let (id, mut name, mut category) = translate(raw_t);
+            let (mut id, mut name, mut category) = translate(raw_t);
             if !translated.is_empty() {
-                name = translated.to_owned();
+                if id == raw_t || !id.is_ascii() {
+                    let (tr_id, tr_zh, tr_cat) = translate(translated);
+                    if tr_id != translated && tr_id.is_ascii() {
+                        id = tr_id;
+                        name = tr_zh;
+                        category = tr_cat;
+                    } else {
+                        name = translated.to_owned();
+                    }
+                } else {
+                    name = translated.to_owned();
+                }
             }
             if !cat_override.is_empty() {
                 category = cat_override.to_owned();
@@ -1311,8 +1322,36 @@ impl Engine {
                                             let illust = &item["illust"];
                                             let pop = number(&illust["total_bookmarks"])
                                                 .max(10_000 - (idx as i64) * 100);
-                                            // Only expose cover thumb if the illust passes current rating filter.
-                                            let thumb = if self.convert("pixiv", illust).is_some() {
+                                            // Expose Pixiv curated trending cover if it passes strict convert, or when
+                                            // general rating is active and the illust is strictly non-R18 (x_restrict == 0,
+                                            // sanity_level < 6, sexual == 0) and passes AI / global tag exclusions.
+                                            let allow_curated_pixiv_cover = || -> bool {
+                                                if !rating_set.general || rating_set.adult_only() {
+                                                    return false;
+                                                }
+                                                let xr = number(&illust["x_restrict"]).max(number(&illust["xRestrict"]));
+                                                let sanity = number(&illust["sanity_level"]);
+                                                let sexual = number(&illust["illust_content_type"]["sexual"]);
+                                                if xr >= 1 || sanity >= 6 || sexual >= 1 {
+                                                    return false;
+                                                }
+                                                let p_tags = tags(illust, "pixiv");
+                                                if is_gore_work("pixiv", illust, &p_tags) {
+                                                    return false;
+                                                }
+                                                let is_ai = number(&illust["illust_ai_type"]) == 2
+                                                    || number(&illust["aiType"]) == 2;
+                                                if (settings.ai == "exclude" && is_ai)
+                                                    || (settings.ai == "only" && !is_ai)
+                                                {
+                                                    return false;
+                                                }
+                                                let matcher = ExcludedMatcher::from_list(&settings.excluded_tags);
+                                                !matcher.matches_tags(&p_tags)
+                                            };
+                                            let thumb = if self.convert("pixiv", illust).is_some()
+                                                || allow_curated_pixiv_cover()
+                                            {
                                                 let u = first(
                                                     &illust["image_urls"],
                                                     &["large", "medium", "square_medium"],
@@ -1701,15 +1740,38 @@ impl Engine {
             .collect();
 
         let mut covers_out = serde_json::Map::new();
-        let mut pending: Vec<(String, String, String, String)> = Vec::new();
+        let mut misses_out: Vec<Value> = Vec::new();
+        let mut pending: Vec<(String, Vec<String>, String, String, String)> = Vec::new();
+
+        let resolve_booru_term = |raw_s: &str, id_s: &str, name_s: &str| -> String {
+            for cand in [id_s, raw_s, name_s] {
+                let c = cand.trim();
+                if !c.is_empty() && c.is_ascii() {
+                    return c.replace(' ', "_");
+                }
+            }
+            for cand in [raw_s, name_s, id_s] {
+                let c = cand.trim();
+                if c.is_empty() {
+                    continue;
+                }
+                let (tr, _, _) = translate(c);
+                if !tr.is_empty() && tr != c && tr.is_ascii() {
+                    return tr.replace(' ', "_");
+                }
+            }
+            String::new()
+        };
 
         for item in req_items.iter().take(16) {
             let raw = field(item, "raw").trim().to_owned();
             let id = field(item, "id").trim().to_owned();
+            let name = field(item, "name").trim().to_owned();
             let primary_term = if raw.is_empty() { id.clone() } else { raw.clone() };
             if primary_term.is_empty() {
                 continue;
             }
+            let booru_term = resolve_booru_term(&raw, &id, &name);
             let mut candidates: Vec<String> = Vec::new();
             let explicit_site = field(item, "site");
             if site_usable(explicit_site) {
@@ -1745,6 +1807,13 @@ impl Engine {
                     store
                         .get(s, rating_mode, ai_mode, &primary_term)
                         .or_else(|| store.get(s, rating_mode, ai_mode, &id))
+                        .or_else(|| {
+                            if booru_term.is_empty() {
+                                None
+                            } else {
+                                store.get(s, rating_mode, ai_mode, &booru_term)
+                            }
+                        })
                         .map(|(u, fb)| (s.clone(), u, fb))
                 })
             };
@@ -1761,71 +1830,100 @@ impl Engine {
                 }
             }
 
-            let target_site = candidates[0].clone();
-            if self
-                .tag_covers
-                .lock()
-                .unwrap()
-                .is_miss(&target_site, rating_mode, ai_mode, &primary_term)
-            {
+            let viable_candidates: Vec<String> = candidates
+                .into_iter()
+                .filter(|s| {
+                    let term = if s == "pixiv" { &primary_term } else { &booru_term };
+                    !term.is_empty()
+                        && !self
+                            .tag_covers
+                            .lock()
+                            .unwrap()
+                            .is_miss(s, rating_mode, ai_mode, term)
+                })
+                .collect();
+            if viable_candidates.is_empty() {
+                misses_out.push(Value::String(req_key));
                 continue;
             }
-            if pending.len() < 8 {
-                pending.push((req_key, target_site, primary_term, id));
+            if pending.len() < 16 {
+                pending.push((req_key, viable_candidates, primary_term, id, booru_term));
             }
         }
 
         if !pending.is_empty() {
-            let sem = Arc::new(Semaphore::new(3));
+            let sem = Arc::new(Semaphore::new(4));
             let mut join_set = tokio::task::JoinSet::new();
-            for (req_key, target_site, raw_term, id_term) in pending {
+            for (req_key, cand_sites, raw_term, id_term, booru_term) in pending {
                 let eng = self.clone();
                 let sem = sem.clone();
                 let r_mode = rating_mode.to_owned();
                 let a_mode = ai_mode.to_owned();
                 join_set.spawn(async move {
                     let Ok(_permit) = sem.acquire_owned().await else {
-                        return None;
+                        return (req_key, None, true);
                     };
-                    let fetched = eng
-                        .fetch_single_tag_cover(&target_site, &raw_term, rating_set)
-                        .await;
-                    match fetched {
-                        Ok(Some((thumb_h, fb_h, pop))) => {
-                            let thumb_str = thumb_h.as_str().unwrap_or("");
-                            let fb_str = fb_h.as_str().unwrap_or("");
-                            if let Some(u) = eng.resolve_handle_url(thumb_str) {
-                                let fb_u = eng.resolve_handle_url(fb_str).unwrap_or_default();
-                                let mut store = eng.tag_covers.lock().unwrap();
-                                store.record(&target_site, &r_mode, &a_mode, &raw_term, &u, &fb_u, pop);
-                                if !id_term.is_empty() && norm(&id_term) != norm(&raw_term) {
-                                    store.record(&target_site, &r_mode, &a_mode, &id_term, &u, &fb_u, pop);
+                    let mut had_err = false;
+                    for target_site in &cand_sites {
+                        let query_term = if target_site == "pixiv" {
+                            &raw_term
+                        } else if !booru_term.is_empty() {
+                            &booru_term
+                        } else {
+                            continue;
+                        };
+                        match eng
+                            .fetch_single_tag_cover(target_site, query_term, rating_set)
+                            .await
+                        {
+                            Ok(Some((thumb_h, fb_h, pop))) => {
+                                let thumb_str = thumb_h.as_str().unwrap_or("");
+                                let fb_str = fb_h.as_str().unwrap_or("");
+                                if let Some(u) = eng.resolve_handle_url(thumb_str) {
+                                    let fb_u = eng.resolve_handle_url(fb_str).unwrap_or_default();
+                                    let mut store = eng.tag_covers.lock().unwrap();
+                                    store.record(target_site, &r_mode, &a_mode, query_term, &u, &fb_u, pop);
+                                    if norm(&raw_term) != norm(query_term) {
+                                        store.record(target_site, &r_mode, &a_mode, &raw_term, &u, &fb_u, pop);
+                                    }
+                                    if !id_term.is_empty() && norm(&id_term) != norm(query_term) {
+                                        store.record(target_site, &r_mode, &a_mode, &id_term, &u, &fb_u, pop);
+                                    }
                                 }
+                                return (req_key, Some((thumb_h, fb_h)), false);
                             }
-                            Some((req_key, thumb_h, fb_h))
+                            Ok(None) => {
+                                eng.tag_covers.lock().unwrap().mark_miss(
+                                    target_site,
+                                    &r_mode,
+                                    &a_mode,
+                                    query_term,
+                                );
+                            }
+                            Err(_) => {
+                                had_err = true;
+                            }
                         }
-                        Ok(None) => {
-                            eng.tag_covers.lock().unwrap().mark_miss(
-                                &target_site,
-                                &r_mode,
-                                &a_mode,
-                                &raw_term,
-                            );
-                            None
-                        }
-                        Err(_) => None,
                     }
+                    (req_key, None, had_err)
                 });
             }
             while let Some(res) = join_set.join_next().await {
-                if let Ok(Some((req_key, thumb_h, fb_h))) = res {
-                    covers_out.insert(req_key, json!({"thumb": thumb_h, "fallback": fb_h}));
+                if let Ok((req_key, outcome, had_err)) = res {
+                    if let Some((thumb_h, fb_h)) = outcome {
+                        covers_out.insert(req_key, json!({"thumb": thumb_h, "fallback": fb_h}));
+                    } else if !had_err {
+                        misses_out.push(Value::String(req_key));
+                    }
                 }
             }
             self.tag_covers.lock().unwrap().flush();
         }
 
-        Ok(json!({ "covers": Value::Object(covers_out) }))
+        Ok(json!({
+            "covers": Value::Object(covers_out),
+            "misses": Value::Array(misses_out),
+        }))
     }
 
     async fn fetch_single_tag_cover(
@@ -1908,13 +2006,49 @@ impl Engine {
             }
             let pop = number(&work["popularity"]);
             let cand = (work["thumb"].clone(), work["thumbFallback"].clone(), pop);
-            if work["animated"] != true {
-                if best_static.as_ref().is_none_or(|b| pop > b.2) {
-                    best_static = Some(cand.clone());
-                }
+            if work["animated"] != true && best_static.as_ref().is_none_or(|b| pop > b.2) {
+                best_static = Some(cand.clone());
             }
             if best_any.as_ref().is_none_or(|b| pop > b.2) {
                 best_any = Some(cand);
+            }
+        }
+        if best_static.is_none()
+            && best_any.is_none()
+            && site == "pixiv"
+            && rating_set.general
+            && !rating_set.adult_only()
+        {
+            let settings = self.settings();
+            let matcher = ExcludedMatcher::from_list(&settings.excluded_tags);
+            for post in &raw_posts {
+                let xr = number(&post["x_restrict"]).max(number(&post["xRestrict"]));
+                let sanity = number(&post["sanity_level"]);
+                let sexual = number(&post["illust_content_type"]["sexual"]);
+                if xr >= 1 || sanity >= 6 || sexual >= 1 {
+                    continue;
+                }
+                let p_tags = tags(post, "pixiv");
+                if is_gore_work("pixiv", post, &p_tags) || matcher.matches_tags(&p_tags) {
+                    continue;
+                }
+                let Some(work) = self.convert_unfiltered("pixiv", post) else {
+                    continue;
+                };
+                if (settings.ai == "exclude" && work["ai"] == true)
+                    || (settings.ai == "only" && work["ai"] != true)
+                    || work["thumb"].is_null()
+                {
+                    continue;
+                }
+                let pop = number(&work["popularity"]);
+                let cand = (work["thumb"].clone(), work["thumbFallback"].clone(), pop);
+                if work["animated"] != true && best_static.as_ref().is_none_or(|b| pop > b.2) {
+                    best_static = Some(cand.clone());
+                }
+                if best_any.as_ref().is_none_or(|b| pop > b.2) {
+                    best_any = Some(cand);
+                }
             }
         }
         Ok(best_static.or(best_any))

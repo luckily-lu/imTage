@@ -2,7 +2,7 @@
   --settings-bg: rgb(248 249 252 / .82);
   --settings-card: rgb(255 255 255 / .76);
   --settings-ink: var(--lg-foreground, rgb(0 0 0 / .88));
-  --settings-secondary: var(--lg-muted, rgb(60 60 67 / .60));
+  --settings-secondary: color-mix(in srgb, var(--lg-muted, rgb(60 60 67 / .60)) 65%, var(--lg-foreground, rgb(0 0 0 / .88)));
   --settings-divider: var(--lg-separator, rgb(60 60 67 / .12));
   --settings-hover: var(--lg-hover, rgb(15 23 42 / .042));
   --settings-pressed: var(--lg-selection, rgb(15 23 42 / .08));
@@ -316,7 +316,7 @@
 }
 .settings-head-sub {
   margin: 0;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.35;
   color: var(--settings-secondary);
   opacity: calc(1 - var(--collapse) * 1.15);
@@ -410,11 +410,25 @@
 }
 .host-group .settings-row > :first-child { min-width: 0; overflow-wrap: anywhere; }
 .host-action {
-  flex-shrink: 0; border-radius: 99px; background: var(--lg-within, rgb(0 0 0 / .06)); padding: 7px 13px; font-size: 13px; font-weight: 600;
-  transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--motion, ease);
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 9px;
+  background: var(--lg-within, rgb(0 0 0 / .06));
+  font-size: 13px;
+  font-weight: 550;
+  transition: background-color 140ms ease, color 140ms ease, transform 180ms var(--motion-spring), box-shadow 180ms ease;
 }
-.host-action:enabled:hover { background: var(--lg-within-active, rgb(0 0 0 / .11)); }
-.host-action:enabled:active { transform: scale(.96); }
+.host-action:enabled:hover {
+  background: var(--lg-within-active, rgb(0 0 0 / .11));
+  box-shadow: 0 2px 5px rgb(20 28 46 / .08);
+  transform: translateY(-1px);
+}
+.host-action:enabled:active {
+  transform: scale(.96);
+  box-shadow: none;
+  transition-duration: 75ms;
+}
 #settings-modal .host-action.is-primary { background: color-mix(in srgb, var(--lg-fill, #0088ff) 13%, transparent); color: color-mix(in srgb, var(--lg-fill, #0088ff) 86%, #000); }
 #settings-modal .host-action.is-primary:enabled:hover { background: color-mix(in srgb, var(--lg-fill, #0088ff) 20%, transparent); }
 #settings-modal .host-action.is-danger { background: color-mix(in srgb, var(--lg-destructive, #ff383c) 12%, transparent); color: color-mix(in srgb, var(--lg-destructive, #ff383c) 82%, #000); }
@@ -665,9 +679,9 @@ html[data-reduce="true"] .settings-toast {
 }
 
 .settings-label, .settings-detail { display: block; }
-.settings-label { font-size: 14.5px; font-weight: 600; line-height: 1.4; }
+.settings-label { font-size: 15px; font-weight: 600; line-height: 1.4; }
 .settings-detail, .settings-value, .settings-current { color: var(--settings-secondary); }
-.settings-detail { margin-block-start: 3px; font-size: 12px; line-height: 1.55; }
+.settings-detail { margin-block-start: 3px; font-size: 13px; line-height: 1.55; text-wrap: pretty; }
 .settings-value, .settings-current { flex: none; font-size: 13px; }
 .settings-current { display: inline-flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
 .settings-current svg { width: 12px; height: 15px; }
@@ -677,7 +691,7 @@ html[data-reduce="true"] .settings-toast {
   display: inline-flex;
   flex: none;
   align-items: center;
-  width: 62px;
+  width: 46px;
   height: 26px;
   border-radius: 99px;
   background: var(--lg-track, rgb(59 59 66 / .3));
@@ -686,17 +700,33 @@ html[data-reduce="true"] .settings-toast {
 
 .settings-switch::after {
   content: '';
-  width: 36px;
+  width: 22px;
   height: 22px;
   margin-inline-start: 2px;
   border-radius: 99px;
   background: #fff;
-  box-shadow: 0 2px 6px rgb(0 0 0 / .18);
+  box-shadow: 0 1px 3px rgb(0 0 0 / .18);
   transition: transform 220ms var(--motion-spring, ease);
 }
 
 .settings-row[aria-checked='true'] .settings-switch { background: var(--lg-on, #34c759); }
-.settings-row[aria-checked='true'] .settings-switch::after { transform: translateX(22px); }
+.settings-row[aria-checked='true'] .settings-switch::after { transform: translateX(20px); }
+
+#settings-modal .settings-row[role="switch"]:enabled:hover .settings-switch {
+  outline: 4px solid rgb(50 65 90 / .07);
+}
+#settings-modal .settings-row[role="switch"][aria-checked="true"]:enabled:hover .settings-switch {
+  outline-color: rgb(33 176 92 / .12);
+}
+#settings-modal .settings-switch {
+  outline: 0 solid transparent;
+  transition: background-color 180ms ease, outline-width 160ms ease, outline-color 160ms ease;
+}
+#settings-modal .settings-current {
+  transition: transform 180ms var(--motion), color 160ms ease;
+}
+#settings-modal button:is(:hover, [aria-expanded=true]) .settings-current { color: #086ac6; }
+#settings-modal button:active .settings-current { transform: scale(.96); }
 
 @media (hover: hover) {
   #settings-modal button.settings-row:hover { background: var(--settings-hover); }

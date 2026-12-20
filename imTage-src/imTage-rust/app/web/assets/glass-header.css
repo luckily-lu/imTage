@@ -53,7 +53,13 @@
   pointer-events: none;
   transition: --gh-chrome var(--chrome-time, 260ms) var(--motion, ease);
 }
-body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
+/* The search animation also sets opacity on individual buttons. Hide the
+ * whole header while the dialog is open, including the Play control. */
+body.settings-visible #page-head.glass-header {
+  --gh-chrome: 0;
+  visibility: hidden;
+  opacity: 0;
+}
 .glass-header :is(#heading, #context, #batch, [data-morph-field], #play-btn, #more, #nav-back) {
   opacity: calc(var(--gh-chrome) * var(--nav-a, 1));
 }
@@ -194,7 +200,7 @@ body.settings-visible #page-head.glass-header { --gh-chrome: 0; }
   min-height: 22px;
   margin: 0;
   white-space: nowrap;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 20px;
   font-weight: 500;
   color: rgb(var(--gh-secondary) var(--gh-secondary) var(--gh-secondary));

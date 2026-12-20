@@ -4,6 +4,9 @@ mod browse;
 mod folder_summary;
 mod import;
 mod missing_thumbs;
+#[cfg(feature = "model-consent")]
+#[path = "../../model_consent.rs"]
+mod model_consent;
 mod preview;
 mod query_cancel;
 mod short_search;
@@ -220,8 +223,11 @@ impl Service {
                                 }
                             });
                         },
-                        packet = udp.recv_from(&mut buf) => if let Ok((n, peer)) = packet {
-                            if lan_peer(peer.ip()) && &buf[..n] == b"imtage-discover-v1" {
+                        packet = udp.recv_from(&mut buf) => {
+                            if let Ok((n, peer)) = packet
+                                && lan_peer(peer.ip())
+                                && &buf[..n] == b"imtage-discover-v1"
+                            {
                                 let _ = udp.send_to(discovery.as_bytes(), peer).await;
                             }
                         }
@@ -723,11 +729,11 @@ async fn main() -> Result<()> {
     let mut stop = service.host.shutdown.subscribe();
     folder_summary::warm(service.host.clone());
     short_search::warm(service.host.clone());
-    if *service.host.sharing.borrow() {
-        if let Err(e) = service.configure(Some(true), None).await {
-            eprintln!("共享启动失败：{e:#}");
-            service.configure(Some(false), None).await?;
-        }
+    if *service.host.sharing.borrow()
+        && let Err(e) = service.configure(Some(true), None).await
+    {
+        eprintln!("共享启动失败：{e:#}");
+        service.configure(Some(false), None).await?;
     }
     loop {
         tokio::select! {

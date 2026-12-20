@@ -3,7 +3,7 @@
   "use strict";
   const { el: make, fmtNum, fmtBytes: uiFmtBytes } = window.AlbumUI;
   const key = "imtage.browsing";
-  const FALLBACK_VERSION = document.documentElement.dataset.appVersion || "2.0.0";
+  const FALLBACK_VERSION = document.documentElement.dataset.appVersion || "2.0.1";
   const REPO_URL = "https://github.com/luckily-lu/imTage";
   let pendingDrop, presentDrop;
   window.addEventListener("imtage-folder-drop", event => {
@@ -713,7 +713,14 @@
       const currentLine = make("div", "settings-detail host-mono tag-current");
       hero.append(heroTop, readout, track, metricGrid, currentLine);
       if (t.lastError) hero.append(make("p", "tag-error-banner", "推理异常：" + t.lastError));
-      if (!t.clReady) hero.append(make("p", "tag-error-banner", "缺少模型或 GPU 运行时，无法启动自动打标（不影响浏览与人工整理）。"));
+      if (!t.clReady) {
+        const reason = t.clDetails?.model === false
+          ? "缺少打标模型。如需自动打标，请将完整版安装到当前目录。"
+          : t.clDetails?.consent === false
+            ? "尚未启用已有模型。请重新运行安装包，选择当前目录并同意模型许可。"
+            : "缺少推理程序或 GPU 运行库，无法启动自动打标。";
+        hero.append(make("p", "tag-error-banner", reason + "浏览与手动整理不受影响。"));
+      }
 
       const actionsBar = make("div", "tag-actions");
       const activeRun = ["loading_model", "running"].includes(t.state);
@@ -815,7 +822,7 @@
         "directml-nvidia": "NVIDIA DirectML", cuda: "NVIDIA CUDA",
       }[d.backend] || "GPU 推理";
       groups.push(group("推理引擎", [
-        row("CL Tagger v2 模型", "model.onnx 与词表文件", d.model ? "就绪" : "缺失"),
+        row("CL Tagger v2 模型", "model.onnx 与词表文件", !d.model ? "缺失" : d.consent === false ? "未启用" : "就绪"),
         row("GPU 运行时", `ONNX Runtime · ${provider}`, d.runtime ? "已安装" : "缺失"),
         row("推理进程状态", "空闲或暂停后会自动退出以释放显存", t.workerRunning ? "运行中（GPU 已加载）" : "休眠中"),
       ]));

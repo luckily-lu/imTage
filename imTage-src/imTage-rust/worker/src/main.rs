@@ -1,3 +1,5 @@
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 #[cfg(windows)]
 mod directml;
 #[cfg(windows)]
@@ -472,7 +474,7 @@ fn prepare_into(paths: &[PathBuf], mut tensor: Vec<f32>) -> PreparedBatch {
         };
         std::thread::scope(|scope| {
             for _ in 1..threads {
-                scope.spawn(&decode);
+                scope.spawn(decode);
             }
             decode();
         });
@@ -607,29 +609,17 @@ fn serve(
             Err(error) => write_error(stdout, &error)?,
         }
     }
-    if inference.args.profile.is_some() {
-        if let Some((_, session)) = &mut inference.session {
-            session.end_profiling()?;
-        }
+    if inference.args.profile.is_some()
+        && let Some((_, session)) = &mut inference.session
+    {
+        session.end_profiling()?;
     }
     Ok(())
 }
 
 #[cfg(feature = "model-consent")]
-fn require_model_consent() -> Result<()> {
-    const LICENSE_SHA256: &str = "8251b26d8ffa77f159465216715f2f43bd06a28b9ef3c996f8c2cfcfca75cd69";
-    let executable = env::current_exe()?;
-    let receipt = executable
-        .parent()
-        .context("无法定位安装目录")?
-        .join("licenses/model-consent.txt");
-    let accepted = fs::read_to_string(receipt).unwrap_or_default();
-    ensure!(
-        accepted.trim() == LICENSE_SHA256,
-        "尚未同意 CL Tagger v2 模型许可。请重新运行 imTage 安装器并明确同意。"
-    );
-    Ok(())
-}
+#[path = "../../model_consent.rs"]
+mod model_consent;
 
 fn run() -> Result<()> {
     let args = arguments()?;
@@ -639,7 +629,10 @@ fn run() -> Result<()> {
         unsafe { env::set_var("NVIDIA_TF32_OVERRIDE", "0") };
     }
     #[cfg(feature = "model-consent")]
-    require_model_consent()?;
+    ensure!(
+        model_consent::accepted(&env::current_exe()?),
+        "尚未同意 CL Tagger v2 模型许可。请重新运行 imTage 安装器并明确同意。"
+    );
     let input = if args.check_backend {
         Some(vec![0.0; preprocess::ELEMENTS])
     } else {

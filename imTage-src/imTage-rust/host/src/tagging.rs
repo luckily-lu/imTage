@@ -352,17 +352,18 @@ impl Tagger {
             db_errors
         };
 
-        let (model_ready, runtime_ready, worker_ready) = host.cl_details();
+        let (model_ready, runtime_ready, worker_ready, consent) = host.cl_details();
         Ok(json!({
             "state": s.state,
             "userPaused": s.user_paused,
             "workerRunning": s.worker_running,
             "scope": s.scope.key(),
             "scopeLabel": scope_label,
-            "clReady": model_ready && runtime_ready && worker_ready,
+            "clReady": model_ready && runtime_ready && worker_ready && consent,
             "clDetails": {
                 "backend": host.tag_backend.key(),
                 "model": model_ready,
+                "consent": consent,
                 "runtime": runtime_ready,
                 "worker": worker_ready,
             },
@@ -744,34 +745,33 @@ fn run_loop(host: Shared, tagger: Arc<Tagger>) {
                     }
                     // Immediately dispatch the prefetched batch N+1 before writing batch N to SQLite,
                     // hiding DB transaction latency behind GPU execution.
-                    if let Some((next_valid, next_take, next_cur)) = prefetched {
-                        if !next_valid.is_empty()
-                            && !tagger.stop_requested.load(Ordering::SeqCst)
-                            && !*host.shutdown.borrow()
-                            && tagger.state.lock().unwrap().scope == scope
+                    if let Some((next_valid, next_take, next_cur)) = prefetched
+                        && !next_valid.is_empty()
+                        && !tagger.stop_requested.load(Ordering::SeqCst)
+                        && !*host.shutdown.borrow()
+                        && tagger.state.lock().unwrap().scope == scope
+                    {
+                        let req_paths: Vec<&Path> =
+                            next_valid.iter().map(|v| v.path.as_path()).collect();
+                        let next_started = Instant::now();
+                        if worker
+                            .as_mut()
+                            .unwrap()
+                            .send_batch(&req_paths)
+                            .is_ok()
                         {
-                            let req_paths: Vec<&Path> =
-                                next_valid.iter().map(|v| v.path.as_path()).collect();
-                            let next_started = Instant::now();
-                            if worker
-                                .as_mut()
-                                .unwrap()
-                                .send_batch(&req_paths)
-                                .is_ok()
-                            {
-                                if let Some(cur) = next_cur {
-                                    let mut s = tagger.state.lock().unwrap();
-                                    s.state = "running";
-                                    s.current = Some(cur);
-                                }
-                                in_flight = Some((next_valid, next_take, next_started));
+                            if let Some(cur) = next_cur {
+                                let mut s = tagger.state.lock().unwrap();
+                                s.state = "running";
+                                s.current = Some(cur);
                             }
+                            in_flight = Some((next_valid, next_take, next_started));
                         }
                     }
 
                     let mut to_commit: Vec<(PreparedItem, Vec<TagReply>)> =
                         Vec::with_capacity(valid.len());
-                    for (item, res) in valid.into_iter().zip(results.into_iter()) {
+                    for (item, res) in valid.into_iter().zip(results) {
                         if let Some(err) = res.error {
                             let msg = format!("CL 推理失败：{err}");
                             mark_photo_failed(&host, item.id, &msg);
@@ -985,10 +985,12 @@ impl Drop for Worker {
     }
 }
 
+type BatchItemError = (i64, String, PathBuf, String);
+
 fn store_batch_results(
     host: &Host,
     items: &[(PreparedItem, Vec<TagReply>)],
-) -> Result<(usize, Vec<(i64, String, PathBuf, String)>)> {
+) -> Result<(usize, Vec<BatchItemError>)> {
     let mut db = host.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut batch_tids: HashMap<String, i64> = HashMap::new();

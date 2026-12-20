@@ -102,7 +102,7 @@
 
       const isTag = Boolean(tagHeading && !tagHeading.hidden && tagHeading.textContent?.trim());
       const labelText = (isTag ? tagHeading.textContent : pageLabel?.textContent || '').trim();
-      const compactSize = d.actionSize >= 40 ? 15.5 : 14;
+      const compactSize = d.actionSize >= 40 ? 16 : 14;
       const rawTitleW = measureTextW(labelText, compactSize, 700, d.fontFamily) + (isTag ? 38 : 4);
 
       const textInset = navBack && !navBack.hidden ? d.actionSize + 10 : 0;

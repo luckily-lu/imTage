@@ -5,23 +5,49 @@
   const icon = (name, size = 18) => window.albumIcon(name, size);
   const iconNode = (name, size = 18) => window.albumIconNode(name, size);
   const reducedMotion = () => window.albumReducedMotion();
-  const wz = (w, z) => [w * w, 2 * z * w];
-  const stepSpring = (val, vel, tgt, k, c, dt, out) => {
-    if (window.Glisse?.stepSpring) return window.Glisse.stepSpring(val, vel, tgt, k, c, dt, out);
-    // Fallback critically-damped step
-    const a = -k * (val - tgt) - c * vel;
-    const nv = vel + a * dt;
-    out.value = val + nv * dt;
-    out.velocity = nv;
-    return out;
-  };
+  const wz = (w, z) => (window.Glisse?.wz ? window.Glisse.wz(w, z) : [w * w, 2 * z * w]);
+  const stepSpring = (val, vel, tgt, k, c, dt, out) => window.Glisse.stepSpring(val, vel, tgt, k, c, dt, out);
   let currentSession;
   let rememberedPanelOpen = true;
+
+  function createTint(source) {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 64;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.filter = "blur(5px) saturate(1.85)";
+    ctx.drawImage(source, -4, -4, 72, 72);
+    return canvas;
+  }
+
+  // During double-click detection, only reuse pixels the wall has loaded.
+  // Selecting a tile must not start an original download.
+  let prepared = null;
+  function prepare(tile) {
+    const img = tile.querySelector("img");
+    prepared = null;
+    if (!img?.complete || !img.naturalWidth || !img.currentSrc) return;
+    try {
+      prepared = { src: img.currentSrc, tint: createTint(img) };
+    } catch { /* A recycled tile can lose its source during the click. */ }
+  }
 
   function open(options) {
     const dialog = document.getElementById("viewer");
     if (!dialog || !options.items?.length) return false;
     currentSession?.dismiss(false);
+
+    // Read the tile before the modal changes focus and invalidates layout.
+    const tile = options.sourceElement;
+    const sourceCard = tile?.closest(".ol-card") || tile;
+    const sourceImg = tile?.querySelector("img");
+    const sourceTint = prepared?.src === sourceImg?.currentSrc ? prepared?.tint : null;
+    prepared = null;
+    const sourceRect = (sourceImg || tile)?.getBoundingClientRect();
+    const sourceStyle = sourceImg && getComputedStyle(sourceImg);
+    const sourceContain = sourceStyle?.objectFit === "contain";
+    const sourceTop = sourceStyle?.objectPosition.endsWith(" 0%");
+    const sourceRadius = tile ? parseFloat(getComputedStyle(tile).borderRadius) || 8 : 0;
 
     const events = new AbortController();
     const listen = (target, type, fn, opts = {}) => target.addEventListener(type, fn, { ...opts, signal: events.signal });
@@ -52,12 +78,18 @@
       running: false, raf: 0, last: 0,
     };
     const camTmp = { value: 0, velocity: 0 };
-    let sessionZoom = { mode: "fit", absScale: 1, pct: 100 };
+    // The choice belongs to this open viewer. Only the camera uses image pixels.
+    let sessionZoom = { mode: "fit" };
 
     let frame = null, request = 0, ready = false, failed = false, fullscreenOwned = false;
     let timer = 0, hideTimer = 0, clickTimer = 0, draftTimer = 0, preloadTimer = 0, resizeRaf = 0;
-    let panelChromeTimer = 0, tagsRenderTimer = 0;
+    let panelChromeTimer = 0, tagsRenderTimer = 0, openingTimer = 0;
     let drag = null, animation = null, outgoingFrame = null, outgoingAnim = null;
+    // Glisse-style multi-touch pinch, trackpad smooth zoom, velocity tracker, and gesture states
+    const activePointers = new Map();
+    let pinchState = null;
+    let velTracker = window.Glisse?.createVelocityTracker ? window.Glisse.createVelocityTracker({ sampleWindowMs: 120, maxSamples: 12 }) : null;
+    let doubleTapDetector = window.Glisse?.createDoubleTapDetector ? window.Glisse.createDoubleTapDetector({ maxDelay: 300, maxDistance: 18 }) : null;
     let progressAnim = null, playCycleStart = 0, playCycleMs = 0, consecutivePlayErrors = 0;
     let pendingTarget = null, navDir = 0, confirmDialogOpen = false, panelConfirmClose = null;
     let lastTurnAt = 0;
@@ -259,11 +291,12 @@
     dialog.tabIndex = -1;
     dialog.classList.toggle("av-play-mode", playMode);
     dialog.innerHTML =
-      '<div class="av-aura" aria-hidden="true">' +
+      '<div class="av-backdrop" aria-hidden="true">' +
+      '<div class="av-aura">' +
       '<canvas class="av-aura-layer av-aura-a" width="64" height="64"></canvas>' +
       '<canvas class="av-aura-layer av-aura-b" width="64" height="64"></canvas>' +
       '</div>' +
-      '<div class="av-aura-vignette" aria-hidden="true"></div>' +
+      '<div class="av-aura-vignette"></div></div>' +
       '<div class="av-win-drag-strip" aria-hidden="true"></div>' +
       '<div class="av-workspace">' +
       '<div class="av-stage"><p class="av-error" hidden>原图丢失</p></div>' +
@@ -308,7 +341,7 @@
     const workspace = get("workspace"), stage = get("stage"), topBar = get("topbar"), spine = get("spine");
     const spineGlass = get("spine-glass"), topCapGlass = get("top-cap-glass");
     const topDragStrip = get("win-drag-strip"), capLeft = get("cap-left"), countEl = get("count"), namePeek = get("name-peek");
-    const auraA = get("aura-a"), auraB = get("aura-b");
+    const backdrop = get("backdrop"), auraA = get("aura-a"), auraB = get("aura-b");
     let auraFlip = false;
     const filmWrap = get("film-wrap"), filmShell = get("film-shell"), film = get("film"), dock = get("dock");
     const progressTrack = get("play-progress-track"), progressBar = get("play-progress");
@@ -355,7 +388,6 @@
       const height = Math.max(40, bottom - top);
       return { left, top, right, bottom, width, height, cx: left + width / 2, cy: top + height / 2 };
     }
-    readViewport();
     stageBox = computeStageBox();
 
     // ── Coordinated Liquid Controls: Top Capsule, Panel Spring & Filmstrip Spring ──
@@ -550,20 +582,24 @@
     }
     listen(meta, "toggle", () => requestAnimationFrame(syncScrollInsets));
 
-    // ── Off-Main-Thread Pre-Blurred Ambient Chromatic Backdrop ───────
+    // ── Ambient backdrop ──────────────────────────────────────────
     // Always sources from lightweight thumbnail (never main-thread-decodes multi-MP originals!)
     // and caches 64×64 blurred ImageData per photo for 0.05ms revisit swaps.
     let auraTimer = 0, auraSeq = 0, auraAbort = null;
     const auraCache = new Map();
     const auraKeyOf = item => item?.thumb || item?.previewSrc || item?.src || item?.id || "";
 
-    function paintAuraData(imgData) {
+    function paintAuraCanvas(srcCanvas) {
       const target = auraFlip ? auraA : auraB;
       const other = auraFlip ? auraB : auraA;
       auraFlip = !auraFlip;
       const ctx = target.getContext("2d");
       if (!ctx) return;
-      ctx.putImageData(imgData, 0, 0);
+      ctx.clearRect(0, 0, target.width, target.height);
+      ctx.drawImage(srcCanvas, 0, 0);
+      // The first tint and the base color enter as one layer.
+      if (dialog.classList.contains("av-pending")) target.style.transition = "none";
+      other.style.removeProperty("transition");
       target.classList.add("is-shown");
       other.classList.remove("is-shown");
     }
@@ -573,10 +609,11 @@
       clearTimeout(auraTimer);
       auraAbort?.abort(); auraAbort = null;
       const key = auraKeyOf(item);
-      const cached = key ? auraCache.get(key) : null;
+      const cached = (key && auraCache.get(key)) || (sourceEl === sourceImg && sourceTint);
       if (cached) {
         auraSeq++;
-        paintAuraData(cached);
+        if (key) auraCache.set(key, cached);
+        paintAuraCanvas(cached);
         return;
       }
       const ticket = ++auraSeq;
@@ -588,11 +625,9 @@
         let bmp = null;
         let smallDirect = null;
         try {
-          if (sourceEl && sw > 0 && sh > 0 && sw * sh <= 520 * 520) {
-            // Already-decoded small thumbnail (e.g. 420px wall draft): instant <0.4ms GPU draw
+          if (sourceEl && sw > 0 && sh > 0 && (sourceEl === sourceImg || sw * sh <= 2600 * 2600)) {
             smallDirect = sourceEl;
           } else if (thumbUrl && typeof createImageBitmap === "function") {
-            // Off-main-thread decode of tiny ~30KB thumbnail blob (NEVER blocks CrRendererMain!)
             const ctrl = new AbortController();
             auraAbort = ctrl;
             const res = await fetch(thumbUrl, { signal: ctrl.signal, priority: "low" });
@@ -611,23 +646,14 @@
         if (ticket !== auraSeq || currentSession !== session || leaving) { bmp?.close?.(); return; }
         const drawSrc = bmp || smallDirect;
         if (!drawSrc) return;
-        const target = auraFlip ? auraA : auraB;
-        const other = auraFlip ? auraB : auraA;
-        auraFlip = !auraFlip;
         try {
-          const ctx = target.getContext("2d", { willReadFrequently: true });
-          if (!ctx) return;
-          ctx.clearRect(0, 0, target.width, target.height);
-          ctx.filter = "blur(5px) saturate(1.85)";
-          ctx.drawImage(drawSrc, -4, -4, target.width + 8, target.height + 8);
-          ctx.filter = "none";
+          const tint = createTint(drawSrc);
+          if (!tint) return;
           if (key) {
-            const snap = ctx.getImageData(0, 0, target.width, target.height);
             if (auraCache.size >= 24) auraCache.delete(auraCache.keys().next().value);
-            auraCache.set(key, snap);
+            auraCache.set(key, tint);
           }
-          target.classList.add("is-shown");
-          other.classList.remove("is-shown");
+          paintAuraCanvas(tint);
         } catch {} finally {
           bmp?.close?.();
         }
@@ -989,14 +1015,8 @@
     }
 
     function snapshot() {
-      const fitS = fitAbs(stageBox);
       return {
-        id: photo().id, entryId, index,
-        sessionZoom: { ...sessionZoom },
-        absScale: cam.ts,
-        relScale: fitS > 0 ? cam.ts / fitS : 1,
-        offsetX: cam.tx - stageBox.cx,
-        offsetY: cam.ty - stageBox.cy,
+        id: photo().id,
         controls, panel: panelVisible, film: filmOpen,
         query: search.value, scroll: panelScroll.scrollTop, metaOpen: meta.open,
       };
@@ -1021,9 +1041,14 @@
       cancelAnimationFrame(resizeRaf); resizeRaf = 0;
       clearTimeout(auraTimer); auraTimer = 0; auraSeq++;
       auraAbort?.abort(); auraAbort = null; auraCache.clear();
+      activePointers.clear();
+      pinchState = null;
+      drag = null;
+      velTracker?.reset();
+      doubleTapDetector?.reset();
       clearTimeout(timer); clearTimeout(hideTimer); clearTimeout(clickTimer);
       clearTimeout(draftTimer); clearTimeout(preloadTimer); clearTimeout(feedbackTimer);
-      clearTimeout(panelChromeTimer); clearTimeout(tagsRenderTimer);
+      clearTimeout(panelChromeTimer); clearTimeout(tagsRenderTimer); clearTimeout(openingTimer);
       clearTimeout(tagSearchTimer); clearTimeout(chipBarHideTimer);
       progressAnim?.cancel(); progressAnim = null;
       animation?.cancel(); animation = null;
@@ -1033,8 +1058,9 @@
       events.abort();
       if (fullscreenOwned && document.fullscreenElement) document.exitFullscreen().catch(() => {});
       for (const effect of dialog.getAnimations()) effect.cancel();
+      sourceCard?.classList.remove("av-lifted");
       if (dialog.open) dialog.close();
-      dialog.classList.remove("av-panel-open", "av-panel-instant", "av-opening", "av-returning", "av-hud-hidden", "av-play-mode", "av-film-open");
+      dialog.classList.remove("av-panel-open", "av-panel-instant", "av-opening", "av-pending", "av-returning", "av-hud-hidden", "av-play-mode", "av-film-open", "av-dismissing");
       dialog.replaceChildren();
       if (notify) options.onClose?.(currentPhoto);
     }
@@ -1073,7 +1099,7 @@
 
     function activity() {
       if (!playMode || !running) return;
-      setControls(true);
+      if (!controls) setControls(true);
       clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
         if (running && !dialog.querySelector(".av-topbar button:hover, .av-spine button:hover, button:focus-visible") && !window.AlbumPopover.isOpen(dialog)) {
@@ -1103,7 +1129,13 @@
     // ── Unified Camera Math & Spring Engine ─────────────────────────
     const fitAbs = (box = stageBox) => (imageWidth && imageHeight ? Math.min(box.width / imageWidth, box.height / imageHeight) : 1);
     const widthAbs = (box = stageBox) => (imageWidth ? box.width / imageWidth : 1);
-    const rawAbs = () => 1 / (window.devicePixelRatio || 1);
+    function rawAbs() {
+      // Online preview pixels may represent several original pixels. Keep
+      // 1:1 relative to the work, including while the HD file is decoding.
+      const item = photo();
+      const ratio = item?.hd && !item.hdLoaded && item.w > 0 && imageWidth > 0 ? item.w / imageWidth : 1;
+      return ratio / (window.devicePixelRatio || 1);
+    }
     const minAbs = (box = stageBox) => Math.min(0.25 * fitAbs(box), rawAbs());
     const maxAbs = (box = stageBox) => Math.max(8 * fitAbs(box), rawAbs() * 4, 8);
 
@@ -1122,38 +1154,23 @@
       };
     }
 
-    function rubberClamp(val, min, max, dim) {
-      if (val < min) {
-        const d = min - val;
-        return min - (d * 0.52 * dim) / (dim + 0.52 * d);
-      }
-      if (val > max) {
-        const d = val - max;
-        return max + (d * 0.52 * dim) / (dim + 0.52 * d);
-      }
-      return val;
-    }
+    const rubberClamp = (val, min, max, dim) =>
+      (window.Glisse?.rubberClamp ? window.Glisse.rubberClamp(val, min, max, dim, 0.52) : val);
 
     function resolveModeAbsScale(box = stageBox) {
-      const f = fitAbs(box);
-      const lo = minAbs(box), hi = maxAbs(box);
-      if (sessionZoom.mode === "fit") return f;
-      if (sessionZoom.mode === "width") return bound(widthAbs(box), lo, hi);
-      if (sessionZoom.mode === "raw") return bound(rawAbs(), lo, hi);
-      if (sessionZoom.mode === "pct") return bound((sessionZoom.pct / 100) * f, lo, hi);
-      return bound(sessionZoom.absScale || f, lo, hi);
+      if (sessionZoom.mode === "width") return widthAbs(box);
+      if (sessionZoom.mode === "raw") return rawAbs();
+      if (sessionZoom.mode === "fit") return fitAbs(box);
+      return fitAbs(box) * sessionZoom.pct / 100;
     }
 
     function currentZoomChoice() {
-      const f = fitAbs(stageBox);
-      const curS = cam.ts || cam.s || f;
-      const rel = f > 0 ? curS / f : 1;
-      const pct = Math.round(rel * 100);
-      if (sessionZoom.mode === "fit" || Math.abs(rel - 1) < 0.008) return { selected: "fit", label: "适屏" };
-      if (sessionZoom.mode === "width" || Math.abs(curS - widthAbs(stageBox)) / Math.max(1e-4, curS) < 0.008) return { selected: "width", label: "适宽" };
-      if (sessionZoom.mode === "raw" || Math.abs(curS - rawAbs()) / Math.max(1e-4, curS) < 0.008) return { selected: "raw", label: "原始像素" };
-      const matchPct = [125, 150, 200].find(p => Math.abs(pct - p) <= 1);
-      return { selected: matchPct ? String(matchPct) : "", label: pct + "%" };
+      const { mode, pct } = sessionZoom;
+      if (mode === "fit") return { selected: mode, label: "适屏" };
+      if (mode === "width") return { selected: mode, label: "适宽" };
+      if (mode === "raw") return { selected: mode, label: "原始像素" };
+      const value = Math.round(pct);
+      return { selected: String(value), label: value + "%" };
     }
 
     function syncZoomUI() {
@@ -1183,12 +1200,17 @@
       }
     }
 
-    function setupFrameBase(el) {
+    function setupFrameBase(el, scale = fitAbs()) {
       if (!el || !imageWidth || !imageHeight) return;
-      const baseFit = Math.min(vw / imageWidth, vh / imageHeight);
-      frameBaseW = Math.max(1, imageWidth * baseFit);
-      frameBaseH = Math.max(1, imageHeight * baseFit);
-      frameBaseScale = frameBaseW / imageWidth;
+      // A thumbnail may be a square crop of a portrait, or even a different
+      // page of a work. The camera tracks the requested work, but the bitmap
+      // always uses its own aspect ratio inside that projected rectangle.
+      const w = el.naturalWidth || el.videoWidth || imageWidth;
+      const h = el.naturalHeight || el.videoHeight || imageHeight;
+      const actual = Math.min(imageWidth / w, imageHeight / h) * scale;
+      frameBaseW = w * actual;
+      frameBaseH = h * actual;
+      frameBaseScale = scale;
       el.style.width = frameBaseW.toFixed(2) + "px";
       el.style.height = frameBaseH.toFixed(2) + "px";
     }
@@ -1202,12 +1224,9 @@
       const dispW = imageWidth * cam.s;
       const capW = Math.min(8192, Math.max(vw * 2, (imageWidth / dpr) * 1.15));
       const targetW = Math.max(1, Math.min(dispW, capW));
-      if (Math.abs(targetW - frameBaseW) / Math.max(1, frameBaseW) < 0.05) return;
-      frameBaseW = targetW;
-      frameBaseH = targetW * (imageHeight / imageWidth);
-      frameBaseScale = frameBaseW / imageWidth;
-      frame.style.width = frameBaseW.toFixed(2) + "px";
-      frame.style.height = frameBaseH.toFixed(2) + "px";
+      const scale = targetW / imageWidth;
+      if (Math.abs(scale / frameBaseScale - 1) < .001) return;
+      setupFrameBase(frame, scale);
     }
 
     function paintCamera(settled = false) {
@@ -1345,14 +1364,15 @@
       if (!ready || !imageWidth || !imageHeight) return;
       cancelElementAnimations(frame);
       removeStaleFrames(frame);
-      const f = fitAbs(stageBox);
-      if (value === "fit") sessionZoom = { mode: "fit", absScale: f, pct: 100 };
-      else if (value === "width") sessionZoom = { mode: "width", absScale: widthAbs(stageBox), pct: Math.round((widthAbs(stageBox) / f) * 100) };
-      else if (value === "raw") sessionZoom = { mode: "raw", absScale: rawAbs(), pct: Math.round((rawAbs() / f) * 100) };
-      else if (value === "125" || value === "150" || value === "200") sessionZoom = { mode: "pct", pct: Number(value), absScale: (Number(value) / 100) * f };
-      else sessionZoom = { mode: "fit", absScale: f, pct: 100 };
+      sessionZoom = ["fit", "width", "raw"].includes(value)
+        ? { mode: value }
+        : { mode: "pct", pct: Number(value) };
       applySessionZoom(false);
       renderDock();
+    }
+
+    function rememberZoomScale(scale, fit = fitAbs()) {
+      sessionZoom = scale === fit ? { mode: "fit" } : { mode: "pct", pct: scale / fit * 100 };
     }
 
     function zoomAtPoint(factor, clientX, clientY, { omega = 24.0, zeta = 0.94, allowFitSnap = true } = {}) {
@@ -1372,15 +1392,14 @@
       let nx, ny;
       if (allowFitSnap && Math.abs(nextS - f) / Math.max(1e-4, f) < 0.012 && ((baseS > f && factor < 1) || (baseS < f && factor > 1))) {
         nextS = f;
-        sessionZoom = { mode: "fit", absScale: f, pct: 100 };
         nx = stageBox.cx;
         ny = stageBox.cy;
       } else {
-        sessionZoom = { mode: "custom", absScale: nextS, pct: Math.round((nextS / f) * 100) };
         const b = panBounds(stageBox, nextS);
         nx = bound(clientX - u * nextS, b.minX, b.maxX);
         ny = bound(clientY - v * nextS, b.minY, b.maxY);
       }
+      rememberZoomScale(nextS, f);
       driveCamera(nextS, nx, ny, { omega, zeta });
     }
 
@@ -1966,7 +1985,7 @@
       if (priorFocus) [...groupsEl.querySelectorAll("button.av-tag-chip")].find(btn => btn.dataset.tagName === priorFocus)?.focus({ preventScroll: true });
       requestAnimationFrame(syncScrollInsets);
 
-      const ext = (item.title.match(/\.([A-Za-z0-9]+)$/) || [])[1];
+      const ext = item.title?.match(/\.([A-Za-z0-9]+)$/)?.[1];
       const format = (item.format || ext || "").toUpperCase();
       const dims = item.w && item.h ? item.w + " × " + item.h : "";
       metaBrief.textContent = [format, dims, item.sizeLabel].filter(Boolean).join(" · ") || "文件信息";
@@ -2033,15 +2052,31 @@
       setFilmOpen(Boolean(saved.film), true);
       panelScroll.scrollTop = saved.scroll || 0;
       setControls(saved.controls !== false, false);
-      if (saved.preserveSessionZoom) {
-        applySessionZoom(true);
-      } else if (saved.sessionZoom) {
-        sessionZoom = { ...saved.sessionZoom };
-        const s = saved.absScale || resolveModeAbsScale(stageBox);
-        const b = panBounds(stageBox, s);
-        driveCamera(s, bound(stageBox.cx + (saved.offsetX || 0), b.minX, b.maxX), bound(stageBox.cy + (saved.offsetY || 0), b.minY, b.maxY), { instant: true });
-      } else {
-        applySessionZoom(true);
+      applySessionZoom(true);
+    }
+
+    // Draft, HD and motion decoders can all replace the dimensions mid-zoom.
+    // Retarget the existing spring without changing the user's percentage.
+    function updateFrameSize(item, w, h) {
+      imageWidth = w;
+      imageHeight = h;
+      if (!item.hd || item.hdLoaded || !(item.w > 0 && item.h > 0)) {
+        item.w = w;
+        item.h = h;
+      }
+      const target = resolveModeAbsScale();
+      const ratio = target / cam.ts;
+      cam.s *= ratio;
+      cam.vs *= ratio;
+      cam.ts = target;
+      frameBaseScale = frameBaseW / w;
+      frameBaseH = h * frameBaseScale;
+      const b = panBounds(stageBox, target);
+      cam.tx = bound(cam.tx, b.minX, b.maxX);
+      cam.ty = bound(cam.ty, b.minY, b.maxY);
+      if (!cam.running && !drag) {
+        cam.x = cam.tx;
+        cam.y = cam.ty;
       }
     }
 
@@ -2064,19 +2099,7 @@
         item.originalSrc = item.hd;
         item.hdLoaded = true;
 
-        // Preserve exact displayed pixel box, scale, and visual focal point across resolution swap!
-        const oldW = imageWidth || entry.w;
-        const ratio = oldW / Math.max(1, entry.w);
-        imageWidth = item.w = entry.w;
-        imageHeight = item.h = entry.h;
-        cam.s *= ratio;
-        cam.ts *= ratio;
-        cam.vs *= ratio;
-        frameBaseH = frameBaseW * (imageHeight / Math.max(1, imageWidth));
-        frameBaseScale = frameBaseW / imageWidth;
-        if (sessionZoom.mode === "custom" && sessionZoom.absScale) {
-          sessionZoom.absScale *= ratio;
-        }
+        updateFrameSize(item, entry.w, entry.h);
 
         const old = frame;
         const el = (entry.img && !entry.img.isConnected) ? entry.img : createImgNode(entry.src, item.title, entry.blobUrl);
@@ -2166,6 +2189,10 @@
       motionRequest = ctrl;
       (async () => {
         try {
+          if (animation && dialog.classList.contains("av-opening")) {
+            await animation.finished.catch(() => {});
+            if (ctrl.signal.aborted || token !== request || currentSession !== session || leaving) return;
+          }
           let nextEl = null, w = imageWidth, h = imageHeight;
           if (item.motionKind === "ugoira") {
             const res = await fetch("/desktop/online/ugoira/" + encodeURIComponent(item.remote), { signal: ctrl.signal });
@@ -2248,14 +2275,11 @@
             w = img.naturalWidth || w; h = img.naturalHeight || h;
             nextEl = img;
           }
-          if (!nextEl || token !== request || currentSession !== session) {
+          if (!nextEl || token !== request || currentSession !== session || leaving) {
             detachFrame(nextEl); return;
           }
           const old = frame;
-          const oldW = imageWidth || w;
-          const ratio = oldW / Math.max(1, w);
-          imageWidth = item.w = w; imageHeight = item.h = h;
-          cam.s *= ratio; cam.ts *= ratio; frameBaseScale = frameBaseW / imageWidth;
+          updateFrameSize(item, w, h);
           nextEl.style.width = frameBaseW.toFixed(2) + "px";
           nextEl.style.height = frameBaseH.toFixed(2) + "px";
           stage.insertBefore(nextEl, error);
@@ -2269,34 +2293,42 @@
     // ── Redesigned Enter & Zero-Ghosting Directional Page-Turn ──────
     function arrival(fromTile, dissolve = false) {
       const dir = navDir; navDir = 0;
-      const wasOpening = dialog.classList.contains("av-opening");
+      const wasOpening = dialog.classList.contains("av-pending");
+      dialog.classList.remove("av-pending");
       if (reducedMotion() || !frame?.animate) {
         dialog.classList.remove("av-opening");
         removeStaleFrames(frame);
         return;
       }
 
-      if (fromTile && options.sourceElement) {
-        const srcEl = options.sourceElement.classList?.contains("is-local-stack")
-          ? (options.sourceElement.firstElementChild || options.sourceElement)
-          : options.sourceElement;
-        const src = srcEl.getBoundingClientRect();
-        const destW = imageWidth * cam.s, destH = imageHeight * cam.s;
-        if (src.width > 4 && src.height > 4 && destW > 4 && destH > 4) {
+      if (wasOpening && fromTile && sourceRect) {
+        const src = sourceRect;
+        if (src.width > 4 && src.height > 4 && frameBaseW > 4 && frameBaseH > 4) {
           removeStaleFrames(frame);
-          dialog.classList.remove("av-opening");
-          const srcCx = src.left + src.width / 2, srcCy = src.top + src.height / 2;
-          const ratio = Math.max(src.width / destW, src.height / destH);
-          const startScale = (cam.s / frameBaseScale) * ratio;
+          // Match the tile's object-fit and object-position, including the
+          // top crop for tall strips. Never animate X and Y scales separately.
+          const fit = sourceContain ? Math.min : Math.max;
+          const startScale = fit(src.width / frameBaseW, src.height / frameBaseH);
+          const sw = frameBaseW * startScale, sh = frameBaseH * startScale;
+          const srcCx = src.left + src.width / 2;
+          const srcCy = src.top + (sourceTop ? sh : src.height) / 2;
           const startTx = srcCx - frameBaseW / 2;
           const startTy = srcCy - frameBaseH / 2;
-          const cropX = Math.max(0, (1 - src.width / (destW * ratio)) * 50);
-          const cropY = Math.max(0, (1 - src.height / (destH * ratio)) * 50);
-          const tileRad = parseFloat(getComputedStyle(options.sourceElement).borderRadius) || 10;
-          const startRad = bound(tileRad / Math.max(0.08, startScale), 2, 120);
-          const endRad = bound(10 / Math.max(0.15, cam.s / frameBaseScale), 1.5, 48);
-
-          dialog.animate([{ backgroundColor: "transparent" }, { backgroundColor: "#090a0d" }], { duration: 235, easing: "cubic-bezier(.22, 1, .36, 1)" });
+          const start = {
+            transform: `translate3d(${startTx.toFixed(2)}px, ${startTy.toFixed(2)}px, 0) scale(${startScale.toFixed(5)})`,
+          };
+          const end = { transform: frame.style.transform };
+          // Uncropped tiles only need a compositor transform.
+          if (sw - src.width > 1 || sh - src.height > 1) {
+            const x = Math.max(0, (1 - src.width / sw) * 50);
+            const y = Math.max(0, (1 - src.height / sh) * 100);
+            const top = sourceTop ? 0 : y / 2;
+            const rad = bound(sourceRadius / startScale, 2, 120);
+            start.clipPath = `inset(${top}% ${x}% ${y - top}% round ${rad}px)`;
+            end.clipPath = "inset(0% 0% 0% round 10px)";
+          }
+          sourceCard.classList.add("av-lifted");
+          backdrop.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 215, easing: "cubic-bezier(.22, 1, .36, 1)" });
           if (controls) {
             for (const node of [topBar, spine]) {
               if (node) node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 210, delay: 35, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "backwards" });
@@ -2305,19 +2337,14 @@
           if (panelVisible) {
             panel.animate([{ opacity: 0, transform: "translate3d(24px, 0, 0) scale(.98)" }, { opacity: 1, transform: "none" }], { duration: 245, easing: "cubic-bezier(.22, 1, .36, 1)" });
           }
-          animation = frame.animate(
-            [
-              {
-                transform: `translate3d(${startTx.toFixed(2)}px, ${startTy.toFixed(2)}px, 0) scale(${startScale.toFixed(5)})`,
-                clipPath: `inset(${cropY.toFixed(2)}% ${cropX.toFixed(2)}% round ${startRad.toFixed(1)}px)`,
-              },
-              {
-                transform: frame.style.transform,
-                clipPath: `inset(0% round ${endRad.toFixed(1)}px)`,
-              },
-            ],
-            { duration: 240, easing: "cubic-bezier(.2, .82, .24, 1)" }
-          );
+          const intro = animation = frame.animate([start, end], { duration: 240, easing: "cubic-bezier(.2, .82, .24, 1)" });
+          const finish = () => {
+            if (currentSession !== session || leaving) return;
+            sourceCard.classList.remove("av-lifted");
+            dialog.classList.remove("av-opening");
+            if (animation === intro) animation = null;
+          };
+          intro.finished.then(finish, finish);
           return;
         }
       }
@@ -2363,13 +2390,13 @@
           outgoingAnim = old.animate(
             [
               { opacity: parseFloat(getComputedStyle(old).opacity) || 1, transform: oldBase },
-              { opacity: 0, transform: `translate3d(${outShift}px, 0, 0) ${oldBase} scale(0.986)` },
+              { opacity: 0, transform: `translate3d(${outShift}px, 0, 0) ${oldBase}` },
             ],
             { duration: outDur, easing: "cubic-bezier(.16, .88, .30, 1)", fill: "forwards" }
           );
           animation = frame.animate(
             [
-              { opacity: 0, transform: `translate3d(${inShift}px, 0, 0) ${newBase} scale(0.992)` },
+              { opacity: 0, transform: `translate3d(${inShift}px, 0, 0) ${newBase}` },
               { opacity: 1, transform: newBase },
             ],
             { duration: inDur, easing: "cubic-bezier(.22, 1, .36, 1)" }
@@ -2393,36 +2420,29 @@
     function load(target, saved, fromTile = false) {
       panelConfirmClose?.();
       clearTimeout(timer); clearTimeout(clickTimer); clearTimeout(preloadTimer);
-      stopCamera();
+      // The current image remains visible while the next one decodes. Let
+      // its zoom finish even if the user immediately reverses direction.
       releaseOriginals(false);
       const dissolve = playMode && running && !fromTile && !saved;
       const token = ++request, item = target < 0 ? saved.photo : items[target];
       if (!item) return;
       pendingTarget = target;
 
-      let draft = null, committed = false;
+      let draft = null, draftItem = item, committed = false;
 
       // Helper to mount a decoded image in-place over an existing draft with ZERO jump
       function upgradeDraftInPlace(entry, decodedImg, newItem) {
         const old = draft;
         const doSwap = () => {
           if (token !== request || currentSession !== session || frame !== old || leaving) return;
-          const oldW = imageWidth || entry.w;
-          const ratio = oldW / Math.max(1, entry.w);
-          imageWidth = newItem.w = entry.w;
-          imageHeight = newItem.h = entry.h;
-          if (oldW && Math.abs(ratio - 1) > 0.0005) {
-            cam.s *= ratio; cam.ts *= ratio; cam.vs *= ratio;
-            frameBaseH = frameBaseW * (imageHeight / Math.max(1, imageWidth));
-            frameBaseScale = frameBaseW / imageWidth;
-            if (sessionZoom.mode === "custom" && sessionZoom.absScale) sessionZoom.absScale *= ratio;
-          }
+          updateFrameSize(newItem, entry.w, entry.h);
           decodedImg.style.cssText = "";
           decodedImg.style.width = frameBaseW.toFixed(2) + "px";
           decodedImg.style.height = frameBaseH.toFixed(2) + "px";
           stage.insertBefore(decodedImg, error);
           frame = decodedImg;
           paintCamera(!cam.running);
+          maybeAutoUpgrade();
           if (reducedMotion() || !decodedImg.animate) { if (old !== frame) detachFrame(old); flushDeferredRevokes(); return; }
           decodedImg.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150, easing: "cubic-bezier(.22, 1, .36, 1)" })
             .finished.catch(() => {}).finally(() => { if (old !== frame) detachFrame(old); flushDeferredRevokes(); });
@@ -2437,13 +2457,13 @@
           if (!playMode) updateDetails(undefined, false, true);
           return;
         }
-        if (isRapid) {
+        if (isRapid || fromTile) {
           tagsRenderTimer = setTimeout(() => {
             tagsRenderTimer = 0;
-            if (currentSession !== session || leaving || photo() !== activeItem) return;
+            if (currentSession !== session || leaving || photo() !== activeItem || !panelVisible) return;
             renderTags();
             updateDetails();
-          }, 65);
+          }, fromTile ? 80 : 65);
         } else {
           renderTags();
           updateDetails();
@@ -2451,31 +2471,32 @@
       }
 
       function mountDraft(draftImg) {
-        if (committed || token !== request || currentSession !== session || pendingTarget === null) return;
+        if (committed || token !== request || currentSession !== session || pendingTarget === null || leaving) return;
+        if (!draftImg.naturalWidth || !draftImg.naturalHeight) return;
         const isRapid = !fromTile && !saved && (performance.now() - lastTurnAt) < 160;
         animation?.cancel();
         swapFrame(draftImg, Boolean(frame && !fromTile && !saved));
         draft = draftImg;
-        index = pendingTarget; currentPhoto = item;
+        index = pendingTarget; currentPhoto = draftItem;
         error.hidden = true; ready = true; failed = false;
-        imageWidth = item.w || draftImg.naturalWidth || 1;
-        imageHeight = item.h || draftImg.naturalHeight || 1;
+        const sized = draftItem.w > 0 && draftItem.h > 0;
+        imageWidth = sized ? draftItem.w : draftImg.naturalWidth;
+        imageHeight = sized ? draftItem.h : draftImg.naturalHeight;
         setupFrameBase(draftImg);
-        if (!saved) applySessionZoom(true); else restore(saved);
+        if (!saved) applySessionZoom(true);
         resetDetails();
         if (saved) { restore(saved); }
-        else scheduleTagsAndDetails(item, isRapid);
+        else scheduleTagsAndDetails(draftItem, isRapid);
         renderTitle(); renderFilm(); renderDock();
+        updateAura(draftItem, fromTile && sourceImg?.naturalWidth ? sourceImg : draftImg, fromTile ? 0 : (isRapid ? 190 : 95));
         if (!saved) arrival(fromTile, dissolve);
-        // Compute aura asynchronously off-main-thread from the lightweight thumbnail!
-        updateAura(item, draftImg, fromTile ? 50 : (isRapid ? 190 : 95));
       }
 
       function handleFailure(problem = "原图丢失") {
         if (committed || token !== request || currentSession !== session) return;
         committed = true; clearTimeout(draftTimer);
         const positionInResults = pendingTarget; pendingTarget = null;
-        dialog.classList.remove("av-opening");
+        dialog.classList.remove("av-opening", "av-pending");
         error.textContent = problem;
         if (playMode && running && items.length > 1) {
           consecutivePlayErrors++;
@@ -2487,7 +2508,7 @@
           running = false; report("当前列表照片均无法加载，已停止播放");
         }
         if (problem !== "原图丢失" && draft) {
-          failed = true; error.hidden = true; setControls(true); renderDock();
+          failed = true; error.hidden = true; renderDock();
           report(problem + "，当前显示预览图");
           return;
         }
@@ -2525,14 +2546,14 @@
         setupFrameBase(decodedImg);
         swapFrame(decodedImg, Boolean(frame && !fromTile && !saved));
         error.hidden = true;
-        if (!saved) applySessionZoom(true); else restore(saved);
+        if (!saved) applySessionZoom(true);
         resetDetails();
         if (saved) restore(saved);
         else scheduleTagsAndDetails(activeItem, isRapid);
         if (saved?.panel) updateDetails(saved);
         renderTitle(); renderFilm(); renderDock();
+        updateAura(activeItem, decodedImg, fromTile ? 0 : (isRapid ? 190 : 95));
         if (!saved) arrival(fromTile, dissolve);
-        updateAura(activeItem, decodedImg, fromTile ? 60 : (isRapid ? 190 : 95));
         scheduleNeighborPreload(index, fromTile ? 300 : 150);
         if (running) schedule();
         upgradeMotionInViewer(activeItem, token);
@@ -2573,24 +2594,13 @@
         });
       }
 
-      // 1. INSTANT Frame-1 thumbnail mount on enter from clicked tile (even BEFORE online detail/expand finishes!)
-      if (fromTile && options.sourceElement) {
-        const srcImg = options.sourceElement.querySelector("img");
-        if (srcImg && srcImg.complete && srcImg.naturalWidth > 0) {
-          const thumbImg = srcImg.cloneNode(false);
-          thumbImg.removeAttribute("width");
-          thumbImg.removeAttribute("height");
-          thumbImg.removeAttribute("loading");
-          thumbImg.removeAttribute("decoding");
-          thumbImg.style.cssText = "";
-          thumbImg.className = "av-frame";
-          thumbImg.alt = item.title || "";
-          thumbImg.draggable = false;
+      // Reuse the visible tile's decoded resource, not a still-loading srcset
+      // or a CSS-sized placeholder. Fetch the full image in parallel.
+      if (fromTile && tile) {
+        const thumb = (sourceImg?.complete && sourceImg.naturalWidth && sourceImg.currentSrc) || item.thumb || item.previewSrc || item.src;
+        if (thumb) {
+          const thumbImg = createImgNode(thumb, item.title);
           if (thumbImg.complete && thumbImg.naturalWidth > 0) mountDraft(thumbImg);
-          else decodeImageElement(thumbImg).then(() => mountDraft(thumbImg), () => {});
-        } else if (item.thumb || item.src) {
-          const thumbImg = createImgNode(item.thumb || item.src, item.title);
-          if (item.w > 0 && item.h > 0) mountDraft(thumbImg);
           else decodeImageElement(thumbImg).then(() => mountDraft(thumbImg), () => {});
         }
       }
@@ -2615,13 +2625,17 @@
           const offset = fromTile && resume >= 0 ? resume : navDir < 0 ? rows.length - 1 : 0;
           const resolvedIdx = target + offset;
           const resolvedItem = items[resolvedIdx];
-          if (draft && frame === draft && offset === (item.resume || 0)) {
-            // Same displayed page (cover or right-click flipped page): seamlessly upgrade metadata + full preview/HD!
+          if ((fromTile || (draft && frame === draft)) && offset === (item.resume || 0)) {
+            // Start the request now. Only the DOM swap needs to wait for
+            // the entrance animation; a late thumbnail can still join it.
             index = pendingTarget = resolvedIdx;
-            currentPhoto = resolvedItem;
-            renderTitle(); renderFilm(); renderDock();
-            if (panelVisible) { lastTagsKey = ""; renderTags(); updateDetails(); }
+            currentPhoto = draftItem = resolvedItem;
             fetchAndCommit(resolvedItem);
+            if (draft) {
+              renderTitle(); renderFilm(); renderDock();
+              lastTagsKey = "";
+              scheduleTagsAndDetails(resolvedItem, false);
+            }
           } else {
             // Different resumed page or no draft mounted yet: transition cleanly
             load(resolvedIdx, saved, false);
@@ -2632,8 +2646,7 @@
             item.expanded = true;
             fetchAndCommit(item);
           } else {
-            pendingTarget = null;
-            report(e.message);
+            handleFailure(e.message || "无法读取作品");
           }
         });
         return;
@@ -2866,6 +2879,7 @@
         return;
       }
       leaving = true;
+      sourceCard?.classList.remove("av-lifted");
       stopCamera();
       clearTimeout(timer); clearTimeout(clickTimer); clearTimeout(hideTimer);
       clearTimeout(auraTimer);
@@ -2899,10 +2913,8 @@
           }
         }
         if (panelVisible) panel.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 150, easing: "ease-out", fill: "forwards" });
-        const auraEl = get("aura"), vigEl = get("aura-vignette");
-        if (auraEl) auraEl.animate([{ opacity: 0.56 }, { opacity: 0 }], timing);
-        if (vigEl) vigEl.animate([{ opacity: 1 }, { opacity: 0 }], timing);
-        dialog.animate([{ backgroundColor: "#090a0d" }, { backgroundColor: "transparent" }], timing);
+        backdrop.animate([{ opacity: getComputedStyle(backdrop).opacity }, { opacity: 0 }], timing);
+        dialog.classList.remove("av-dismissing");
         dialog.classList.add("av-returning");
         closing = frame.animate(
           [
@@ -2933,7 +2945,7 @@
 
     function goBack() {
       if (playMode && playOrigin) {
-        const saved = { ...playOrigin, preserveSessionZoom: true };
+        const saved = playOrigin;
         pause(); playMode = false; playOrigin = null;
         load(items.findIndex(item => item.id === saved.id), saved);
       } else returnToWall();
@@ -2952,6 +2964,7 @@
     listen(dialog, "close", () => { if (!dialog.open) dismiss(); });
     listen(document, "keydown", event => {
       if (currentSession !== session || !dialog.open || confirmDialogOpen || event.defaultPrevented || event.isComposing || window.AlbumPopover.isOpen(dialog)) return;
+      if (playMode && running && event.key !== "Escape") activity();
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); escape(); return; }
       if (event.ctrlKey && ["ArrowLeft", "ArrowRight"].includes(event.key) && !event.target.closest?.("input,textarea,select")) {
         event.preventDefault(); event.stopPropagation(); skipWork(event.key === "ArrowLeft" ? -1 : 1); return;
@@ -3008,12 +3021,35 @@
       });
     }
 
-    // ── Unified Wheel, Drag & Double-Click Handlers (Zero DOM Reads Per Event!) ──
+    function handleDoubleZoom(clientX, clientY) {
+      if (!ready || !frame || !imageWidth || !imageHeight) return;
+      clearTimeout(clickTimer);
+      const f = fitAbs(stageBox);
+      const curS = cam.ts || cam.s || f;
+      const zoomed = Math.abs(curS - f) / Math.max(1e-4, f) > 0.02 || Math.hypot(cam.tx - stageBox.cx, cam.ty - stageBox.cy) > 6;
+      if (zoomed) {
+        sessionZoom = { mode: "fit" };
+        driveCamera(f, stageBox.cx, stageBox.cy, { omega: 22, zeta: 0.90 });
+        syncZoomUI();
+      } else {
+        const targetScale = Math.max(f * 2.0, rawAbs());
+        const clampedTarget = bound(targetScale, minAbs(stageBox), maxAbs(stageBox));
+        const factor = clampedTarget / Math.max(1e-4, f);
+        zoomAtPoint(factor, clientX, clientY, { omega: 22, zeta: 0.90, allowFitSnap: false });
+      }
+    }
+
+    // ── Unified Multi-Touch, Trackpad, Swipe-to-Dismiss & Double-Zoom Handlers ──
     listen(workspace, "wheel", e => {
       if (e.target.closest(".av-film-wrap")) return;
       e.preventDefault();
+      if (playMode && running) activity();
       if (!ready || !frame) return;
-      if (e.shiftKey) {
+      if (e.ctrlKey) {
+        // Trackpad smooth continuous pinch zoom anchored around cursor
+        const ratio = window.Glisse?.trackpadZoomRatio ? window.Glisse.trackpadZoomRatio(e.deltaY) : Math.exp(-e.deltaY * 0.008);
+        zoomAtPoint(ratio, e.clientX, e.clientY, { omega: 26, zeta: 0.95, allowFitSnap: true });
+      } else if (e.shiftKey) {
         const delta = (e.deltaY || e.deltaX) * (e.deltaMode === 1 ? 16 : 1);
         const b = panBounds(stageBox, cam.ts);
         driveCamera(cam.ts, cam.tx, bound(cam.ty - delta, b.minY, b.maxY), { omega: 24, zeta: 0.94 });
@@ -3025,31 +3061,82 @@
 
     stage.tabIndex = -1;
     listen(workspace, "pointerdown", e => {
-      if (e.button !== 0 && e.button !== 1) return;
-      if (e.target.closest(".av-edge-zone, .av-film-wrap, button, a, input")) return;
+      if (e.target.closest(".av-edge-zone, .av-film-wrap, button, a, input, [role='tooltip']")) return;
+      if (e.pointerType === "mouse" && e.button !== 0 && e.button !== 1) return;
       e.preventDefault();
-      // Inherit exact live position cleanly if interrupting an ongoing camera spring!
-      const liveX = cam.x, liveY = cam.y;
-      stopCamera();
-      // If dragging immediately after a big zoom before settle finished, bake sharp backing once!
-      if (frame && frameBaseScale && Math.abs(cam.s / frameBaseScale - 1) > 0.18) {
-        bakeFrameResolution();
-        paintCamera(false);
+      if (playMode && running) activity();
+      try { workspace.setPointerCapture(e.pointerId); } catch {}
+      activePointers.set(e.pointerId, {
+        id: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        startX: e.clientX,
+        startY: e.clientY,
+        t: performance.now(),
+        pointerType: e.pointerType,
+        button: e.button,
+      });
+
+      if (activePointers.size === 1) {
+        const liveX = cam.x, liveY = cam.y;
+        stopCamera();
+        if (frame && frameBaseScale && Math.abs(cam.s / frameBaseScale - 1) > 0.18) {
+          bakeFrameResolution();
+          paintCamera(false);
+        }
+        drag = {
+          id: e.pointerId,
+          x: e.clientX,
+          y: e.clientY,
+          startCamX: liveX,
+          startCamY: liveY,
+          lastX: e.clientX,
+          lastY: e.clientY,
+          lastT: performance.now(),
+          vx: 0,
+          vy: 0,
+          moved: false,
+          isDismiss: false,
+          isPan: false,
+          button: e.button,
+          pointerType: e.pointerType,
+        };
+        velTracker?.reset();
+        velTracker?.add(e.clientX, e.clientY);
+        stage.focus({ preventScroll: true });
+      } else if (activePointers.size === 2) {
+        // Multi-touch pinch zoom initiation
+        stopCamera();
+        if (drag?.isDismiss) {
+          dialog.classList.remove("av-dismissing");
+          backdrop.style.removeProperty("transition");
+          backdrop.style.removeProperty("opacity");
+          topBar.style.removeProperty("opacity");
+          spine.style.removeProperty("opacity");
+          prev.style.removeProperty("opacity");
+          next.style.removeProperty("opacity");
+          if (panelVisible) panel.style.removeProperty("opacity");
+          if (filmOpen && !filmWrap.hidden) filmShell.style.removeProperty("opacity");
+        }
+        drag = null;
+        stage.classList.remove("av-dragging");
+        const pts = Array.from(activePointers.values());
+        const d0 = window.Glisse.touchDistance(pts[0], pts[1]);
+        const m0 = window.Glisse.touchMidpoint(pts[0], pts[1]);
+        pinchState = {
+          d0: Math.max(1, d0),
+          m0: { x: m0.x, y: m0.y },
+          s: cam.s,
+          x: cam.x,
+          y: cam.y,
+        };
       }
-      drag = {
-        id: e.pointerId, x: e.clientX, y: e.clientY,
-        startX: liveX, startY: liveY,
-        lastX: e.clientX, lastY: e.clientY, lastT: performance.now(),
-        vx: 0, vy: 0, moved: false, button: e.button,
-      };
-      workspace.setPointerCapture(e.pointerId);
-      stage.focus({ preventScroll: true });
     });
 
     let sheenRaf = 0, sheenEvent = null;
     const glassRectCache = new WeakMap();
     listen(dialog, "pointermove", e => {
-      activity();
+      if (playMode && running) activity();
       sheenEvent = e;
       if (sheenRaf) return;
       sheenRaf = requestAnimationFrame(() => {
@@ -3071,76 +3158,235 @@
     }, { passive: true });
 
     listen(workspace, "pointermove", e => {
-      if (!drag || e.pointerId !== drag.id || !ready || !frame) return;
-      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
-      if (!drag.moved) {
-        animation?.cancel(); clearTimeout(clickTimer);
-        removeStaleFrames(frame);
-        stage.classList.add("av-dragging");
+      const ptr = activePointers.get(e.pointerId);
+      if (ptr) {
+        ptr.x = e.clientX;
+        ptr.y = e.clientY;
       }
-      drag.moved = true;
+
+      if (activePointers.size === 2 && pinchState) {
+        const pts = Array.from(activePointers.values());
+        const d1 = window.Glisse.touchDistance(pts[0], pts[1]);
+        const m1 = window.Glisse.touchMidpoint(pts[0], pts[1]);
+        const rawRatio = d1 / pinchState.d0;
+        let targetScale = pinchState.s * rawRatio;
+        const lo = minAbs(stageBox), hi = maxAbs(stageBox);
+        targetScale = window.Glisse.rubberClamp(targetScale, lo, hi, stageBox.width, 0.4);
+        const anchored = window.Glisse.anchorScale({
+          currentScale: pinchState.s,
+          targetScale,
+          cameraX: pinchState.x,
+          cameraY: pinchState.y,
+          focalX: pinchState.m0.x,
+          focalY: pinchState.m0.y,
+        });
+        cam.s = cam.ts = anchored.scale;
+        rememberZoomScale(bound(cam.s, lo, hi));
+        syncZoomUI();
+        cam.x = cam.tx = anchored.x + (m1.x - pinchState.m0.x);
+        cam.y = cam.ty = anchored.y + (m1.y - pinchState.m0.y);
+        paintCamera(false);
+        return;
+      }
+
+      if (!drag || e.pointerId !== drag.id || !ready || !frame) return;
+
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      const dist = Math.hypot(dx, dy);
+
+      if (!drag.moved && dist < 5) return;
+
+      if (!drag.moved) {
+        drag.moved = true;
+        animation?.cancel();
+        clearTimeout(clickTimer);
+        removeStaleFrames(frame);
+
+        // Decide gesture mode: Swipe-to-Dismiss vs Normal Pan
+        const f = fitAbs(stageBox);
+        const b = panBounds(stageBox, cam.s);
+        const isFitOrTop = (cam.s <= f * 1.025) || (cam.y >= b.maxY - 2);
+        // Only trigger swipe-to-dismiss when downward vertical displacement dominates horizontal displacement (|dy| > |dx| and dy > 0)
+        if (isFitOrTop && dy > 0 && dy > Math.abs(dx) * 1.15) {
+          drag.isDismiss = true;
+          dialog.classList.add("av-dismissing");
+        } else {
+          drag.isPan = true;
+          stage.classList.add("av-dragging");
+        }
+      }
+
+      velTracker?.add(e.clientX, e.clientY);
       const now = performance.now();
       const dt = Math.max(0.004, (now - drag.lastT) / 1000);
-      const instVx = (e.clientX - drag.lastX) / dt;
-      const instVy = (e.clientY - drag.lastY) / dt;
-      drag.vx = drag.vx * 0.55 + instVx * 0.45;
-      drag.vy = drag.vy * 0.55 + instVy * 0.45;
-      drag.lastX = e.clientX; drag.lastY = e.clientY; drag.lastT = now;
+      drag.vx = drag.vx * 0.55 + ((e.clientX - drag.lastX) / dt) * 0.45;
+      drag.vy = drag.vy * 0.55 + ((e.clientY - drag.lastY) / dt) * 0.45;
+      drag.lastX = e.clientX;
+      drag.lastY = e.clientY;
+      drag.lastT = now;
 
+      if (drag.isDismiss) {
+        const pullY = Math.max(0, dy);
+        const scaleFactor = 1.0 - 0.18 * Math.min(1, pullY / 350);
+        cam.s = cam.ts = resolveModeAbsScale() * scaleFactor;
+        cam.x = cam.tx = drag.startCamX + dx * 0.35;
+        cam.y = cam.ty = drag.startCamY + pullY;
+        paintCamera(false);
+
+        const alpha = Math.max(0, 1 - pullY / 350);
+        backdrop.style.opacity = alpha.toFixed(3);
+        topBar.style.opacity = spine.style.opacity = prev.style.opacity = next.style.opacity = alpha.toFixed(3);
+        if (panelVisible) panel.style.opacity = alpha.toFixed(3);
+        if (filmOpen && !filmWrap.hidden) filmShell.style.opacity = alpha.toFixed(3);
+        return;
+      }
+
+      // Normal Pan with Glisse rubberClamp at boundaries
       const b = panBounds(stageBox, cam.s);
-      cam.x = cam.tx = rubberClamp(drag.startX + dx, b.minX, b.maxX, stageBox.width);
-      cam.y = cam.ty = rubberClamp(drag.startY + dy, b.minY, b.maxY, stageBox.height);
+      cam.x = cam.tx = window.Glisse.rubberClamp(drag.startCamX + dx, b.minX, b.maxX, stageBox.width, 0.52);
+      cam.y = cam.ty = window.Glisse.rubberClamp(drag.startCamY + dy, b.minY, b.maxY, stageBox.height, 0.52);
       paintCamera(false);
     });
 
     function endDrag(e) {
-      if (!drag || (e && e.pointerId !== drag.id)) return;
+      if (e) {
+        activePointers.delete(e.pointerId);
+        try { workspace.releasePointerCapture(e.pointerId); } catch {}
+      }
+
+      if (pinchState && activePointers.size < 2) {
+        // Store a pinch before the gesture changes into a one-finger pan.
+        pinchState = null;
+        const scale = resolveModeAbsScale();
+        const b = panBounds(stageBox, scale);
+        driveCamera(scale, bound(cam.x, b.minX, b.maxX), bound(cam.y, b.minY, b.maxY), { instant: activePointers.size === 1 });
+        if (!activePointers.size) return;
+      }
+
+      // When transitioning from 2 fingers to 1 finger (or lifting a touch),
+      // immediately re-anchor the remaining pointer's drag start coordinates
+      // to avoid any single-frame positional jump.
+      if (activePointers.size === 1) {
+        const rem = activePointers.values().next().value;
+        const liveX = cam.x, liveY = cam.y;
+        drag = {
+          id: rem.id,
+          x: rem.x,
+          y: rem.y,
+          startCamX: liveX,
+          startCamY: liveY,
+          lastX: rem.x,
+          lastY: rem.y,
+          lastT: performance.now(),
+          vx: 0,
+          vy: 0,
+          moved: true,
+          isDismiss: false,
+          isPan: true,
+          button: 0,
+          pointerType: rem.pointerType || "touch",
+        };
+        stage.classList.add("av-dragging");
+        velTracker?.reset();
+        velTracker?.add(rem.x, rem.y);
+        return;
+      }
+
+      if (activePointers.size > 1) {
+        return;
+      }
+
+      if (!drag) return;
       const d = drag;
       drag = null;
       stage.classList.remove("av-dragging");
+      dialog.classList.remove("av-dismissing");
+
       if (!d.moved) {
+        if (cam.s !== cam.ts || cam.x !== cam.tx || cam.y !== cam.ty) driveCamera(cam.ts, cam.tx, cam.ty);
+        if (d.pointerType === "touch" && doubleTapDetector && e) {
+          const res = doubleTapDetector.record(e);
+          if (res.isDoubleTap) {
+            clearTimeout(clickTimer);
+            handleDoubleZoom(res.x, res.y);
+            return;
+          }
+        }
         if (e?.type === "pointerup" && d.button === 0) {
           clearTimeout(clickTimer);
           clickTimer = setTimeout(() => {
             if (panelVisible && vw <= 780) setPanel(false);
-            else { setControls(!controls); if (controls && playMode && running) activity(); }
+            else {
+              setControls(!controls);
+              if (controls && playMode && running) activity();
+            }
           }, 175);
         }
         return;
       }
-      // Spring cleanly back inside legal pan bounds (with restrained inertial settle when inside bounds)
-      const b = panBounds(stageBox, cam.s);
-      const stale = (performance.now() - d.lastT) > 75;
-      const vx = stale ? 0 : bound(d.vx, -1800, 1800);
-      const vy = stale ? 0 : bound(d.vy, -1800, 1800);
+
+      if (d.isDismiss) {
+        const pullY = (e ? e.clientY : d.lastY) - d.y;
+        const v = velTracker?.getVelocity() || { vx: d.vx, vy: d.vy };
+        const isFlickDown = v.vy > 600;
+        const isFarEnough = pullY > 120;
+        if (isFarEnough || isFlickDown) {
+          returnToWall();
+        } else {
+          // Cancel dismissal without changing the selected zoom.
+          backdrop.style.transition = "opacity 220ms var(--av-hud-ease)";
+          backdrop.style.opacity = "1";
+          topBar.style.removeProperty("opacity");
+          spine.style.removeProperty("opacity");
+          prev.style.removeProperty("opacity");
+          next.style.removeProperty("opacity");
+          if (panelVisible) panel.style.removeProperty("opacity");
+          if (filmOpen && !filmWrap.hidden) filmShell.style.removeProperty("opacity");
+
+          setTimeout(() => {
+            backdrop.style.removeProperty("transition");
+            backdrop.style.removeProperty("opacity");
+          }, 230);
+
+          const scale = resolveModeAbsScale();
+          const bounds = panBounds(stageBox, scale);
+          driveCamera(scale, bound(d.startCamX, bounds.minX, bounds.maxX), bound(d.startCamY, bounds.minY, bounds.maxY), { omega: 22, zeta: 0.90 });
+        }
+        return;
+      }
+
+      // Normal Pan Momentum Coasting
+      const b = panBounds(stageBox, cam.ts);
+      const v = velTracker?.getVelocity() || { vx: d.vx, vy: d.vy };
+      const stale = (performance.now() - d.lastT) > 80;
+      const vx = stale ? 0 : bound(v.vx, -2400, 2400);
+      const vy = stale ? 0 : bound(v.vy, -2400, 2400);
+
       const outX = cam.x < b.minX || cam.x > b.maxX;
       const outY = cam.y < b.minY || cam.y > b.maxY;
-      const coastX = outX ? cam.x : cam.x + vx * 0.065;
-      const coastY = outY ? cam.y : cam.y + vy * 0.065;
-      const tx = bound(coastX, b.minX, b.maxX);
-      const ty = bound(coastY, b.minY, b.maxY);
+
+      const coastDistX = outX ? 0 : vx * 0.12;
+      const coastDistY = outY ? 0 : vy * 0.12;
+
+      const targetX = bound(cam.x + coastDistX, b.minX, b.maxX);
+      const targetY = bound(cam.y + coastDistY, b.minY, b.maxY);
+
       cam.vx = outX ? vx * 0.15 : vx * 0.45;
       cam.vy = outY ? vy * 0.15 : vy * 0.45;
-      driveCamera(cam.s, tx, ty, { omega: (outX || outY) ? 21.5 : 18.0, zeta: 0.91 });
+
+      driveCamera(cam.ts, targetX, targetY, { omega: (outX || outY) ? 22 : 18.5, zeta: 0.91 });
     }
     listen(workspace, "pointerup", endDrag);
     listen(workspace, "pointercancel", endDrag);
+    listen(workspace, "lostpointercapture", endDrag);
 
     listen(workspace, "dblclick", e => {
       if (e.target.closest(".av-edge-zone, .av-film-wrap, button, a, input")) return;
-      e.preventDefault(); clearTimeout(clickTimer);
+      e.preventDefault();
+      clearTimeout(clickTimer);
       if (!ready || !frame) return;
-      const f = fitAbs(stageBox);
-      const zoomed = Math.abs(cam.ts - f) / Math.max(1e-4, f) > 0.02 || Math.hypot(cam.tx - stageBox.cx, cam.ty - stageBox.cy) > 6;
-      if (zoomed) {
-        sessionZoom = { mode: "fit", absScale: f, pct: 100 };
-        driveCamera(f, stageBox.cx, stageBox.cy, { omega: 19.5, zeta: 0.89 });
-        syncZoomUI();
-      } else {
-        const targetFactor = Math.max(2, rawAbs() / Math.max(1e-4, f));
-        zoomAtPoint(Math.min(3, targetFactor), e.clientX, e.clientY, { omega: 19.5, zeta: 0.89, allowFitSnap: false });
-      }
+      handleDoubleZoom(e.clientX, e.clientY);
     });
 
     listen(document, "fullscreenchange", () => {
@@ -3160,19 +3406,19 @@
     });
 
     // ── Boot Viewer Open Sequence ───────────────────────────────────
-    if (!reducedMotion()) dialog.classList.add("av-opening");
+    if (!reducedMotion()) dialog.classList.add("av-opening", "av-pending");
     if (panelVisible) {
       dialog.classList.add("av-panel-instant", "av-panel-open");
       panel.inert = false;
     }
     paintPanelSpring(panelVisible ? 1 : 0, true);
     setControls(controls, false);
+    syncCapCapsule(true);
+    syncFilterBar();
     dialog.showModal();
     dialog.focus({ preventScroll: true });
     readViewport();
     stageBox = computeStageBox();
-    syncCapCapsule(true);
-    syncFilterBar();
     if (panelVisible) {
       requestAnimationFrame(() => {
         if (currentSession !== session || leaving) return;
@@ -3192,10 +3438,19 @@
     if (!ready) {
       renderTitle();
       renderDock();
+      // Don't leave an invisible modal blocking the wall while a missing
+      // thumbnail or a slow first page is still loading.
+      openingTimer = setTimeout(() => {
+        if (currentSession !== session || leaving || ready || failed) return;
+        dialog.classList.remove("av-opening", "av-pending");
+        error.textContent = "正在加载…";
+        error.hidden = false;
+        if (!reducedMotion()) backdrop.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160 });
+      }, 120);
     }
-    activity();
+    if (playMode && running) activity();
     return true;
   }
 
-  window.AlbumViewer = { open, close: () => currentSession?.dismiss() };
+  window.AlbumViewer = { open, prepare, close: () => currentSession?.dismiss() };
 })();

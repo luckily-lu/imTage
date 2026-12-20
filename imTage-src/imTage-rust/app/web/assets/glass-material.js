@@ -113,6 +113,167 @@
     });
   }
 
+  /* ── Multi-Touch & Gesture Physics Primitives for Optical Materials ── */
+  function touchDistance(p1, p2) {
+    const x1 = p1.clientX ?? p1.x ?? 0;
+    const y1 = p1.clientY ?? p1.y ?? 0;
+    const x2 = p2.clientX ?? p2.x ?? 0;
+    const y2 = p2.clientY ?? p2.y ?? 0;
+    return Math.hypot(x2 - x1, y2 - y1);
+  }
+
+  function touchMidpoint(p1, p2, out = { x: 0, y: 0 }) {
+    const x1 = p1.clientX ?? p1.x ?? 0;
+    const y1 = p1.clientY ?? p1.y ?? 0;
+    const x2 = p2.clientX ?? p2.x ?? 0;
+    const y2 = p2.clientY ?? p2.y ?? 0;
+    out.x = (x1 + x2) / 2;
+    out.y = (y1 + y2) / 2;
+    return out;
+  }
+
+  function touchPinchDelta(startP1, startP2, curP1, curP2) {
+    const d0 = touchDistance(startP1, startP2);
+    const d1 = touchDistance(curP1, curP2);
+    const m0 = touchMidpoint(startP1, startP2);
+    const m1 = touchMidpoint(curP1, curP2);
+    return {
+      distanceStart: d0,
+      distanceCur: d1,
+      scaleRatio: d0 > 0.001 ? d1 / d0 : 1,
+      midpointStart: m0,
+      midpointCur: m1,
+      panDelta: { x: m1.x - m0.x, y: m1.y - m0.y },
+    };
+  }
+
+  function anchorScale({ currentScale, targetScale, cameraX, cameraY, focalX, focalY }) {
+    const curS = Math.max(1e-4, Number(currentScale) || 1);
+    const tgtS = Math.max(1e-4, Number(targetScale) || 1);
+    const r = tgtS / curS;
+    const newX = focalX - (focalX - cameraX) * r;
+    const newY = focalY - (focalY - cameraY) * r;
+    return { scale: tgtS, x: newX, y: newY, ratio: r };
+  }
+
+  function trackpadZoomRatio(deltaY, factor = 0.008) {
+    const dy = Number(deltaY) || 0;
+    return clamp(Math.exp(-dy * factor), 0.70, 1.45);
+  }
+
+  function rubberClamp(val, min, max, viewport = 800, factor = 0.52) {
+    const W = Math.max(1, viewport);
+    const f = Math.max(0.01, factor);
+    if (val < min) {
+      const delta = min - val;
+      return min - (delta * f * W) / (W + f * delta);
+    }
+    if (val > max) {
+      const delta = val - max;
+      return max + (delta * f * W) / (W + f * delta);
+    }
+    return val;
+  }
+
+  function inverseRubberClamp(rubberVal, min, max, viewport = 800, factor = 0.52) {
+    const W = Math.max(1, viewport);
+    const f = Math.max(0.01, factor);
+    if (rubberVal < min) {
+      const R = min - rubberVal;
+      if (R >= W) return min - Infinity;
+      const delta = (R * W) / (f * (W - R));
+      return min - delta;
+    }
+    if (rubberVal > max) {
+      const R = rubberVal - max;
+      if (R >= W) return max + Infinity;
+      const delta = (R * W) / (f * (W - R));
+      return max + delta;
+    }
+    return rubberVal;
+  }
+
+  function createDoubleTapDetector({ maxDelay = 300, maxDistance = 18 } = {}) {
+    let lastTime = 0;
+    let lastX = 0;
+    let lastY = 0;
+    return {
+      record(e) {
+        const now = performance.now();
+        const x = e.clientX ?? e.x ?? 0;
+        const y = e.clientY ?? e.y ?? 0;
+        const dt = now - lastTime;
+        const dist = Math.hypot(x - lastX, y - lastY);
+        const isDouble = dt > 0 && dt <= maxDelay && dist <= maxDistance;
+        if (isDouble) {
+          lastTime = 0;
+        } else {
+          lastTime = now;
+          lastX = x;
+          lastY = y;
+        }
+        return { isDoubleTap: isDouble, x, y, deltaMs: dt, deltaDistance: dist };
+      },
+      reset() {
+        lastTime = 0;
+      },
+    };
+  }
+
+  function createVelocityTracker({ sampleWindowMs = 120, maxSamples = 12 } = {}) {
+    const samples = [];
+    return {
+      add(x, y, time = performance.now()) {
+        samples.push({ x: Number(x) || 0, y: Number(y) || 0, time });
+        while (samples.length > maxSamples || (samples.length > 2 && time - samples[0].time > sampleWindowMs)) {
+          samples.shift();
+        }
+      },
+      getVelocity(now = performance.now()) {
+        if (samples.length < 2) return { vx: 0, vy: 0, speed: 0 };
+        const valid = samples.filter(s => now - s.time <= sampleWindowMs);
+        if (valid.length < 2) return { vx: 0, vy: 0, speed: 0 };
+        const first = valid[0];
+        const last = valid[valid.length - 1];
+        const dt = (last.time - first.time) / 1000;
+        if (dt <= 0.001) return { vx: 0, vy: 0, speed: 0 };
+        const vx = (last.x - first.x) / dt;
+        const vy = (last.y - first.y) / dt;
+        return { vx, vy, speed: Math.hypot(vx, vy) };
+      },
+      reset() {
+        samples.length = 0;
+      },
+    };
+  }
+
+  const springBezier = "cubic-bezier(0.2, 0.9, 0.28, 1)";
+  const fluidBezier = "cubic-bezier(0.22, 1, 0.36, 1)";
+  const bounceBezier = "cubic-bezier(0.18, 0.89, 0.32, 1.28)";
+
   window.albumReducedMotion = reduced;
-  window.AlbumUI = { el, clamp, snap, fmtNum, fmtBytes, isSrcLoaded, rememberSrc, makeVarSetter, closeDialog, confirmDialog };
+  window.AlbumUI = {
+    el,
+    clamp,
+    snap,
+    fmtNum,
+    fmtBytes,
+    isSrcLoaded,
+    rememberSrc,
+    makeVarSetter,
+    closeDialog,
+    confirmDialog,
+    touchDistance,
+    touchMidpoint,
+    touchPinchDelta,
+    anchorScale,
+    trackpadZoomRatio,
+    rubberClamp,
+    inverseRubberClamp,
+    createDoubleTapDetector,
+    createVelocityTracker,
+    springBezier,
+    fluidBezier,
+    bounceBezier,
+  };
 })();

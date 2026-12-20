@@ -498,6 +498,7 @@ impl Desktop {
         }
         let view = builder
             .with_url(START)
+            .with_background_color((255, 255, 255, 255))
             .with_bounds(wry::Rect {
                 position: PhysicalPosition::new(0, 0).into(),
                 size: window.inner_size().into(),

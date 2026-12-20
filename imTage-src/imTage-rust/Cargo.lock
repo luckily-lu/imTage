@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "imtage-app"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "imtage-client"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "imtage-host"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "imtage-online"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "imtage-worker"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "crc32fast",

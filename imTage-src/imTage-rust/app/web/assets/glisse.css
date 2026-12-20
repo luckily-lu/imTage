@@ -44,6 +44,12 @@
   --lg-lens-shine: -1.5;
   --lg-rim-shine: 0.3;
   --lg-ease: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --lg-ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --lg-ease-spring: cubic-bezier(0.2, 0.9, 0.28, 1);
+  --lg-spring-bounce: cubic-bezier(0.18, 0.89, 0.32, 1.28);
+  --lg-specular-highlight:
+    inset 0 1px 0.5px rgb(255 255 255 / 0.65),
+    inset 0 -0.5px 0.5px rgb(255 255 255 / 0.20);
   --lg-corner-shape: round;
 
   /* Field / Button / Toolbar / TabBar glass (Scheme A · Subtle Tahoe optical profile) */
@@ -100,6 +106,12 @@
   --lg-ring: rgb(255 255 255 / 0.5);
   --lg-lens-shine: 1;
   --lg-rim-shine: 0.13;
+  --lg-ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --lg-ease-spring: cubic-bezier(0.2, 0.9, 0.28, 1);
+  --lg-spring-bounce: cubic-bezier(0.18, 0.89, 0.32, 1.28);
+  --lg-specular-highlight:
+    inset 0 1px 0.5px rgb(255 255 255 / 0.16),
+    inset 0 -0.5px 0.5px rgb(255 255 255 / 0.05);
 
   --lg-field-glass: rgb(110 110 110 / 0.35);
   --lg-field-glass-active: rgb(150 150 150 / 0.4);
@@ -364,6 +376,7 @@
   inset: 0;
   z-index: 0;
   contain: layout style;
+  will-change: transform;
   border-radius: inherit;
   corner-shape: inherit;
   transform-origin: 0 0;
@@ -519,6 +532,7 @@
   border-radius: 999px;
   pointer-events: none;
   z-index: 0;
+  contain: layout style;
   will-change: transform;
   background-color: transparent;
   background-image: none;
@@ -627,12 +641,7 @@
   pointer-events: none;
   -webkit-backdrop-filter: blur(var(--lg-thumb-blur)) brightness(calc(1 + 0.15 * var(--lg-settled))) saturate(1.5);
   backdrop-filter: blur(var(--lg-thumb-blur)) brightness(calc(1 + 0.15 * var(--lg-settled))) saturate(1.5);
-  box-shadow:
-    0 6px 24px rgb(0 0 0 / 0.2),
-    inset 0 0 0 1.5px rgb(255 255 255 / 0.52),
-    inset 0 2px 1px rgb(255 255 255 / 0.48),
-    inset 2px 7px 24px rgb(0 0 0 / 0.09),
-    inset -2px -7px 24px rgb(255 255 255 / 0.16);
+  box-shadow: 0 1px 3px rgb(0 0 0 / .20), 0 0 0 1px rgb(0 0 0 / .035);
 }
 
 .lg-thumb-face {
@@ -644,11 +653,10 @@
 }
 
 .settings-switch.lg-switch-mounted {
-  --lg-scale: calc(26 / 67);
+  --lg-off: #c8ccd3;
+  --lg-on: #24b75d;
   position: relative;
   flex: none;
-  width: calc(160px * var(--lg-scale));
-  height: 26px;
   padding: 0;
   border: 0;
   border-radius: 999px;
@@ -678,6 +686,7 @@
 .lg-switch-track {
   inset: 6px 12px;
   background: var(--lg-off, var(--lg-track));
+  box-shadow: inset 0 1px 2px rgb(22 31 48 / .06);
 }
 
 .lg-switch-fill {
@@ -699,10 +708,15 @@
 
 .lg-switch-thumb {
   top: 50%;
-  left: calc(-21.95px * var(--lg-scale));
-  width: calc(146px * var(--lg-scale));
-  height: calc(92px * var(--lg-scale));
-  transform: translate(0, -50%) scale(0.65);
+  left: 2px;
+  width: 22px;
+  height: 22px;
+  transform: translate(0, -50%);
+}
+@media (resolution < 1.5dppx) and (forced-colors: none) {
+  .lg-switch-bed:not(.lg-switch-inset), .lg-switch-thumb {
+    filter: blur(calc(.45 * var(--ui-pixel, 1px)));
+  }
 }
 
 /* ── Glass on Glass ([data-within]) ──────────────────────────────── */

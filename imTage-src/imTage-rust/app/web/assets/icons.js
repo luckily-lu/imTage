@@ -2,6 +2,7 @@
   'use strict';
 
   const lines = {
+    sparkles: '<path d="m10 3 2.4 6.6L19 12l-6.6 2.4L10 21l-2.4-6.6L1 12l6.6-2.4L10 3ZM19 2v5m-2.5-2.5h5M20 17v4m-2-2h4"/>',
     globe:'<circle cx="12" cy="12" r="9"/><path d="M3.4 9h17.2M3.4 15h17.2M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/>',
     download:'<path d="M12 3v12m-4-4 4 4 4-4M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
     compass:'<circle cx="12" cy="12" r="9"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5Z"/>',
@@ -118,11 +119,13 @@
   // Render monochrome artwork at 4x each physical dimension. Only alpha is
   // cached. The SVG still owns currentColor, layout, effects and animation.
   const SSAA = 4;
+  const weights = Array.from({ length: SSAA * 2 }, (_, i) => 2 * Math.min(i, 2 * SSAA - 1 - i) + 1);
+  const weightSum = weights.reduce((sum, w) => sum + w, 0);
   const maskCache = new Map();
   const surface = document.createElement('canvas');
   const ctx = surface.getContext('2d', { willReadFrequently: true });
   const output = document.createElement('canvas');
-  const out = output.getContext('2d');
+  const out = output.getContext('2d', { willReadFrequently: true });
 
   function outline(node) {
     if (node.localName === 'path') return new Path2D(node.getAttribute('d'));
@@ -154,6 +157,9 @@
       paints.push({ shape, fill, line });
     }
     if (maskCache.has(key)) return maskCache.get(key);
+    // A cache miss needs a synchronous readback and PNG encoding. Keep the
+    // native SVG for this first entrance, then upgrade it once motion ends.
+    if (svg.closest('#viewer.av-opening')) return undefined;
 
     surface.width = width * SSAA;
     surface.height = height * SSAA;
@@ -170,20 +176,31 @@
       }
     }
 
-    // Average all 16 coverage samples explicitly. A single scaled drawImage
-    // may only use the four nearest texels when shrinking by a factor of 4.
+    // A tent filter covers both sides of a diagonal even when it runs right
+    // between two physical pixels. Weights are sampled at the 4x texel centres.
     const source = ctx.getImageData(0, 0, surface.width, surface.height).data;
     output.width = width;
     output.height = height;
     const pixels = out.createImageData(width, height);
+    const temp = new Float32Array(width * surface.height);
+    for (let y = 0; y < surface.height; ++y) {
+      for (let x = 0; x < width; ++x) {
+        let alpha = 0;
+        for (let i = 0; i < weights.length; ++i) {
+          const sx = x * SSAA + i - SSAA / 2;
+          if (sx >= 0 && sx < surface.width) alpha += source[(y * surface.width + sx) * 4 + 3] * weights[i];
+        }
+        temp[y * width + x] = alpha / weightSum;
+      }
+    }
     for (let y = 0; y < height; ++y) {
       for (let x = 0; x < width; ++x) {
         let alpha = 0;
-        for (let dy = 0; dy < SSAA; ++dy) {
-          const row = ((y * SSAA + dy) * surface.width + x * SSAA) * 4 + 3;
-          for (let dx = 0; dx < SSAA; ++dx) alpha += source[row + dx * 4];
+        for (let i = 0; i < weights.length; ++i) {
+          const sy = y * SSAA + i - SSAA / 2;
+          if (sy >= 0 && sy < surface.height) alpha += temp[sy * width + x] * weights[i];
         }
-        pixels.data[(y * width + x) * 4 + 3] = alpha / (SSAA * SSAA);
+        pixels.data[(y * width + x) * 4 + 3] = alpha / weightSum;
       }
     }
     out.putImageData(pixels, 0, 0);
@@ -203,6 +220,7 @@
       const exact = css * dpr;
       return Math.abs(snapped - exact) < 1 ? snapped : Math.round(exact);
     }
+    const deferred = new Set();
     const sizes = new ResizeObserver(entries => {
       const dpr = window.devicePixelRatio || 1;
       const updates = [];
@@ -213,6 +231,7 @@
         if (!svg.isConnected || !width || !height) continue;
         try {
           const mask = width <= 256 && height <= 256 ? maskFor(svg, width, height, dpr) : null;
+          if (mask === undefined) { deferred.add(svg); continue; }
           updates.push({ svg, mask });
         } catch {
           updates.push({ svg, mask: null });
@@ -254,6 +273,9 @@
         if (record.type === 'childList') {
           record.removedNodes.forEach(scan);
           record.addedNodes.forEach(scan);
+        } else if (deferred.size && record.target.id === 'viewer' && !record.target.classList.contains('av-opening')) {
+          deferred.forEach(watch);
+          deferred.clear();
         } else if (record.target.localName === 'button') {
           // Only these buttons can switch between outline and filled paths.
           const svg = record.target.querySelector('svg[data-glyph]');

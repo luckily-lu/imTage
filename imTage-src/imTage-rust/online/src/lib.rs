@@ -1,3 +1,5 @@
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 //! The renderer only receives random media handles. Credentials, URLs and the
 //! local library sink never cross the same-origin protocol boundary.
 pub mod config;
@@ -78,7 +80,11 @@ pub fn create_root(root: &Path) -> Result<()> {
 }
 fn client(s: &Settings) -> Result<Client> {
     let mut b = Client::builder()
-        .user_agent("imTage/2.0.0 (Windows; desktop gallery)")
+        .user_agent(concat!(
+            "imTage/",
+            env!("CARGO_PKG_VERSION"),
+            " (Windows; desktop gallery)"
+        ))
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .connect_timeout(Duration::from_secs(7))
@@ -894,10 +900,10 @@ impl Engine {
             return;
         }
         let mut c = self.cache.lock().unwrap();
-        if let Some(i) = c.data.iter().position(|x| x.0 == key) {
-            if let Some((_, old)) = c.data.remove(i) {
-                c.used = c.used.saturating_sub(old.len());
-            }
+        if let Some(i) = c.data.iter().position(|x| x.0 == key)
+            && let Some((_, old)) = c.data.remove(i)
+        {
+            c.used = c.used.saturating_sub(old.len());
         }
         c.used += buf.len();
         c.data.push_back((key.into(), buf.clone()));

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/luckily-lu/imTage/releases" title="View published releases"><img src="imTage-illustrate/badge-release.svg" width="117" height="23" alt="Release v2.0.0" /></a>&nbsp;
+  <a href="https://github.com/luckily-lu/imTage/releases" title="View published releases"><img src="imTage-illustrate/badge-release.svg" width="117" height="23" alt="Release v2.0.1" /></a>&nbsp;
   <a href="#build" title="Build from source"><img src="imTage-illustrate/badge-stack.svg" width="156" height="23" alt="Engine · Rust · WebView2" /></a>&nbsp;
   <a href="#start" title="Local AI requirements"><img src="imTage-illustrate/badge-gpu.svg" width="161" height="23" alt="DirectML · AMD · NVIDIA" /></a>&nbsp;
   <a href="#accounts" title="Offline features and network access"><img src="imTage-illustrate/badge-offline.svg" width="175" height="23" alt="Windows x64 · The local library works 100% offline" /></a>&nbsp;
@@ -85,13 +85,16 @@ When you save the night train image, imTage keeps its source tags. Add more tags
 
 ## Get started
 
-Check [GitHub Releases](https://github.com/luckily-lu/imTage/releases) for published Windows installers and checksums. This guide covers **v2.0.0**. Check the version on the release page before downloading.
+Choose one **v2.0.1** installer from [GitHub Releases](https://github.com/luckily-lu/imTage/releases). Both checksums are in `SHA256SUMS.txt`.
+
+- **Updating or using imTage without AI?** Get `imTage-Setup-NoModel-x64-v2.0.1.exe`. It supports fresh installs and updates. Select your existing folder to reuse the model without downloading it again.
+- **Installing AI tagging for the first time or repairing the model?** Get `imTage-Setup-Full-x64-v2.0.1.exe`. It includes CL Tagger v2.00 and installs it after you accept the model license.
 
 | Requirement | Details |
 | --- | --- |
 | System | Windows 10 or 11, x64. Setup downloads WebView2 if it is missing. |
 | Images | Static JPEG, PNG and WebP, up to 128 MiB and 100 megapixels per image. Some animations can be previewed online. Saving the full animation is unsupported. |
-| Local AI | Setup bundles DirectML and CL Tagger v2 and asks you to accept the model license. We recommend an AMD or NVIDIA discrete GPU with Direct3D 12 support. |
+| Local AI | Both installers include DirectML. Automatic tagging requires CL Tagger v2.00. We recommend an AMD or NVIDIA discrete GPU with Direct3D 12 support. |
 
 1. **Open a local library.** imTage starts in Local mode. Drag a folder into the window or select one under Settings → Folders & Import (文件夹与导入). imTage indexes your originals in place.
 2. **Try an online search.** Confirm network access the first time you switch to Online. Under Sources & Filters (图源与筛选), choose sources, ratings and whether to show AI-generated images. Some sources include adult content (NSFW). To follow the demo, select only the general rating (一般内容), choose Safebooru and search for `no_humans starry_sky`.
@@ -175,7 +178,7 @@ pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform Windows
 # Portable DirectML build for AMD and NVIDIA
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsAmd
 
-# Installer with model. Requires the model files, original license and Inno Setup 7.1.1 x64.
+# Build both installers. Requires the model files, original license and Inno Setup 7.1.1 x64.
 pwsh -File ./imTage-src/imTage-rust/package.ps1 -Platform WindowsInstaller
 ```
 
@@ -196,5 +199,5 @@ Thanks to [cella110n](https://huggingface.co/cella110n) for training [CL Tagger 
 ## Licenses and demo images
 
 - imTage source code is available under the [MIT License](LICENSE). Glisse also uses the MIT License. ONNX Runtime DirectML and other dependencies retain their respective licenses.
-- CL Tagger v2.00 is covered by the [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md). The free Windows installer includes it with the [author’s permission](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2).
+- CL Tagger v2.00 is covered by the [CL Tagger v2 Model License v1.0](https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md). The free Full installer for Windows includes it with the [author’s permission](https://huggingface.co/cella110n/cl_tagger_v2/discussions/2).
 - The [night train](https://safebooru.org/index.php?page=post&s=view&id=4197114) and [twilight landscape](https://safebooru.org/index.php?page=post&s=view&id=4197925) in the demo come from Safebooru. Rights to the works shown remain with their respective owners.

@@ -2,7 +2,7 @@
   'use strict';
 
   const intervals = [3, 5, 10];
-  const densities = [['large', '大缩略图'], ['standard', '标准缩略图'], ['small', '小缩略图']];
+  const densities = [['large', '大'], ['standard', '标准'], ['small', '小']];
   const densityLabels = Object.fromEntries(densities);
   let session, toastTimer = 0;
 
@@ -60,13 +60,13 @@
   }
 
   const TAB_META = {
-    'settings-browsing-tab': { title: '通用与浏览', sub: '幻灯片、照片墙密度、过渡动效与在线画质' },
-    'settings-library-tab': { title: '文件夹与导入', sub: '管理本地图片目录、扫描任务与归档索引' },
-    'settings-tagging-tab': { title: 'AI 标签标注', sub: 'CL Tagger v2 推理进度、按目录控制与引擎状态' },
-    'settings-host-tab': { title: '存储与共享', sub: '本地存储缓存、在线保存目录与手机局域网共享' },
-    'settings-online-tab': { title: '图源与筛选', sub: '启用在线站点、多选内容分级与全局标签屏蔽' },
-    'settings-network-tab': { title: '账号与网络', sub: '站点登录凭据、代理访问方式与图片加速镜像' },
-    'settings-downloads-tab': { title: '下载管理', sub: '按状态分组查看下载进度、重试失败与清理重复' },
+    'settings-browsing-tab': { title: '通用与浏览', sub: '幻灯片、缩略图和动效' },
+    'settings-library-tab': { title: '文件夹与导入', sub: '管理图库文件夹和扫描任务' },
+    'settings-tagging-tab': { title: 'AI 标签标注', sub: '选择标注目录，查看进度和引擎状态' },
+    'settings-host-tab': { title: '存储与共享', sub: '缓存、下载位置和局域网共享' },
+    'settings-online-tab': { title: '图源与筛选', sub: '选择图源和要显示的作品' },
+    'settings-network-tab': { title: '账号与网络', sub: '登录、代理和图片镜像' },
+    'settings-downloads-tab': { title: '下载管理', sub: '查看进度，处理失败或重复的下载' },
     'settings-about-tab': { title: '关于与更新', sub: '版本信息、开源仓库与模型许可说明' },
   };
 
@@ -122,22 +122,20 @@
                   <div class="host-group-head"><h4 class="host-group-title">外观与浏览</h4></div>
                   <div class="settings-group">
                     <button class="settings-row" type="button" id="album-setting-seconds" aria-haspopup="menu" aria-expanded="false">
-                      <span><span class="settings-label">播放间隔</span>
-                        <span class="settings-detail">幻灯片播放时每张照片停留的时间</span></span>
+                      <span class="settings-label">幻灯片间隔</span>
                       <span class="settings-current"><span data-seconds></span>
                         <svg aria-hidden="true" viewBox="0 0 16 20"><path d="m4 7 4-4 4 4m-8 6 4 4 4-4"/></svg>
                       </span>
                     </button>
                     <button class="settings-row" type="button" id="album-setting-density" aria-haspopup="menu" aria-expanded="false">
-                      <span><span class="settings-label">默认网格密度</span>
-                        <span class="settings-detail">控制照片墙每行显示的缩略图尺寸</span></span>
+                      <span class="settings-label">默认缩略图大小</span>
                       <span class="settings-current"><span data-density></span>
                         <svg aria-hidden="true" viewBox="0 0 16 20"><path d="m4 7 4-4 4 4m-8 6 4 4 4-4"/></svg>
                       </span>
                     </button>
                     <button class="settings-row" type="button" id="album-setting-motion" role="switch" aria-labelledby="settings-motion-label" aria-describedby="settings-motion-detail">
                       <span><span class="settings-label" id="settings-motion-label">减少动态效果</span>
-                        <span class="settings-detail" id="settings-motion-detail">减弱页面切换、液态形变与多页翻页动画</span></span>
+                        <span class="settings-detail" id="settings-motion-detail">减弱切换和翻页动画</span></span>
                       <span class="settings-switch" aria-hidden="true"></span>
                     </button>
                   </div>
@@ -157,7 +155,7 @@
           <header class="settings-head">
             <div class="settings-head-titles">
               <h3 data-panel-title>通用与浏览</h3>
-              <p class="settings-head-sub" data-panel-sub>幻灯片、照片墙密度、过渡动效与在线画质</p>
+              <p class="settings-head-sub" data-panel-sub>幻灯片、缩略图和动效</p>
             </div>
           </header>
         </div>
@@ -293,7 +291,7 @@
     densityRow.addEventListener('click', e => {
       if (e.detail > 0) densityRow.blur();
       window.AlbumPopover.open({
-        anchor: densityRow, label: '默认网格密度', container: dialog,
+        anchor: densityRow, label: '默认缩略图大小', container: dialog,
         items: densities.map(([value, label]) => ({
           label, checked: current.density === value,
           run() { current.density = value; densityText.textContent = label; onSetting('density', value); },

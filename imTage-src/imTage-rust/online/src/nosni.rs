@@ -24,7 +24,11 @@ use tokio_rustls::TlsConnector;
 
 const CLOUDFLARE_DOH_HOST: &str = "cloudflare-dns.com";
 const NEXTDNS_DOH_HOST: &str = "dns.nextdns.io";
-const USER_AGENT: &str = "imTage/2.0.0 (Windows; desktop gallery)";
+const USER_AGENT: &str = concat!(
+    "imTage/",
+    env!("CARGO_PKG_VERSION"),
+    " (Windows; desktop gallery)"
+);
 const MAX_STALE: Duration = Duration::from_secs(900);
 
 struct DohAnswer {

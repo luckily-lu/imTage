@@ -32,7 +32,14 @@
   const isReducedMotion = () =>
     window.albumReducedMotion?.() || document.documentElement.dataset.reduce === "true" || reducedMotionQuery.matches;
   const isReducedTransparency = () => reducedTransQuery.matches;
-  const refractsBackdrop = () => /Chrom(?:e|ium)\//.test(navigator.userAgent);
+  /* Chromium's SkiaRenderer disables analytical SkRRect anti-aliasing whenever backdrop-filter
+   * contains an SVG url(#filter) REFERENCE primitive (producing 1-bit jagged stair-steps on all
+   * rounded corners). Keep native SkRRect-antialiased CSS backdrop-filter by default; only use
+   * SVG backdrop refraction when explicitly opted in via data-glisse-refraction="on". */
+  const refractsBackdrop = el =>
+    /Chrom(?:e|ium)\//.test(navigator.userAgent) &&
+    el instanceof HTMLElement &&
+    el.closest?.(`[${REFRACTION_ATTR}]`)?.getAttribute(REFRACTION_ATTR) === "on";
   const isFlat = el => isReducedTransparency() || el.closest?.(`[${REFRACTION_ATTR}]`)?.getAttribute(REFRACTION_ATTR) === "off";
 
   /* ── Shared SVG <defs> host ────────────────────────────────────── */
@@ -64,37 +71,112 @@
     return () => clearTimeout(h);
   }
 
-  /* ── 1. Analytical Spring Solver (dt-invariant across 60Hz–240Hz) ── */
+  /* ── 1. Analytical Spring Solver & Harmonic Oscillator Physics ───── */
   const movingSprings = new Set();
   let springFrame = 0;
   let springLast = 0;
 
-  function stepSpring(value, velocity, target, stiffness, damping, dt, out) {
-    const x = value - target;
+  function wz(omega = 20, zeta = 0.9) {
+    const w = Math.max(1e-3, Number(omega) || 20);
+    const z = Math.max(0, Number(zeta) >= 0 ? Number(zeta) : 0.9);
+    return [w * w, 2 * z * w];
+  }
+
+  function resolveSpringConfig(config) {
+    if (!config) return { stiffness: 300, damping: 30, omega: Math.sqrt(300), zeta: 30 / (2 * Math.sqrt(300)), mass: 1 };
+    if (Array.isArray(config)) {
+      const k = Number(config[0]) || 300;
+      const c = Number(config[1]) || 30;
+      return { stiffness: k, damping: c, omega: Math.sqrt(k), zeta: c / (2 * Math.sqrt(k)), mass: 1 };
+    }
+    const mass = Math.max(1e-4, Number(config.mass) || 1);
+    let omega = config.omega ?? config.angularFrequency ?? config.frequency;
+    let zeta = config.zeta ?? config.dampingRatio;
+    let k = config.stiffness ?? config.k;
+    let c = config.damping ?? config.c;
+
+    if (omega !== undefined && zeta !== undefined) {
+      omega = Math.max(1e-3, Number(omega));
+      zeta = Math.max(0, Number(zeta));
+      k = omega * omega * mass;
+      c = 2 * zeta * omega * mass;
+    } else if (omega !== undefined) {
+      omega = Math.max(1e-3, Number(omega));
+      zeta = 1;
+      k = omega * omega * mass;
+      c = 2 * omega * mass;
+    } else if (k !== undefined) {
+      k = Math.max(1e-3, Number(k));
+      const om = Math.sqrt(k / mass);
+      if (zeta !== undefined) {
+        zeta = Math.max(0, Number(zeta));
+        c = 2 * zeta * om * mass;
+      } else if (c !== undefined) {
+        c = Math.max(0, Number(c));
+        zeta = c / (2 * om * mass);
+      } else {
+        zeta = 1;
+        c = 2 * om * mass;
+      }
+    } else if (c !== undefined) {
+      c = Math.max(0, Number(c));
+      k = 300 * mass;
+      const om = Math.sqrt(k / mass);
+      zeta = c / (2 * om * mass);
+    } else {
+      k = 300;
+      c = 30;
+      omega = Math.sqrt(300);
+      zeta = 30 / (2 * Math.sqrt(300));
+    }
+
+    return {
+      stiffness: k / mass,
+      damping: c / mass,
+      omega: Math.sqrt(k / mass),
+      zeta,
+      mass,
+    };
+  }
+
+  function stepSpringCore(current, velocity, target, stiffness, damping, dt, out) {
+    if (dt <= 0) {
+      if (out) { out.value = current; out.velocity = velocity; return out; }
+      return { value: current, velocity };
+    }
+    const effDt = Math.min(0.064, dt);
+    const x = current - target;
     const v = velocity;
+    if (Math.abs(x) < 1e-7 && Math.abs(v) < 1e-7) {
+      if (out) { out.value = target; out.velocity = 0; return out; }
+      return { value: target, velocity: 0 };
+    }
     const half = damping / 2;
     const disc = half * half - stiffness;
     let nv, nvel;
     if (Math.abs(disc) < 1e-4) {
-      const decay = Math.exp(-half * dt);
+      // Critically damped (zeta = 1)
+      const decay = Math.exp(-half * effDt);
       const b = v + half * x;
-      nv = target + decay * (x + b * dt);
-      nvel = decay * (v - half * b * dt);
+      nv = target + decay * (x + b * effDt);
+      nvel = decay * (v - half * b * effDt);
     } else if (disc > 0) {
+      // Overdamped (zeta > 1)
       const root = Math.sqrt(disc);
       const r1 = -half + root;
       const r2 = -half - root;
       const a = (v - r2 * x) / (r1 - r2);
       const b = x - a;
-      const e1 = Math.exp(r1 * dt);
-      const e2 = Math.exp(r2 * dt);
+      const e1 = Math.exp(r1 * effDt);
+      const e2 = Math.exp(r2 * effDt);
       nv = target + a * e1 + b * e2;
       nvel = a * r1 * e1 + b * r2 * e2;
     } else {
+      // Underdamped (zeta < 1)
       const omega = Math.sqrt(-disc);
-      const decay = Math.exp(-half * dt);
-      const cos = Math.cos(omega * dt);
-      const sin = Math.sin(omega * dt);
+      const decay = Math.exp(-half * effDt);
+      const cos = Math.cos(omega * effDt);
+      const sin = Math.sin(omega * effDt);
       nv = target + decay * (x * cos + ((v + half * x) / omega) * sin);
       nvel = decay * (v * cos - ((half * v + stiffness * x) / omega) * sin);
     }
@@ -106,8 +188,43 @@
     return { value: nv, velocity: nvel };
   }
 
+  /**
+   * Unified damped harmonic oscillator spring solver.
+   * Supports:
+   * 1. stepSpring(current, target, velocity, config, dt, out)
+   * 2. stepSpring(value, velocity, target, stiffness, damping, dt, out) [legacy signature]
+   * 3. stepSpring(state, config, dt, out)
+   */
+  function stepSpring(arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
+    if (typeof arg1 === "object" && arg1 !== null) {
+      const cur = arg1.current ?? arg1.value ?? 0;
+      const tgt = arg1.target ?? 0;
+      const vel = arg1.velocity ?? 0;
+      const cfg = resolveSpringConfig(arg2);
+      const dt = typeof arg3 === "number" ? arg3 : 0.016;
+      const out = arg4 || arg1;
+      return stepSpringCore(cur, vel, tgt, cfg.stiffness, cfg.damping, dt, out);
+    }
+    if (typeof arg4 === "object" && arg4 !== null) {
+      const cur = Number(arg1) || 0;
+      const tgt = Number(arg2) || 0;
+      const vel = Number(arg3) || 0;
+      const cfg = resolveSpringConfig(arg4);
+      const dt = Number(arg5) || 0.016;
+      return stepSpringCore(cur, vel, tgt, cfg.stiffness, cfg.damping, dt, arg6);
+    }
+    // Standard / legacy: (value, velocity, target, stiffness, damping, dt, out)
+    const cur = Number(arg1) || 0;
+    const vel = Number(arg2) || 0;
+    const tgt = Number(arg3) || 0;
+    const stiffness = Number(arg4) || 300;
+    const damping = Number(arg5) || 30;
+    const dt = Number(arg6) || 0.016;
+    return stepSpringCore(cur, vel, tgt, stiffness, damping, dt, arg7);
+  }
+
   function advanceSpring(s, dt) {
-    stepSpring(s.value, s.velocity, s.target, s.stiffness, s.damping, dt, s);
+    stepSpringCore(s.value, s.velocity, s.target, s.stiffness, s.damping, dt, s);
   }
 
   function tickSprings(time) {
@@ -159,6 +276,404 @@
       },
       stop() {
         movingSprings.delete(s);
+      },
+    };
+  }
+
+  function createSpringSession(options = {}) {
+    let isSingle = false;
+    const channels = {};
+    const posEps = options.posEps ?? 1e-4;
+    const velEps = options.velEps ?? 1e-3;
+    const onUpdate = options.onUpdate || (() => {});
+    const onSettle = options.onSettle || (() => {});
+    let currentConfig = resolveSpringConfig(options.config || { omega: options.omega ?? 22, zeta: options.zeta ?? 0.9 });
+
+    if (typeof options.initial === "number" || typeof options.from === "number" || typeof options.value === "number") {
+      isSingle = true;
+      const init = options.initial ?? options.from ?? options.value ?? 0;
+      const tgt = options.target ?? init;
+      channels.value = { current: init, target: tgt, velocity: options.velocity ?? 0, config: currentConfig };
+    } else if (options.channels && typeof options.channels === "object") {
+      for (const [k, v] of Object.entries(options.channels)) {
+        if (typeof v === "number") {
+          channels[k] = { current: v, target: v, velocity: 0, config: currentConfig };
+        } else {
+          channels[k] = {
+            current: v.current ?? v.initial ?? v.from ?? 0,
+            target: v.target ?? v.current ?? 0,
+            velocity: v.velocity ?? 0,
+            config: v.config ? resolveSpringConfig(v.config) : currentConfig,
+          };
+        }
+      }
+    } else {
+      isSingle = true;
+      channels.value = { current: 0, target: 0, velocity: 0, config: currentConfig };
+    }
+
+    let rafId = 0;
+    let lastTime = 0;
+    let running = false;
+    const outTmp = { value: 0, velocity: 0 };
+
+    function isSettled() {
+      for (const ch of Object.values(channels)) {
+        if (Math.abs(ch.current - ch.target) >= posEps || Math.abs(ch.velocity) >= velEps) return false;
+      }
+      return true;
+    }
+
+    function getValues() {
+      if (isSingle) return channels.value.current;
+      const res = {};
+      for (const [k, ch] of Object.entries(channels)) res[k] = ch.current;
+      return res;
+    }
+
+    function getVelocities() {
+      if (isSingle) return channels.value.velocity;
+      const res = {};
+      for (const [k, ch] of Object.entries(channels)) res[k] = ch.velocity;
+      return res;
+    }
+
+    function step(dt) {
+      let anyMoved = false;
+      for (const ch of Object.values(channels)) {
+        const settled = Math.abs(ch.current - ch.target) < posEps && Math.abs(ch.velocity) < velEps;
+        if (!settled) {
+          stepSpringCore(ch.current, ch.velocity, ch.target, ch.config.stiffness, ch.config.damping, dt, outTmp);
+          ch.current = outTmp.value;
+          ch.velocity = outTmp.velocity;
+          if (Math.abs(ch.current - ch.target) < posEps && Math.abs(ch.velocity) < velEps) {
+            ch.current = ch.target;
+            ch.velocity = 0;
+          } else {
+            anyMoved = true;
+          }
+        }
+      }
+      const settled = !anyMoved;
+      onUpdate(getValues(), getVelocities(), settled);
+      if (settled) onSettle(getValues());
+      return settled;
+    }
+
+    function tick(time) {
+      rafId = 0;
+      if (!running) return;
+      const dt = Math.min(0.05, Math.max(0, (time - lastTime) / 1000));
+      lastTime = time;
+      const settled = step(dt);
+      if (settled) {
+        running = false;
+      } else {
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+
+    function start() {
+      if (running || isSettled()) return;
+      running = true;
+      lastTime = performance.now();
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function stop() {
+      running = false;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    }
+
+    function settle() {
+      stop();
+      for (const ch of Object.values(channels)) {
+        ch.current = ch.target;
+        ch.velocity = 0;
+      }
+      onUpdate(getValues(), getVelocities(), true);
+      onSettle(getValues());
+    }
+
+    function set(targets, { instant = false, velocities } = {}) {
+      if (isSingle && typeof targets === "number") {
+        channels.value.target = targets;
+        if (typeof velocities === "number") channels.value.velocity = velocities;
+      } else if (typeof targets === "object" && targets !== null) {
+        for (const [k, val] of Object.entries(targets)) {
+          if (channels[k]) {
+            channels[k].target = val;
+            if (velocities?.[k] !== undefined) channels[k].velocity = velocities[k];
+          }
+        }
+      }
+      if (instant || isReducedMotion()) {
+        settle();
+        return;
+      }
+      start();
+    }
+
+    function tune(nextConfig) {
+      currentConfig = resolveSpringConfig(nextConfig);
+      for (const ch of Object.values(channels)) ch.config = currentConfig;
+    }
+
+    if (options.autoStart !== false && !isSettled()) start();
+
+    return {
+      get current() { return getValues(); },
+      get velocity() { return getVelocities(); },
+      get target() {
+        if (isSingle) return channels.value.target;
+        const res = {};
+        for (const [k, ch] of Object.entries(channels)) res[k] = ch.target;
+        return res;
+      },
+      isSettled,
+      getValues,
+      getVelocities,
+      set,
+      step,
+      start,
+      stop,
+      settle,
+      tune,
+      destroy: stop,
+    };
+  }
+
+  /* ── 1b. Momentum Coasting & Boundary Rubber Clamping ────────────── */
+  function rubberClamp(val, min, max, viewport = 800, factor = 0.52) {
+    const W = Math.max(1, viewport);
+    const f = Math.max(0.01, factor);
+    if (val < min) {
+      const delta = min - val;
+      return min - (delta * f * W) / (W + f * delta);
+    }
+    if (val > max) {
+      const delta = val - max;
+      return max + (delta * f * W) / (W + f * delta);
+    }
+    return val;
+  }
+
+  function inverseRubberClamp(rubberVal, min, max, viewport = 800, factor = 0.52) {
+    const W = Math.max(1, viewport);
+    const f = Math.max(0.01, factor);
+    if (rubberVal < min) {
+      const R = min - rubberVal;
+      if (R >= W) return min - Infinity;
+      const delta = (R * W) / (f * (W - R));
+      return min - delta;
+    }
+    if (rubberVal > max) {
+      const R = rubberVal - max;
+      if (R >= W) return max + Infinity;
+      const delta = (R * W) / (f * (W - R));
+      return max + delta;
+    }
+    return rubberVal;
+  }
+
+  function calculateCoastingTarget(position, velocity, { min = -Infinity, max = Infinity, friction = 3.6, rubberBand = true, viewport = 800, factor = 0.52 } = {}) {
+    const f = Math.max(0.1, friction);
+    const rawDelta = velocity / f;
+    const rawTarget = position + rawDelta;
+    let target = rawTarget;
+    if (rubberBand) {
+      target = rubberClamp(rawTarget, min, max, viewport, factor);
+    } else {
+      target = clamp(rawTarget, min, max);
+    }
+    const duration = Math.abs(velocity) > 1 ? Math.log(Math.abs(velocity)) / f : 0;
+    return { target, rawTarget, duration };
+  }
+
+  function stepMomentumCoasting(current, velocity, bounds, options = {}, dt = 0.016, out = {}) {
+    const min = bounds?.min ?? bounds?.[0] ?? -Infinity;
+    const max = bounds?.max ?? bounds?.[1] ?? Infinity;
+    const friction = options.friction ?? 3.6;
+    const springCfg = resolveSpringConfig(options.springConfig || { omega: 24, zeta: 0.95 });
+
+    if (current < min || current > max) {
+      const boundaryTarget = current < min ? min : max;
+      return stepSpringCore(current, velocity, boundaryTarget, springCfg.stiffness, springCfg.damping, dt, out);
+    }
+
+    const decay = Math.exp(-friction * dt);
+    const nv = velocity * decay;
+    const nx = current + nv * dt;
+
+    if (nx < min || nx > max) {
+      const boundaryTarget = nx < min ? min : max;
+      return stepSpringCore(nx, nv, boundaryTarget, springCfg.stiffness, springCfg.damping, dt, out);
+    }
+
+    out.value = nx;
+    out.velocity = Math.abs(nv) < 0.5 ? 0 : nv;
+    return out;
+  }
+
+  function createMomentumCoaster(options = {}) {
+    let current = options.initial ?? options.position ?? 0;
+    let velocity = options.velocity ?? 0;
+    const min = options.min ?? -Infinity;
+    const max = options.max ?? Infinity;
+    const friction = options.friction ?? 3.6;
+    const springConfig = options.springConfig || { omega: 24, zeta: 0.95 };
+    const onUpdate = options.onUpdate || (() => {});
+    const onSettle = options.onSettle || (() => {});
+
+    let rafId = 0;
+    let lastTime = 0;
+    let running = false;
+    const tmp = { value: 0, velocity: 0 };
+
+    function tick(time) {
+      rafId = 0;
+      if (!running) return;
+      const dt = Math.min(0.05, Math.max(0, (time - lastTime) / 1000));
+      lastTime = time;
+      stepMomentumCoasting(current, velocity, { min, max }, { friction, springConfig }, dt, tmp);
+      current = tmp.value;
+      velocity = tmp.velocity;
+
+      const inBounds = current >= min - 0.1 && current <= max + 0.1;
+      const settled = inBounds && Math.abs(velocity) < 1;
+      onUpdate(current, velocity, settled);
+      if (settled) {
+        running = false;
+        current = clamp(current, min, max);
+        velocity = 0;
+        onSettle(current);
+      } else {
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+
+    function start(v) {
+      if (v !== undefined) velocity = v;
+      if (running) return;
+      running = true;
+      lastTime = performance.now();
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function stop() {
+      running = false;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    }
+
+    if (options.autoStart !== false && Math.abs(velocity) > 0) start();
+
+    return {
+      get current() { return current; },
+      get velocity() { return velocity; },
+      start,
+      stop,
+      destroy: stop,
+    };
+  }
+
+  /* ── 1c. Multi-Touch & Gesture Math Helpers ──────────────────────── */
+  function touchDistance(p1, p2) {
+    const x1 = p1.clientX ?? p1.x ?? 0;
+    const y1 = p1.clientY ?? p1.y ?? 0;
+    const x2 = p2.clientX ?? p2.x ?? 0;
+    const y2 = p2.clientY ?? p2.y ?? 0;
+    return Math.hypot(x2 - x1, y2 - y1);
+  }
+
+  function touchMidpoint(p1, p2, out = { x: 0, y: 0 }) {
+    const x1 = p1.clientX ?? p1.x ?? 0;
+    const y1 = p1.clientY ?? p1.y ?? 0;
+    const x2 = p2.clientX ?? p2.x ?? 0;
+    const y2 = p2.clientY ?? p2.y ?? 0;
+    out.x = (x1 + x2) / 2;
+    out.y = (y1 + y2) / 2;
+    return out;
+  }
+
+  function touchPinchDelta(startP1, startP2, curP1, curP2) {
+    const d0 = touchDistance(startP1, startP2);
+    const d1 = touchDistance(curP1, curP2);
+    const m0 = touchMidpoint(startP1, startP2);
+    const m1 = touchMidpoint(curP1, curP2);
+    return {
+      distanceStart: d0,
+      distanceCur: d1,
+      scaleRatio: d0 > 0.001 ? d1 / d0 : 1,
+      midpointStart: m0,
+      midpointCur: m1,
+      panDelta: { x: m1.x - m0.x, y: m1.y - m0.y },
+    };
+  }
+
+  function anchorScale({ currentScale, targetScale, cameraX, cameraY, focalX, focalY }) {
+    const curS = Math.max(1e-4, Number(currentScale) || 1);
+    const tgtS = Math.max(1e-4, Number(targetScale) || 1);
+    const r = tgtS / curS;
+    const newX = focalX - (focalX - cameraX) * r;
+    const newY = focalY - (focalY - cameraY) * r;
+    return { scale: tgtS, x: newX, y: newY, ratio: r };
+  }
+
+  function trackpadZoomRatio(deltaY, factor = 0.008) {
+    const dy = Number(deltaY) || 0;
+    return clamp(Math.exp(-dy * factor), 0.70, 1.45);
+  }
+
+  function createDoubleTapDetector({ maxDelay = 300, maxDistance = 18 } = {}) {
+    let lastTime = 0;
+    let lastX = 0;
+    let lastY = 0;
+    return {
+      record(e) {
+        const now = performance.now();
+        const x = e.clientX ?? e.x ?? 0;
+        const y = e.clientY ?? e.y ?? 0;
+        const dt = now - lastTime;
+        const dist = Math.hypot(x - lastX, y - lastY);
+        const isDouble = dt > 0 && dt <= maxDelay && dist <= maxDistance;
+        if (isDouble) {
+          lastTime = 0;
+        } else {
+          lastTime = now;
+          lastX = x;
+          lastY = y;
+        }
+        return { isDoubleTap: isDouble, x, y, deltaMs: dt, deltaDistance: dist };
+      },
+      reset() {
+        lastTime = 0;
+      },
+    };
+  }
+
+  function createVelocityTracker({ sampleWindowMs = 120, maxSamples = 12 } = {}) {
+    const samples = [];
+    return {
+      add(x, y, time = performance.now()) {
+        samples.push({ x: Number(x) || 0, y: Number(y) || 0, time });
+        while (samples.length > maxSamples || (samples.length > 2 && time - samples[0].time > sampleWindowMs)) {
+          samples.shift();
+        }
+      },
+      getVelocity(now = performance.now()) {
+        if (samples.length < 2) return { vx: 0, vy: 0, speed: 0 };
+        const valid = samples.filter(s => now - s.time <= sampleWindowMs);
+        if (valid.length < 2) return { vx: 0, vy: 0, speed: 0 };
+        const first = valid[0];
+        const last = valid[valid.length - 1];
+        const dt = (last.time - first.time) / 1000;
+        if (dt <= 0.001) return { vx: 0, vy: 0, speed: 0 };
+        const vx = (last.x - first.x) / dt;
+        const vy = (last.y - first.y) / dt;
+        return { vx, vy, speed: Math.hypot(vx, vy) };
+      },
+      reset() {
+        samples.length = 0;
       },
     };
   }
@@ -1269,7 +1784,7 @@
   }
 
   function fitFastBackdropLens(el, explicitShape = null) {
-    if (!(el instanceof HTMLElement) || !el.isConnected || isFlat(el) || !refractsBackdrop()) return;
+    if (!(el instanceof HTMLElement) || !el.isConnected || isFlat(el) || !refractsBackdrop(el)) return;
     const style = getComputedStyle(el);
     const shape = explicitShape || shapeOf(el, style);
     if (!shape || shape.width < 16 || shape.height < 16) return;
@@ -1287,7 +1802,7 @@
   }
 
   function prewarmBackdropLens(el, width, height, radius, opts = null) {
-    if (!refractsBackdrop()) return;
+    if (!refractsBackdrop(el)) return;
     if (el instanceof HTMLElement && (!el.isConnected || isFlat(el))) return;
     const w = Math.round(width), h = Math.round(height);
     if (w < 16 || h < 16) return;
@@ -1307,7 +1822,7 @@
   }
 
   function prewarmStandardLenses() {
-    if (!refractsBackdrop() || isReducedTransparency()) return;
+    if (!refractsBackdrop(document.documentElement) || isReducedTransparency()) return;
     const presets = [
       [42, 42, 21, 16, 1.48, 0.045],    // top circular orbs
       [84, 42, 21, 16, 1.48, 0.045],    // play pill
@@ -1382,7 +1897,7 @@
       paintSurfaceRim(false);
       const w = el.offsetWidth;
       const h = el.offsetHeight;
-      if (!within && !isFlat(el) && refractsBackdrop() && w > 0 && h > 0) {
+      if (!within && !isFlat(el) && refractsBackdrop(el) && w > 0 && h > 0) {
         fitFastBackdropLens(el);
         lastW = w;
         lastH = h;
@@ -1410,6 +1925,7 @@
       const w = el.offsetWidth;
       const h = el.offsetHeight;
       if (!w || !h) return;
+      if (el.classList.contains("lg-shell-host") && !activeMorphs.has(el)) syncMorphShell(el);
       if (!inViewer && !el.classList.contains("lg-shell-host") && !el.hasAttribute("data-rim")) paintSurfaceRim(false);
       clearTimeout(stillTimer);
       cancelIdle?.();
@@ -1447,7 +1963,7 @@
         }
         el.setAttribute("data-lg-morphing", "");
         // Keep percentage-based live refraction active throughout morph! Never strip --lg-filter.
-        if (!glassUnder(el) && !isFlat(el) && refractsBackdrop() && !el.style.getPropertyValue("--lg-filter")) {
+        if (!glassUnder(el) && !isFlat(el) && refractsBackdrop(el) && !el.style.getPropertyValue("--lg-filter")) {
           if (el.offsetWidth && el.offsetHeight) fitFastBackdropLens(el);
         }
       },
@@ -1459,7 +1975,7 @@
         if (!el.isConnected) return;
         const w = el.offsetWidth;
         const h = el.offsetHeight;
-        if (!glassUnder(el) && !isFlat(el) && refractsBackdrop() && w > 0 && h > 0) {
+        if (!glassUnder(el) && !isFlat(el) && refractsBackdrop(el) && w > 0 && h > 0) {
           fitFastBackdropLens(el);
           lastW = w;
           lastH = h;
@@ -1622,7 +2138,7 @@
     lens.append(rim);
     navEl.prepend(lens);
 
-    const backdrop = refractsBackdrop() ? createBackdropLens(lens, TAB_LENS_OPTS) : null;
+    const backdrop = refractsBackdrop(navEl) ? createBackdropLens(lens, TAB_LENS_OPTS) : null;
     const state = { x: 0, lift: 0 };
     let tabs = [];
     let slot = 64;
@@ -1847,7 +2363,7 @@
   }
 
   /* ── 7. iOS 26 Lifted Refractive Switch (Glisse switch.tsx) ────── */
-  const SWITCH_TRAVEL = 57.9 * (26 / 67);
+  const SWITCH_TRAVEL = 20; // 46px track minus 22px thumb and two 2px insets
   const mountedSwitches = new WeakMap();
 
   function enhanceSwitch(rowEl) {
@@ -1869,7 +2385,7 @@
 
     const isChecked = () => rowEl.getAttribute("aria-checked") === "true";
     let x = isChecked() ? SWITCH_TRAVEL : 0;
-    let scale = 0.65;
+    let scale = 1;
 
     const paint = () => {
       thumb.style.transform = `translate(${x.toFixed(2)}px, -50%) scale(${scale.toFixed(4)})`;
@@ -1877,14 +2393,14 @@
     };
 
     const init = isChecked() ? 1 : 0;
-    const posSpring = createSpring(init, 1000, 80, v => { x = v * SWITCH_TRAVEL; paint(); });
-    const colSpring = createSpring(init, 1000, 80, v => {
+    const posSpring = createSpring(init, 680, 43, v => { x = v * SWITCH_TRAVEL; paint(); });
+    const colSpring = createSpring(init, 740, 54, v => {
       const o = String(unit(v));
       for (const f of fills) f.style.opacity = o;
     });
     const liftSpring = createSpring(0, 2000, 80, v => {
-      scale = 0.65 + 0.25 * v;
-      face.style.opacity = String(1 - 0.85 * unit(v));
+      scale = 1 + .1 * v;
+      face.style.opacity = String(1 - .18 * unit(v));
       sw.style.setProperty("--lg-lift", String(unit(v)));
       lens.setActive(v > 0.01 && !isReducedTransparency());
       paint();
@@ -2294,7 +2810,12 @@
 
     const gradId = `lg-rim-grad-${++rimGradSeq}`;
     const isDark = Boolean(host.closest?.('[data-theme="dark"]'));
-    const rimSvg = svgEl("svg", { class: "lg-morph-rim", "aria-hidden": "true", focusable: "false" });
+    const rimSvg = svgEl("svg", {
+      class: "lg-morph-rim",
+      "aria-hidden": "true",
+      focusable: "false",
+      "shape-rendering": "geometricPrecision",
+    });
     const defs = svgEl("defs");
     const grad = svgEl("linearGradient", { id: gradId, x1: "0%", y1: "0%", x2: "100%", y2: "100%" });
     const s0 = svgEl("stop", { offset: "0%", "stop-color": "#fff", "stop-opacity": isDark ? "0.34" : "0.78" });
@@ -2318,8 +2839,8 @@
     rimSvg.append(defs, outerPath, specPath);
     host.prepend(shell, rimSvg);
 
-    // Bind fast live bezel refraction directly onto host (inherited by .lg-morph-shell)
-    if (!isFlat(host) && refractsBackdrop() && targetW > 16 && targetH > 16) {
+    // Bind fast live bezel refraction directly onto host when explicitly opted in
+    if (!isFlat(host) && refractsBackdrop(host) && targetW > 16 && targetH > 16) {
       fitFastBackdropLens(host, { width: targetW, height: targetH, radius: targetR, exponent: 2 });
     }
 
@@ -2366,13 +2887,31 @@
       }
     }
 
-    // Crisp scale-invariant SVG specular rim + velocity-driven directional light flow (write-skipped when unchanged)
-    const dOuter = roundedRectPath(lx + 0.35, ly + 0.35, Math.max(4, safeW - 0.7), Math.max(4, safeH - 0.7), rTL, rTR, rBR, rBL);
+    // Crisp concentric scale-invariant SVG specular rim + velocity-driven directional light flow (write-skipped when unchanged)
+    const dOuter = roundedRectPath(
+      lx + 0.35,
+      ly + 0.35,
+      Math.max(4, safeW - 0.7),
+      Math.max(4, safeH - 0.7),
+      Math.max(0, rTL - 0.35),
+      Math.max(0, rTR - 0.35),
+      Math.max(0, rBR - 0.35),
+      Math.max(0, rBL - 0.35)
+    );
     if (dOuter !== rec.lastDOuter) {
       rec.outerPath.setAttribute("d", dOuter);
       rec.lastDOuter = dOuter;
     }
-    const dSpec = roundedRectPath(lx + 0.85, ly + 0.85, Math.max(4, safeW - 1.7), Math.max(4, safeH - 1.7), Math.max(0, rTL - 0.6), Math.max(0, rTR - 0.6), Math.max(0, rBR - 0.6), Math.max(0, rBL - 0.6));
+    const dSpec = roundedRectPath(
+      lx + 0.85,
+      ly + 0.85,
+      Math.max(4, safeW - 1.7),
+      Math.max(4, safeH - 1.7),
+      Math.max(0, rTL - 0.85),
+      Math.max(0, rTR - 0.85),
+      Math.max(0, rBR - 0.85),
+      Math.max(0, rBL - 0.85)
+    );
     if (dSpec !== rec.lastDSpec) {
       rec.specPath.setAttribute("d", dSpec);
       rec.lastDSpec = dSpec;
@@ -2458,8 +2997,7 @@
     return { l: targetRect.left, t: targetRect.top - 8, r: targetRect.left + w, b: targetRect.top - 8 + h, rad: 21 };
   }
 
-  // Convert (omega, zeta) -> (stiffness, damping) for analytical stepSpring
-  const wz = (w, z) => [w * w, 2 * z * w];
+
 
   function createOrRetargetShellMorph(panel, inner, {
     mode = "in", // "in" | "out" | "handoff"
@@ -2759,7 +3297,7 @@
   }
 
   function syncMorphShell(host) {
-    if (!(host instanceof HTMLElement) || !host.isConnected || activeMorphs.has(host)) return;
+    if (!(host instanceof HTMLElement) || !host.isConnected || activeMorphs.has(host) || host.dataset.lgCapsule === "1") return;
     const rec = morphShells.get(host);
     if (!rec) return;
     const r = host.getBoundingClientRect();
@@ -2812,6 +3350,7 @@
    * using independent analytical springs for leftEdge and rightEdge + subtle vertical surface tension,
    * live SVG bezel refraction, and velocity-reactive specular rim (0 layout events per frame!). */
   function createLiquidCapsule(host, { onFrame = null, onRest = null } = {}) {
+    if (host instanceof HTMLElement) host.dataset.lgCapsule = "1";
     let hostW = 1, hostH = 42, rec = null;
     let l = 0, r = 42, vl = 0, vr = 0;
     let targetL = 0, targetR = 42;
@@ -2839,8 +3378,18 @@
       const drawX = l - (drawW - curW) * 0.5;
       const drawY = (hostH - drawH) * 0.5;
       const rad = Math.min(drawW, drawH) / 2;
-      const isFullRest = atRest && Math.abs(drawX) < 0.1 && Math.abs(drawW - hostW) < 0.1 && Math.abs(pressScale - 1) < 0.001;
-      paintMorphShell(shellRec, hostW, hostH, drawX, drawY, drawW, drawH, rad, rad, rad, rad, 1, (vl + vr) * 0.5, 0, isFullRest);
+      // A collapsed search field can be less than 1/8 of its host. Settle
+      // the glass at its actual size so neither the blur nor the corners
+      // stay horizontally compressed. Keep the fixed host during motion.
+      const shell = shellRec.shell;
+      if (atRest) {
+        shell.style.left = drawX + "px";
+        shell.style.width = drawW + "px";
+      } else if (shell.style.width) {
+        shell.style.removeProperty("left");
+        shell.style.removeProperty("width");
+      }
+      paintMorphShell(shellRec, hostW, hostH, drawX, drawY, drawW, drawH, rad, rad, rad, rad, 1, (vl + vr) * 0.5, 0, atRest);
       onFrame?.({ l: drawX, r: drawX + drawW, w: drawW, vl, vr, settled: atRest });
     };
 
@@ -3088,7 +3637,15 @@
           continue;
         }
         if (target instanceof Element && target.id === "viewer" && rec.addedNodes.length) {
-          whenIdle(() => { if (target.isConnected) scanSubtree(target); });
+          // An idle callback can run between the first two frames of a
+          // compositor animation. Fit the glass only once the photo lands.
+          const root = target.firstElementChild;
+          const scan = () => whenIdle(() => {
+            if (target.open && root === target.firstElementChild) scanSubtree(target);
+          });
+          const intro = target.querySelector(".av-frame")?.getAnimations()[0];
+          if (target.classList.contains("av-opening") && intro) intro.finished.then(scan, scan);
+          else scan();
           continue;
         }
         for (const n of rec.addedNodes) {
@@ -3112,12 +3669,29 @@
     reducedTransQuery.addEventListener?.("change", repaintAll);
   }
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
+  // Wait for DOMContentLoaded so all subsequent defer scripts (icons, header, search, album, online)
+  // finish building the initial DOM before Glisse performs its single-pass glass & Dock lens mount.
+  if (document.readyState !== "complete") document.addEventListener("DOMContentLoaded", boot, { once: true });
   else boot();
 
   window.Glisse = {
     stepSpring,
     createSpring,
+    createSpringSession,
+    wz,
+    resolveSpringConfig,
+    rubberClamp,
+    inverseRubberClamp,
+    calculateCoastingTarget,
+    stepMomentumCoasting,
+    createMomentumCoaster,
+    touchDistance,
+    touchMidpoint,
+    touchPinchDelta,
+    anchorScale,
+    trackpadZoomRatio,
+    createDoubleTapDetector,
+    createVelocityTracker,
     attachGlass,
     attachPress,
     attachHoverSheen,

@@ -23,22 +23,12 @@ fn now_unix() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct OutboxOp {
     pub bookmarked: bool,
     pub updated_at: i64,
     pub retries: u32,
-}
-
-impl Default for OutboxOp {
-    fn default() -> Self {
-        Self {
-            bookmarked: false,
-            updated_at: 0,
-            retries: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -527,12 +517,8 @@ impl Engine {
                 }
                 match self.fetch("pixiv", url, true, 12 << 20, None).await {
                     Ok(bytes) => {
-                        let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
-                            return None;
-                        };
-                        let Some(arr) = body["illusts"].as_array() else {
-                            return None;
-                        };
+                        let body = serde_json::from_slice::<Value>(&bytes).ok()?;
+                        let arr = body["illusts"].as_array()?;
                         for item in arr {
                             let id = number(&item["id"]);
                             if id > 0 {
