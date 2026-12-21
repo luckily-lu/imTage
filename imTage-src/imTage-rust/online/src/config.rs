@@ -35,7 +35,6 @@ pub struct Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RatingSet {
     pub general: bool,
-    pub sensitive: bool,
     pub r18: bool,
     pub r18g: bool,
 }
@@ -44,7 +43,6 @@ impl RatingSet {
     pub const fn all() -> Self {
         Self {
             general: true,
-            sensitive: true,
             r18: true,
             r18g: true,
         }
@@ -54,19 +52,11 @@ impl RatingSet {
         match normalize_rating(raw) {
             "adult" => Self {
                 general: false,
-                sensitive: false,
                 r18: true,
                 r18g: true,
             },
-            "general" => Self {
+            "general" | "strict" => Self {
                 general: true,
-                sensitive: true,
-                r18: false,
-                r18g: false,
-            },
-            "strict" => Self {
-                general: true,
-                sensitive: false,
                 r18: false,
                 r18g: false,
             },
@@ -77,20 +67,19 @@ impl RatingSet {
     pub fn parse_list<S: AsRef<str>>(list: &[S]) -> Option<Self> {
         let mut set = Self {
             general: false,
-            sensitive: false,
             r18: false,
             r18g: false,
         };
         for item in list {
             match item.as_ref().trim().to_ascii_lowercase().as_str() {
                 "general" | "safe" | "g" => set.general = true,
-                "sensitive" | "ecchi" | "s" => set.sensitive = true,
-                "r18" | "r-18" | "adult" | "explicit" | "e" => set.r18 = true,
+                "sensitive" | "ecchi" | "s" | "questionable" | "q" | "r18" | "r-18" | "adult"
+                | "explicit" | "e" => set.r18 = true,
                 "r18g" | "r-18g" | "gore" | "guro" => set.r18g = true,
                 _ => {}
             }
         }
-        if set.general || set.sensitive || set.r18 || set.r18g {
+        if set.general || set.r18 || set.r18g {
             Some(set)
         } else {
             None
@@ -107,12 +96,9 @@ impl RatingSet {
     }
 
     pub fn to_vec(self) -> Vec<&'static str> {
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(3);
         if self.general {
             out.push("general");
-        }
-        if self.sensitive {
-            out.push("sensitive");
         }
         if self.r18 {
             out.push("r18");
@@ -124,11 +110,9 @@ impl RatingSet {
     }
 
     pub fn to_legacy(self) -> &'static str {
-        if self.general && !self.sensitive && !self.r18 && !self.r18g {
-            "strict"
-        } else if self.general && self.sensitive && !self.r18 && !self.r18g {
+        if self.general && !self.r18 && !self.r18g {
             "general"
-        } else if !self.general && !self.sensitive && (self.r18 || self.r18g) {
+        } else if !self.general && (self.r18 || self.r18g) {
             "adult"
         } else {
             ""
@@ -136,12 +120,9 @@ impl RatingSet {
     }
 
     pub fn cache_key(self) -> String {
-        let mut s = String::with_capacity(4);
+        let mut s = String::with_capacity(3);
         if self.general {
             s.push('g');
-        }
-        if self.sensitive {
-            s.push('s');
         }
         if self.r18 {
             s.push('r');
@@ -157,11 +138,11 @@ impl RatingSet {
     }
 
     pub const fn adult_only(self) -> bool {
-        !self.general && !self.sensitive && (self.r18 || self.r18g)
+        !self.general && (self.r18 || self.r18g)
     }
 
     pub const fn only_gore(self) -> bool {
-        self.r18g && !self.r18 && !self.general && !self.sensitive
+        self.r18g && !self.r18 && !self.general
     }
 
     pub const fn excludes_gore(self) -> bool {
@@ -174,10 +155,8 @@ impl RatingSet {
         }
         match normalized_rating {
             "general" => self.general,
-            "sensitive" => self.sensitive,
-            "questionable" => self.sensitive && (self.r18 || !self.general),
-            "explicit" => self.r18,
-            _ => self.general && self.sensitive,
+            "sensitive" | "questionable" | "explicit" => self.r18,
+            _ => self.general,
         }
     }
 }
@@ -631,7 +610,7 @@ mod tests {
         assert_eq!(pub_cfg["bookmarkedTags"].as_array().unwrap().len(), 1);
         save(&dir, &mut s, &json!({"ratings":["general","sensitive","r18"]})).unwrap();
         let pub_cfg = public(&s).unwrap();
-        assert_eq!(pub_cfg["ratings"], json!(["general", "sensitive", "r18"]));
+        assert_eq!(pub_cfg["ratings"], json!(["general", "r18"]));
         assert!(save(&dir, &mut s, &json!({"ratings":[]})).is_err());
         assert_eq!(web_session_user_id("12345_abcdef"), Some(12345));
         assert_eq!(web_session_user_id("invalid"), None);

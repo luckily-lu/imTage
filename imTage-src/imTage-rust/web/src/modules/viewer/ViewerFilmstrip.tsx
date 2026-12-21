@@ -1,0 +1,91 @@
+import { useEffect, useRef } from 'react'
+import { AnimatePresence, m } from 'motion/react'
+import type { ViewerItem } from '@/lib/api/types'
+import { Spring } from '@/lib/spring'
+import { cn } from '@/lib/utils'
+
+export interface ViewerFilmstripProps {
+  open: boolean
+  items: ViewerItem[]
+  currentIndex: number
+  inspectorOpen: boolean
+  onSelect: (index: number) => void
+}
+
+export function ViewerFilmstrip({
+  open,
+  items,
+  currentIndex,
+  inspectorOpen,
+  onSelect,
+}: ViewerFilmstripProps) {
+  const stripRef = useRef<HTMLDivElement>(null)
+  const start = Math.max(0, currentIndex - 20)
+  const end = Math.min(items.length, currentIndex + 21)
+  const slice = items.slice(start, end)
+
+  useEffect(() => {
+    if (!open || !stripRef.current) return
+    const activeEl = stripRef.current.querySelector<HTMLElement>('[data-active="true"]')
+    activeEl?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+  }, [open, currentIndex])
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <m.div
+          key="viewer-filmstrip"
+          aria-label="缩略图导航条"
+          initial={{ opacity: 0, y: 18 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: 16 }}
+          transition={Spring.presets.snappy}
+          className="av-film-wrap pointer-events-none fixed bottom-4 z-30 flex justify-center transition-[right] duration-300"
+          style={{
+            left: 72,
+            right: inspectorOpen ? 344 : 72,
+          }}
+        >
+          <div
+            ref={stripRef}
+            onWheel={(e) => {
+              if (!stripRef.current || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+              e.preventDefault()
+              e.stopPropagation()
+              stripRef.current.scrollLeft += e.deltaY
+            }}
+            className="glass-viewer viewer-accent-surface scrollbar-hide pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto rounded-xl p-1.5"
+          >
+            {slice.map((item, offset) => {
+              const idx = start + offset
+              const active = idx === currentIndex
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  data-active={active}
+                  aria-label={item.title}
+                  onClick={() => onSelect(idx)}
+                  className={cn(
+                    'relative h-12 shrink-0 overflow-hidden rounded-lg transition-all duration-150',
+                    active
+                      ? 'w-14 ring-2 ring-white/95 opacity-100 scale-[1.03]'
+                      : 'w-11 opacity-60 hover:opacity-95'
+                  )}
+                >
+                  <img
+                    src={item.thumbSrc}
+                    alt=""
+                    loading="lazy"
+                    draggable={false}
+                    className="size-full object-cover"
+                  />
+                </button>
+              )
+            })}
+          </div>
+        </m.div>
+      )}
+    </AnimatePresence>
+  )
+}

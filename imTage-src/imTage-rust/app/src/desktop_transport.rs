@@ -14,7 +14,7 @@ use std::{
     process::Command,
     sync::{Arc, Mutex, OnceLock},
     thread::sleep,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
     Networking::WinHttp::{
@@ -30,8 +30,8 @@ use winit::window::Window;
 use wry::http::{Method, Request, Response, StatusCode};
 
 const JSON: &str = "application/json; charset=utf-8";
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const INDEX: &str = include_str!("../web/index.html");
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 const APP_ICON: &[u8] = include_bytes!("../../../../imTage-assets/imTage-icon.png");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
@@ -407,45 +407,26 @@ impl LocalHost {
     }
 }
 
-macro_rules! assets {
-    ( $( $name:literal ),+ ) => {
-        fn asset(name: &str) -> Option<&'static [u8]> {
-            match name {
-                $( $name => Some(include_bytes!(concat!("../web/assets/", $name))), )+
-                _ => None,
-            }
-        }
-    };
+fn mime_for_dev_asset(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".css") {
+        Some("text/css; charset=utf-8")
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        Some("text/javascript; charset=utf-8")
+    } else if lower.ends_with(".png") {
+        Some("image/png")
+    } else if lower.ends_with(".svg") {
+        Some("image/svg+xml")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".woff2") {
+        Some("font/woff2")
+    } else if lower.ends_with(".json") {
+        Some("application/json; charset=utf-8")
+    } else {
+        None
+    }
 }
-
-assets!(
-    "glisse.css",
-    "glisse-engine.js",
-    "album.css",
-    "sections.css",
-    "viewer.css",
-    "glass-header.css",
-    "settings.css",
-    "popover.css",
-    "tooltip.css",
-    "glass-material.css",
-    "search-morph.css",
-    "glass-material.js",
-    "icons.js",
-    "host-library.js",
-    "popover.js",
-    "tooltip.js",
-    "sections.js",
-    "viewer.js",
-    "actions.js",
-    "desktop-settings.js",
-    "settings.js",
-    "glass-header.js",
-    "search-morph.js",
-    "album.js",
-    "online.js",
-    "online.css"
-);
 
 fn reply_with_cache(
     status: StatusCode,
@@ -504,87 +485,33 @@ pub fn dev_web_dir() -> Option<&'static Path> {
 
 const DEV_LIVE_JS: &str = r#"(() => {
   "use strict";
-  const KEY = "__imtage_dev_state";
-  const saveState = () => {
-    try {
-      if (window.ImtageOnline?.isActive?.()) {
-        sessionStorage.setItem(KEY, JSON.stringify({
-          online: true,
-          tab: window.ImtageOnline.tab?.() || "discover",
-        }));
-      } else {
-        sessionStorage.removeItem(KEY);
-      }
-    } catch {}
-  };
-  const reloadNow = () => {
-    saveState();
-    location.reload();
-  };
-  const raw = sessionStorage.getItem(KEY);
-  if (raw) {
-    sessionStorage.removeItem(KEY);
-    try {
-      const saved = JSON.parse(raw);
-      if (saved?.online) {
-        const restore = async () => {
-          try {
-            await window.ImtageOnline?.switchMode?.(true);
-            if (saved.tab && saved.tab !== "discover") {
-              window.ImtageOnline?.navigate?.(saved.tab);
-            }
-          } catch {}
-        };
-        if (document.readyState === "complete") void restore();
-        else window.addEventListener("load", () => { void restore(); }, { once: true });
-      }
-    } catch {}
-  }
   window.addEventListener("keydown", e => {
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "r") {
       e.preventDefault();
-      reloadNow();
+      location.reload();
     }
   }, true);
-  let lastCss = "", lastCode = "", busy = false;
-  function hotSwapCss(stamp) {
-    const links = [...document.querySelectorAll('link[rel="stylesheet"][href]')];
-    for (const oldLink of links) {
-      const base = oldLink.getAttribute("href").split("?")[0];
-      if (!base.startsWith("/assets/")) continue;
-      const fresh = oldLink.cloneNode(false);
-      fresh.setAttribute("href", base + "?dev=" + stamp);
-      fresh.onload = () => oldLink.remove();
-      fresh.onerror = () => fresh.remove();
-      oldLink.after(fresh);
-    }
-  }
+  let lastCode = "", busy = false;
   async function tick() {
     if (busy) return;
     busy = true;
     try {
       const res = await fetch("/desktop/dev/version", { cache: "no-store" });
       if (!res.ok) return;
-      const { css, code } = await res.json();
+      const { code } = await res.json();
       if (!lastCode) {
-        lastCss = css;
         lastCode = code;
         return;
       }
       if (code !== lastCode) {
-        reloadNow();
-        return;
-      }
-      if (css !== lastCss) {
-        lastCss = css;
-        hotSwapCss(Date.now());
+        location.reload();
       }
     } catch {} finally {
       busy = false;
     }
   }
   void tick();
-  setInterval(tick, 550);
+  setInterval(tick, 700);
 })();
 "#;
 
@@ -636,43 +563,33 @@ fn dev_signatures(root: &Path) -> Value {
     })
 }
 
-fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis())
-}
-
 fn index_html() -> Vec<u8> {
-    if let Some(root) = dev_web_dir() {
-        let raw = fs::read_to_string(root.join("index.html")).unwrap_or_else(|_| INDEX.to_owned());
-        let stamp = now_millis();
-        return raw
-            .replace(
-                "<html lang=\"zh-CN\">",
-                &format!(
-                    "<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\" data-app-version=\"{DISPLAY_VERSION}\" data-dev-live=\"true\">"
-                ),
-            )
-            .replace("./assets/", "/assets/")
-            .replace(".css\"", &format!(".css?dev={stamp}\""))
-            .replace(".js\"", &format!(".js?dev={stamp}\""))
+    let raw = if let Some(root) = dev_web_dir() {
+        fs::read_to_string(root.join("index.html")).unwrap_or_else(|_| INDEX_HTML.to_owned())
+    } else {
+        INDEX_HTML.to_owned()
+    };
+    let dev_attr = if dev_web_dir().is_some() {
+        " data-dev-live=\"true\""
+    } else {
+        ""
+    };
+    let injected = raw.replace(
+        "<html lang=\"zh-CN\" data-theme=\"imtage-light\">",
+        &format!(
+            "<html lang=\"zh-CN\" class=\"win-frameless\" data-theme=\"imtage-light\" data-maximized=\"false\" data-app-version=\"{DISPLAY_VERSION}\"{dev_attr}>"
+        ),
+    );
+    if dev_web_dir().is_some() {
+        injected
             .replace(
                 "</head>",
                 "  <script defer src=\"/assets/__dev-live.js\"></script>\n</head>",
             )
-            .into_bytes();
+            .into_bytes()
+    } else {
+        injected.into_bytes()
     }
-    INDEX
-        .replace(
-            "<html lang=\"zh-CN\">",
-            &format!(
-                "<html lang=\"zh-CN\" class=\"win-frameless\" data-maximized=\"false\" data-app-version=\"{DISPLAY_VERSION}\">"
-            ),
-        )
-        .replace("./assets/", "/assets/")
-        .replace(".css\"", &format!(".css?v={DISPLAY_VERSION}-ol5\""))
-        .replace(".js\"", &format!(".js?v={DISPLAY_VERSION}-ol5\""))
-        .into_bytes()
 }
 
 /// Synchronously serves embedded static document and assets with zero thread hops.
@@ -705,39 +622,18 @@ pub fn try_static(request: &Request<Vec<u8>>) -> Option<Response<Vec<u8>>> {
             "private, max-age=31536000, immutable",
         ));
     }
-    let name = path.strip_prefix("/assets/")?;
+    let rel = path.strip_prefix('/')?;
+    if rel.is_empty() || rel.contains("..") || rel.contains('\\') || rel.contains(':') {
+        return None;
+    }
     if let Some(root) = dev_web_dir() {
-        if !name.is_empty()
-            && !name.contains(['/', '\\', ':'])
-            && !name.contains("..")
-            && (name.ends_with(".css")
-                || name.ends_with(".js")
-                || name.ends_with(".png")
-                || name.ends_with(".svg")
-                || name.ends_with(".webp"))
-        {
-            if let Ok(bytes) = fs::read(root.join("assets").join(name)) {
-                let mime = if name.ends_with(".css") {
-                    "text/css; charset=utf-8"
-                } else if name.ends_with(".js") {
-                    "text/javascript; charset=utf-8"
-                } else if name.ends_with(".png") {
-                    "image/png"
-                } else if name.ends_with(".svg") {
-                    "image/svg+xml"
-                } else {
-                    "image/webp"
-                };
+        if let Some(mime) = mime_for_dev_asset(rel) {
+            if let Ok(bytes) = fs::read(root.join(rel)) {
                 return Some(reply(StatusCode::OK, mime, bytes));
             }
         }
     }
-    let bytes = asset(name)?;
-    let mime = if name.ends_with(".css") {
-        "text/css"
-    } else {
-        "text/javascript"
-    };
+    let (mime, bytes) = lookup_embedded(rel)?;
     Some(reply_with_cache(
         StatusCode::OK,
         mime,

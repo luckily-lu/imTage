@@ -1,0 +1,203 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+@import "./tokens.css";
+@import "./theme-dark-glass.css";
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    border-color: var(--glass-border-subtle);
+  }
+
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: var(--im-bg);
+    color: var(--text-primary);
+    font-family: var(--im-font-sans);
+    text-rendering: geometricPrecision;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  input,
+  textarea,
+  [contenteditable]:not([contenteditable="false"]) {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: default;
+  }
+
+  :focus-visible {
+    outline: none;
+  }
+
+  html[data-focus-modality="keyboard"] :focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
+  }
+}
+
+/* ==========================================================================
+   Frosted Glass Surface Utilities (Tailwind v4 @utility)
+   ========================================================================== */
+
+@utility glass-topbar {
+  background: var(--glass-topbar-bg);
+  background-clip: border-box;
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow-sm);
+  -webkit-backdrop-filter: blur(36px) saturate(110%);
+  backdrop-filter: blur(36px) saturate(110%);
+}
+
+@utility glass-viewer {
+  background: var(--glass-viewer-bg);
+  background-clip: border-box;
+  border: 1px solid var(--glass-viewer-border);
+  box-shadow: var(--glass-viewer-shadow);
+  -webkit-backdrop-filter: blur(26px) saturate(175%);
+  backdrop-filter: blur(26px) saturate(175%);
+}
+
+@utility glass-chrome {
+  background: var(--glass-chrome-bg);
+  background-clip: border-box;
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow-dock);
+  -webkit-backdrop-filter: blur(40px) saturate(110%);
+  backdrop-filter: blur(40px) saturate(110%);
+}
+
+@utility glass-panel {
+  background: var(--glass-panel-bg);
+  background-clip: border-box;
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow-md);
+  -webkit-backdrop-filter: blur(44px) saturate(110%);
+  backdrop-filter: blur(44px) saturate(110%);
+}
+
+@utility glass-modal {
+  background: var(--glass-modal-bg);
+  background-clip: border-box;
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: var(--glass-shadow-lg);
+  -webkit-backdrop-filter: blur(48px) saturate(110%);
+  backdrop-filter: blur(48px) saturate(110%);
+}
+
+@utility glass-card {
+  background: var(--glass-card-bg);
+  border: 1px solid var(--glass-border-subtle);
+  box-shadow: 0 1px 3px rgb(15 23 42 / 0.04);
+}
+
+@utility glass-badge {
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.14), rgb(255 255 255 / 0.04)), rgb(24 27 34 / 0.56);
+  border: 1px solid var(--oklch-white-18);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(18px) saturate(160%);
+}
+
+@utility scrollbar-hide {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* Subtle custom scrollbars for secondary drawers & settings (light gallery + dark viewer) */
+.im-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.im-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.im-scroll::-webkit-scrollbar-thumb {
+  background: rgb(15 23 42 / 0.16);
+  border-radius: 999px;
+}
+
+.im-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgb(15 23 42 / 0.28);
+}
+
+[data-viewer-root] .im-scroll::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / 0.18);
+}
+
+[data-viewer-root] .im-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgb(255 255 255 / 0.32);
+}
+
+/* Viewer photo-derived accent border helper (clean uniform 1px edge, zero top double-line) */
+.viewer-accent-surface {
+  border-color: color-mix(in srgb, var(--viewer-accent) 20%, rgb(255 255 255 / 0.11));
+  box-shadow:
+    0 12px 36px color-mix(in srgb, var(--viewer-accent) 10%, rgb(0 0 0 / 0.48)),
+    0 4px 12px rgb(0 0 0 / 0.28);
+}
+
+/* Smoothly animatable vertical scroll edge fade mask (Viewer inspector tag list) */
+@property --im-fade-top {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --im-fade-bottom {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+.im-scroll-fade-y {
+  --im-fade-top: 0px;
+  --im-fade-bottom: 0px;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    black var(--im-fade-top),
+    black calc(100% - var(--im-fade-bottom)),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    black var(--im-fade-top),
+    black calc(100% - var(--im-fade-bottom)),
+    transparent 100%
+  );
+  transition: --im-fade-top 180ms ease-out, --im-fade-bottom 180ms ease-out;
+}
+
+/* Reduced motion guard */
+html[data-reduce="true"] * {
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    scroll-behavior: auto !important;
+  }
+}

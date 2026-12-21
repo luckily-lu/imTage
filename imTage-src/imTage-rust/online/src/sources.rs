@@ -244,6 +244,34 @@ fn lexicon() -> &'static Lexicon {
 pub(crate) fn norm(t: &str) -> String {
     t.trim().replace('_', " ").to_lowercase()
 }
+pub(crate) fn norm_badge_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.trim().chars() {
+        if ch == '_' || ch == '-' || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+pub(crate) fn default_feed_limit(raw: i64) -> i64 {
+    if raw <= 0 {
+        30
+    } else {
+        raw.clamp(1, 40)
+    }
+}
 pub(crate) fn translate(tag: &str) -> (String, String, String) {
     let k = norm(tag);
     let lex = lexicon();
@@ -252,18 +280,42 @@ pub(crate) fn translate(tag: &str) -> (String, String, String) {
         .map(|&i| lex.entries[i].clone())
         .unwrap_or_else(|| (k, tag.into(), "其他".into()))
 }
-pub(crate) fn is_gore_tag_str(raw: &str) -> bool {
-    let n = norm(raw);
+pub(crate) fn is_r18_tag_str(raw: &str) -> bool {
+    let n = norm_badge_token(raw);
     if n.is_empty() {
         return false;
     }
-    let compact = n.replace(['-', ' '], "");
+    let compact = n.replace(' ', "");
+    matches!(compact.as_str(), "r18" | "r18g")
+}
+pub(crate) fn is_ai_tag_str(raw: &str) -> bool {
+    let n = norm_badge_token(raw);
+    if n.is_empty() {
+        return false;
+    }
+    matches!(
+        n.as_str(),
+        "ai generated"
+            | "ai assisted"
+            | "ai art"
+            | "ai illust"
+            | "ai illustration"
+            | "ai生成"
+            | "aiイラスト"
+    )
+}
+pub(crate) fn is_gore_tag_str(raw: &str) -> bool {
+    let n = norm_badge_token(raw);
+    if n.is_empty() {
+        return false;
+    }
+    let compact = n.replace(' ', "");
     if compact == "r18g" || compact.contains("r18g") {
         return true;
     }
     matches!(
         n.as_str(),
-        "r-18g"
+        "r 18g"
             | "r18g"
             | "guro"
             | "gore"
@@ -327,6 +379,22 @@ pub(crate) fn is_gore_tag_str(raw: &str) -> bool {
             | "尸体奸"
             | "切割"
     )
+}
+
+pub(crate) fn has_r18_tag(tags: &[Value]) -> bool {
+    tags.iter().any(|t| {
+        is_r18_tag_str(field(t, "id"))
+            || is_r18_tag_str(field(t, "raw"))
+            || is_r18_tag_str(field(t, "name"))
+    })
+}
+
+pub(crate) fn has_ai_tag(tags: &[Value]) -> bool {
+    tags.iter().any(|t| {
+        is_ai_tag_str(field(t, "id"))
+            || is_ai_tag_str(field(t, "raw"))
+            || is_ai_tag_str(field(t, "name"))
+    })
 }
 
 pub(crate) fn is_gore_work(site: &str, v: &Value, tags: &[Value]) -> bool {
@@ -582,28 +650,18 @@ impl Engine {
         let tags = tags(v, s);
         let ai = number(&v["illust_ai_type"]) == 2
             || number(&v["aiType"]) == 2
-            || tags.iter().any(|t| {
-                matches!(
-                    field(t, "id"),
-                    "ai-generated" | "ai generated" | "ai生成" | "ai-assisted"
-                )
-            });
+            || number(&v["ai_type"]) == 2
+            || has_ai_tag(&tags);
         let xr = number(&v["x_restrict"])
             .max(number(&v["xRestrict"]))
             .max(number(&v["restrict"]));
         let sanity = number(&v["sanity_level"]);
-        let rating = if pix {
-            let r18_tag = tags.iter().any(|t| {
-                let id_c = field(t, "id").replace('-', "");
-                matches!(id_c.as_str(), "r18" | "r18g")
-            });
+        let is_gore = is_gore_work(s, v, &tags);
+        let r18_tag = has_r18_tag(&tags);
+        let site_rating = if pix {
             let sexual_flag = number(&v["illust_content_type"]["sexual"]);
-            if xr >= 1 || r18_tag {
+            if xr >= 1 || r18_tag || sanity >= 4 || sexual_flag >= 1 {
                 "explicit"
-            } else if sanity >= 6 || sexual_flag >= 2 {
-                "questionable"
-            } else if sanity >= 4 || sexual_flag == 1 {
-                "sensitive"
             } else {
                 "general"
             }
@@ -611,14 +669,23 @@ impl Engine {
             match field(v, "rating") {
                 "g" | "general" | "safe" => "general",
                 "s" if !dan => "general",
-                "s" | "sensitive" => "sensitive",
-                "q" | "questionable" => "questionable",
-                "e" | "explicit" => "explicit",
+                "s" | "sensitive" | "q" | "questionable" | "e" | "explicit" => "explicit",
                 _ if s == "safebooru" => "general",
                 _ => "unknown",
             }
         };
-        let is_gore = is_gore_work(s, v, &tags);
+        let rating = if is_gore || site_rating == "explicit" || r18_tag {
+            "explicit"
+        } else {
+            site_rating
+        };
+        let content_badge = if is_gore {
+            "R18G"
+        } else if rating == "explicit" {
+            "R18"
+        } else {
+            ""
+        };
         let settings = self.settings();
         let rating_set = config::RatingSet::from_settings(&settings);
         let hd = settings.thumb_quality != "standard";
@@ -819,7 +886,7 @@ impl Engine {
         "author":if author.is_empty(){field(v,"user_name")}else{author},
         "artistId":number(&v["user"]["id"]).max(number(&v["user_id"])).max(number(&v["userId"])).to_string(),
         "thumb":thumb_handle,"thumbFallback":thumb_fallback_handle,"pages":pages,"width":width,"height":height,
-        "animated":animated,"motion":motion_handle,"motionKind":motion_kind,"ai":ai,"rating":rating,"gore":is_gore,"sanity":sanity,"popularity":popularity,"tags":tags,
+        "animated":animated,"motion":motion_handle,"motionKind":motion_kind,"ai":ai,"rating":rating,"gore":is_gore,"contentBadge":content_badge,"sanity":sanity,"popularity":popularity,"tags":tags,
         "time":(["created_at","change","create_date","createDate","date_timestamp"]).iter().map(|k|timestamp(&v[*k])).max().unwrap_or(0)}),
         )
     }
@@ -849,7 +916,7 @@ impl Engine {
                 )
             })
             .collect::<Vec<_>>();
-        let limit = number(&data["limit"]).clamp(1, 40);
+        let limit = default_feed_limit(number(&data["limit"]));
         let take = if s == "danbooru" { 2 } else { 8 };
         let mut search_tokens: Vec<String> = terms
             .iter()
@@ -881,11 +948,9 @@ impl Engine {
                         if rating_set.only_gore() {
                             search_tokens.push("guro".into());
                         } else if rating_set.adult_only() {
-                            search_tokens.push("rating:e".into());
-                        } else if rating_set.general && !rating_set.sensitive && !rating_set.allows_adult() {
-                            search_tokens.push("rating:g".into());
+                            search_tokens.push("-rating:g".into());
                         } else if !rating_set.allows_adult() {
-                            search_tokens.push("-rating:e".into());
+                            search_tokens.push("rating:g".into());
                         } else if rating_set.excludes_gore() {
                             search_tokens.push("-guro".into());
                         }
@@ -902,7 +967,7 @@ impl Engine {
                     if rating_set.only_gore() {
                         search_tokens.push("guro".into());
                     } else if rating_set.adult_only() {
-                        search_tokens.push("rating:e".into());
+                        search_tokens.push("-rating:s".into());
                     } else if !rating_set.allows_adult() {
                         search_tokens.push("rating:s".into());
                     }
@@ -1937,11 +2002,9 @@ impl Engine {
             "danbooru" => {
                 // Respect Danbooru 2-tag limit strictly.
                 let query = if rating_set.adult_only() {
-                    format!("{booru_tag} rating:e")
-                } else if rating_set.general && !rating_set.sensitive && !rating_set.allows_adult() {
-                    format!("{booru_tag} rating:g")
+                    format!("{booru_tag} -rating:g")
                 } else if !rating_set.allows_adult() {
-                    format!("{booru_tag} -rating:e")
+                    format!("{booru_tag} rating:g")
                 } else {
                     format!("{booru_tag} order:favcount")
                 };
@@ -1953,7 +2016,7 @@ impl Engine {
             "yandere" => {
                 let mut query = format!("{booru_tag} order:score");
                 if rating_set.adult_only() {
-                    query.push_str(" rating:e");
+                    query.push_str(" -rating:s");
                 } else if !rating_set.allows_adult() {
                     query.push_str(" rating:s");
                 }
@@ -2155,14 +2218,14 @@ mod tests {
         assert_eq!(t[0]["category"], "画师");
     }
     #[test]
-    fn four_tier_rating_and_exclusions() {
+    fn three_tier_rating_and_exclusions() {
         assert!(rating_matches("", "explicit"));
         assert!(rating_matches("", "general"));
         assert!(rating_matches("adult", "explicit"));
-        assert!(!rating_matches("adult", "questionable"));
-        assert!(!rating_matches("adult", "sensitive"));
+        assert!(rating_matches("adult", "questionable"));
+        assert!(rating_matches("adult", "sensitive"));
         assert!(rating_matches("general", "general"));
-        assert!(rating_matches("general", "sensitive"));
+        assert!(!rating_matches("general", "sensitive"));
         assert!(!rating_matches("general", "questionable"));
         assert!(!rating_matches("general", "explicit"));
         assert!(rating_matches("strict", "general"));
@@ -2199,19 +2262,23 @@ mod tests {
             Arc::new(|_| unreachable!()),
         )
         .unwrap();
-        assert!(e_gen.convert("pixiv", &pix_s4).is_some());
+        // Sensitive / questionable are merged into R18, so general-only filters them out.
+        assert!(e_gen.convert("pixiv", &pix_s2).is_some());
+        assert!(e_gen.convert("pixiv", &pix_s4).is_none());
         assert!(e_gen.convert("pixiv", &pix_r18).is_none());
         let dan_long_hair = json!({"id":10,"rating":"g","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/a.jpg","tag_string_general":"long_hair sky"});
         assert!(e_gen.convert("danbooru", &dan_long_hair).is_none());
-        let dan_ok = json!({"id":11,"rating":"s","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/b.jpg","tag_string_general":"short_hair sky"});
+        let dan_ok = json!({"id":11,"rating":"g","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/b.jpg","tag_string_general":"short_hair sky"});
         assert!(e_gen.convert("danbooru", &dan_ok).is_some());
+        let dan_sens = json!({"id":14,"rating":"s","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/s.jpg","tag_string_general":"short_hair sky"});
+        assert!(e_gen.convert("danbooru", &dan_sens).is_none());
 
-        // Multi-select rating: general + sensitive + r18 (excludes R-18G gore)
+        // Multi-select rating: general + r18 (excludes R-18G gore; includes sensitive/questionable as R18)
         let e_no_gore = Engine::open(
             PathBuf::new(),
             Settings {
                 consent: true,
-                ratings: vec!["general".into(), "sensitive".into(), "r18".into()],
+                ratings: vec!["general".into(), "r18".into()],
                 ..Default::default()
             },
             Arc::new(|_| unreachable!()),
@@ -2221,16 +2288,73 @@ mod tests {
         let dan_guro = json!({"id":12,"rating":"e","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/g.jpg","tag_string_general":"guro decapitation"});
         let dan_r18_ok = json!({"id":13,"rating":"e","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/e.jpg","tag_string_general":"1girl lingerie"});
         assert!(e_no_gore.convert("pixiv", &pix_s2).is_some());
+        assert!(e_no_gore.convert("pixiv", &pix_s4).is_some());
         assert!(e_no_gore.convert("pixiv", &pix_r18).is_some());
         assert!(e_no_gore.convert("pixiv", &pix_r18g).is_none());
         assert!(e_no_gore.convert("danbooru", &dan_guro).is_none());
         assert!(e_no_gore.convert("danbooru", &dan_r18_ok).is_some());
+        assert!(e_no_gore.convert("danbooru", &dan_sens).is_some());
 
         let xml = br#"<tags type="array"><tag id="1" name="1girl" count="99999"/><tag id="2" name="blue_sky" count="5432"/></tags>"#;
         let parsed = parse_safebooru_tags(xml);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1]["raw"], "blue_sky");
         assert_eq!(parsed[1]["count"], 5432);
+    }
+
+    #[test]
+    fn default_feed_limit_and_unified_content_classification() {
+        assert_eq!(default_feed_limit(0), 30);
+        assert_eq!(default_feed_limit(-10), 30);
+        assert_eq!(default_feed_limit(1), 1);
+        assert_eq!(default_feed_limit(30), 30);
+        assert_eq!(default_feed_limit(99), 40);
+
+        let e_all = Engine::open(
+            PathBuf::new(),
+            Settings {
+                consent: true,
+                ..Default::default()
+            },
+            Arc::new(|_| unreachable!()),
+        )
+        .unwrap();
+
+        // Explicit R-18 tag overrides lower or unknown site ratings across all sources.
+        let dan_q_r18 = json!({"id":101,"rating":"q","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/a.jpg","tag_string_general":"1girl R-18"});
+        let out_q_r18 = e_all.convert("danbooru", &dan_q_r18).unwrap();
+        assert_eq!(out_q_r18["rating"], "explicit");
+        assert_eq!(out_q_r18["contentBadge"], "R18");
+
+        let dan_g_r18 = json!({"id":102,"rating":"g","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/b.jpg","tag_string_general":"r_18 1girl"});
+        let out_g_r18 = e_all.convert("danbooru", &dan_g_r18).unwrap();
+        assert_eq!(out_g_r18["rating"], "explicit");
+        assert_eq!(out_g_r18["contentBadge"], "R18");
+
+        // Sensitive (s) and questionable (q) are merged directly into R18 (explicit).
+        let dan_q = json!({"id":103,"rating":"q","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/c.jpg","tag_string_general":"1girl lingerie"});
+        let out_q = e_all.convert("danbooru", &dan_q).unwrap();
+        assert_eq!(out_q["rating"], "explicit");
+        assert_eq!(out_q["contentBadge"], "R18");
+
+        let dan_s = json!({"id":105,"rating":"s","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/s.jpg","tag_string_general":"1girl swimsuit"});
+        let out_s = e_all.convert("danbooru", &dan_s).unwrap();
+        assert_eq!(out_s["rating"], "explicit");
+        assert_eq!(out_s["contentBadge"], "R18");
+
+        // R18G takes priority over R18 and general ratings.
+        let dan_gore = json!({"id":104,"rating":"g","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/d.jpg","tag_string_general":"guro"});
+        let out_gore = e_all.convert("danbooru", &dan_gore).unwrap();
+        assert_eq!(out_gore["gore"], true);
+        assert_eq!(out_gore["rating"], "explicit");
+        assert_eq!(out_gore["contentBadge"], "R18G");
+
+        // AI detection handles underscore, hyphen, space, and CJK uniformly.
+        for (idx, tag) in ["ai_generated", "ai-generated", "ai_assisted", "ai-assisted", "AI生成"].iter().enumerate() {
+            let row = json!({"id":200 + idx as i64,"rating":"g","image_width":100,"image_height":100,"preview_file_url":"https://cdn.donmai.us/ai.jpg","tag_string_meta":tag});
+            let out = e_all.convert("danbooru", &row).unwrap();
+            assert_eq!(out["ai"], true, "tag {tag} should mark ai=true");
+        }
     }
     #[tokio::test]
     #[ignore = "Live anonymous lists"]

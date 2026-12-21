@@ -1,0 +1,1096 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  CheckSquare,
+  Download,
+  FolderOpen,
+  Globe,
+  Images,
+  LayoutGrid,
+  Play,
+  RefreshCw,
+  SlidersHorizontal,
+} from 'lucide-react'
+import { BottomDock, type DockTab } from '@/components/chrome/BottomDock'
+import { FloatingScrollbar } from '@/components/chrome/FloatingScrollbar'
+import { ToastBanner } from '@/components/chrome/ToastBanner'
+import { TopBar, type SortOption } from '@/components/chrome/TopBar'
+import { WindowResizeEdges } from '@/components/chrome/WindowResizeEdges'
+import {
+  ButtonGlass,
+  ConfirmDialogGlass,
+  DropdownMenuGlassItem,
+  DropdownMenuGlassLabel,
+  DropdownMenuGlassSeparator,
+  DropdownMenuGlassSub,
+  DropdownMenuGlassSubContent,
+  DropdownMenuGlassSubTrigger,
+  ModalGlassContent,
+  ModalGlassDescription,
+  ModalGlassRoot,
+  ModalGlassTitle,
+} from '@/components/glass'
+import { adminApi } from '@/lib/api/admin'
+import {
+  getRememberedWorkPage,
+  getWorkAuthor,
+  getWorkMotionHandle,
+  getWorkPageCount,
+  getWorkPageUrls,
+  ONLINE_SITES,
+} from '@/lib/api/online'
+import type {
+  DensityPreset,
+  LocalPage,
+  LocalPhoto,
+  LocalSort,
+  OnlineSite,
+  OnlineTab,
+  OnlineWork,
+  RankPeriod,
+  ViewerItem,
+} from '@/lib/api/types'
+import { useKeyboardModality } from '@/lib/hooks/useKeyboardModality'
+import { fmtNum } from '@/lib/utils'
+import { ActiveFilterBar } from '@/modules/gallery/ActiveFilterBar'
+import {
+  PhotoContextMenu,
+  type PhotoContextMenuState,
+} from '@/modules/gallery/ContextMenuGlass'
+import { DensityHud } from '@/modules/gallery/DensityHud'
+import { LocalPhotoCard } from '@/modules/gallery/LocalPhotoCard'
+import { OnlineWorkCard } from '@/modules/gallery/OnlineWorkCard'
+import { useLocalGallery } from '@/modules/gallery/useLocalGallery'
+import { useOnlineGallery } from '@/modules/gallery/useOnlineGallery'
+import {
+  VirtualMasonry,
+  type MasonryMeasurable,
+  type VirtualMasonryHandle,
+} from '@/modules/gallery/VirtualMasonry'
+import { SearchTagDrawer } from '@/modules/search/SearchTagDrawer'
+import { FoldersWorkspace } from '@/modules/sections/FoldersWorkspace'
+import { LocalTagsWorkspace } from '@/modules/sections/LocalTagsWorkspace'
+import { OnlineTagsWorkspace } from '@/modules/sections/OnlineTagsWorkspace'
+import { SettingsModal } from '@/modules/settings/SettingsModal'
+import { PhotoViewer } from '@/modules/viewer/PhotoViewer'
+import { useAppStore } from '@/store/appStore'
+
+const LOCAL_TABS: DockTab[] = [
+  { id: 'photos', label: '照片' },
+  { id: 'tags', label: '标签' },
+  { id: 'folders', label: '文件夹' },
+  { id: 'favorites', label: '已收藏' },
+  { id: 'trash', label: '回收站' },
+]
+
+const ONLINE_TABS: DockTab[] = [
+  { id: 'discover', label: '推荐' },
+  { id: 'latest', label: '最新' },
+  { id: 'rank', label: '排行' },
+  { id: 'tags', label: '标签' },
+  { id: 'favorites', label: '收藏' },
+]
+
+const LOCAL_PAGE_TITLES: Record<LocalPage, string> = {
+  photos: '照片',
+  tags: '标签',
+  folders: '文件夹',
+  favorites: '已收藏',
+  trash: '回收站',
+}
+
+const ONLINE_TAB_TITLES: Record<OnlineTab, string> = {
+  discover: '推荐',
+  latest: '最新',
+  rank: '排行',
+  tags: '标签',
+  favorites: '收藏',
+}
+
+const PERIOD_LABELS: Record<RankPeriod, string> = {
+  day: '日榜',
+  week: '周榜',
+  month: '月榜',
+}
+
+function localPhotoToViewerItem(p: LocalPhoto): ViewerItem {
+  return {
+    key: p.id,
+    mode: 'local',
+    id: p.id,
+    title: p.title,
+    width: p.width,
+    height: p.height,
+    bytes: p.bytes,
+    format: p.format,
+    folder: p.folder,
+    artist: p.artist,
+    site: p.site as OnlineSite | undefined,
+    remote: p.remote,
+    url: p.url,
+    favorite: p.favorite,
+    partialFavorite: p.partialFavorite,
+    trashed: p.trashed,
+    pageCount: p.pageCount,
+    page: p.page,
+    thumbSrc: p.src,
+    previewSrc: p.previewSrc,
+    originalSrc: p.originalSrc,
+    localPhoto: p,
+  }
+}
+
+function onlineWorkToViewerItem(w: OnlineWork): ViewerItem {
+  const key = `${w.site}-${w.remote}`
+  const p0 = getWorkPageUrls(w, 0)
+  const pageCount = getWorkPageCount(w)
+  return {
+    key,
+    mode: 'online',
+    id: w.remote,
+    title: w.title || `${ONLINE_SITES[w.site] || w.site} #${w.remote}`,
+    width: p0.width || w.width,
+    height: p0.height || w.height,
+    artist: getWorkAuthor(w) || undefined,
+    site: w.site,
+    remote: w.remote,
+    url: w.url,
+    favorite: Boolean(w.favorite),
+    partialFavorite: Boolean(w.partialFavorite),
+    saved: Boolean(w.saved),
+    animated: Boolean(w.animated),
+    motionKind: w.motionKind,
+    motionKey: getWorkMotionHandle(w) || undefined,
+    pageCount,
+    thumbSrc: p0.thumb,
+    previewSrc: p0.preview,
+    originalSrc: p0.original,
+    onlineWork: w,
+  }
+}
+
+export function App() {
+  useKeyboardModality()
+
+  const mode = useAppStore((s) => s.mode)
+  const setMode = useAppStore((s) => s.setMode)
+  const localPage = useAppStore((s) => s.localPage)
+  const setLocalPage = useAppStore((s) => s.setLocalPage)
+  const localSort = useAppStore((s) => s.localSort)
+  const setLocalSort = useAppStore((s) => s.setLocalSort)
+  const localQuery = useAppStore((s) => s.localQuery)
+  const setLocalQuery = useAppStore((s) => s.setLocalQuery)
+  const localScopeFolder = useAppStore((s) => s.localScopeFolder)
+  const localFolderTitle = useAppStore((s) => s.localFolderTitle)
+  const enterLocalFolder = useAppStore((s) => s.enterLocalFolder)
+  const clearLocalFolder = useAppStore((s) => s.clearLocalFolder)
+  const localInclude = useAppStore((s) => s.localInclude)
+  const localExclude = useAppStore((s) => s.localExclude)
+  const toggleLocalTagFilter = useAppStore((s) => s.toggleLocalTagFilter)
+  const flipLocalTagFilter = useAppStore((s) => s.flipLocalTagFilter)
+  const removeLocalTagFilter = useAppStore((s) => s.removeLocalTagFilter)
+  const clearLocalFilters = useAppStore((s) => s.clearLocalFilters)
+  const localSelectMode = useAppStore((s) => s.localSelectMode)
+  const setLocalSelectMode = useAppStore((s) => s.setLocalSelectMode)
+  const localSelectedIds = useAppStore((s) => s.localSelectedIds)
+  const toggleLocalSelected = useAppStore((s) => s.toggleLocalSelected)
+  const setLocalSelectedIds = useAppStore((s) => s.setLocalSelectedIds)
+  const localRefreshTick = useAppStore((s) => s.localRefreshTick)
+  const bumpLocalRefresh = useAppStore((s) => s.bumpLocalRefresh)
+
+  const onlineTab = useAppStore((s) => s.onlineTab)
+  const setOnlineTab = useAppStore((s) => s.setOnlineTab)
+  const onlinePeriod = useAppStore((s) => s.onlinePeriod)
+  const setOnlinePeriod = useAppStore((s) => s.setOnlinePeriod)
+  const onlineQuery = useAppStore((s) => s.onlineQuery)
+  const setOnlineQuery = useAppStore((s) => s.setOnlineQuery)
+  const onlineSiteFilter = useAppStore((s) => s.onlineSiteFilter)
+  const setOnlineSiteFilter = useAppStore((s) => s.setOnlineSiteFilter)
+  const onlineArtistId = useAppStore((s) => s.onlineArtistId)
+  const onlineArtistName = useAppStore((s) => s.onlineArtistName)
+  const enterOnlineArtist = useAppStore((s) => s.enterOnlineArtist)
+  const clearOnlineArtist = useAppStore((s) => s.clearOnlineArtist)
+  const onlineInclude = useAppStore((s) => s.onlineInclude)
+  const onlineExclude = useAppStore((s) => s.onlineExclude)
+  const toggleOnlineTagFilter = useAppStore((s) => s.toggleOnlineTagFilter)
+  const flipOnlineTagFilter = useAppStore((s) => s.flipOnlineTagFilter)
+  const removeOnlineTagFilter = useAppStore((s) => s.removeOnlineTagFilter)
+  const clearOnlineFilters = useAppStore((s) => s.clearOnlineFilters)
+  const onlineRefreshTick = useAppStore((s) => s.onlineRefreshTick)
+  const bumpOnlineRefresh = useAppStore((s) => s.bumpOnlineRefresh)
+
+  const searchDrawerOpen = useAppStore((s) => s.searchDrawerOpen)
+  const setSearchDrawerOpen = useAppStore((s) => s.setSearchDrawerOpen)
+  const settingsOpen = useAppStore((s) => s.settings.open)
+  const openSettings = useAppStore((s) => s.openSettings)
+  const setPendingDrop = useAppStore((s) => s.setPendingDrop)
+  const prefs = useAppStore((s) => s.prefs)
+  const updatePref = useAppStore((s) => s.updatePref)
+  const viewer = useAppStore((s) => s.viewer)
+  const viewerClosing = useAppStore((s) => s.viewerClosing)
+  const openViewer = useAppStore((s) => s.openViewer)
+  const viewerHidesChrome = Boolean(viewer) && !viewerClosing
+  const updateViewerItems = useAppStore((s) => s.updateViewerItems)
+  const toast = useAppStore((s) => s.toast)
+  const showToast = useAppStore((s) => s.showToast)
+  const dismissToast = useAppStore((s) => s.dismissToast)
+  const densityHudCols = useAppStore((s) => s.densityHudCols)
+  const showDensityHud = useAppStore((s) => s.showDensityHud)
+  const backgroundBusy = useAppStore((s) => s.backgroundBusy)
+  const setBackgroundBusy = useAppStore((s) => s.setBackgroundBusy)
+
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const masonryRef = useRef<VirtualMasonryHandle>(null)
+  const lastShiftAnchorRef = useRef<string | null>(null)
+  const [contextMenu, setContextMenu] = useState<PhotoContextMenuState | null>(null)
+  const [confirmTrash, setConfirmTrash] = useState<{
+    photos: LocalPhoto[]
+    system?: boolean
+  } | null>(null)
+
+  const localGallery = useLocalGallery(mode === 'local')
+  const onlineGallery = useOnlineGallery(mode === 'online')
+
+  // Listen to native Windows folder drop events
+  useEffect(() => {
+    const onDrop = (e: Event) => {
+      const detail = (e as CustomEvent).detail
+      if (!detail || typeof detail.id !== 'string' || typeof detail.path !== 'string') return
+      setPendingDrop({ id: detail.id, path: detail.path })
+      openSettings('library')
+    }
+    window.addEventListener('imtage-folder-drop', onDrop)
+    return () => window.removeEventListener('imtage-folder-drop', onDrop)
+  }, [setPendingDrop, openSettings])
+
+  // Subtle background activity indicator on Settings button
+  useEffect(() => {
+    const check = () => {
+      adminApi
+        .getStatus()
+        .then((st) => {
+          const active =
+            Boolean(st.activeScans) ||
+            ['loading_model', 'running', 'stopping'].includes(st.tagging?.state || '')
+          setBackgroundBusy(active)
+        })
+        .catch(() => {})
+    }
+    check()
+    const timer = window.setInterval(check, 6000)
+    return () => window.clearInterval(timer)
+  }, [setBackgroundBusy])
+
+  // Local selection helpers
+  const selectedIdSet = useMemo(() => new Set(localSelectedIds), [localSelectedIds])
+  const selectedPhotos = useMemo(
+    () => localGallery.items.filter((p) => selectedIdSet.has(p.id)),
+    [localGallery.items, selectedIdSet]
+  )
+  const allSelectedFav =
+    selectedPhotos.length > 0 && selectedPhotos.every((p) => p.favorite)
+
+  const handleToggleSelectLocal = useCallback(
+    (photo: LocalPhoto, shiftKey: boolean) => {
+      if (shiftKey && lastShiftAnchorRef.current) {
+        const idxA = localGallery.items.findIndex((p) => p.id === lastShiftAnchorRef.current)
+        const idxB = localGallery.items.findIndex((p) => p.id === photo.id)
+        if (idxA >= 0 && idxB >= 0) {
+          const [lo, hi] = idxA < idxB ? [idxA, idxB] : [idxB, idxA]
+          const rangeIds = localGallery.items.slice(lo, hi + 1).map((p) => p.id)
+          const merged = Array.from(new Set([...localSelectedIds, ...rangeIds]))
+          setLocalSelectedIds(merged)
+          setLocalSelectMode(true)
+          return
+        }
+      }
+      lastShiftAnchorRef.current = photo.id
+      toggleLocalSelected(photo.id)
+    },
+    [localGallery.items, localSelectedIds, setLocalSelectedIds, setLocalSelectMode, toggleLocalSelected]
+  )
+
+  const openLocalPhotoInViewer = useCallback(
+    (photo: LocalPhoto, triggerEl: HTMLElement | null, autoplay = false) => {
+      const idx = localGallery.items.findIndex((p) => p.id === photo.id)
+      if (idx < 0) return
+      openViewer({
+        items: localGallery.items.map(localPhotoToViewerItem),
+        index: idx,
+        triggerElement: triggerEl,
+        autoplay,
+        totalCount: localGallery.totalCount,
+        onLoadMore: async () => {
+          const more = await localGallery.loadMore()
+          return more.map(localPhotoToViewerItem)
+        },
+        onIndexSync: (it) => {
+          masonryRef.current?.scrollToKey(it.key)
+        },
+      })
+    },
+    [localGallery, openViewer]
+  )
+
+  const openOnlineWorkInViewer = useCallback(
+    (work: OnlineWork, triggerEl: HTMLElement | null, initialPage?: number) => {
+      const key = `${work.site}-${work.remote}`
+      const idx = onlineGallery.items.findIndex((w) => `${w.site}-${w.remote}` === key)
+      if (idx < 0) return
+      const startPage =
+        typeof initialPage === 'number' && initialPage >= 0
+          ? initialPage
+          : getRememberedWorkPage(key)
+      openViewer({
+        items: onlineGallery.items.map(onlineWorkToViewerItem),
+        index: idx,
+        initialPage: startPage,
+        triggerElement: triggerEl,
+        autoplay: false,
+        totalCount: onlineGallery.items.length,
+        onLoadMore: async () => {
+          const more = await onlineGallery.loadMore()
+          return more.map(onlineWorkToViewerItem)
+        },
+        onIndexSync: (it) => {
+          masonryRef.current?.scrollToKey(it.key)
+        },
+      })
+    },
+    [onlineGallery, openViewer]
+  )
+
+  const startSlideshow = useCallback(() => {
+    if (mode !== 'local' || localPage === 'trash' || localGallery.items.length === 0) return
+    openLocalPhotoInViewer(localGallery.items[0], null, true)
+  }, [mode, localPage, localGallery.items, openLocalPhotoInViewer])
+
+  // Global keyboard shortcuts (outside viewer/settings)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (viewer || settingsOpen) return
+      const target = e.target instanceof Element ? e.target : null
+      const inInput = Boolean(target?.closest('input, textarea, [contenteditable]'))
+      const cmd = e.ctrlKey || e.metaKey
+      const k = e.key.toLowerCase()
+
+      if (cmd && !e.shiftKey && k === 'f') {
+        e.preventDefault()
+        setSearchDrawerOpen(!searchDrawerOpen)
+        return
+      }
+      if (e.key === 'Escape') {
+        if (searchDrawerOpen) {
+          e.preventDefault()
+          setSearchDrawerOpen(false)
+        } else if (localSelectMode) {
+          e.preventDefault()
+          setLocalSelectMode(false)
+        }
+        return
+      }
+      if (inInput) return
+
+      if (cmd && !e.shiftKey && k === 'r') {
+        e.preventDefault()
+        if (mode === 'local') {
+          if (localSort === 'random' && localPage !== 'trash') setLocalSort('random', true)
+          else bumpLocalRefresh()
+        } else {
+          bumpOnlineRefresh()
+        }
+        return
+      }
+      if (cmd && !e.shiftKey && k === 'a' && mode === 'local' && localGallery.items.length > 0) {
+        e.preventDefault()
+        setLocalSelectMode(true)
+        setLocalSelectedIds(localGallery.items.map((p) => p.id))
+        return
+      }
+      if (e.key === 'F5' && mode === 'local' && localPage !== 'trash') {
+        e.preventDefault()
+        startSlideshow()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    viewer,
+    settingsOpen,
+    searchDrawerOpen,
+    setSearchDrawerOpen,
+    localSelectMode,
+    setLocalSelectMode,
+    mode,
+    localSort,
+    localPage,
+    setLocalSort,
+    bumpLocalRefresh,
+    bumpOnlineRefresh,
+    localGallery.items,
+    setLocalSelectedIds,
+    startSlideshow,
+  ])
+
+  const handleColumnsChange = useCallback(
+    (cols: number) => {
+      updatePref('columns', cols)
+      showDensityHud(cols)
+    },
+    [updatePref, showDensityHud]
+  )
+
+  // Determine TopBar title, count, sort options, and More menu contents
+  const isLocalGrid = mode === 'local' && (localPage === 'photos' || localPage === 'favorites' || localPage === 'trash')
+  const isOnlineGrid = mode === 'online' && onlineTab !== 'tags'
+
+  const headerTitle =
+    mode === 'local'
+      ? localScopeFolder
+        ? localFolderTitle || '文件夹'
+        : LOCAL_PAGE_TITLES[localPage]
+      : onlineArtistName
+        ? onlineArtistName
+        : ONLINE_TAB_TITLES[onlineTab]
+
+  const headerCount =
+    mode === 'local' && isLocalGrid && localGallery.totalCount !== null
+      ? `${fmtNum(localGallery.totalCount)}`
+      : mode === 'online' && isOnlineGrid && onlineGallery.items.length > 0
+        ? `${fmtNum(onlineGallery.items.length)}${onlineGallery.hasMore ? '+' : ''}`
+        : undefined
+
+  const localSortOptions: SortOption[] = useMemo(() => {
+    if (localPage === 'trash') return []
+    const opts: SortOption[] = [
+      { value: 'latest', label: '最新导入' },
+      { value: 'random', label: '随机排序', shortcut: localSort === 'random' ? 'Ctrl+R' : undefined },
+    ]
+    if (localInclude.length > 0) {
+      opts.unshift({ value: 'fit', label: '匹配度' })
+    }
+    return opts
+  }, [localPage, localSort, localInclude.length])
+
+  const onlinePeriodOptions: SortOption[] = useMemo(
+    () => [
+      { value: 'day', label: '日榜' },
+      { value: 'week', label: '周榜' },
+      { value: 'month', label: '月榜' },
+    ],
+    []
+  )
+
+  const hasActiveFilter =
+    mode === 'local'
+      ? Boolean(localQuery.trim()) || localInclude.length > 0 || localExclude.length > 0
+      : Boolean(onlineQuery.trim()) || onlineInclude.length > 0 || onlineExclude.length > 0
+
+  const hasFilterChips =
+    hasActiveFilter || Boolean(mode === 'local' && localScopeFolder) || Boolean(mode === 'online' && onlineArtistName)
+
+  const localMasonryItems = useMemo<Array<MasonryMeasurable & { photo: LocalPhoto }>>(
+    () =>
+      localGallery.items.map((photo) => ({
+        key: photo.id,
+        width: photo.width,
+        height: photo.height,
+        photo,
+      })),
+    [localGallery.items]
+  )
+
+  const onlineMasonryItems = useMemo<Array<MasonryMeasurable & { work: OnlineWork }>>(
+    () =>
+      onlineGallery.items.map((work) => ({
+        key: `${work.site}-${work.remote}`,
+        width: work.width,
+        height: work.height,
+        work,
+      })),
+    [onlineGallery.items]
+  )
+
+  // "More" dropdown menu (now houses Slideshow Play per user spec + Density + Select + Refresh + Online Filters)
+  const moreMenuContent =
+    mode === 'local' ? (
+      <>
+        {isLocalGrid && localPage !== 'trash' && localGallery.items.length > 0 && (
+          <DropdownMenuGlassItem shortcut="F5" onSelect={startSlideshow}>
+            <Play className="size-3.5 text-slate-500" />
+            <span>幻灯片播放</span>
+          </DropdownMenuGlassItem>
+        )}
+
+        {isLocalGrid && (
+          <DropdownMenuGlassSub>
+            <DropdownMenuGlassSubTrigger>
+              <LayoutGrid className="size-3.5 text-slate-500" />
+              <span>
+                {prefs.columns !== null ? `网格列数 · ${prefs.columns} 列` : '缩略图密度'}
+              </span>
+            </DropdownMenuGlassSubTrigger>
+            <DropdownMenuGlassSubContent>
+              {([
+                ['large', '大缩略图'],
+                ['standard', '标准缩略图'],
+                ['small', '小缩略图'],
+              ] as Array<[DensityPreset, string]>).map(([val, label]) => (
+                <DropdownMenuGlassItem
+                  key={val}
+                  checked={prefs.columns === null && prefs.density === val}
+                  onSelect={() => {
+                    updatePref('columns', null)
+                    updatePref('density', val)
+                  }}
+                >
+                  {label}
+                </DropdownMenuGlassItem>
+              ))}
+            </DropdownMenuGlassSubContent>
+          </DropdownMenuGlassSub>
+        )}
+
+        {isLocalGrid && localGallery.items.length > 0 && (
+          <>
+            <DropdownMenuGlassSeparator />
+            <DropdownMenuGlassItem onSelect={() => setLocalSelectMode(!localSelectMode)}>
+              <CheckSquare className="size-3.5 text-slate-500" />
+              <span>{localSelectMode ? '退出多选' : '批量选择'}</span>
+            </DropdownMenuGlassItem>
+            <DropdownMenuGlassItem
+              shortcut="Ctrl+A"
+              onSelect={() => {
+                setLocalSelectMode(true)
+                setLocalSelectedIds(localGallery.items.map((p) => p.id))
+              }}
+            >
+              <Images className="size-3.5 text-slate-500" />
+              <span>全选当前已加载</span>
+            </DropdownMenuGlassItem>
+          </>
+        )}
+
+        <DropdownMenuGlassSeparator />
+        <DropdownMenuGlassItem
+          shortcut="Ctrl+R"
+          onSelect={() => {
+            if (isLocalGrid && localSort === 'random' && localPage !== 'trash') {
+              setLocalSort('random', true)
+            } else {
+              bumpLocalRefresh()
+            }
+          }}
+        >
+          <RefreshCw className="size-3.5 text-slate-500" />
+          <span>{localSort === 'random' && isLocalGrid ? '重新随机' : '刷新'}</span>
+        </DropdownMenuGlassItem>
+      </>
+    ) : (
+      <>
+        <DropdownMenuGlassLabel>按图源筛选</DropdownMenuGlassLabel>
+        <DropdownMenuGlassItem
+          checked={onlineSiteFilter === ''}
+          onSelect={() => setOnlineSiteFilter('')}
+        >
+          <Globe className="size-3.5 text-slate-500" />
+          <span>全部已启用图源</span>
+        </DropdownMenuGlassItem>
+        {(Object.keys(ONLINE_SITES) as OnlineSite[]).map((site) => (
+          <DropdownMenuGlassItem
+            key={site}
+            checked={onlineSiteFilter === site}
+            onSelect={() => setOnlineSiteFilter(site)}
+          >
+            <span className="pl-5">{ONLINE_SITES[site]}</span>
+          </DropdownMenuGlassItem>
+        ))}
+
+        <DropdownMenuGlassSeparator />
+        {isOnlineGrid && (
+          <DropdownMenuGlassSub>
+            <DropdownMenuGlassSubTrigger>
+              <LayoutGrid className="size-3.5 text-slate-500" />
+              <span>
+                {prefs.columns !== null ? `网格列数 · ${prefs.columns} 列` : '缩略图密度'}
+              </span>
+            </DropdownMenuGlassSubTrigger>
+            <DropdownMenuGlassSubContent>
+              {([
+                ['large', '大缩略图'],
+                ['standard', '标准缩略图'],
+                ['small', '小缩略图'],
+              ] as Array<[DensityPreset, string]>).map(([val, label]) => (
+                <DropdownMenuGlassItem
+                  key={val}
+                  checked={prefs.columns === null && prefs.density === val}
+                  onSelect={() => {
+                    updatePref('columns', null)
+                    updatePref('density', val)
+                  }}
+                >
+                  {label}
+                </DropdownMenuGlassItem>
+              ))}
+            </DropdownMenuGlassSubContent>
+          </DropdownMenuGlassSub>
+        )}
+
+        <DropdownMenuGlassItem onSelect={() => openSettings('downloads')}>
+          <Download className="size-3.5 text-slate-500" />
+          <span>下载管理</span>
+        </DropdownMenuGlassItem>
+        <DropdownMenuGlassItem onSelect={() => openSettings('online')}>
+          <SlidersHorizontal className="size-3.5 text-slate-500" />
+          <span>图源与分级设置…</span>
+        </DropdownMenuGlassItem>
+        <DropdownMenuGlassSeparator />
+        <DropdownMenuGlassItem shortcut="Ctrl+R" onSelect={bumpOnlineRefresh}>
+          <RefreshCw className="size-3.5 text-slate-500" />
+          <span>刷新列表</span>
+        </DropdownMenuGlassItem>
+      </>
+    )
+
+  return (
+    <div id="app" className="relative size-full overflow-hidden bg-[var(--im-bg)]">
+      {/* Frameless Top Resize Strips */}
+      <WindowResizeEdges />
+
+      {/* Top 48px Single-Row Bar with 8-Layer Progressive Blur */}
+      <TopBar
+        title={headerTitle}
+        countText={headerCount}
+        showBack={Boolean(
+          (mode === 'local' && localScopeFolder) || (mode === 'online' && onlineArtistId > 0)
+        )}
+        onBack={() => {
+          if (mode === 'local') clearLocalFolder()
+          else clearOnlineArtist()
+        }}
+        sortValue={mode === 'local' ? localSort : onlinePeriod}
+        sortLabel={
+          mode === 'local'
+            ? localSortOptions.find((o) => o.value === localSort)?.label
+            : onlineTab === 'rank'
+              ? PERIOD_LABELS[onlinePeriod]
+              : undefined
+        }
+        sortOptions={
+          mode === 'local' && isLocalGrid
+            ? localSortOptions
+            : mode === 'online' && onlineTab === 'rank'
+              ? onlinePeriodOptions
+              : undefined
+        }
+        onSortChange={(val) => {
+          if (mode === 'local') setLocalSort(val as LocalSort, val === 'random')
+          else setOnlinePeriod(val as RankPeriod)
+        }}
+        searchOpen={searchDrawerOpen}
+        hasActiveFilter={hasActiveFilter}
+        onToggleSearch={() => setSearchDrawerOpen(!searchDrawerOpen)}
+        moreMenuContent={moreMenuContent}
+        selectMode={mode === 'local' && localSelectMode}
+        selectedCount={localSelectedIds.length}
+        onSelectAll={() => setLocalSelectedIds(localGallery.items.map((p) => p.id))}
+        onCancelSelection={() => setLocalSelectMode(false)}
+        hidden={viewerHidesChrome}
+      />
+
+      {/* Main Scrollable Viewport */}
+      <main
+        id="scroller"
+        ref={scrollerRef}
+        tabIndex={-1}
+        className="scrollbar-hide absolute inset-0 overflow-x-hidden overflow-y-auto outline-none"
+      >
+        {/* Active Filter Chips Bar */}
+        {hasFilterChips && (
+          <ActiveFilterBar
+            query={
+              mode === 'local'
+                ? localInclude.length > 0 || localExclude.length > 0
+                  ? ''
+                  : localQuery
+                : onlineInclude.length > 0 || onlineExclude.length > 0
+                  ? ''
+                  : onlineQuery
+            }
+            include={mode === 'local' ? localInclude : onlineInclude}
+            exclude={mode === 'local' ? localExclude : onlineExclude}
+            folderName={mode === 'local' ? localFolderTitle : undefined}
+            artistName={mode === 'online' ? onlineArtistName : undefined}
+            onClearQuery={() => (mode === 'local' ? setLocalQuery('') : setOnlineQuery(''))}
+            onClearFolder={clearLocalFolder}
+            onClearArtist={clearOnlineArtist}
+            onFlipTag={(tag, isExc) =>
+              mode === 'local' ? flipLocalTagFilter(tag, isExc) : flipOnlineTagFilter(tag, isExc)
+            }
+            onRemoveTag={(id) =>
+              mode === 'local' ? removeLocalTagFilter(id) : removeOnlineTagFilter(id)
+            }
+            onClearAll={() => (mode === 'local' ? clearLocalFilters() : clearOnlineFilters())}
+          />
+        )}
+
+        {/* LOCAL MODE VIEWS */}
+        {mode === 'local' && isLocalGrid && (
+          localGallery.items.length === 0 && !localGallery.loading ? (
+            <div className="flex h-full min-h-[70vh] flex-col items-center justify-center gap-3 px-6 text-center">
+              <div className="glass-card flex size-14 items-center justify-center rounded-2xl text-slate-400">
+                <FolderOpen className="size-6" />
+              </div>
+              <p className="text-sm font-medium text-slate-700">
+                {localGallery.error
+                  ? localGallery.error
+                  : hasActiveFilter
+                    ? '当前筛选条件下没有匹配的照片'
+                    : localPage === 'trash'
+                      ? '回收站是空的'
+                      : localPage === 'favorites'
+                        ? '还没有收藏任何照片'
+                        : '还没有导入照片文件夹'}
+              </p>
+              {!hasActiveFilter && localPage === 'photos' && (
+                <ButtonGlass variant="default" size="sm" onClick={() => openSettings('library')}>
+                  导入照片文件夹
+                </ButtonGlass>
+              )}
+              {hasActiveFilter && (
+                <ButtonGlass variant="secondary" size="sm" onClick={clearLocalFilters}>
+                  清空筛选条件
+                </ButtonGlass>
+              )}
+            </div>
+          ) : (
+            <VirtualMasonry
+              ref={masonryRef}
+              items={localMasonryItems}
+              scrollerRef={scrollerRef}
+              density={prefs.density}
+              customColumns={prefs.columns}
+              onColumnsChange={handleColumnsChange}
+              hasMore={localGallery.hasMore}
+              loadingMore={localGallery.loading || localGallery.loadingMore}
+              onEndReached={() => void localGallery.loadMore()}
+              scopeKey={`local|${localPage}|${localSort}|${localQuery}|${localScopeFolder}|${localInclude.map((t) => t.id).join(',')}|${localExclude.map((t) => t.id).join(',')}`}
+              paddingTop={hasFilterChips ? 10 : 58}
+              gutter={6}
+              insetX={12}
+              renderItem={(box) => (
+                <LocalPhotoCard
+                  photo={box.item.photo}
+                  selectMode={localSelectMode}
+                  selected={selectedIdSet.has(box.item.photo.id)}
+                  hoverMotionEnabled={!prefs.reduceMotion}
+                  onOpen={(photo, el) => openLocalPhotoInViewer(photo, el, false)}
+                  onToggleSelect={handleToggleSelectLocal}
+                  onContextMenu={(e, photo) => {
+                    e.preventDefault()
+                    const targets = selectedIdSet.has(photo.id) ? selectedPhotos : [photo]
+                    setContextMenu({ x: e.clientX, y: e.clientY, photos: targets })
+                  }}
+                />
+              )}
+            />
+          )
+        )}
+
+        {mode === 'local' && localPage === 'tags' && (
+          <LocalTagsWorkspace
+            query={localQuery}
+            scopeFolder={localScopeFolder}
+            include={localInclude}
+            exclude={localExclude}
+            refreshTick={localRefreshTick}
+            onToggleTag={toggleLocalTagFilter}
+            onNotify={(msg) => showToast(msg)}
+          />
+        )}
+
+        {mode === 'local' && localPage === 'folders' && (
+          <FoldersWorkspace
+            query={localQuery}
+            refreshTick={localRefreshTick}
+            onOpenFolder={enterLocalFolder}
+            onOpenSettingsImport={() => openSettings('library')}
+          />
+        )}
+
+        {/* ONLINE MODE VIEWS */}
+        {mode === 'online' && isOnlineGrid && (
+          onlineGallery.items.length === 0 && !onlineGallery.loading ? (
+            <div className="flex h-full min-h-[70vh] flex-col items-center justify-center gap-3 px-6 text-center">
+              <div className="glass-card flex size-14 items-center justify-center rounded-2xl text-slate-400">
+                <Globe className="size-6" />
+              </div>
+              <p className="max-w-md text-sm font-medium text-slate-700">
+                {onlineGallery.error
+                  ? onlineGallery.error
+                  : onlineTab === 'favorites'
+                    ? '暂无已归档的在线收藏作品'
+                    : '暂无在线作品，可尝试刷新或检查图源与网络设置'}
+              </p>
+              <div className="flex items-center gap-2">
+                <ButtonGlass variant="secondary" size="sm" onClick={bumpOnlineRefresh}>
+                  重试刷新
+                </ButtonGlass>
+                <ButtonGlass variant="ghost" size="sm" onClick={() => openSettings('network')}>
+                  检查账号与网络
+                </ButtonGlass>
+              </div>
+            </div>
+          ) : (
+            <VirtualMasonry
+              ref={masonryRef}
+              wallId="ol-wall"
+              items={onlineMasonryItems}
+              scrollerRef={scrollerRef}
+              density={prefs.density}
+              customColumns={prefs.columns}
+              onColumnsChange={handleColumnsChange}
+              hasMore={onlineGallery.hasMore}
+              loadingMore={onlineGallery.loading || onlineGallery.refreshing || onlineGallery.loadingMore}
+              onEndReached={() => void onlineGallery.loadMore()}
+              scopeKey={`online|${onlineGallery.feedScopeKey}`}
+              paddingTop={hasFilterChips ? 10 : 58}
+              gutter={6}
+              insetX={12}
+              renderItem={(box) => {
+                const w = box.item.work
+                const key = `${w.site}-${w.remote}`
+                return (
+                  <OnlineWorkCard
+                    work={w}
+                    hoverMotionEnabled={onlineGallery.cfg.hoverMotion !== false && !prefs.reduceMotion}
+                    downloading={onlineGallery.downloadingKeys.has(key)}
+                    onOpen={openOnlineWorkInViewer}
+                    onSave={(work) => void onlineGallery.saveWork(work)}
+                    onToggleFavorite={(work) => void onlineGallery.toggleFavoriteWork(work)}
+                  />
+                )
+              }}
+            />
+          )
+        )}
+
+        {mode === 'online' && onlineTab === 'tags' && (
+          <OnlineTagsWorkspace
+            query={onlineQuery}
+            siteFilter={onlineSiteFilter}
+            cfg={onlineGallery.cfg}
+            refreshTick={onlineRefreshTick}
+            onSelectTag={(tag) => toggleOnlineTagFilter(tag, 'include')}
+            onConfigUpdated={onlineGallery.setCfg}
+            onNotify={(msg) => showToast(msg)}
+          />
+        )}
+      </main>
+
+      {/* Overlay Floating Thin Scrollbar */}
+      <FloatingScrollbar
+        scrollerRef={scrollerRef}
+        contentVersion={`${mode}-${localPage}-${onlineTab}-${localGallery.items.length}-${onlineGallery.items.length}`}
+        hidden={viewerHidesChrome || settingsOpen}
+      />
+
+      {/* Unified Right-Side Expanding Search + Visual Tag Filter Drawer */}
+      <SearchTagDrawer
+        open={searchDrawerOpen && !viewer}
+        mode={mode}
+        query={mode === 'local' ? localQuery : onlineQuery}
+        scopeFolder={localScopeFolder}
+        include={mode === 'local' ? localInclude : onlineInclude}
+        exclude={mode === 'local' ? localExclude : onlineExclude}
+        onQueryChange={(q) => (mode === 'local' ? setLocalQuery(q) : setOnlineQuery(q))}
+        onToggleTag={(tag, fMode) =>
+          mode === 'local'
+            ? toggleLocalTagFilter(tag, fMode)
+            : toggleOnlineTagFilter(tag, fMode)
+        }
+        onFlipTag={(tag, isExc) =>
+          mode === 'local'
+            ? flipLocalTagFilter(tag, isExc)
+            : flipOnlineTagFilter(tag, isExc)
+        }
+        onRemoveTag={(id) =>
+          mode === 'local' ? removeLocalTagFilter(id) : removeOnlineTagFilter(id)
+        }
+        onClearAll={() => (mode === 'local' ? clearLocalFilters() : clearOnlineFilters())}
+        onClose={() => setSearchDrawerOpen(false)}
+      />
+
+      {/* Slim Bottom Navigation Large-Rounded-Rectangle + Independent Settings Block */}
+      <BottomDock
+        mode={mode}
+        onToggleMode={() => setMode(mode === 'local' ? 'online' : 'local')}
+        tabs={mode === 'local' ? LOCAL_TABS : ONLINE_TABS}
+        activeTab={mode === 'local' ? localPage : onlineTab}
+        onSelectTab={(id) => {
+          scrollerRef.current?.scrollTo({ top: 0 })
+          if (mode === 'local') setLocalPage(id as LocalPage)
+          else setOnlineTab(id as OnlineTab)
+        }}
+        onOpenSettings={() => openSettings()}
+        settingsActiveDot={backgroundBusy}
+        selectMode={mode === 'local' && localSelectMode}
+        selectedCount={localSelectedIds.length}
+        isTrashPage={localPage === 'trash'}
+        allSelectedFavorited={allSelectedFav}
+        onBatchFavorite={() => {
+          void localGallery.toggleFavorite(selectedPhotos)
+          setLocalSelectMode(false)
+        }}
+        onBatchTrashOrRestore={() => {
+          if (localPage === 'trash') {
+            void localGallery.restorePhotos(selectedPhotos)
+            setLocalSelectMode(false)
+          } else {
+            setConfirmTrash({ photos: selectedPhotos })
+          }
+        }}
+        hidden={viewerHidesChrome || settingsOpen}
+      />
+
+      {/* Right-Click Context Menu for Local Cards */}
+      <PhotoContextMenu
+        menu={contextMenu}
+        isTrash={localPage === 'trash'}
+        onClose={() => setContextMenu(null)}
+        onOpen={(photo) => openLocalPhotoInViewer(photo, null, false)}
+        onPlay={(photo) => openLocalPhotoInViewer(photo, null, true)}
+        onFavorite={(photos) => void localGallery.toggleFavorite(photos)}
+        onTrashOrRestore={(photos) => {
+          if (localPage === 'trash') void localGallery.restorePhotos(photos)
+          else setConfirmTrash({ photos })
+        }}
+        onSystemRecycle={(photo) => setConfirmTrash({ photos: [photo], system: true })}
+      />
+
+      {/* Rebuilt Photo Viewer (FLIP + Spring Swipe + Photo-Derived Aura + Auto-Fade Spine) */}
+      <PhotoViewer
+        onToggleFavorite={async (item) => {
+          if (item.mode === 'local' && item.localPhoto) {
+            await localGallery.toggleFavorite([item.localPhoto])
+            if (viewer) {
+              updateViewerItems(
+                viewer.items.map((x) =>
+                  x.key === item.key ? { ...x, favorite: !x.favorite } : x
+                )
+              )
+            }
+          } else if (item.mode === 'online' && item.onlineWork) {
+            await onlineGallery.toggleFavoriteWork(item.onlineWork)
+            if (viewer) {
+              updateViewerItems(
+                viewer.items.map((x) =>
+                  x.key === item.key
+                    ? { ...x, favorite: !x.favorite, saved: !x.favorite ? true : x.saved }
+                    : x
+                )
+              )
+            }
+          }
+        }}
+        onTrashOrRestore={async (item) => {
+          if (item.mode !== 'local' || !item.localPhoto) return
+          if (item.trashed) {
+            await localGallery.restorePhotos([item.localPhoto])
+          } else {
+            await localGallery.trashPhotos([item.localPhoto])
+          }
+          if (viewer) {
+            const next = viewer.items.filter((x) => x.key !== item.key)
+            if (next.length === 0) useAppStore.getState().closeViewer()
+            else updateViewerItems(next, Math.min(viewer.index, next.length - 1))
+          }
+        }}
+        onDownloadOnline={async (item, pages) => {
+          if (item.onlineWork) {
+            await onlineGallery.saveWork(item.onlineWork, pages)
+            if (viewer) {
+              updateViewerItems(
+                viewer.items.map((x) => (x.key === item.key ? { ...x, saved: true } : x))
+              )
+            }
+          }
+        }}
+        onFilterByTag={(tag, tagMode) => {
+          if (tagMode === 'local') toggleLocalTagFilter(tag, 'include')
+          else toggleOnlineTagFilter(tag, 'include')
+        }}
+        onOpenArtist={(artistId, artistName) => enterOnlineArtist(artistId, artistName)}
+        onLocalPhotoUpdated={(updated) => localGallery.updateLocalPhotoInList(updated)}
+        onScrollWallToKey={(key, opts) =>
+          masonryRef.current?.scrollToKey(key, opts) ?? false
+        }
+      />
+
+      {/* 8-Tab Frosted Glass Settings Modal */}
+      <SettingsModal
+        onlineCfg={onlineGallery.cfg}
+        onOnlineCfgChange={onlineGallery.setCfg}
+      />
+
+      {/* First-Time Online Browsing Consent Modal */}
+      <ModalGlassRoot
+        open={mode === 'online' && onlineGallery.needsConsent}
+        onOpenChange={(open) => {
+          if (!open) setMode('local')
+        }}
+      >
+        <ModalGlassContent showCloseButton={false} className="w-[min(440px,calc(100vw-32px))] p-5">
+          <ModalGlassTitle className="text-base font-semibold text-slate-900">
+            启用在线图库浏览？
+          </ModalGlassTitle>
+          <ModalGlassDescription className="mt-2 space-y-2 text-xs leading-relaxed text-slate-600">
+            <p>
+              在线模式将直连或通过代理访问 Pixiv、Danbooru、Yande.re 与 Safebooru 获取作品与缩略图；保存的作品会归档到您指定的 imTageOL 目录。
+            </p>
+            <p className="text-slate-500">
+              不会上传任何本地图片文件或本机路径；登录 Pixiv 后，收藏操作可能与账号同步。
+            </p>
+          </ModalGlassDescription>
+          <div className="mt-5 flex justify-end gap-2">
+            <ButtonGlass variant="ghost" size="sm" onClick={() => setMode('local')}>
+              返回本地
+            </ButtonGlass>
+            <ButtonGlass variant="default" size="sm" onClick={() => void onlineGallery.confirmConsent()}>
+              确认并进入在线图库
+            </ButtonGlass>
+          </div>
+        </ModalGlassContent>
+      </ModalGlassRoot>
+
+      {/* Trash / System Recycle Confirm Modal */}
+      <ConfirmDialogGlass
+        open={Boolean(confirmTrash)}
+        title={confirmTrash?.system ? '移至 Windows 回收站？' : '移入应用回收站？'}
+        description={
+          confirmTrash?.system
+            ? `原文件「${confirmTrash.photos[0]?.title}」将从硬盘原文件夹移至系统回收站。`
+            : confirmTrash && confirmTrash.photos.length > 1
+              ? `确定将选中的 ${confirmTrash.photos.length} 张照片移入应用回收站吗？硬盘原图保留，可随时恢复。`
+              : `确定将「${confirmTrash?.photos[0]?.title || ''}」移入应用回收站吗？硬盘原图保留，可随时恢复。`
+        }
+        confirmLabel={confirmTrash?.system ? '移动原文件' : '移入回收站'}
+        onCancel={() => setConfirmTrash(null)}
+        onConfirm={() => {
+          if (!confirmTrash) return
+          const target = confirmTrash
+          setConfirmTrash(null)
+          if (target.system && target.photos[0]) {
+            void localGallery.systemRecyclePhoto(target.photos[0])
+          } else {
+            void localGallery.trashPhotos(target.photos)
+            setLocalSelectMode(false)
+          }
+        }}
+      />
+
+      {/* Transient Density HUD & Bottom Toast with Undo */}
+      <DensityHud columns={densityHudCols} />
+      <ToastBanner toast={toast} onDismiss={dismissToast} />
+    </div>
+  )
+}

@@ -1,0 +1,112 @@
+import { useEffect, useState } from 'react'
+import { FolderOpen } from 'lucide-react'
+import { fetchLocalFolders, previewUrl } from '@/lib/api/local'
+import type { FolderItem } from '@/lib/api/types'
+import { fmtNum, fmtPath } from '@/lib/utils'
+
+export interface FoldersWorkspaceProps {
+  query: string
+  refreshTick: number
+  onOpenFolder: (folderId: string, folderName: string) => void
+  onOpenSettingsImport: () => void
+}
+
+export function FoldersWorkspace({
+  query,
+  refreshTick,
+  onOpenFolder,
+  onOpenSettingsImport,
+}: FoldersWorkspaceProps) {
+  const [items, setItems] = useState<FolderItem[]>([])
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    const ac = new AbortController()
+    setLoading(true)
+    fetchLocalFolders({ q: query.trim() || undefined }, ac.signal)
+      .then((res) => {
+        if (!ac.signal.aborted) setItems(res.items || [])
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) setItems([])
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setLoading(false)
+      })
+    return () => ac.abort()
+  }, [query, refreshTick])
+
+  return (
+    <div className="mx-auto max-w-[1440px] px-4 pt-[64px] pb-[82px]">
+      {loading && items.length === 0 ? (
+        <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+          {Array.from({ length: 10 }).map((_, i) => (
+            <div key={i} className="h-[196px] animate-pulse rounded-2xl bg-slate-900/[0.06]" />
+          ))}
+        </div>
+      ) : items.length === 0 ? (
+        <div className="glass-card flex h-64 flex-col items-center justify-center gap-2.5 rounded-2xl text-slate-500">
+          <FolderOpen className="size-8 text-slate-400" />
+          <p className="text-sm font-medium text-slate-800">
+            {query.trim() ? '没有匹配的文件夹' : '还没有导入任何照片文件夹'}
+          </p>
+          {!query.trim() && (
+            <button
+              type="button"
+              onClick={onOpenSettingsImport}
+              className="mt-1 rounded-xl bg-slate-900 px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800"
+            >
+              前往导入文件夹
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+          {items.map((folder) => (
+            <button
+              key={folder.id}
+              type="button"
+              onClick={() => onOpenFolder(folder.id, folder.name)}
+              className="glass-card group flex flex-col overflow-hidden rounded-2xl text-left transition-all duration-200 hover:border-slate-900/[0.16] hover:bg-white/90 hover:shadow-md"
+            >
+              <div className="relative aspect-[16/10] w-full overflow-hidden bg-slate-900/[0.05]">
+                {folder.coverId ? (
+                  <img
+                    src={previewUrl(folder.coverId, folder.thumbnailVersion)}
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    draggable={false}
+                    className="size-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.045]"
+                  />
+                ) : (
+                  <div className="flex size-full items-center justify-center text-slate-400">
+                    <FolderOpen className="size-8" />
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-col gap-0.5 px-3 py-2.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="truncate text-xs font-semibold text-slate-900" title={folder.name}>
+                    {folder.name}
+                  </span>
+                  <span className="shrink-0 text-[11px] tabular-nums text-slate-500">
+                    {fmtNum(folder.count)} 张
+                  </span>
+                </div>
+                {(folder.path || folder.fullPath) && (
+                  <span
+                    className="truncate font-mono text-[10px] text-slate-400"
+                    title={fmtPath(folder.fullPath || folder.path)}
+                  >
+                    {fmtPath(folder.path || folder.fullPath)}
+                  </span>
+                )}
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}

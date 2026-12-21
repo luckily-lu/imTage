@@ -1,0 +1,97 @@
+import * as React from 'react'
+import * as DialogPrimitive from '@radix-ui/react-dialog'
+import { X } from 'lucide-react'
+import { cn } from '@/lib/utils'
+import { ButtonGlass } from './ButtonGlass'
+
+export const ModalGlassRoot = DialogPrimitive.Root
+export const ModalGlassTrigger = DialogPrimitive.Trigger
+export const ModalGlassClose = DialogPrimitive.Close
+export const ModalGlassTitle = DialogPrimitive.Title
+export const ModalGlassDescription = DialogPrimitive.Description
+
+export const ModalGlassContent = React.forwardRef<
+  React.ComponentRef<typeof DialogPrimitive.Content>,
+  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
+    showCloseButton?: boolean
+    overlayClassName?: string
+  }
+>(({ className, overlayClassName, showCloseButton = true, children, ...props }, ref) => (
+  <DialogPrimitive.Portal>
+    <DialogPrimitive.Overlay
+      className={cn(
+        'fixed inset-0 z-50 bg-slate-950/28 backdrop-blur-[16px] backdrop-saturate-75 transition-opacity duration-200',
+        overlayClassName
+      )}
+    />
+    <DialogPrimitive.Content
+      ref={ref}
+      className={cn(
+        'fixed top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2',
+        'glass-modal rounded-2xl text-slate-900 outline-none',
+        className
+      )}
+      {...props}
+    >
+      {children}
+      {showCloseButton && (
+        <DialogPrimitive.Close
+          aria-label="关闭"
+          className={cn(
+            'absolute top-3.5 right-3.5 flex size-8 items-center justify-center rounded-lg',
+            'bg-slate-900/[0.06] text-slate-600 border border-slate-900/[0.09]',
+            'transition-colors duration-150 hover:bg-slate-900/[0.12] hover:text-slate-950'
+          )}
+        >
+          <X className="size-4" />
+        </DialogPrimitive.Close>
+      )}
+    </DialogPrimitive.Content>
+  </DialogPrimitive.Portal>
+))
+ModalGlassContent.displayName = 'ModalGlassContent'
+
+export interface ConfirmDialogGlassProps {
+  open: boolean
+  title: string
+  description: string
+  confirmLabel?: string
+  cancelLabel?: string
+  destructive?: boolean
+  onConfirm: () => void
+  onCancel: () => void
+}
+
+export function ConfirmDialogGlass({
+  open,
+  title,
+  description,
+  confirmLabel = '确认',
+  cancelLabel = '取消',
+  destructive = true,
+  onConfirm,
+  onCancel,
+}: ConfirmDialogGlassProps) {
+  return (
+    <ModalGlassRoot open={open} onOpenChange={(next) => !next && onCancel()}>
+      <ModalGlassContent showCloseButton={false} className="w-[min(420px,calc(100vw-32px))] p-5">
+        <ModalGlassTitle className="text-base font-semibold text-slate-900">{title}</ModalGlassTitle>
+        <ModalGlassDescription className="mt-2 text-xs leading-relaxed text-slate-600">
+          {description}
+        </ModalGlassDescription>
+        <div className="mt-5 flex justify-end gap-2">
+          <ButtonGlass variant="ghost" size="sm" onClick={onCancel}>
+            {cancelLabel}
+          </ButtonGlass>
+          <ButtonGlass
+            variant={destructive ? 'destructive' : 'default'}
+            size="sm"
+            onClick={onConfirm}
+          >
+            {confirmLabel}
+          </ButtonGlass>
+        </div>
+      </ModalGlassContent>
+    </ModalGlassRoot>
+  )
+}

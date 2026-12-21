@@ -494,11 +494,11 @@ impl Desktop {
         let trace = self.trace.clone();
         let mut builder = WebViewBuilder::new_with_web_context(&mut context);
         if trace.path.is_some() {
-            builder = builder.with_initialization_script(include_str!("../web/assets/startup-trace.js"));
+            builder = builder.with_initialization_script(include_str!("../../web/public/startup-trace.js"));
         }
         let view = builder
             .with_url(START)
-            .with_background_color((255, 255, 255, 255))
+            .with_background_color((245, 246, 249, 255))
             .with_bounds(wry::Rect {
                 position: PhysicalPosition::new(0, 0).into(),
                 size: window.inner_size().into(),

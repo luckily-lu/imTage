@@ -1,0 +1,341 @@
+import * as React from 'react'
+import { m } from 'motion/react'
+import {
+  ArrowLeft,
+  ChevronDown,
+  Copy,
+  Minus,
+  MoreHorizontal,
+  Search,
+  Square,
+  X,
+} from 'lucide-react'
+import {
+  DropdownMenuGlass,
+  DropdownMenuGlassContent,
+  DropdownMenuGlassItem,
+  DropdownMenuGlassTrigger,
+  TooltipGlass,
+} from '@/components/glass'
+import { LinearBlur } from './LinearBlur'
+import { desktopWindow } from '@/lib/ipc'
+import { useWindowControlsCapsuleDrag, useWindowDragHandlers } from '@/lib/hooks/useWindowDrag'
+import { useWindowState } from '@/lib/hooks/useWindowState'
+import { Spring } from '@/lib/spring'
+import { cn } from '@/lib/utils'
+
+export interface SortOption {
+  value: string
+  label: string
+  shortcut?: string
+}
+
+export interface TopBarProps {
+  title: string
+  countText?: string
+  showBack?: boolean
+  onBack?: () => void
+  sortValue?: string
+  sortLabel?: string
+  sortOptions?: SortOption[]
+  onSortChange?: (value: string) => void
+  searchOpen: boolean
+  hasActiveFilter: boolean
+  onToggleSearch: () => void
+  moreMenuContent: React.ReactNode
+  moreBadgeTone?: 'none' | 'warn' | 'danger'
+  selectMode?: boolean
+  selectedCount?: number
+  onSelectAll?: () => void
+  onCancelSelection?: () => void
+  hidden?: boolean
+}
+
+export function TopBar({
+  title,
+  countText,
+  showBack,
+  onBack,
+  sortValue,
+  sortLabel,
+  sortOptions,
+  onSortChange,
+  searchOpen,
+  hasActiveFilter,
+  onToggleSearch,
+  moreMenuContent,
+  moreBadgeTone = 'none',
+  selectMode = false,
+  selectedCount = 0,
+  onSelectAll,
+  onCancelSelection,
+  hidden = false,
+}: TopBarProps) {
+  const dragHandlers = useWindowDragHandlers()
+  const winControlsDrag = useWindowControlsCapsuleDrag()
+  const { maximized, fullscreen } = useWindowState()
+  const [handleHovered, setHandleHovered] = React.useState(false)
+  const [handlePressed, setHandlePressed] = React.useState(false)
+
+  return (
+    <header
+      data-topbar-root="true"
+      className={cn(
+        'fixed top-0 right-0 left-0 z-30 transition-opacity duration-220 ease-out',
+        hidden && 'pointer-events-none opacity-0'
+      )}
+    >
+      {/* Balanced Neutral Optical Progressive Blur (keeps top text/controls crisp over any art without milky fog) */}
+      <LinearBlur
+        className="pointer-events-none absolute inset-x-0 top-0 z-[-1] h-[60px]"
+        tint="rgb(245 246 249 / 0.36)"
+        steps={8}
+        strength={68}
+        side="top"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 z-[-1] h-[56px] bg-gradient-to-b from-[#f5f6f9]/44 via-[#f5f6f9]/18 to-transparent"
+      />
+
+      <div
+        className="relative flex h-[50px] items-center justify-between gap-3 px-3.5"
+        {...dragHandlers}
+      >
+        {/* Left: App Icon + optional Back + Title + Count + Sort (unified 34px optical baseline) */}
+        <div className="flex min-w-0 items-center gap-2">
+          <img
+            src="/assets/app-icon.png"
+            alt="imTage"
+            draggable={false}
+            className="size-[30px] shrink-0 rounded-[9px] object-cover shadow-[0_2px_8px_rgba(15,23,42,0.14)] ring-1 ring-slate-900/[0.08]"
+          />
+
+          {showBack && onBack && (
+            <TooltipGlass content="返回上一级">
+              <button
+                type="button"
+                aria-label="返回上一级"
+                onClick={onBack}
+                className="glass-topbar flex size-[34px] shrink-0 items-center justify-center rounded-[11px] text-slate-900 transition-colors duration-150 hover:bg-white/40 hover:text-slate-950"
+              >
+                <ArrowLeft className="size-4" />
+              </button>
+            </TooltipGlass>
+          )}
+
+          <div className="flex min-w-0 items-baseline gap-2">
+            <h1 className="truncate text-[15px] font-semibold tracking-tight text-slate-950 [text-shadow:0_1px_12px_rgba(245,246,249,0.9)]">
+              {selectMode ? `已选择 ${selectedCount} 项` : title}
+            </h1>
+            {!selectMode && countText && (
+              <span className="shrink-0 text-xs font-semibold tabular-nums text-slate-700 [text-shadow:0_1px_10px_rgba(245,246,249,0.9)]">
+                {countText}
+              </span>
+            )}
+          </div>
+
+          {!selectMode && sortOptions && sortOptions.length > 0 && sortLabel && onSortChange && (
+            <DropdownMenuGlass>
+              <DropdownMenuGlassTrigger asChild>
+                <button
+                  type="button"
+                  className={cn(
+                    'glass-topbar ml-0.5 flex h-[34px] shrink-0 items-center gap-1 rounded-[11px] px-2.5 text-xs font-medium',
+                    'text-slate-900 transition-colors duration-150 hover:bg-white/40 hover:text-slate-950'
+                  )}
+                >
+                  <span>{sortLabel}</span>
+                  <ChevronDown className="size-3.5 text-slate-700" />
+                </button>
+              </DropdownMenuGlassTrigger>
+              <DropdownMenuGlassContent align="start">
+                {sortOptions.map((opt) => (
+                  <DropdownMenuGlassItem
+                    key={opt.value}
+                    checked={opt.value === sortValue}
+                    shortcut={opt.shortcut}
+                    onSelect={() => onSortChange(opt.value)}
+                  >
+                    {opt.label}
+                  </DropdownMenuGlassItem>
+                ))}
+              </DropdownMenuGlassContent>
+            </DropdownMenuGlass>
+          )}
+        </div>
+
+        {/* Center: Interactive Window Drag Handle (shifted up 8px, +12px each side = 64px idle, spring hover/drag feedback) */}
+        {!fullscreen && (
+          <div
+            aria-label="拖动移动窗口"
+            role="presentation"
+            onPointerEnter={() => setHandleHovered(true)}
+            onPointerLeave={() => {
+              setHandleHovered(false)
+              setHandlePressed(false)
+            }}
+            onPointerDown={(e) => {
+              setHandlePressed(true)
+              dragHandlers.onPointerDown(e)
+            }}
+            onPointerUp={() => setHandlePressed(false)}
+            onPointerCancel={() => setHandlePressed(false)}
+            onDoubleClick={dragHandlers.onDoubleClick}
+            onContextMenu={dragHandlers.onContextMenu}
+            className="absolute top-[6px] left-1/2 z-10 flex h-5 w-28 -translate-x-1/2 cursor-grab items-center justify-center active:cursor-grabbing"
+          >
+            <m.span
+              animate={{
+                width: handlePressed ? 86 : handleHovered ? 78 : 64,
+                height: handlePressed ? 5 : handleHovered ? 4.5 : 4,
+                backgroundColor: handlePressed
+                  ? 'rgba(15, 23, 42, 0.72)'
+                  : handleHovered
+                    ? 'rgba(15, 23, 42, 0.48)'
+                    : 'rgba(15, 23, 42, 0.26)',
+                boxShadow: handlePressed
+                  ? '0 2px 10px rgba(15, 23, 42, 0.22)'
+                  : handleHovered
+                    ? '0 2px 8px rgba(15, 23, 42, 0.14)'
+                    : '0 1px 3px rgba(15, 23, 42, 0.08)',
+              }}
+              transition={Spring.presets.snappy}
+              className="block rounded-full"
+            />
+          </div>
+        )}
+
+        {/* Right: Dual Concentric Optical Frosted Glass Segments (9/10 Transparent)
+            Exact concentric math:
+            Outer: h-[34px] + 1px border + p-[3px] -> inner exact height = 26px
+            Inner: size-[26px], r_outer (11px) - inset (4px) = r_inner (7px) -> 0.0px overflow! */}
+        <div className="flex shrink-0 items-center gap-2">
+          {/* Segment 1: Actions (Search + More) or Batch Select Controls */}
+          <div
+            data-topbar-segment="actions"
+            className="glass-topbar flex h-[34px] items-center gap-[2px] rounded-[11px] p-[3px]"
+          >
+            {selectMode ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onSelectAll}
+                  className="flex h-[26px] items-center rounded-[7px] px-2.5 text-xs font-medium text-slate-900 transition-colors hover:bg-slate-900/[0.10] hover:text-slate-950"
+                >
+                  全选
+                </button>
+                <button
+                  type="button"
+                  onClick={onCancelSelection}
+                  className="flex h-[26px] items-center rounded-[7px] bg-slate-900/90 px-2.5 text-xs font-medium text-white transition-colors hover:bg-slate-900"
+                >
+                  完成
+                </button>
+              </>
+            ) : (
+              <>
+                <TooltipGlass content="搜索与标签筛选" shortcut="Ctrl+F">
+                  <button
+                    type="button"
+                    aria-label="搜索与标签筛选"
+                    aria-expanded={searchOpen}
+                    onClick={onToggleSearch}
+                    className={cn(
+                      'relative flex size-[26px] shrink-0 items-center justify-center rounded-[7px] transition-colors duration-150',
+                      searchOpen
+                        ? 'bg-slate-900/[0.14] text-slate-950'
+                        : 'text-slate-900 hover:bg-slate-900/[0.10] hover:text-slate-950'
+                    )}
+                  >
+                    <Search className="size-[14px]" />
+                    {hasActiveFilter && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-[3px] right-[3px] size-1.5 rounded-full bg-sky-600 ring-1 ring-white/80"
+                      />
+                    )}
+                  </button>
+                </TooltipGlass>
+
+                <DropdownMenuGlass>
+                  <TooltipGlass content="更多浏览选项">
+                    <DropdownMenuGlassTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label="更多浏览选项"
+                        className="relative flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-900 transition-colors duration-150 hover:bg-slate-900/[0.10] hover:text-slate-950 data-[state=open]:bg-slate-900/[0.14] data-[state=open]:text-slate-950"
+                      >
+                        <MoreHorizontal className="size-[15px]" />
+                        {moreBadgeTone !== 'none' && (
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              'absolute top-[3px] right-[3px] size-1.5 rounded-full ring-1 ring-white/80',
+                              moreBadgeTone === 'danger' ? 'bg-rose-500' : 'bg-amber-500'
+                            )}
+                          />
+                        )}
+                      </button>
+                    </DropdownMenuGlassTrigger>
+                  </TooltipGlass>
+                  <DropdownMenuGlassContent align="end" className="min-w-[204px]">
+                    {moreMenuContent}
+                  </DropdownMenuGlassContent>
+                </DropdownMenuGlass>
+              </>
+            )}
+          </div>
+
+          {/* Segment 2: Window Controls (Concentric 34px outer / 26px inner, symmetric 3px inset) */}
+          {!fullscreen && (
+            <div
+              role="group"
+              data-topbar-segment="window"
+              aria-label="窗口控制（可按住拖动窗口）"
+              className="glass-topbar flex h-[34px] items-center gap-[2px] rounded-[11px] p-[3px]"
+              {...winControlsDrag}
+            >
+              <TooltipGlass content="最小化">
+                <button
+                  type="button"
+                  aria-label="最小化"
+                  onClick={() => desktopWindow.minimize()}
+                  className="flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-900 transition-colors duration-150 hover:bg-slate-900/[0.10] hover:text-slate-950"
+                >
+                  <Minus className="size-[13px]" />
+                </button>
+              </TooltipGlass>
+
+              <TooltipGlass content={maximized ? '还原' : '最大化'}>
+                <button
+                  type="button"
+                  aria-label={maximized ? '还原' : '最大化'}
+                  onClick={() => desktopWindow.toggleMaximize()}
+                  className="flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-900 transition-colors duration-150 hover:bg-slate-900/[0.10] hover:text-slate-950"
+                >
+                  {maximized ? (
+                    <Copy className="size-[12px]" />
+                  ) : (
+                    <Square className="size-[11.5px]" />
+                  )}
+                </button>
+              </TooltipGlass>
+
+              <TooltipGlass content="关闭">
+                <button
+                  type="button"
+                  aria-label="关闭"
+                  onClick={() => desktopWindow.close()}
+                  className="group/close flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-900 transition-colors duration-150 hover:bg-rose-500/85 hover:text-white"
+                >
+                  <X className="size-[13.5px]" />
+                </button>
+              </TooltipGlass>
+            </div>
+          )}
+        </div>
+      </div>
+    </header>
+  )
+}

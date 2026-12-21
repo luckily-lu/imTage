@@ -1,0 +1,755 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { originalUrl, previewUrl, thumbUrl } from '@/lib/api/local'
+import {
+  getWorkPageCount,
+  ONLINE_SITES,
+  onlineApi,
+  resolveOnlineWorkDetail,
+} from '@/lib/api/online'
+import type { OnlineConfig, OnlineSite, OnlineWork } from '@/lib/api/types'
+import { normTagKey, randomKey } from '@/lib/utils'
+import { useAppStore } from '@/store/appStore'
+
+const ALL_SITES: OnlineSite[] = ['pixiv', 'danbooru', 'yandere', 'safebooru']
+const ONLINE_FEED_LIMIT = 30
+
+interface SiteFeedBucket {
+  site: OnlineSite
+  page: number
+  cursor: string | number | null
+  done: boolean
+  error?: string
+}
+
+interface BatchBucket {
+  site: OnlineSite
+  items: OnlineWork[]
+}
+
+function workUid(w: { site: string; remote: string }): string {
+  return `${w.site}-${w.remote}`
+}
+
+function workTimestamp(w: OnlineWork): number {
+  if (typeof w.time === 'number') return w.time
+  if (typeof w.createdAt === 'number') return w.createdAt
+  return Date.parse(String(w.createdAt || '')) || 0
+}
+
+function workScore(w: OnlineWork): number {
+  return w.recScore ?? w.popularity ?? w.score ?? 0
+}
+
+/**
+ * Merges ONLY a single newly-fetched batch across active sites.
+ * Never re-sorts already displayed items on the wall.
+ */
+export function mergeFeedBatch(batches: BatchBucket[], mode: string): OnlineWork[] {
+  const seen = new Set<string>()
+  const out: OnlineWork[] = []
+
+  if (mode === 'discover') {
+    const nonEmpty = batches
+      .map((b) => ({
+        site: b.site,
+        list: [...b.items].sort((a, c) => workScore(c) - workScore(a)),
+        idx: 0,
+      }))
+      .filter((h) => h.list.length > 0)
+
+    let lastSite = ''
+    let runLen = 0
+    while (true) {
+      let best: (typeof nonEmpty)[number] | null = null
+      let bestScore = -Infinity
+      for (const h of nonEmpty) {
+        while (h.idx < h.list.length && seen.has(workUid(h.list[h.idx]))) {
+          h.idx += 1
+        }
+        if (h.idx >= h.list.length) continue
+        const w = h.list[h.idx]
+        const penalty = h.site === lastSite && runLen >= 2 ? 1e9 : 0
+        const sc = workScore(w) - penalty
+        if (sc > bestScore) {
+          bestScore = sc
+          best = h
+        }
+      }
+      if (!best) break
+      const w = best.list[best.idx++]
+      const k = workUid(w)
+      if (!seen.has(k)) {
+        seen.add(k)
+        out.push(w)
+        if (best.site === lastSite) runLen += 1
+        else {
+          lastSite = best.site
+          runLen = 1
+        }
+      }
+    }
+    return out
+  }
+
+  if (mode === 'latest') {
+    const flat = batches.flatMap((b) => b.items)
+    flat.sort((a, b) => workTimestamp(b) - workTimestamp(a))
+    for (const w of flat) {
+      const k = workUid(w)
+      if (!seen.has(k)) {
+        seen.add(k)
+        out.push(w)
+      }
+    }
+    return out
+  }
+
+  // Interleave for rank / search within this newly fetched batch
+  const maxLen = Math.max(0, ...batches.map((b) => b.items.length))
+  for (let i = 0; i < maxLen; i++) {
+    for (const b of batches) {
+      const w = b.items[i]
+      if (!w) continue
+      const k = workUid(w)
+      if (!seen.has(k)) {
+        seen.add(k)
+        out.push(w)
+      }
+    }
+  }
+  return out
+}
+
+function stableConfigKey(c: OnlineConfig): string {
+  return JSON.stringify(c)
+}
+
+function mergeRefreshedItem(existing: OnlineWork, incoming: OnlineWork): OnlineWork {
+  return {
+    ...existing,
+    ...incoming,
+    // Keep richer metadata & local status intact
+    tags: incoming.tags?.length ? incoming.tags : existing.tags,
+    siteTags: incoming.siteTags?.length ? incoming.siteTags : existing.siteTags,
+    pages: incoming.pages?.length ? incoming.pages : existing.pages,
+    gore: Boolean(existing.gore || incoming.gore),
+    ai: Boolean(existing.ai || incoming.ai),
+    saved: incoming.saved ?? existing.saved,
+    favorite: incoming.favorite ?? existing.favorite,
+    partialFavorite: incoming.partialFavorite ?? existing.partialFavorite,
+    savedPages: incoming.savedPages ?? existing.savedPages,
+    localWorkId: incoming.localWorkId ?? existing.localWorkId,
+    localPhotoId: incoming.localPhotoId ?? existing.localPhotoId,
+  }
+}
+
+export function useOnlineGallery(enabled: boolean) {
+  const onlineTab = useAppStore((s) => s.onlineTab)
+  const onlinePeriod = useAppStore((s) => s.onlinePeriod)
+  const onlineQuery = useAppStore((s) => s.onlineQuery)
+  const onlineSiteFilter = useAppStore((s) => s.onlineSiteFilter)
+  const onlineArtistId = useAppStore((s) => s.onlineArtistId)
+  const onlineInclude = useAppStore((s) => s.onlineInclude)
+  const onlineExclude = useAppStore((s) => s.onlineExclude)
+  const onlineRefreshTick = useAppStore((s) => s.onlineRefreshTick)
+  const showToast = useAppStore((s) => s.showToast)
+
+  const [cfg, setCfgRaw] = useState<OnlineConfig>({})
+  const [started, setStarted] = useState(false)
+  const [needsConsent, setNeedsConsent] = useState(false)
+  const [items, setItems] = useState<OnlineWork[]>([])
+  const [loading, setLoading] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [hasMore, setHasMore] = useState(false)
+  const [error, setError] = useState('')
+  const [downloadingKeys, setDownloadingKeys] = useState<Set<string>>(new Set())
+
+  const bucketsRef = useRef<SiteFeedBucket[]>([])
+  const seedRef = useRef(randomKey())
+  const loadingMoreRef = useRef(false)
+  const itemsRef = useRef<OnlineWork[]>([])
+  const lastScopeKeyRef = useRef('')
+  const lastRefreshTickRef = useRef(onlineRefreshTick)
+  const emptyMoreStreakRef = useRef(0)
+  itemsRef.current = items
+
+  // Structural equality guard so periodic polling in SettingsModal never triggers spurious reloads
+  const setCfg = useCallback(
+    (next: OnlineConfig | ((prev: OnlineConfig) => OnlineConfig)) => {
+      setCfgRaw((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next
+        if (stableConfigKey(prev) === stableConfigKey(resolved)) return prev
+        return resolved
+      })
+    },
+    []
+  )
+
+  // Read initial config silently
+  useEffect(() => {
+    onlineApi
+      .getConfig()
+      .then((c) => setCfg(c))
+      .catch(() => {})
+  }, [])
+
+  // Start online session when entering online mode
+  useEffect(() => {
+    if (!enabled) return
+    if (started) return
+    onlineApi
+      .getConfig()
+      .then(async (c) => {
+        setCfg(c)
+        if (!c.consent) {
+          setNeedsConsent(true)
+          return
+        }
+        const activeCfg = await onlineApi.startSession(true)
+        setCfg(activeCfg)
+        setStarted(true)
+        setNeedsConsent(false)
+      })
+      .catch((err) => {
+        setError((err as Error).message || '无法启动在线引擎')
+      })
+  }, [enabled, started])
+
+  const confirmConsent = useCallback(async () => {
+    try {
+      const next = await onlineApi.startSession(true)
+      setCfg(next)
+      setStarted(true)
+      setNeedsConsent(false)
+    } catch (err) {
+      showToast((err as Error).message || '无法启用在线模式')
+    }
+  }, [showToast])
+
+  // Compose effective online query string: when tags are selected, free-text query is ignored
+  const effectiveQuery = useMemo(() => {
+    const parts: string[] = []
+    const hasSelectedTags = onlineInclude.length > 0 || onlineExclude.length > 0
+    if (!hasSelectedTags && onlineQuery.trim()) parts.push(onlineQuery.trim())
+    for (const inc of onlineInclude) parts.push(inc.raw || inc.id || inc.name)
+    for (const exc of onlineExclude) parts.push(`-${exc.raw || exc.id || exc.name}`)
+    return parts.join(' ').trim()
+  }, [onlineQuery, onlineInclude, onlineExclude])
+
+  const disabledKey = useMemo(
+    () => [...(cfg.disabled || [])].sort().join(','),
+    [cfg.disabled]
+  )
+
+  const activeSites = useMemo(() => {
+    const disabled = new Set(disabledKey ? disabledKey.split(',') : [])
+    let list = ALL_SITES.filter((s) => !disabled.has(s))
+    if (onlineSiteFilter && list.includes(onlineSiteFilter as OnlineSite)) {
+      list = [onlineSiteFilter as OnlineSite]
+    }
+    if (onlineTab === 'rank') {
+      list = list.filter((s) => s !== 'safebooru')
+    }
+    if (onlineArtistId > 0) {
+      list = list.filter((s) => s === 'pixiv')
+    }
+    return list
+  }, [disabledKey, onlineSiteFilter, onlineTab, onlineArtistId])
+
+  const activeSitesKey = activeSites.join(',')
+
+  const excludedKey = useMemo(
+    () =>
+      [...(cfg.excludedTags || [])]
+        .map(normTagKey)
+        .filter(Boolean)
+        .sort()
+        .join('\0'),
+    [cfg.excludedTags]
+  )
+
+  const excludedSet = useMemo(() => {
+    return new Set(excludedKey ? excludedKey.split('\0') : [])
+  }, [excludedKey])
+
+  const ratingsFilterKey = useMemo(
+    () =>
+      Array.isArray(cfg.ratings) && cfg.ratings.length > 0
+        ? [...cfg.ratings].sort().join(',')
+        : cfg.rating || '',
+    [cfg.ratings, cfg.rating]
+  )
+
+  const feedScopeKey = useMemo(
+    () =>
+      [
+        onlineTab,
+        onlineTab === 'rank' ? onlinePeriod : '',
+        effectiveQuery,
+        onlineSiteFilter,
+        onlineArtistId,
+        activeSitesKey,
+        ratingsFilterKey,
+        cfg.ai || '',
+        cfg.thumbQuality || '',
+        cfg.route || '',
+        cfg.pixiv ? '1' : '0',
+        excludedKey,
+      ].join('|'),
+    [
+      onlineTab,
+      onlinePeriod,
+      effectiveQuery,
+      onlineSiteFilter,
+      onlineArtistId,
+      activeSitesKey,
+      ratingsFilterKey,
+      cfg.ai,
+      cfg.thumbQuality,
+      cfg.route,
+      cfg.pixiv,
+      excludedKey,
+    ]
+  )
+
+  const filterExcluded = useCallback(
+    (list: OnlineWork[]) => {
+      if (excludedSet.size === 0) return list
+      return list.filter((w) => {
+        const tags = w.tags || []
+        return !tags.some((t) => {
+          const raw = typeof t === 'string' ? t : t.raw || t.id || t.name || ''
+          return excludedSet.has(normTagKey(raw))
+        })
+      })
+    },
+    [excludedSet]
+  )
+
+  const overlayLocalStatus = useCallback(async (works: OnlineWork[]): Promise<OnlineWork[]> => {
+    if (works.length === 0) return works
+    try {
+      const map = new Map<string, Awaited<ReturnType<typeof onlineApi.localArtworkStatus>>[number]>()
+      for (let start = 0; start < works.length; start += 200) {
+        const slice = works.slice(start, start + 200)
+        const list = await onlineApi.localArtworkStatus(
+          slice.map((w) => ({ site: w.site, remote: w.remote }))
+        )
+        if (!Array.isArray(list)) continue
+        slice.forEach((w, idx) => {
+          if (list[idx]) map.set(workUid(w), list[idx])
+        })
+      }
+      if (map.size === 0) return works
+      return works.map((w) => {
+        const st = map.get(workUid(w))
+        if (!st) return w
+        const savedPages = Array.isArray(st.saved) ? st.saved : []
+        return {
+          ...w,
+          saved: savedPages.length > 0,
+          favorite: Boolean(st.favorite),
+          partialFavorite: Boolean(st.partialFavorite),
+          savedPages,
+          localWorkId: st.workId,
+          localPhotoId: st.id,
+        }
+      })
+    } catch {
+      return works
+    }
+  }, [])
+
+  // Fetch initial feed, scope change, or background manual refresh
+  useEffect(() => {
+    if (!enabled || !started || onlineTab === 'tags') return
+    const ac = new AbortController()
+    const isManualRefresh =
+      lastScopeKeyRef.current === feedScopeKey &&
+      lastRefreshTickRef.current !== onlineRefreshTick &&
+      itemsRef.current.length > 0
+    const isSameScope = lastScopeKeyRef.current === feedScopeKey && itemsRef.current.length > 0
+    lastScopeKeyRef.current = feedScopeKey
+    lastRefreshTickRef.current = onlineRefreshTick
+    emptyMoreStreakRef.current = 0
+
+    if (isSameScope && !isManualRefresh) {
+      // Nothing meaningful changed (e.g. unrelated config field update)
+      return () => ac.abort()
+    }
+
+    if (isManualRefresh) {
+      setRefreshing(true)
+    } else {
+      setLoading(true)
+    }
+    setError('')
+    seedRef.current = randomKey()
+
+    if (onlineTab === 'favorites') {
+      onlineApi
+        .localOnlineFavorites(onlineSiteFilter, effectiveQuery)
+        .then((res) => {
+          if (ac.signal.aborted) return
+          const rows: OnlineWork[] = (res.items || []).map((raw) => {
+            const coverId = raw.coverId ? String(raw.coverId) : ''
+            const tv = Number(raw.thumbnailVersion) || 0
+            const total = Math.max(1, Number(raw.total ?? raw.pageCount) || 1)
+            const siteTags = Array.isArray(raw.siteTags)
+              ? raw.siteTags.map((x) => String(x)).filter(Boolean)
+              : []
+            const savedObj =
+              raw.saved && typeof raw.saved === 'object'
+                ? (raw.saved as Record<string, unknown>)
+                : null
+            return {
+              site: (raw.site as OnlineSite) || 'pixiv',
+              remote: String(raw.remote || raw.id || ''),
+              title: String(raw.title || raw.name || ''),
+              author: raw.author ? String(raw.author) : undefined,
+              artist: raw.author ? String(raw.author) : undefined,
+              width: Number(raw.width) || 1,
+              height: Number(raw.height) || 1,
+              rating: raw.rating ? String(raw.rating) : undefined,
+              gore: Boolean(raw.gore),
+              ai: Boolean(raw.ai),
+              total,
+              pageCount: total,
+              siteTags,
+              tags: siteTags,
+              localCoverId: coverId || undefined,
+              localThumbVersion: tv,
+              localThumbUrl: coverId ? thumbUrl(coverId, tv) : undefined,
+              localPreviewUrl: coverId ? previewUrl(coverId, tv) : undefined,
+              localOriginalUrl: coverId ? originalUrl(coverId, tv) : undefined,
+              saved: true,
+              favorite: true,
+              partialFavorite: Boolean(savedObj?.partialFavorite),
+              savedPages: Array.isArray(savedObj?.saved)
+                ? (savedObj.saved as number[])
+                : undefined,
+              localWorkId: raw.workId ? Number(raw.workId) : undefined,
+              localPhotoId: savedObj?.id ? String(savedObj.id) : coverId || undefined,
+            }
+          })
+          setItems(rows)
+          setHasMore(false)
+        })
+        .catch((err) => {
+          if (!ac.signal.aborted) setError((err as Error).message || '读取在线收藏失败')
+        })
+        .finally(() => {
+          if (!ac.signal.aborted) {
+            setLoading(false)
+            setRefreshing(false)
+          }
+        })
+      return () => ac.abort()
+    }
+
+    const mode = effectiveQuery || onlineArtistId > 0 ? 'search' : onlineTab
+    const sitesSnapshot = activeSites
+
+    ;(async () => {
+      const freshBuckets: SiteFeedBucket[] = sitesSnapshot.map((site) => ({
+        site,
+        page: 1,
+        cursor: null,
+        done: false,
+      }))
+
+      const batchResults: BatchBucket[] = await Promise.all(
+        freshBuckets.map(async (bucket) => {
+          try {
+            const res = await onlineApi.feed(
+              {
+                site: bucket.site,
+                mode,
+                page: 1,
+                limit: ONLINE_FEED_LIMIT,
+                period: onlineTab === 'rank' ? onlinePeriod : undefined,
+                q: effectiveQuery || undefined,
+                artistId: onlineArtistId || undefined,
+                seed: seedRef.current,
+              },
+              ac.signal
+            )
+            const filtered = filterExcluded(res.items || [])
+            bucket.page = 2
+            bucket.cursor = res.nextCursor ?? null
+            const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
+            bucket.done = Boolean(res.done || res.unsupported || !canMore)
+            bucket.error = res.error
+            return { site: bucket.site, items: filtered }
+          } catch (err) {
+            if (!ac.signal.aborted) {
+              bucket.done = true
+              bucket.error = (err as Error).message
+            }
+            return { site: bucket.site, items: [] }
+          }
+        })
+      )
+      if (ac.signal.aborted) return
+
+      const freshBatch = await overlayLocalStatus(mergeFeedBatch(batchResults, mode))
+      if (ac.signal.aborted) return
+
+      if (isManualRefresh) {
+        // Background manual refresh: never collapse or scramble already displayed items.
+        // Preserve relative order of existing items and place brand-new works at the top
+        // (VirtualMasonry compensates scroll offset when scrolled down to keep viewport anchored).
+        let addedCount = 0
+        setItems((prev) => {
+          const freshByKey = new Map(freshBatch.map((w) => [workUid(w), w]))
+          const prevKeys = new Set(prev.map(workUid))
+          const freshNew = freshBatch.filter((w) => !prevKeys.has(workUid(w)))
+          addedCount = freshNew.length
+          const updatedPrev = filterExcluded(
+            prev.map((old) => {
+              const updated = freshByKey.get(workUid(old))
+              return updated ? mergeRefreshedItem(old, updated) : old
+            })
+          )
+          return freshNew.length > 0 ? [...freshNew, ...updatedPrev] : updatedPrev
+        })
+
+        // Keep deeper pagination progress for chronological/rank/search feeds; reset for discover new seed
+        if (mode === 'discover' || bucketsRef.current.length !== freshBuckets.length) {
+          bucketsRef.current = freshBuckets
+        } else {
+          const prevBySite = new Map(bucketsRef.current.map((b) => [b.site, b]))
+          bucketsRef.current = freshBuckets.map((fb) => {
+            const old = prevBySite.get(fb.site)
+            if (old && !old.done && !old.error && old.page > 2) return old
+            return fb
+          })
+        }
+        setHasMore(bucketsRef.current.some((b) => !b.done))
+        if (addedCount > 0) {
+          showToast(
+            mode === 'latest'
+              ? `顶部新增 ${addedCount} 张最新作品`
+              : `已刷新，新增 ${addedCount} 张作品`
+          )
+        } else {
+          showToast('已是最新内容')
+        }
+        setRefreshing(false)
+      } else {
+        bucketsRef.current = freshBuckets
+        setItems(freshBatch)
+        setHasMore(freshBuckets.some((b) => !b.done))
+        if (freshBatch.length === 0) {
+          const errs = freshBuckets
+            .filter((b) => b.error)
+            .map((b) => `${ONLINE_SITES[b.site]}: ${b.error}`)
+          if (errs.length > 0) setError(errs.join(' · '))
+        }
+        setLoading(false)
+      }
+    })()
+
+    return () => ac.abort()
+  }, [
+    enabled,
+    started,
+    onlineTab,
+    onlinePeriod,
+    effectiveQuery,
+    onlineSiteFilter,
+    onlineArtistId,
+    activeSites,
+    feedScopeKey,
+    onlineRefreshTick,
+    filterExcluded,
+    overlayLocalStatus,
+    showToast,
+  ])
+
+  const loadMore = useCallback(async (): Promise<OnlineWork[]> => {
+    if (onlineTab === 'favorites' || onlineTab === 'tags' || loadingMoreRef.current) return []
+    const active = bucketsRef.current.filter((b) => !b.done)
+    if (active.length === 0) {
+      setHasMore(false)
+      return []
+    }
+    const reqScope = lastScopeKeyRef.current
+    loadingMoreRef.current = true
+    setLoadingMore(true)
+    const mode = effectiveQuery || onlineArtistId > 0 ? 'search' : onlineTab
+    try {
+      const batchResults: BatchBucket[] = await Promise.all(
+        active.map(async (bucket) => {
+          try {
+            const res = await onlineApi.feed({
+              site: bucket.site,
+              mode,
+              page: bucket.page,
+              limit: ONLINE_FEED_LIMIT,
+              period: onlineTab === 'rank' ? onlinePeriod : undefined,
+              q: effectiveQuery || undefined,
+              artistId: onlineArtistId || undefined,
+              cursor: bucket.cursor ?? undefined,
+              seed: seedRef.current,
+            })
+            const nextItems = filterExcluded(res.items || [])
+            bucket.page += 1
+            bucket.cursor = res.nextCursor ?? null
+            const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
+            bucket.done = Boolean(res.done || res.unsupported || !canMore || nextItems.length === 0)
+            return { site: bucket.site, items: nextItems }
+          } catch {
+            bucket.done = true
+            return { site: bucket.site, items: [] }
+          }
+        })
+      )
+      if (lastScopeKeyRef.current !== reqScope) return []
+
+      // Merge & sort ONLY the newly fetched batch, then append strictly to the tail
+      const newBatch = mergeFeedBatch(batchResults, mode)
+      const existingKeys = new Set(itemsRef.current.map(workUid))
+      const unseenOnly = newBatch.filter((w) => !existingKeys.has(workUid(w)))
+      const overlaid = await overlayLocalStatus(unseenOnly)
+      if (lastScopeKeyRef.current !== reqScope) return []
+
+      if (overlaid.length > 0) {
+        emptyMoreStreakRef.current = 0
+      } else {
+        emptyMoreStreakRef.current += 1
+      }
+      const stillMore =
+        bucketsRef.current.some((b) => !b.done) && emptyMoreStreakRef.current < 3
+      setHasMore(stillMore)
+
+      let appended: OnlineWork[] = []
+      if (overlaid.length > 0) {
+        setItems((prev) => {
+          const seen = new Set(prev.map(workUid))
+          appended = overlaid.filter((m) => !seen.has(workUid(m)))
+          return appended.length > 0 ? [...prev, ...appended] : prev
+        })
+      }
+      return appended
+    } finally {
+      loadingMoreRef.current = false
+      setLoadingMore(false)
+    }
+  }, [onlineTab, onlinePeriod, effectiveQuery, onlineArtistId, filterExcluded, overlayLocalStatus])
+
+  const resolveForDownload = useCallback(async (work: OnlineWork): Promise<OnlineWork> => {
+    const total = getWorkPageCount(work)
+    const hasAllOriginals =
+      Array.isArray(work.pages) &&
+      work.pages.length >= total &&
+      Boolean(work.pages[0]?.original)
+    if (hasAllOriginals) return work
+    return resolveOnlineWorkDetail(work)
+  }, [])
+
+  const saveWork = useCallback(
+    async (work: OnlineWork, pages?: number[]) => {
+      if (work.animated) {
+        showToast('动态作品暂时只支持预览浏览')
+        return
+      }
+      const key = workUid(work)
+      setDownloadingKeys((prev) => new Set(prev).add(key))
+      try {
+        const resolved = await resolveForDownload(work)
+        const total = getWorkPageCount(resolved)
+        const targetPages =
+          pages && pages.length > 0
+            ? pages.filter((p) => p >= 0 && p < total)
+            : Array.from({ length: total }, (_, i) => i)
+        if (targetPages.length === 0) {
+          throw new Error('请选择有效的下载页面')
+        }
+        await onlineApi.submitDownload({
+          work: resolved,
+          pages: targetPages,
+          heart: false,
+          redownload: Boolean(work.saved),
+          selected: Boolean(pages && pages.length > 0),
+        })
+        showToast(
+          `已加入下载队列：${resolved.title || `${ONLINE_SITES[work.site]} #${work.remote}`}`
+        )
+        setItems((prev) =>
+          prev.map((w) => (workUid(w) === key ? { ...resolved, saved: true } : w))
+        )
+      } catch (err) {
+        showToast((err as Error).message || '加入下载失败')
+      } finally {
+        setDownloadingKeys((prev) => {
+          const next = new Set(prev)
+          next.delete(key)
+          return next
+        })
+      }
+    },
+    [resolveForDownload, showToast]
+  )
+
+  const toggleFavoriteWork = useCallback(
+    async (work: OnlineWork) => {
+      const key = workUid(work)
+      const nextFav = !work.favorite
+      try {
+        if (nextFav) {
+          if (work.saved) {
+            await onlineApi.heartDownload(work.site, work.remote, true)
+          } else if (!work.animated) {
+            const resolved = await resolveForDownload(work)
+            const total = getWorkPageCount(resolved)
+            const allPages = Array.from({ length: total }, (_, i) => i)
+            await onlineApi.submitDownload({ work: resolved, pages: allPages, heart: true })
+          }
+          if (work.site === 'pixiv' && cfg.pixiv) {
+            void onlineApi.pixivBookmark(work.remote, true).catch(() => {})
+          }
+          showToast(`已收藏${work.saved || work.animated ? '' : '并加入保存队列'}`)
+        } else {
+          await onlineApi.heartDownload(work.site, work.remote, false)
+          if (work.site === 'pixiv' && cfg.pixiv) {
+            void onlineApi.pixivBookmark(work.remote, false).catch(() => {})
+          }
+          showToast('已取消收藏')
+        }
+        setItems((prev) =>
+          onlineTab === 'favorites' && !nextFav
+            ? prev.filter((w) => workUid(w) !== key)
+            : prev.map((w) =>
+                workUid(w) === key
+                  ? { ...w, favorite: nextFav, saved: nextFav && !w.animated ? true : w.saved }
+                  : w
+              )
+        )
+      } catch (err) {
+        showToast((err as Error).message || '收藏操作失败')
+      }
+    },
+    [cfg.pixiv, onlineTab, resolveForDownload, showToast]
+  )
+
+  return {
+    cfg,
+    setCfg,
+    started,
+    needsConsent,
+    confirmConsent,
+    items,
+    loading,
+    refreshing,
+    loadingMore,
+    hasMore,
+    error,
+    downloadingKeys,
+    feedScopeKey,
+    loadMore,
+    saveWork,
+    toggleFavoriteWork,
+  }
+}

@@ -630,7 +630,7 @@ impl Engine {
     pub(crate) async fn discover_feed(&self, data: &Value) -> Result<Value> {
         let s = site(data)?;
         let page = number(&data["page"]).clamp(1, 10000);
-        let limit = number(&data["limit"]).clamp(1, 40);
+        let limit = sources::default_feed_limit(number(&data["limit"]));
         let cursor = field(data, "cursor");
         let session_seed = number(&data["seed"]) as u64;
         let settings = self.settings();
@@ -864,11 +864,9 @@ impl Engine {
         let rating_token = if rating_set.only_gore() {
             Some("guro")
         } else if rating_set.adult_only() {
-            Some("rating:e")
-        } else if rating_set.general && !rating_set.sensitive && !rating_set.allows_adult() {
-            Some("rating:g")
+            Some("-rating:g")
         } else if !rating_set.allows_adult() {
-            Some("-rating:e")
+            Some("rating:g")
         } else if rating_set.excludes_gore() {
             Some("-guro")
         } else {

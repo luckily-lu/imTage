@@ -65,6 +65,20 @@ try {
             Get-BuildDirectory (Join-Path $cache 'imTage-rust-target')
         }
         BuildEnv CARGO_TARGET_DIR $target
+        $webDir = Join-Path $PSScriptRoot 'web'
+        if (Test-Path -LiteralPath (Join-Path $webDir 'package.json')) {
+            $pnpm = 'D:\Ai\Agent-Zone\env\node\pnpm-12.3.2\node_modules\pnpm\pnpm.exe'
+            Push-Location -LiteralPath $webDir
+            try {
+                if (Test-Path -LiteralPath $pnpm) {
+                    Run $pnpm @('run', 'build')
+                } else {
+                    Run npm @('run', 'build')
+                }
+            } finally {
+                Pop-Location
+            }
+        }
         $cargoArgs = @('build','--locked','--release','--workspace','--bins')
         if ($buildTensorRt) {
             $cargoArgs += @('--features','imtage-app/rtx4070s,imtage-host/rtx4070s')
