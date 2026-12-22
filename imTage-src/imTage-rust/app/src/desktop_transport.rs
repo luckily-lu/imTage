@@ -42,7 +42,7 @@ const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
 const REPO_URL: &str = "https://github.com/luckily-lu/imTage";
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_LATEST_RELEASE_PATH: &str = "/repos/luckily-lu/imTage/releases/latest";
-const GITHUB_TAGS_PATH: &str = "/repos/luckily-lu/imTage/tags?per_page=20";
+const RELEASES_URL: &str = "https://github.com/luckily-lu/imTage/releases";
 const MAX_GITHUB_BODY: usize = 512 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
 const LONG_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -1070,32 +1070,60 @@ fn update_none(message: &str) -> Value {
         "hasUpdate": false,
         "noRelease": true,
         "repoUrl": REPO_URL,
-        "releaseUrl": REPO_URL,
+        "releaseUrl": RELEASES_URL,
         "message": message,
         "source": "none"
     })
 }
 
-fn update_found(
-    latest: &str,
-    release_url: &str,
-    release_name: &str,
-    published_at: &str,
-    notes: &str,
-    source: &str,
-) -> Value {
-    json!({
+fn stable_version(raw: &str) -> Option<&str> {
+    let v = clean_version(raw);
+    let (_, _, _, stable) = parse_semver(v)?;
+    (stable && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')).then_some(v)
+}
+
+// Older releases reused a tag, e.g. the v2.0.0 page shipped v2.0.1 binaries.
+// Prefer the shipped package version. Never construct a URL from that version.
+fn release_result(data: &Value, current: &str) -> Result<Value, &'static str> {
+    if !data.is_object() || data["draft"] == true || data["prerelease"] == true {
+        return Err("未获取到有效的正式发行版");
+    }
+    let name = data["name"].as_str().unwrap_or_default();
+    let mut package = None;
+    for asset in data["assets"].as_array().into_iter().flatten() {
+        let filename = asset["name"].as_str().unwrap_or_default();
+        let Some(version) = filename.strip_prefix("imTage-Setup-NoModel-x64-v")
+            .or_else(|| filename.strip_prefix("imTage-Setup-Full-x64-v"))
+            .and_then(|s| s.strip_suffix(".exe"))
+        else { continue };
+        let v = stable_version(version).ok_or("无法识别安装包版本，请查看发行页")?;
+        if package.is_some_and(|previous| previous != v) {
+            return Err("发行页的安装包版本不一致，请手动核对");
+        }
+        package = Some(v);
+    }
+    let tag = data["tag_name"].as_str().unwrap_or_default();
+    let title = name.trim().strip_prefix("imTage ").and_then(stable_version);
+    let latest = package.or_else(|| stable_version(tag)).or(title)
+        .ok_or("无法识别发行版本，请查看发行页")?;
+    let url = data["html_url"].as_str()
+        .filter(|s| s.starts_with("https://github.com/luckily-lu/imTage/releases/"))
+        .and_then(|s| validate_external_url(s).ok())
+        .unwrap_or(RELEASES_URL);
+    let order = compare_versions(latest, current).ok_or("无法识别当前程序版本")?;
+    Ok(json!({
         "currentVersion": DISPLAY_VERSION,
         "latestVersion": latest,
-        "hasUpdate": compare_versions(latest, APP_VERSION) == Some(Ordering::Greater),
+        "hasUpdate": order == Ordering::Greater,
+        "ahead": order == Ordering::Less,
         "noRelease": false,
         "repoUrl": REPO_URL,
-        "releaseUrl": release_url,
-        "releaseName": release_name,
-        "publishedAt": published_at,
-        "notes": notes,
-        "source": source
-    })
+        "releaseUrl": url,
+        "releaseName": name,
+        "publishedAt": data["published_at"].as_str().unwrap_or_default(),
+        "notes": data["body"].as_str().map(summarize_notes).unwrap_or_default(),
+        "source": if package.is_some() { "installer" } else { "release" }
+    }))
 }
 
 fn check_github_update() -> Result<Value, (StatusCode, String)> {
@@ -1132,56 +1160,12 @@ fn check_github_update() -> Result<Value, (StatusCode, String)> {
         200 => {
             let data: Value = serde_json::from_slice(&body)
                 .map_err(|_| (StatusCode::BAD_GATEWAY, "GitHub 响应格式异常".to_owned()))?;
-            if let Some(tag_name) = data["tag_name"].as_str().filter(|s| !s.trim().is_empty()) {
-                let latest = clean_version(tag_name);
-                let url = data["html_url"].as_str().and_then(|u| validate_external_url(u).ok()).unwrap_or(REPO_URL);
-                let name = data["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(tag_name);
-                let notes = data["body"].as_str().map(summarize_notes).unwrap_or_default();
-                return Ok(update_found(
-                    latest,
-                    url,
-                    name,
-                    data["published_at"].as_str().unwrap_or(""),
-                    &notes,
-                    "release",
-                ));
-            }
-        }
-        403 | 429 => return Err((StatusCode::TOO_MANY_REQUESTS, RATE_LIMIT_MSG.to_owned())),
-        404 => {}
-        _ => return Err((StatusCode::BAD_GATEWAY, format!("GitHub 返回异常状态（HTTP {status}）"))),
-    }
-
-    let (tag_status, tag_body) =
-        winhttp_get(connect.0, GITHUB_TAGS_PATH).map_err(|m| (StatusCode::BAD_GATEWAY, m))?;
-    match tag_status {
-        200 => {
-            let items: Value = serde_json::from_slice(&tag_body)
-                .map_err(|_| (StatusCode::BAD_GATEWAY, "GitHub 标签响应格式异常".to_owned()))?;
-            let best = items.as_array().and_then(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        let name = item["name"].as_str()?;
-                        Some((parse_semver(name)?, name))
-                    })
-                    .max_by(|a, b| a.0.cmp(&b.0))
-            });
-            if let Some((_, tag_name)) = best {
-                let candidate_url = format!("{REPO_URL}/releases/tag/{tag_name}");
-                return Ok(update_found(
-                    clean_version(tag_name),
-                    validate_external_url(&candidate_url).unwrap_or(REPO_URL),
-                    tag_name,
-                    "",
-                    "",
-                    "tag",
-                ));
-            }
-            Ok(update_none("源站暂未发布发行版"))
+            release_result(&data, APP_VERSION)
+                .map_err(|msg| (StatusCode::BAD_GATEWAY, msg.to_owned()))
         }
         403 | 429 => Err((StatusCode::TOO_MANY_REQUESTS, RATE_LIMIT_MSG.to_owned())),
-        404 => Ok(update_none("暂未获取到远程发行版（仓库可能尚未发布版本或为私有）")),
-        _ => Err((StatusCode::BAD_GATEWAY, format!("GitHub 返回异常状态（HTTP {tag_status}）"))),
+        404 => Ok(update_none("暂未找到可用的公开发行版，请查看 GitHub 发行页")),
+        _ => Err((StatusCode::BAD_GATEWAY, format!("GitHub 返回异常状态（HTTP {status}）"))),
     }
 }
 
@@ -1195,8 +1179,42 @@ pub fn handle(client: &LocalHost, request: Request<Vec<u8>>, owner: &Window) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{compare_versions, validate_external_url};
+    use super::{compare_versions, release_result, validate_external_url, RELEASES_URL};
+    use serde_json::json;
     use std::cmp::Ordering;
+
+    #[test]
+    fn update_uses_the_shipped_version_and_original_release_url() {
+        let release = json!({
+            "tag_name":"v2.0.0", "name":"imTage v2.0.1",
+            "html_url":"https://github.com/luckily-lu/imTage/releases/tag/v2.0.0",
+            "assets":[{"name":"imTage-Setup-Full-x64-v2.0.1.exe"},
+                      {"name":"imTage-Setup-NoModel-x64-v2.0.1.exe"}, {"name":"SHA256SUMS.txt"}]
+        });
+        let newer = release_result(&release, "2.0.0").unwrap();
+        assert_eq!(newer["hasUpdate"], true);
+        assert_eq!(newer["latestVersion"], "2.0.1");
+        assert_eq!(newer["releaseUrl"], release["html_url"]);
+        assert_eq!(release_result(&release, "2.0.1").unwrap()["hasUpdate"], false);
+        assert_eq!(release_result(&release, "2.1.0").unwrap()["ahead"], true);
+    }
+
+    #[test]
+    fn update_rejects_ambiguous_releases_and_foreign_downloads() {
+        let tag = json!({"tag_name":"v2.1.1","html_url":"https://example.org/download"});
+        let result = release_result(&tag, "2.1.0").unwrap();
+        assert_eq!(result["releaseUrl"], RELEASES_URL);
+        assert_eq!(result["hasUpdate"], true);
+        for invalid in [
+            json!({"tag_name":"latest"}),
+            json!({"tag_name":"v2.1.2","prerelease":true}),
+            json!({"tag_name":"v2.2.0","draft":true}),
+            json!({"assets":[{"name":"imTage-Setup-NoModel-x64-v2.1.0.exe"},
+                             {"name":"imTage-Setup-Full-x64-v2.1.1.exe"}]}),
+        ] {
+            assert!(release_result(&invalid, "2.1.0").is_err());
+        }
+    }
 
     #[test]
     fn semver_comparison() {

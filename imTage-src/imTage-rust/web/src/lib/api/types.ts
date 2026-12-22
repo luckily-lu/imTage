@@ -351,6 +351,7 @@ export interface UpdateCheckResult {
   currentVersion: string
   latestVersion: string | null
   hasUpdate: boolean
+  ahead?: boolean
   noRelease: boolean
   repoUrl: string
   releaseUrl: string

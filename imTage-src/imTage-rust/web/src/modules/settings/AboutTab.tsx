@@ -27,6 +27,7 @@ export function AboutTab({ onSay }: { onSay: (msg: string) => void }) {
   const checkUpdate = async () => {
     setChecking(true)
     setError('')
+    setResult(null)
     try {
       const res = await adminApi.checkUpdate()
       setResult(res)
@@ -60,20 +61,25 @@ export function AboutTab({ onSay }: { onSay: (msg: string) => void }) {
             </div>
           }
           control={
-            <ButtonGlass variant="secondary" size="xs" loading={checking} onClick={() => void checkUpdate()}>
+            <ButtonGlass variant="secondary" size="xs" loading={checking} disabled={checking} onClick={() => void checkUpdate()}>
               {!checking && <RefreshCw className="size-3.5" />}
-              <span>检查更新</span>
+              <span>{checking ? '正在检查…' : '检查更新'}</span>
             </ButtonGlass>
           }
         >
           {error && (
             <div className="mt-3">
-              <AlertGlass variant="destructive">{error}</AlertGlass>
+              <AlertGlass variant="destructive">
+                {error}
+                <button type="button" className="ml-2 underline" onClick={() => void openExternal(`${REPO_URL}/releases`)}>
+                  手动查看发行页
+                </button>
+              </AlertGlass>
             </div>
           )}
           {result && (
             <div className="mt-3">
-              <AlertGlass variant={result.hasUpdate ? 'info' : 'success'}>
+              <AlertGlass variant={result.hasUpdate || result.noRelease || result.ahead ? 'info' : 'success'}>
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="font-medium">
@@ -81,19 +87,21 @@ export function AboutTab({ onSay }: { onSay: (msg: string) => void }) {
                         ? `发现新版本 v${result.latestVersion}`
                         : result.noRelease
                           ? result.message || '暂未获取到远程发行版'
-                          : `已是最新版本（v${result.currentVersion}）`}
+                          : result.ahead
+                            ? `当前版本 v${result.currentVersion} 高于已发布版本 v${result.latestVersion}`
+                            : `已是最新版本（v${result.currentVersion}）`}
                     </div>
-                    {result.notes && (
+                    {result.hasUpdate && result.notes && (
                       <p className="mt-1 whitespace-pre-line text-[11px] opacity-80">{result.notes}</p>
                     )}
                   </div>
-                  {result.hasUpdate && result.releaseUrl && (
+                  {result.releaseUrl && (
                     <ButtonGlass
                       variant="default"
                       size="xs"
                       onClick={() => void openExternal(result.releaseUrl)}
                     >
-                      前往下载
+                      {result.hasUpdate ? '前往下载' : '查看发行页'}
                     </ButtonGlass>
                   )}
                 </div>
