@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { originalUrl, previewUrl, thumbUrl } from '@/lib/api/local'
 import {
+  getCachedOnlineDetail,
   getWorkPageCount,
   ONLINE_SITES,
   onlineApi,
@@ -312,18 +313,22 @@ export function useOnlineGallery(enabled: boolean) {
     ]
   )
 
-  const filterExcluded = useCallback(
-    (list: OnlineWork[]) => {
-      if (excludedSet.size === 0) return list
-      return list.filter((w) => {
-        const tags = w.tags || []
-        return !tags.some((t) => {
-          const raw = typeof t === 'string' ? t : t.raw || t.id || t.name || ''
-          return excludedSet.has(normTagKey(raw))
-        })
+  const isExcluded = useCallback((work: OnlineWork) => {
+    if (!excludedSet.size) return false
+    const matches = (row: OnlineWork) => {
+      const tags = row.tags?.length ? row.tags : row.siteTags || []
+      return tags.some((t) => {
+        const keys = typeof t === 'string' ? [t] : [t.raw, t.id, t.name]
+        return keys.some((key) => key && excludedSet.has(normTagKey(key)))
       })
-    },
-    [excludedSet]
+    }
+    const detail = getCachedOnlineDetail(work.site, work.remote)
+    return matches(work) || (!!detail && detail !== work && matches(detail))
+  }, [excludedSet])
+
+  const filterExcluded = useCallback(
+    (list: OnlineWork[]) => excludedSet.size ? list.filter((w) => !isExcluded(w)) : list,
+    [excludedSet, isExcluded]
   )
 
   const overlayLocalStatus = useCallback(async (works: OnlineWork[]): Promise<OnlineWork[]> => {
@@ -438,7 +443,7 @@ export function useOnlineGallery(enabled: boolean) {
             }
           })
           committedScope.current = feedScopeKey
-          setItems(rows)
+          setItems(filterExcluded(rows))
           setItemsScopeKey(feedScopeKey)
           setSettledScopeKey(feedScopeKey)
           setHasMore(false)
@@ -763,6 +768,7 @@ export function useOnlineGallery(enabled: boolean) {
   return {
     cfg,
     setCfg,
+    isExcluded,
     started,
     needsConsent,
     confirmConsent,

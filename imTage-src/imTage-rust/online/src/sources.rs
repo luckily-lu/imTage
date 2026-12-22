@@ -5,6 +5,20 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const TAG_COVER_TTL_SECS: i64 = 7 * 86_400;
 const TAG_COVER_MAX_ENTRIES: usize = 2_400;
 const TAG_COVER_MISS_TTL: Duration = Duration::from_secs(600);
+const TAG_CATALOG_PAGES: i64 = 50;
+const TAG_PAGE_SIZE: usize = 100;
+
+// Cached URLs cannot be re-checked for the other tags on their source post.
+// Reuse them only under the filters that admitted the post.
+fn cover_scope(settings: &Settings) -> String {
+    use sha2::{Digest, Sha256};
+    let rating = config::RatingSet::from_settings(settings).cache_key();
+    if settings.excluded_tags.is_empty() {
+        return format!("v2:{rating}");
+    }
+    let digest = Sha256::digest(settings.excluded_tags.join("\0"));
+    format!("v2:{rating}:{}", hex::encode(&digest[..16]))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +41,9 @@ struct TagCoverDisk {
 pub(crate) struct TagCoverStore {
     dir: PathBuf,
     entries: HashMap<String, TagCoverEntry>,
+    // Keep a few other verified examples in memory for tags that would all
+    // otherwise show the very same popular image.
+    examples: HashMap<String, VecDeque<TagCoverEntry>>,
     misses: HashMap<String, Instant>,
     dirty: usize,
     last_save: Instant,
@@ -63,6 +80,7 @@ impl TagCoverStore {
         Self {
             dir: dir.to_path_buf(),
             entries,
+            examples: HashMap::new(),
             misses: HashMap::new(),
             dirty: 0,
             last_save: Instant::now(),
@@ -121,6 +139,17 @@ impl TagCoverStore {
         let now = unix_now_secs();
         let k = cover_key(site, rating_mode, ai_mode, raw_or_id);
         self.misses.remove(&k);
+        let examples = self.examples.entry(k.clone()).or_default();
+        if !examples.iter().any(|item| item.url == url) {
+            examples.push_front(TagCoverEntry {
+                site: site.to_owned(),
+                url: url.to_owned(),
+                fallback: fallback.to_owned(),
+                score,
+                ts: now,
+            });
+            examples.truncate(8);
+        }
         if let Some(cur) = self.entries.get(&k)
             && now - cur.ts < TAG_COVER_TTL_SECS
             && score <= cur.score
@@ -146,6 +175,7 @@ impl TagCoverStore {
             let drop_n = self.entries.len().saturating_sub(TAG_COVER_MAX_ENTRIES - 200);
             for (old_k, _) in by_ts.into_iter().take(drop_n) {
                 self.entries.remove(&old_k);
+                self.examples.remove(&old_k);
             }
         }
         if self.dirty >= 16 || (self.dirty > 0 && self.last_save.elapsed() >= Duration::from_secs(4))
@@ -708,6 +738,7 @@ impl Engine {
         let total = number(&v["page_count"])
             .max(number(&v["pageCount"]))
             .max(number(&v["illust_page_count"]))
+            .max(v["meta_pages"].as_array().map_or(0, |rows| rows.len() as i64))
             .max(1);
         let mut pages = vec![];
         let urls = &v["image_urls"];
@@ -838,7 +869,9 @@ impl Engine {
         if let Some(rows) = v["meta_pages"].as_array() {
             for (i, p) in rows.iter().enumerate() {
                 let u = &p["image_urls"];
-                pages.push(json!({"page":i,"preview":self.handle(s,first(u,&["large","medium"]),false),
+                pages.push(json!({"page":i,
+              "thumb":self.handle(s,first(u,&["medium","square_medium","small","large"]),false),
+              "preview":self.handle(s,first(u,&["large","medium","small"]),false),
               "original":if animated{Value::Null}else{self.handle(s,field(u,"original"),true)},"width":number(&p["width"]),"height":number(&p["height"])}));
             }
         }
@@ -867,7 +900,7 @@ impl Engine {
             .max(number(&v["fav_count"]));
         // Passively harvest rating-verified static covers for tags encountered while browsing.
         if apply_filters && !animated && !thumb.is_empty() && !thumb_handle.is_null() {
-            let rating_key = rating_set.cache_key();
+            let rating_key = cover_scope(&settings);
             let ai_mode = settings.ai.as_str();
             let mut covers = self.tag_covers.lock().unwrap();
             for t in tags.iter().take(28) {
@@ -1128,7 +1161,7 @@ impl Engine {
         let result: Value = serde_json::from_slice(&bytes).context("图源没有返回 JSON 数据")?;
         if public && detail {
             let rows = result["body"].as_array().context("Pixiv 作品需要登录")?;
-            let meta=rows.iter().map(|p|json!({"image_urls":{"large":p["urls"]["regular"],"original":p["urls"]["original"]},"width":p["width"],"height":p["height"]})).collect::<Vec<_>>();
+            let meta=rows.iter().map(|p|json!({"image_urls":{"small":p["urls"]["small"],"large":p["urls"]["regular"],"original":p["urls"]["original"]},"width":p["width"],"height":p["height"]})).collect::<Vec<_>>();
             ensure!(!rows.is_empty(), "作品已下架");
             let row = json!({"id":id,"meta_pages":meta,"page_count":rows.len(),"url":rows[0]["urls"]["small"],"tags":[]});
             return self.convert(s, &row).context("作品已过滤");
@@ -1237,6 +1270,69 @@ impl Engine {
                 .collect::<Vec<_>>();
         Ok(json!({"items":items,"more":more,"public":public,"nextCursor":next_cursor}))
     }
+    async fn fetch_tag_page(
+        &self,
+        site: &str,
+        page: i64,
+        pixiv_logged_in: bool,
+    ) -> Result<(Vec<Value>, bool)> {
+        let url = match site {
+            "pixiv" if pixiv_logged_in && page == 1 =>
+                "https://app-api.pixiv.net/v1/trending-tags/illust?filter=for_android".to_owned(),
+            "danbooru" => format!(
+                "https://danbooru.donmai.us/tags.json?search[order]=count&search[hide_empty]=yes&limit={TAG_PAGE_SIZE}&page={page}"
+            ),
+            "yandere" => format!(
+                "https://yande.re/tag.json?order=count&limit={TAG_PAGE_SIZE}&page={page}"
+            ),
+            "safebooru" => format!(
+                "https://safebooru.org/index.php?page=dapi&s=tag&q=index&orderby=count&limit={TAG_PAGE_SIZE}&pid={}",
+                page - 1
+            ),
+            _ => return Ok((vec![], false)),
+        };
+        let bytes = self.fetch(site, Url::parse(&url)?, true, 4 << 20, None).await?;
+        if site == "pixiv" {
+            let result: Value = serde_json::from_slice(&bytes)?;
+            let trends = result["trend_tags"].as_array().context("缺少 Pixiv 热门标签")?;
+            let rows = trends.iter().map(|item| {
+                // A trending tag has an example illustration, no global post count.
+                let thumb = self.convert(site, &item["illust"]).map(|work| work["thumb"].clone());
+                json!({
+                    "raw": field(item, "tag"),
+                    "translated": field(item, "translated_name"),
+                    "thumb": thumb, "site": site,
+                })
+            }).collect();
+            return Ok((rows, false));
+        }
+        if site == "safebooru" {
+            let mut rows = parse_safebooru_tags(&bytes);
+            let more = rows.len() >= TAG_PAGE_SIZE;
+            rows.retain(|row| number(&row["count"]) > 0);
+            return Ok((rows, more));
+        }
+        let tags: Vec<Value> = serde_json::from_slice(&bytes)?;
+        let more = tags.len() >= TAG_PAGE_SIZE;
+        let dan = site == "danbooru";
+        let rows = tags.iter().map(|item| {
+            let category = match number(&item[if dan { "category" } else { "type" }]) {
+                1 => "画师",
+                3 => "作品",
+                4 => "角色",
+                5 if dan => "元数据",
+                _ => "",
+            };
+            json!({
+                "raw": field(item, "name"),
+                "category": category,
+                "count": number(&item[if dan { "post_count" } else { "count" }]),
+                "site": site,
+            })
+        }).collect();
+        Ok((rows, more))
+    }
+
     pub(crate) async fn tags_catalog(&self, data: &Value) -> Result<Value> {
         let settings = self.settings();
         let req_site = field(data, "site");
@@ -1245,7 +1341,10 @@ impl Engine {
             "name" => "name",
             _ => "count",
         };
-        let page = number(&data["page"]).clamp(1, 50);
+        let page = number(&data["page"]).max(1);
+        if page > TAG_CATALOG_PAGES || (page > 1 && !q.is_empty()) {
+            return Ok(json!({"items": [], "more": false, "errors": []}));
+        }
         let matcher = ExcludedMatcher::from_list(&settings.excluded_tags);
         let bookmarked_keys: HashSet<String> = settings
             .bookmarked_tags
@@ -1256,7 +1355,7 @@ impl Engine {
         let a = config::accounts(&settings).unwrap_or_else(|_| json!({}));
         let pixiv_logged_in = !field(&a, "token").is_empty() || !field(&a, "refresh").is_empty();
         let rating_set = config::RatingSet::from_settings(&settings);
-        let rating_key = rating_set.cache_key();
+        let rating_key = cover_scope(&settings);
         let rating_mode = rating_key.as_str();
         let ai_mode = settings.ai.as_str();
 
@@ -1332,8 +1431,13 @@ impl Engine {
                 sites: vec![],
                 rank,
             });
+            // The displayed count belongs to one source. Keep its raw query term
+            // and site together instead of adding potentially overlapping totals.
             if count > entry.count {
                 entry.count = count;
+                entry.raw = raw_t.to_owned();
+                entry.sites.retain(|s| s != src);
+                entry.sites.insert(0, src.to_owned());
             }
             if rank < entry.rank {
                 entry.rank = rank;
@@ -1349,6 +1453,7 @@ impl Engine {
             }
         };
 
+        let mut more = false;
         if q.is_empty() {
             let cache_key = format!("pop:{}:{}:{}:{}", active_sites.join(","), page, rating_mode, ai_mode);
             let cached = self
@@ -1360,208 +1465,37 @@ impl Engine {
                 .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(300))
                 .map(|(_, v)| v.clone());
             let raw_rows: Vec<Value> = if let Some(val) = cached {
-                val.as_array().cloned().unwrap_or_default()
+                more = val["more"] == true;
+                val["rows"].as_array().cloned().unwrap_or_default()
             } else {
                 let mut collected: Vec<Value> = Vec::new();
-                for &s in &active_sites {
-                    let res: Result<Vec<Value>> = match s {
-                        "pixiv" => {
-                            if !pixiv_logged_in || page > 1 {
-                                Ok(vec![])
-                            } else {
-                                let url = Url::parse(
-                                    "https://app-api.pixiv.net/v1/trending-tags/illust?filter=for_android",
-                                )?;
-                                match self.fetch("pixiv", url, true, 4 << 20, None).await {
-                                    Ok(b) => {
-                                        let v: Value = serde_json::from_slice(&b)
-                                            .unwrap_or(Value::Null);
-                                        let arr = v["trend_tags"]
-                                            .as_array()
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        let mut out = Vec::new();
-                                        for (idx, item) in arr.into_iter().enumerate() {
-                                            let tag_raw = field(&item, "tag").to_owned();
-                                            let tr = field(&item, "translated_name").to_owned();
-                                            let illust = &item["illust"];
-                                            let pop = number(&illust["total_bookmarks"])
-                                                .max(10_000 - (idx as i64) * 100);
-                                            // Expose Pixiv curated trending cover if it passes strict convert, or when
-                                            // general rating is active and the illust is strictly non-R18 (x_restrict == 0,
-                                            // sanity_level < 6, sexual == 0) and passes AI / global tag exclusions.
-                                            let allow_curated_pixiv_cover = || -> bool {
-                                                if !rating_set.general || rating_set.adult_only() {
-                                                    return false;
-                                                }
-                                                let xr = number(&illust["x_restrict"]).max(number(&illust["xRestrict"]));
-                                                let sanity = number(&illust["sanity_level"]);
-                                                let sexual = number(&illust["illust_content_type"]["sexual"]);
-                                                if xr >= 1 || sanity >= 6 || sexual >= 1 {
-                                                    return false;
-                                                }
-                                                let p_tags = tags(illust, "pixiv");
-                                                if is_gore_work("pixiv", illust, &p_tags) {
-                                                    return false;
-                                                }
-                                                let is_ai = number(&illust["illust_ai_type"]) == 2
-                                                    || number(&illust["aiType"]) == 2;
-                                                if (settings.ai == "exclude" && is_ai)
-                                                    || (settings.ai == "only" && !is_ai)
-                                                {
-                                                    return false;
-                                                }
-                                                let matcher = ExcludedMatcher::from_list(&settings.excluded_tags);
-                                                !matcher.matches_tags(&p_tags)
-                                            };
-                                            let thumb = if self.convert("pixiv", illust).is_some()
-                                                || allow_curated_pixiv_cover()
-                                            {
-                                                let u = first(
-                                                    &illust["image_urls"],
-                                                    &["large", "medium", "square_medium"],
-                                                );
-                                                if !u.is_empty() {
-                                                    self.tag_covers.lock().unwrap().record(
-                                                        "pixiv",
-                                                        rating_mode,
-                                                        ai_mode,
-                                                        &tag_raw,
-                                                        u,
-                                                        "",
-                                                        pop,
-                                                    );
-                                                }
-                                                self.handle("pixiv", u, false)
-                                            } else {
-                                                Value::Null
-                                            };
-                                            out.push(json!({
-                                                "raw": tag_raw,
-                                                "translated": tr,
-                                                "category": "",
-                                                "count": pop,
-                                                "thumb": thumb,
-                                                "site": "pixiv",
-                                                "rank": 0,
-                                            }));
-                                        }
-                                        Ok(out)
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            }
-                        }
-                        "danbooru" => {
-                            let url = Url::parse(&format!(
-                                "https://danbooru.donmai.us/tags.json?search[order]=count&search[hide_empty]=yes&limit=100&page={page}"
-                            ))?;
-                            match self.fetch("danbooru", url, true, 4 << 20, None).await {
-                                Ok(b) => {
-                                    let arr: Vec<Value> =
-                                        serde_json::from_slice(&b).unwrap_or_default();
-                                    Ok(arr
-                                        .into_iter()
-                                        .filter_map(|item| {
-                                            let raw_name = field(&item, "name");
-                                            let cat = match number(&item["category"]) {
-                                                1 => "画师",
-                                                3 => "作品",
-                                                4 => "角色",
-                                                5 => "元数据",
-                                                _ => "",
-                                            };
-                                            if is_maintenance_meta_tag(cat, raw_name) {
-                                                return None;
-                                            }
-                                            Some(json!({
-                                                "raw": raw_name,
-                                                "translated": "",
-                                                "category": cat,
-                                                "count": number(&item["post_count"]),
-                                                "thumb": Value::Null,
-                                                "site": "danbooru",
-                                                "rank": 1,
-                                            }))
-                                        })
-                                        .collect())
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        "yandere" => {
-                            let url = Url::parse(&format!(
-                                "https://yande.re/tag.json?order=count&limit=100&page={page}"
-                            ))?;
-                            match self.fetch("yandere", url, true, 4 << 20, None).await {
-                                Ok(b) => {
-                                    let arr: Vec<Value> =
-                                        serde_json::from_slice(&b).unwrap_or_default();
-                                    Ok(arr
-                                        .into_iter()
-                                        .filter_map(|item| {
-                                            let raw_name = field(&item, "name");
-                                            let cat = match number(&item["type"]) {
-                                                1 => "画师",
-                                                3 => "作品",
-                                                4 => "角色",
-                                                _ => "",
-                                            };
-                                            if is_maintenance_meta_tag(cat, raw_name) {
-                                                return None;
-                                            }
-                                            Some(json!({
-                                                "raw": raw_name,
-                                                "translated": "",
-                                                "category": cat,
-                                                "count": number(&item["count"]),
-                                                "thumb": Value::Null,
-                                                "site": "yandere",
-                                                "rank": 1,
-                                            }))
-                                        })
-                                        .collect())
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        "safebooru" => {
-                            if page > 1 {
-                                Ok(vec![])
-                            } else {
-                                let url = Url::parse(
-                                    "https://safebooru.org/index.php?page=dapi&s=tag&q=index&orderby=count&limit=100&json=1",
-                                )?;
-                                match self.fetch("safebooru", url, true, 4 << 20, None).await {
-                                    Ok(b) => Ok(parse_safebooru_tags(&b)
-                                        .into_iter()
-                                        .filter(|row| {
-                                            !is_maintenance_meta_tag(
-                                                field(row, "category"),
-                                                field(row, "raw"),
-                                            )
-                                        })
-                                        .collect()),
-                                    Err(e) => Err(e),
-                                }
-                            }
-                        }
-                        _ => Ok(vec![]),
-                    };
+                // Independent requests, stable merge order even if one site is slow or unavailable.
+                let active = &active_sites;
+                let fetch = |site: &'static str| async move {
+                    if !active.contains(&site) {
+                        return Ok((vec![], false));
+                    }
+                    self.fetch_tag_page(site, page, pixiv_logged_in).await
+                };
+                let (pixiv, dan, yande, safe) = tokio::join!(
+                    fetch("pixiv"), fetch("danbooru"), fetch("yandere"), fetch("safebooru"),
+                );
+                for (s, res) in all_sites.into_iter().zip([pixiv, dan, yande, safe]) {
                     match res {
-                        Ok(rows) => collected.extend(rows),
-                        Err(err) => {
-                            errors.push(json!({"site": s, "error": format!("{err:#}")}));
+                        Ok((rows, has_next)) => {
+                            collected.extend(rows);
+                            more |= has_next;
                         }
+                        Err(err) => errors.push(json!({"site": s, "error": format!("{err:#}")})),
                     }
                 }
-                if !collected.is_empty() {
+                if !collected.is_empty() && errors.is_empty() {
                     let mut c = self.cache.lock().unwrap();
                     if c.tags_cache.len() > 64 {
                         c.tags_cache.clear();
                     }
                     c.tags_cache
-                        .insert(cache_key, (Instant::now(), json!(collected)));
+                        .insert(cache_key, (Instant::now(), json!({"rows": collected, "more": more})));
                 }
                 collected
             };
@@ -1573,11 +1507,11 @@ impl Engine {
                     number(&row["count"]),
                     row["thumb"].clone(),
                     field(&row, "site"),
-                    number(&row["rank"]).clamp(0, 10) as usize,
+                    if field(&row, "site") == "pixiv" { 0 } else { 1 },
                 );
             }
         } else {
-            // 1. Instant local lexicon match (supports Chinese and English).
+            // Local lexicon lookup supports Chinese and English.
             let local_hits = suggest_many(q, 60);
             for (idx, item) in local_hits.iter().enumerate() {
                 upsert(
@@ -1679,6 +1613,20 @@ impl Engine {
                             }
                         }
                     }
+                    "safebooru" => {
+                        let mut url = Url::parse(
+                            "https://safebooru.org/index.php?page=dapi&s=tag&q=index&limit=30",
+                        )?;
+                        url.query_pairs_mut().append_pair("name_pattern", &format!("%{booru_term}%"));
+                        if let Ok(b) = self.fetch(s, url, true, 2 << 20, None).await {
+                            for row in parse_safebooru_tags(&b) {
+                                let count = number(&row["count"]);
+                                if count > 0 {
+                                    upsert(field(&row, "raw"), "", "", count, Value::Null, s, 1);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1717,27 +1665,56 @@ impl Engine {
             });
         }
 
+        // Only the compact drawer requests a short list. Keep the entire merged
+        // source page in the workspace so paging never skips its tail.
+        let limit = number(&data["limit"]);
+        if limit > 0 {
+            list.truncate(limit as usize);
+        }
+
         // Hydrate cached covers (7-day persistent cache + passive browsing harvest) with zero latency.
-        let fallback_sites: Vec<&str> = active_sites.clone();
+        let mut used = HashSet::new();
         for entry in &mut list {
+            if matcher.matches_tag_fields(&entry.id, &entry.raw, &entry.name) {
+                entry.thumb = Value::Null;
+                continue;
+            }
             if !entry.thumb.is_null() {
+                if let Some(url) = self.resolve_handle_url(entry.thumb.as_str().unwrap_or_default()) {
+                    used.insert(url);
+                }
                 continue;
             }
             let candidates: Vec<&str> = if entry.sites.is_empty() {
-                fallback_sites.clone()
+                active_sites.clone()
             } else {
                 entry.sites.iter().map(String::as_str).collect()
             };
             if let Some((hit_site, url, fb)) = {
                 let covers = self.tag_covers.lock().unwrap();
+                let mut repeated = None;
                 candidates.into_iter().find_map(|s| {
-                    covers
-                        .get(s, rating_mode, ai_mode, &entry.raw)
-                        .or_else(|| covers.get(s, rating_mode, ai_mode, &entry.id))
-                        .map(|(u, f)| (s.to_owned(), u, f))
-                })
+                    for term in [&entry.raw, &entry.id] {
+                        let Some((url, fallback)) = covers.get(s, rating_mode, ai_mode, term) else {
+                            continue;
+                        };
+                        if !used.contains(&url) {
+                            return Some((s.to_owned(), url, fallback));
+                        }
+                        repeated.get_or_insert((s.to_owned(), url, fallback));
+                        let key = cover_key(s, rating_mode, ai_mode, term);
+                        if let Some(example) = covers.examples.get(&key).and_then(|examples| {
+                            examples.iter().find(|e| !used.contains(&e.url)
+                                && unix_now_secs() - e.ts < TAG_COVER_TTL_SECS)
+                        }) {
+                            return Some((s.to_owned(), example.url.clone(), example.fallback.clone()));
+                        }
+                    }
+                    None
+                }).or(repeated)
             } {
                 entry.thumb = self.handle(&hit_site, &url, false);
+                used.insert(url);
                 if !fb.is_empty() {
                     entry.thumb_fallback = self.handle(&hit_site, &fb, false);
                 }
@@ -1746,7 +1723,6 @@ impl Engine {
 
         let items: Vec<Value> = list
             .into_iter()
-            .take(120)
             .map(|e| {
                 let excluded = matcher.matches_tag_fields(&e.id, &e.raw, &e.name);
                 let bookmarked =
@@ -1767,13 +1743,9 @@ impl Engine {
                 })
             })
             .collect();
-        let more = q.is_empty()
-            && active_sites
-                .iter()
-                .any(|s| matches!(*s, "danbooru" | "yandere"));
         Ok(json!({
             "items": items,
-            "more": more,
+            "more": more && page < TAG_CATALOG_PAGES,
             "bookmarked": settings.bookmarked_tags,
             "excludedTags": settings.excluded_tags,
             "errors": errors,
@@ -1787,14 +1759,17 @@ impl Engine {
         }
         let settings = self.settings();
         let rating_set = config::RatingSet::from_settings(&settings);
-        let rating_key = rating_set.cache_key();
+        let rating_key = cover_scope(&settings);
         let rating_mode = rating_key.as_str();
         let ai_mode = settings.ai.as_str();
         let a = config::accounts(&settings).unwrap_or_else(|_| json!({}));
         let pixiv_logged_in = !field(&a, "token").is_empty() || !field(&a, "refresh").is_empty();
 
+        let req_site = field(data, "site");
+        let matcher = ExcludedMatcher::from_list(&settings.excluded_tags);
         let site_usable = |s: &str| -> bool {
             matches!(s, "pixiv" | "danbooru" | "yandere" | "safebooru")
+                && (req_site.is_empty() || req_site == s)
                 && !settings.disabled.iter().any(|d| d == s)
                 && !(s == "safebooru" && !rating_set.general)
                 && !(s == "pixiv" && !pixiv_logged_in)
@@ -1833,7 +1808,7 @@ impl Engine {
             let id = field(item, "id").trim().to_owned();
             let name = field(item, "name").trim().to_owned();
             let primary_term = if raw.is_empty() { id.clone() } else { raw.clone() };
-            if primary_term.is_empty() {
+            if primary_term.is_empty() || matcher.matches_tag_fields(&id, &raw, &name) {
                 continue;
             }
             let booru_term = resolve_booru_term(&raw, &id, &name);
@@ -1854,13 +1829,11 @@ impl Engine {
                     candidates.push(s.to_owned());
                 }
             }
-            if candidates.is_empty() {
-                continue;
-            }
             let req_key = {
                 let k = field(item, "key");
                 if k.is_empty() {
-                    format!("{}:{}", candidates[0], norm(&primary_term).replace(' ', "_"))
+                    let site = candidates.first().map(String::as_str).unwrap_or(req_site);
+                    format!("{site}:{}", norm(&primary_term).replace(' ', "_"))
                 } else {
                     k.to_owned()
                 }
@@ -2011,7 +1984,7 @@ impl Engine {
                 let mut url = Url::parse("https://danbooru.donmai.us/posts.json?limit=8")?;
                 url.query_pairs_mut().append_pair("tags", &query);
                 let bytes = self.fetch("danbooru", url, true, 4 << 20, None).await?;
-                serde_json::from_slice(&bytes).unwrap_or_default()
+                serde_json::from_slice(&bytes)?
             }
             "yandere" => {
                 let mut query = format!("{booru_tag} order:score");
@@ -2026,7 +1999,7 @@ impl Engine {
                 let mut url = Url::parse("https://yande.re/post.json?limit=8")?;
                 url.query_pairs_mut().append_pair("tags", &query);
                 let bytes = self.fetch("yandere", url, true, 4 << 20, None).await?;
-                serde_json::from_slice(&bytes).unwrap_or_default()
+                serde_json::from_slice(&bytes)?
             }
             "safebooru" => {
                 if !rating_set.general {
@@ -2037,7 +2010,7 @@ impl Engine {
                 )?;
                 url.query_pairs_mut().append_pair("tags", &booru_tag);
                 let bytes = self.fetch("safebooru", url, true, 4 << 20, None).await?;
-                serde_json::from_slice(&bytes).unwrap_or_default()
+                serde_json::from_slice(&bytes)?
             }
             "pixiv" => {
                 let word = if rating_set.only_gore() && !raw_tag.to_lowercase().contains("r-18g") {
@@ -2052,8 +2025,8 @@ impl Engine {
                 )?;
                 url.query_pairs_mut().append_pair("word", &word);
                 let bytes = self.fetch("pixiv", url, true, 4 << 20, None).await?;
-                let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                v["illusts"].as_array().cloned().unwrap_or_default()
+                let v: Value = serde_json::from_slice(&bytes)?;
+                v["illusts"].as_array().cloned().context("缺少 Pixiv 标签作品")?
             }
             _ => return Ok(None),
         };
@@ -2074,44 +2047,6 @@ impl Engine {
             }
             if best_any.as_ref().is_none_or(|b| pop > b.2) {
                 best_any = Some(cand);
-            }
-        }
-        if best_static.is_none()
-            && best_any.is_none()
-            && site == "pixiv"
-            && rating_set.general
-            && !rating_set.adult_only()
-        {
-            let settings = self.settings();
-            let matcher = ExcludedMatcher::from_list(&settings.excluded_tags);
-            for post in &raw_posts {
-                let xr = number(&post["x_restrict"]).max(number(&post["xRestrict"]));
-                let sanity = number(&post["sanity_level"]);
-                let sexual = number(&post["illust_content_type"]["sexual"]);
-                if xr >= 1 || sanity >= 6 || sexual >= 1 {
-                    continue;
-                }
-                let p_tags = tags(post, "pixiv");
-                if is_gore_work("pixiv", post, &p_tags) || matcher.matches_tags(&p_tags) {
-                    continue;
-                }
-                let Some(work) = self.convert_unfiltered("pixiv", post) else {
-                    continue;
-                };
-                if (settings.ai == "exclude" && work["ai"] == true)
-                    || (settings.ai == "only" && work["ai"] != true)
-                    || work["thumb"].is_null()
-                {
-                    continue;
-                }
-                let pop = number(&work["popularity"]);
-                let cand = (work["thumb"].clone(), work["thumbFallback"].clone(), pop);
-                if work["animated"] != true && best_static.as_ref().is_none_or(|b| pop > b.2) {
-                    best_static = Some(cand.clone());
-                }
-                if best_any.as_ref().is_none_or(|b| pop > b.2) {
-                    best_any = Some(cand);
-                }
             }
         }
         Ok(best_static.or(best_any))
@@ -2181,7 +2116,7 @@ fn parse_safebooru_tags(bytes: &[u8]) -> Vec<Value> {
                 "site": "safebooru",
             }));
         }
-        if out.len() >= 60 {
+        if out.len() >= TAG_PAGE_SIZE {
             break;
         }
     }
@@ -2190,6 +2125,87 @@ fn parse_safebooru_tags(bytes: &[u8]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_paging_and_cover_contract() -> Result<()> {
+        let settings = Settings {
+            consent: true,
+            ratings: vec!["general".into()],
+            ..Default::default()
+        };
+        let scope = cover_scope(&settings);
+        let mut blocked = settings.clone();
+        blocked.excluded_tags.push("sky".into());
+        assert_ne!(cover_scope(&blocked), scope);
+        let engine = Engine::open(PathBuf::new(), settings, Arc::new(|_| unreachable!()))?;
+        let cache = |page| {
+            let rows: Vec<_> = (0..150).map(|idx| {
+                json!({"site":if idx < 100 {"danbooru"} else {"yandere"},
+                    "count":200-idx,"raw":format!("demo_{idx}")})
+            }).collect();
+            engine.cache.lock().unwrap().tags_cache.insert(
+                format!("pop:pixiv,danbooru,yandere,safebooru:{page}:{scope}:"),
+                (Instant::now(), json!({"rows": rows, "more":true})),
+            );
+        };
+        cache(1);
+        cache(TAG_CATALOG_PAGES);
+        {
+            let mut covers = engine.tag_covers.lock().unwrap();
+            for tag in ["demo_0", "demo_1"] {
+                covers.record("danbooru", &scope, "", tag, "https://cdn.donmai.us/a.jpg", "https://cdn.donmai.us/s.jpg", 80);
+            }
+            covers.record("danbooru", &scope, "", "demo_1", "https://cdn.donmai.us/b.jpg", "", 10);
+            covers.record("yandere", &scope, "", "demo_0", "https://yande.re/y.jpg", "", 10);
+        }
+        let page = engine.tags_catalog(&json!({})).await?;
+        assert_eq!(page["items"].as_array().unwrap().len(), 150);
+        assert_eq!(page["more"], true);
+        assert_ne!(page["items"][0]["thumb"], page["items"][1]["thumb"]);
+        let drawer = engine.tags_catalog(&json!({"limit":60})).await?;
+        assert_eq!(drawer["items"].as_array().unwrap().len(), 60);
+        let last = engine.tags_catalog(&json!({"page":TAG_CATALOG_PAGES})).await?;
+        assert_eq!(last["more"], false);
+        let req = json!({"site":"danbooru","items":[{"key":"tile","raw":"demo_0","site":"yandere"}]});
+        let result = engine.resolve_tag_covers(&req).await?;
+        assert_eq!(result["covers"]["tile"]["thumb"], page["items"][0]["thumb"]);
+        assert!(result["covers"]["tile"]["fallback"].is_string());
+        let no_source = json!({"site":"pixiv","items":[{"key":"tile","raw":"demo_0"}]});
+        let result = engine.resolve_tag_covers(&no_source).await?;
+        assert_eq!(result["misses"], json!(["tile"]));
+        Ok(())
+    }
+
+    #[test]
+    fn declared_page_count_and_page_list_cover_each_other() -> Result<()> {
+        let engine = Engine::open(
+            PathBuf::new(),
+            Settings { consent: true, ..Default::default() },
+            Arc::new(|_| unreachable!()),
+        )?;
+        let mut work = json!({
+            "id": 12345,
+            "image_urls": {"large":"https://i.pximg.net/a.jpg"},
+            "meta_pages": [
+                {"image_urls":{"medium":"https://i.pximg.net/a.jpg"}},
+                {"image_urls":{"medium":"https://i.pximg.net/b.jpg"}}
+            ]
+        });
+        for (count, expected) in [(Value::Null, 2), (json!(1), 2), (json!(5), 5)] {
+            work["page_count"] = count;
+            let row = engine.convert_unfiltered("pixiv", &work).unwrap();
+            assert_eq!(row["total"], expected);
+            assert_eq!(row["pages"].as_array().unwrap().len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn safebooru_reads_a_full_xml_page() {
+        let xml = r#"<tag name="blue_sky" count="34"/>"#.repeat(TAG_PAGE_SIZE);
+        assert_eq!(parse_safebooru_tags(xml.as_bytes()).len(), TAG_PAGE_SIZE);
+    }
+
     #[test]
     fn dictionary() {
         assert!(lexicon().entries.len() > 100000);

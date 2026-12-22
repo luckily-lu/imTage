@@ -6,7 +6,6 @@ import {
   Bookmark,
   ChevronDown,
   Copy,
-  ExternalLink,
   Layers,
   Maximize2,
   Minimize2,
@@ -17,7 +16,12 @@ import {
   User,
   X,
 } from 'lucide-react'
-import { ButtonGlass, TooltipGlass } from '@/components/glass'
+import {
+  ButtonGlass, DropdownMenuGlass, DropdownMenuGlassContent, DropdownMenuGlassItem,
+  DropdownMenuGlassTrigger, TooltipGlass,
+} from '@/components/glass'
+import type { OnlineTagActions } from '@/modules/search/useOnlineTags'
+import { RetryThumbnail } from '@/modules/gallery/RetryThumbnail'
 import {
   applyBookmarkTag,
   applyLocalAction,
@@ -114,7 +118,10 @@ function groupByTaxonomy<T extends { category?: string }>(
   })
 }
 
+type InspectorTag = TagChip & { category?: string; local?: PhotoTagRecord }
+
 export interface ViewerInspectorProps {
+  onlineTags: OnlineTagActions
   item: ViewerItem
   onlineDetail: OnlineWork | null
   workPages: WorkPageEntry[]
@@ -127,7 +134,7 @@ export interface ViewerInspectorProps {
   onCloseViewer: () => void
   onToggleFullscreen: () => void
   onSelectWorkPage?: (pageIndex: number) => void
-  onFilterByTag: (tag: TagChip) => void
+  onFilterByTags: (tags: TagChip[]) => void
   onOpenArtist?: (artistId: number, artistName: string) => void
   onDownloadOnline?: (pages?: number[]) => void
   onToggleFavorite: () => void
@@ -141,6 +148,7 @@ export interface ViewerInspectorProps {
  * - Floating Right Tag Sheet: Search+Count+Add, Scrollbar-free Wheel-Scroll Fade Multi-Page Strip, Legacy Categorized Colored Tags, Collapsible File Info.
  */
 export function ViewerInspector({
+  onlineTags,
   item,
   onlineDetail,
   workPages,
@@ -153,7 +161,7 @@ export function ViewerInspector({
   onCloseViewer,
   onToggleFullscreen,
   onSelectWorkPage,
-  onFilterByTag,
+  onFilterByTags,
   onOpenArtist,
   onDownloadOnline,
   onLocalPhotoUpdated,
@@ -170,6 +178,17 @@ export function ViewerInspector({
     item.mode === 'local' && item.localPhoto?.tagRecords ? item.id : ''
   )
   const [tagFilter, setTagFilter] = useState('')
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [menu, setMenu] = useState<{ tag: InspectorTag; x: number; y: number } | null>(null)
+  const openTagMenu = (event: React.MouseEvent, tag: InspectorTag) => {
+    event.preventDefault()
+    event.stopPropagation()
+    const panel = event.currentTarget.closest('aside')!.getBoundingClientRect()
+    setMenu({ tag, x: event.clientX - panel.left, y: event.clientY - panel.top })
+  }
+  const toggleSelection = (id: string) => {
+    setSelectedIds((ids) => ids.includes(id) ? ids.filter((key) => key !== id) : [...ids, id])
+  }
   const [addOpen, setAddOpen] = useState(false)
   const [newTagInput, setNewTagInput] = useState('')
   const [savingTag, setSavingTag] = useState(false)
@@ -259,6 +278,8 @@ export function ViewerInspector({
   useLayoutEffect(() => {
     editGeneration.current++
     setTagFilter('')
+    setMenu(null)
+    setSelectedIds([])
     setNewTagInput('')
     setAddOpen(false)
     setSavingTag(false)
@@ -292,55 +313,33 @@ export function ViewerInspector({
     return () => ac.abort()
   }, [item.key, item.id, item.mode, item.trashed])
 
-  // Group local tags by legacy taxonomy order
-  const groupedLocalTags = useMemo(() => {
-    const records = detailPhoto?.id === item.id ? detailPhoto.tagRecords || [] : []
+  const effectiveOnline = onlineDetail || item.onlineWork
+  const tags = useMemo<InspectorTag[]>(() => {
+    if (item.mode === 'local') {
+      return (detailPhoto?.tagRecords || []).map((local) => ({
+        id: local.id, name: local.name, category: local.category, local,
+      }))
+    }
+    const source = effectiveOnline?.tags?.length ? effectiveOnline.tags : effectiveOnline?.siteTags || []
+    const unique = new Map<string, InspectorTag>()
+    for (const record of source) {
+      const tag = typeof record === 'string' ? { raw: record } : record
+      const raw = tag.raw || tag.id || tag.name || ''
+      const id = (tag.id || raw).trim().replace(/ /g, '_')
+      if (!id || unique.has(id)) continue
+      unique.set(id, { id, raw, site: item.site, name: tag.name || raw, category: tag.category || '其他' })
+    }
+    return [...unique.values()]
+  }, [item.mode, item.site, detailPhoto?.tagRecords, effectiveOnline])
+  const selectedTags = selectedIds.flatMap((id) => tags.find((tag) => tag.id === id) || [])
+  const groupedTags = useMemo(() => {
     const q = tagFilter.trim().toLowerCase()
-    const filtered = q
-      ? records.filter(
-          (t) => t.name.toLowerCase().includes(q) || t.id.toLowerCase().includes(q)
-        )
-      : records
-    return groupByTaxonomy(filtered, detailPhoto?.categoryOrder)
-  }, [item.id, detailPhoto?.id, detailPhoto?.tagRecords, detailPhoto?.categoryOrder, tagFilter])
-
-  // Normalize & group online tags using the EXACT SAME local taxonomy order & colors!
-  const groupedOnlineTags = useMemo(() => {
-    const effective = onlineDetail || item.onlineWork
-    const raw =
-      Array.isArray(effective?.tags) && effective.tags.length > 0
-        ? effective.tags
-        : Array.isArray(effective?.siteTags)
-          ? effective.siteTags
-          : []
-    const q = tagFilter.trim().toLowerCase()
-    const normalized = raw
-      .map((t) =>
-        typeof t === 'string'
-          ? { id: t, raw: t, name: t, category: '其他' }
-          : {
-              id: t.id || t.raw || t.name || '',
-              raw: t.raw || t.id || '',
-              name: t.name || t.raw || t.id || '',
-              category: t.category || '其他',
-            }
-      )
-      .filter((t) => Boolean(t.name))
-    const filtered = q
-      ? normalized.filter(
-          (t) =>
-            t.name.toLowerCase().includes(q) ||
-            t.raw.toLowerCase().includes(q) ||
-            t.id.toLowerCase().includes(q)
-        )
-      : normalized
-    return groupByTaxonomy(filtered, effective?.categoryOrder)
-  }, [onlineDetail, item.onlineWork, tagFilter])
-
-  const totalTagCount =
-    item.mode === 'local'
-      ? groupedLocalTags.reduce((acc, [, list]) => acc + list.length, 0)
-      : groupedOnlineTags.reduce((acc, [, list]) => acc + list.length, 0)
+    const filtered = q ? tags.filter((tag) =>
+      [tag.name, tag.id, tag.raw].some((text) => text?.toLowerCase().includes(q))
+    ) : tags
+    return groupByTaxonomy(filtered, item.mode === 'local' ? detailPhoto?.categoryOrder : effectiveOnline?.categoryOrder)
+  }, [tags, tagFilter, item.mode, detailPhoto?.categoryOrder, effectiveOnline?.categoryOrder])
+  const totalTagCount = groupedTags.reduce((acc, [, list]) => acc + list.length, 0)
 
   // Observe tag scroll container & inner content height for smooth dynamic top/bottom edge fades
   useEffect(() => {
@@ -393,6 +392,7 @@ export function ViewerInspector({
       onLocalPhotoUpdated(refreshed)
       if (editGeneration.current === generation) {
         setDetailPhoto(refreshed)
+        setSelectedIds((ids) => ids.filter((id) => refreshed.tagRecords?.some((t) => t.id === id)))
         onNotify(message)
       }
     } catch (err) {
@@ -408,15 +408,6 @@ export function ViewerInspector({
     void commitTagEdit('tag_add', val, `已添加标签「${val}」`)
   }
 
-  const handleRemoveOrBlockTag = (rec: PhotoTagRecord) => {
-    const manual = rec.source === 'manual'
-    void commitTagEdit(
-      manual ? 'tag_clear' : 'tag_block',
-      rec.id,
-      manual ? `已移除「${rec.name}」` : `已屏蔽 AI 标签「${rec.name}」`
-    )
-  }
-
   const handleToggleBookmarkLocalTag = (rec: PhotoTagRecord) => {
     void commitTagEdit(
       rec,
@@ -425,7 +416,7 @@ export function ViewerInspector({
     )
   }
 
-  const effectiveOnline = onlineDetail || item.onlineWork
+  const bookmarked = menu && (menu.tag.local ? menu.tag.local.bookmarked : onlineTags.isBookmarked(menu.tag))
   const onlineAuthor = getWorkAuthor(effectiveOnline)
   const onlineArtistId = getWorkArtistId(effectiveOnline)
   const totalPages = Math.max(workPages.length, item.pageCount || 1)
@@ -635,6 +626,40 @@ export function ViewerInspector({
                 )}
               </div>
 
+              {selectedTags.length > 0 && (
+                <section aria-label="已选中的标签" className="mt-2.5 border-t border-white/10 pt-2">
+                  <div className="mb-1.5 flex items-center gap-2 text-[11px] font-medium text-white/70">
+                    <span className="mr-auto">已选中的标签 · {selectedTags.length}</span>
+                    <button type="button" onClick={() => setSelectedIds([])} className="hover:text-white">
+                      清空
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onFilterByTags(selectedTags.map(({ id, name, raw, site }) => ({ id, name, raw, site })))}
+                      className="rounded-md bg-white/15 px-2 py-1 text-white hover:bg-white/25"
+                    >
+                      筛选
+                    </button>
+                  </div>
+                  <div className="im-scroll flex max-h-[min(18vh,112px)] flex-wrap gap-1.5 overflow-y-auto">
+                    {selectedTags.map((tag) => (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        aria-label={`取消选中 ${tag.name}`}
+                        onClick={() => toggleSelection(tag.id)}
+                        onContextMenu={(e) => openTagMenu(e, tag)}
+                        className="inline-flex max-w-full items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 text-xs text-white ring-1 ring-white/25 ring-inset hover:bg-white/25"
+                      >
+                        {tag.local?.source === 'manual' && <span aria-hidden className="size-[5px] shrink-0 rounded-full bg-sky-300" />}
+                        <span className="truncate">{tag.name}</span>
+                        <X className="size-3 shrink-0" />
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               {/* Clickable Pixiv Artist Row (when artist info exists) */}
               {item.mode === 'online' && onlineAuthor && onlineArtistId > 0 && onOpenArtist && (
                 <button
@@ -707,32 +732,30 @@ export function ViewerInspector({
                   className="scrollbar-hide flex gap-1.5 overflow-x-auto px-3 py-0.5"
                 >
                   {workPages.map((pg, idx) => (
-                    <button
+                    <RetryThumbnail
                       key={pg.key}
-                      type="button"
-                      data-page-idx={idx}
-                      aria-label={`第 ${pg.displayPage} 页`}
-                      aria-current={idx === activePage ? 'true' : undefined}
-                      onClick={() => onSelectWorkPage?.(idx)}
-                      className={cn(
-                        'relative h-[54px] w-[42px] shrink-0 overflow-hidden rounded-[7px] border transition-all duration-180',
-                        idx === activePage
-                          ? 'scale-[1.02] border-white/95 opacity-100 ring-1 ring-white/55 shadow-[0_2px_10px_rgba(0,0,0,0.4)]'
-                          : 'border-white/[0.14] opacity-60 hover:border-white/40 hover:opacity-95'
-                      )}
-                    >
-                      <img
-                        src={pg.thumbSrc}
-                        alt={`第 ${pg.displayPage} 页`}
-                        loading="lazy"
-                        decoding="async"
-                        draggable={false}
-                        className="size-full object-cover"
-                      />
-                      <span className="pointer-events-none absolute right-0.5 bottom-0.5 rounded bg-black/68 px-1 text-[9px] font-semibold tabular-nums leading-[13px] text-white/95">
-                        {pg.displayPage}
-                      </span>
-                    </button>
+                      src={pg.thumbSrc}
+                      fallback={pg.previewSrc}
+                      alt={`第 ${pg.displayPage} 页`}
+                      lazy
+                      button={{
+                        'data-page-idx': idx,
+                        'aria-label': `第 ${pg.displayPage} 页`,
+                        'aria-current': idx === activePage,
+                        onClick: () => onSelectWorkPage?.(idx),
+                        className: cn(
+                          'relative h-[54px] w-[42px] shrink-0 overflow-hidden rounded-[7px] border transition-all duration-180',
+                          idx === activePage
+                            ? 'scale-[1.02] border-white/95 opacity-100 ring-1 ring-white/55 shadow-[0_2px_10px_rgba(0,0,0,0.4)]'
+                            : 'border-white/[0.14] opacity-60 hover:border-white/40 hover:opacity-95'
+                        ),
+                        children: (
+                          <span className="pointer-events-none absolute right-0.5 bottom-0.5 rounded bg-black/68 px-1 text-[9px] font-semibold tabular-nums leading-[13px] text-white/95">
+                            {pg.displayPage}
+                          </span>
+                        ),
+                      }}
+                    />
                   ))}
                 </div>
               </div>
@@ -752,111 +775,97 @@ export function ViewerInspector({
               }
               className="im-scroll im-scroll-fade-y min-h-0 flex-1 overflow-y-auto px-3 py-2"
             >
-              <div ref={tagContentRef}>
-              {item.mode === 'local' ? (
-                groupedLocalTags.length === 0 ? (
-                  hydratedPhotoId !== item.id ? (
-                    <div className="py-10 text-center text-xs text-white/30" />
-                  ) : (
-                    <div className="py-10 text-center text-xs text-white/50">
-                      {tagFilter ? '没有匹配的标签' : '暂无标签'}
-                    </div>
-                  )
-                ) : (
-                  <div className="space-y-3.5 pb-2.5">
-                    {groupedLocalTags.map(([category, list]) => (
-                      <div key={category}>
-                        <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold text-white/60">
-                          <span>{category}</span>
-                          <span className="tabular-nums text-white/45">{list.length}</span>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {list.map((rec) => (
-                            <div
-                              key={rec.id}
-                              data-tag-category={category}
-                              className={cn(
-                                'group/tag inline-flex max-w-full items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors',
-                                categoryChipClass(category, rec.source === 'manual')
-                              )}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => onFilterByTag({ id: rec.id, name: rec.name })}
-                                className="truncate hover:underline"
-                              >
-                                {rec.name}
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={rec.bookmarked ? '取消收藏标签' : '收藏常用标签'}
-                                onClick={() => handleToggleBookmarkLocalTag(rec)}
-                                className={cn(
-                                  'shrink-0 opacity-45 transition-opacity hover:opacity-100 hover:text-amber-300',
-                                  rec.bookmarked && 'text-amber-300 opacity-100'
-                                )}
-                              >
-                                <Bookmark
-                                  className={cn('size-2.5', rec.bookmarked && 'fill-current')}
-                                />
-                              </button>
-                              {!item.trashed && (
-                                <button
-                                  type="button"
-                                  aria-label={rec.source === 'manual' ? '移除标签' : '屏蔽此 AI 标签'}
-                                  onClick={() => handleRemoveOrBlockTag(rec)}
-                                  className="shrink-0 opacity-40 transition-opacity hover:opacity-100 hover:text-rose-300"
-                                >
-                                  {rec.source === 'manual' ? (
-                                    <X className="size-3" />
-                                  ) : (
-                                    <Ban className="size-2.5" />
-                                  )}
-                                </button>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
+              <div ref={tagContentRef} className="space-y-3.5 pb-2.5">
+                {!groupedTags.length && (item.mode === 'online' || hydratedPhotoId === item.id) && (
+                  <div className="py-10 text-center text-xs text-white/50">
+                    {tagFilter ? '没有匹配的标签' : '暂无标签'}
                   </div>
-                )
-              ) : groupedOnlineTags.length === 0 ? (
-                <div className="py-10 text-center text-xs text-white/50">
-                  {tagFilter ? '没有匹配的标签' : '暂无标签'}
-                </div>
-              ) : (
-                <div className="space-y-3.5 pb-2.5">
-                  {groupedOnlineTags.map(([category, list]) => (
-                    <div key={category}>
-                      <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold text-white/60">
-                        <span>{category}</span>
-                        <span className="tabular-nums text-white/45">{list.length}</span>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {list.map((t, idx) => (
+                )}
+                {groupedTags.map(([category, list]) => (
+                  <div key={category}>
+                    <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold text-white/60">
+                      <span>{category}</span>
+                      <span className="tabular-nums text-white/45">{list.length}</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {list.map((tag) => {
+                        const manual = tag.local?.source === 'manual'
+                        const selected = selectedIds.includes(tag.id)
+                        return (
                           <button
-                            key={`${category}-${t.id || t.raw || t.name}-${idx}`}
+                            key={tag.id}
                             type="button"
                             data-tag-category={category}
-                            onClick={() =>
-                              onFilterByTag({ id: t.id, name: t.name, raw: t.raw, site: item.site })
-                            }
+                            data-tag-source={tag.local?.source || 'site'}
+                            aria-pressed={selected}
+                            aria-haspopup="menu"
+                            title={manual ? '人工标签 · 右键管理' : '右键管理标签'}
+                            onClick={() => toggleSelection(tag.id)}
+                            onContextMenu={(e) => openTagMenu(e, tag)}
                             className={cn(
-                              'max-w-full truncate rounded-full px-2.5 py-1 text-xs font-medium transition-colors',
-                              categoryChipClass(category)
+                              'inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors',
+                              categoryChipClass(category, manual),
+                              selected && 'ring-2 ring-white/65'
                             )}
                           >
-                            {t.name}
+                            {manual && <span aria-hidden className="size-[5px] shrink-0 rounded-full bg-sky-300" />}
+                            <span className="truncate">{tag.name}</span>
                           </button>
-                        ))}
-                      </div>
+                        )
+                      })}
                     </div>
-                  ))}
-                </div>
-              )}
+                  </div>
+                ))}
               </div>
             </div>
+
+            {menu && (
+              <DropdownMenuGlass open modal={false} onOpenChange={(open) => { if (!open) setMenu(null) }}>
+                <DropdownMenuGlassTrigger asChild>
+                  <span className="pointer-events-none absolute size-px" style={{ left: menu.x, top: menu.y }} />
+                </DropdownMenuGlassTrigger>
+                <DropdownMenuGlassContent
+                  align="start"
+                  aria-label="管理标签"
+                  onEscapeKeyDown={(event) => event.stopPropagation()}
+                  onCloseAutoFocus={(event) => event.preventDefault()}
+                >
+                  <DropdownMenuGlassItem
+                    disabled={savingTag || onlineTags.busy}
+                    onSelect={() => menu.tag.local
+                      ? handleToggleBookmarkLocalTag(menu.tag.local)
+                      : void onlineTags.toggleBookmark(menu.tag)}
+                  >
+                    <Bookmark className={cn('size-3.5', bookmarked && 'fill-amber-400 text-amber-600')} />
+                    {bookmarked ? '取消收藏标签' : '收藏标签'}
+                  </DropdownMenuGlassItem>
+                  {menu.tag.local && !item.trashed && (
+                    <DropdownMenuGlassItem
+                      disabled={savingTag}
+                      onSelect={() => void commitTagEdit('tag_block', menu.tag.id, `已排除「${menu.tag.name}」`)}
+                    >
+                      <Ban className="size-3.5" />
+                      排除此标签
+                    </DropdownMenuGlassItem>
+                  )}
+                  {menu.tag.local?.source === 'manual' && !item.trashed && (
+                    <DropdownMenuGlassItem
+                      disabled={savingTag}
+                      onSelect={() => void commitTagEdit('tag_clear', menu.tag.id, `已移除「${menu.tag.name}」`)}
+                    >
+                      <X className="size-3.5" />
+                      移除人工标签
+                    </DropdownMenuGlassItem>
+                  )}
+                  {!menu.tag.local && (
+                    <DropdownMenuGlassItem disabled={onlineTags.busy} onSelect={() => void onlineTags.toggleGlobalExclude(menu.tag)}>
+                      <Ban className="size-3.5" />
+                      {onlineTags.excludedTerm(menu.tag) ? '取消全局屏蔽' : '全局屏蔽此标签'}
+                    </DropdownMenuGlassItem>
+                  )}
+                </DropdownMenuGlassContent>
+              </DropdownMenuGlass>
+            )}
 
             {/* Bottom Collapsible File Metadata Footer */}
             <div className="shrink-0 border-t border-white/[0.09]">
@@ -871,44 +880,38 @@ export function ViewerInspector({
                 />
               </button>
               {metaOpen && (
-                <dl className="grid grid-cols-[60px_1fr] gap-x-2 gap-y-1 px-3.5 pb-3 text-[11px]">
-                  <dt className="text-white/48">名称</dt>
-                  <dd className="truncate text-white/88">{item.title}</dd>
-                  {onlineAuthor && (
-                    <>
-                      <dt className="text-white/48">画师</dt>
-                      <dd className="truncate text-white/85">{onlineAuthor}</dd>
-                    </>
-                  )}
-                  {item.folder && (
-                    <>
-                      <dt className="text-white/48">文件夹</dt>
-                      <dd className="truncate text-white/85">{item.folder}</dd>
-                    </>
-                  )}
-                  {detailPhoto?.importedAt ? (
-                    <>
-                      <dt className="text-white/48">导入时间</dt>
-                      <dd className="tabular-nums text-white/85">{fmtDate(detailPhoto.importedAt)}</dd>
-                    </>
-                  ) : null}
-                  {item.remote && (
-                    <>
-                      <dt className="text-white/48">作品 ID</dt>
-                      <dd className="font-mono text-white/85">{item.remote}</dd>
-                    </>
-                  )}
-                  {effectiveOnline?.url && (
-                    <>
-                      <dt className="text-white/48">原站链接</dt>
-                      <dd className="truncate text-white/80">
-                        <span className="inline-flex items-center gap-1">
-                          <ExternalLink className="size-3 shrink-0" />
-                          {effectiveOnline.url}
-                        </span>
+                <dl className="im-scroll grid max-h-[30vh] cursor-text grid-cols-[60px_minmax(0,1fr)] gap-x-2 gap-y-1 overflow-y-auto px-3.5 pb-3 text-[11px] select-text">
+                  {[
+                    ['尺寸与来源', metaBrief],
+                    ['名称', item.title],
+                    ['画师', onlineAuthor],
+                    ['文件夹', item.folder],
+                    ['导入时间', detailPhoto?.importedAt ? fmtDate(detailPhoto.importedAt) : ''],
+                    ['作品 ID', item.remote],
+                    ['原站链接', effectiveOnline?.url],
+                  ].map(([label, value]) => value && (
+                    <div key={label} className="group/meta contents">
+                      <dt className="text-white/55">{label}</dt>
+                      <dd className="flex min-w-0 items-start gap-1 text-white/90">
+                        <span className="min-w-0 flex-1 select-text [overflow-wrap:anywhere]">{value}</span>
+                        <button
+                          type="button"
+                          aria-label={`复制${label}`}
+                          className="shrink-0 p-0.5 text-white/60 opacity-0 group-hover/meta:opacity-100 hover:text-white focus-visible:opacity-100"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(value)
+                              onNotify(`已复制${label}`)
+                            } catch {
+                              onNotify('复制失败，请选中文字后按 Ctrl+C')
+                            }
+                          }}
+                        >
+                          <Copy className="size-3" />
+                        </button>
                       </dd>
-                    </>
-                  )}
+                    </div>
+                  ))}
                 </dl>
               )}
             </div>

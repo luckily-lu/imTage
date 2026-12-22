@@ -117,6 +117,7 @@ export interface OnlineBookmarkedTag {
   raw: string
   name: string
   site?: string
+  category?: string
 }
 
 export interface OnlineConfig {
@@ -211,8 +212,15 @@ export interface OnlineTagItem {
   site?: string
   count?: number
   category?: string
-  coverKey?: string
-  coverUrl?: string
+  sites?: string[]
+  thumb?: string | null
+  thumbFallback?: string | null
+  excluded?: boolean
+}
+
+export interface TagCover {
+  thumb: string
+  fallback?: string | null
 }
 
 export interface DownloadTask {

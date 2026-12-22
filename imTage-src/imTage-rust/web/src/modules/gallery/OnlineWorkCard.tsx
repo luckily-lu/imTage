@@ -19,6 +19,7 @@ import type { OnlineWork } from '@/lib/api/types'
 import { normalizeMotionKind, resolveOnlineBadges } from '@/lib/onlineMotion'
 import { cn } from '@/lib/utils'
 import { OnlineMotionLayer, type MotionStatus } from './OnlineMotionLayer'
+import { RetryThumbnail } from './RetryThumbnail'
 
 export interface OnlineWorkCardProps {
   work: OnlineWork
@@ -65,7 +66,6 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
   const workKey = `${work.site}-${work.remote}`
   const [motionActive, setMotionActive] = useState(false)
   const [motionStatus, setMotionStatus] = useState<MotionStatus>('idle')
-  const [fellBack, setFellBack] = useState(false)
   const [resolvedDetail, setResolvedDetail] = useState<OnlineWork | null>(
     () => getCachedOnlineDetail(work.site, work.remote) || null
   )
@@ -98,11 +98,11 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
   }, [isMulti, pageIdx, effectiveWork])
 
   const primaryThumb = activePageUrl || getWorkThumbSrc(effectiveWork)
-  const fallbackThumb = getWorkThumbFallbackSrc(effectiveWork)
-  const thumbSrc = fellBack && fallbackThumb ? fallbackThumb : primaryThumb
+  const fallbackThumb = activePageUrl
+    ? getWorkPageUrls(effectiveWork, pageIdx).preview
+    : getWorkThumbFallbackSrc(effectiveWork)
 
   useEffect(() => {
-    setFellBack(false)
     setMotionActive(false)
     setMotionStatus('idle')
     setFetchingPages(false)
@@ -114,7 +114,6 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
       setResolvedDetail(full)
     })
     const unsubPage = subscribeRememberedWorkPage(workKey, (nextPage) => {
-      setFellBack(false)
       setPageIdx(nextPage)
     })
     return () => {
@@ -182,7 +181,6 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
     if (pagesReady) {
       const n = effectiveWork.pages!.length
       const nextIdx = (pageIdx + dir + n) % n
-      setFellBack(false)
       setPageIdx(nextIdx)
       rememberWorkPage(workKey, nextIdx)
       prewarmAdjacent(effectiveWork, nextIdx)
@@ -204,7 +202,6 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
           const steps = queuedFlipRef.current
           queuedFlipRef.current = 0
           const nextIdx = ((pageIdx + steps) % n + n) % n
-          setFellBack(false)
           setPageIdx(nextIdx)
           rememberWorkPage(workKey, nextIdx)
           prewarmAdjacent(full, nextIdx)
@@ -242,17 +239,11 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
       }}
       className="group relative size-full cursor-pointer overflow-hidden rounded-[6px] bg-slate-900/[0.05] shadow-[0_1px_3px_rgba(15,23,42,0.06)]"
     >
-      {thumbSrc && (
-        <img
-          src={thumbSrc}
+      {primaryThumb && (
+        <RetryThumbnail
+          src={primaryThumb}
+          fallback={fallbackThumb}
           alt={work.title || work.remote}
-          decoding="sync"
-          draggable={false}
-          onError={() => {
-            if (!fellBack && fallbackThumb && fallbackThumb !== primaryThumb) {
-              setFellBack(true)
-            }
-          }}
           className="size-full object-cover transition-transform duration-300 ease-out will-change-transform group-hover:scale-[1.045]"
         />
       )}

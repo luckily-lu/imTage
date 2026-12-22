@@ -3,7 +3,8 @@ import { AnimatePresence, m } from 'motion/react'
 import { Bookmark, Check, Minus, Plus, Search, Sparkles, Tags, X } from 'lucide-react'
 import { InputGlass } from '@/components/glass'
 import { fetchLocalTags, thumbUrl } from '@/lib/api/local'
-import { onlineApi, onlineMediaUrl } from '@/lib/api/online'
+import { onlineApi } from '@/lib/api/online'
+import { OnlineTagCover, useTagCoverQueue } from './OnlineTagCover'
 import type { OnlineTagItem, TagCatalogItem, TagChip } from '@/lib/api/types'
 import { Spring } from '@/lib/spring'
 import { cn, fmtTagNum } from '@/lib/utils'
@@ -13,6 +14,8 @@ export interface SearchTagDrawerProps {
   mode: 'local' | 'online'
   query: string
   scopeFolder: string
+  onlineSite: string
+  onlineScope: string
   include: TagChip[]
   exclude: TagChip[]
   onQueryChange: (q: string) => void
@@ -30,6 +33,7 @@ interface VisualTagRow {
   site?: string
   count?: number
   coverSrc?: string
+  onlineTag?: OnlineTagItem
 }
 
 /**
@@ -43,6 +47,8 @@ export function SearchTagDrawer({
   mode,
   query,
   scopeFolder,
+  onlineSite,
+  onlineScope,
   include,
   exclude,
   onQueryChange,
@@ -61,6 +67,7 @@ export function SearchTagDrawer({
   const [loading, setLoading] = useState(false)
   const rootTagsCacheRef = useRef<Map<string, VisualTagRow[]>>(new Map())
 
+  const queue = useTagCoverQueue(onlineSite, JSON.stringify([open, mode, onlineScope, draft.trim()]))
   const hasSelectedTags = include.length > 0 || exclude.length > 0
 
   useEffect(() => {
@@ -106,10 +113,12 @@ export function SearchTagDrawer({
     const ac = new AbortController()
     const term = draft.trim()
     const rootCacheKey = `${mode}|${scopeFolder}|${subTab}`
-    if (!term && rootTagsCacheRef.current.has(rootCacheKey)) {
+    if (mode === 'local' && !term && rootTagsCacheRef.current.has(rootCacheKey)) {
       setTags(rootTagsCacheRef.current.get(rootCacheKey)!)
       setSuggestions([])
     } else {
+      setTags([])
+      setSuggestions([])
       setLoading(true)
     }
 
@@ -139,50 +148,19 @@ export function SearchTagDrawer({
           setTags(rows)
           setSuggestions(term ? rows.slice(0, 8) : [])
         } else {
-          // Online mode: fetch suggestions + visual tags catalog + resolve covers
-          const [tagRes, sugRes] = await Promise.all([
-            onlineApi.tags({ q: term || undefined, sort: 'count', page: 1, limit: 60 }, ac.signal).catch(() => ({ items: [] as OnlineTagItem[] })),
-            term ? onlineApi.suggest(term).catch(() => []) : Promise.resolve([]),
+          const [tagRes, suggestions] = await Promise.all([
+            onlineApi.tags({ site: onlineSite || undefined, q: term || undefined, page: 1, limit: 60 }, ac.signal),
+            term ? onlineApi.suggest(term, ac.signal).catch(() => []) : Promise.resolve([]),
           ])
           if (ac.signal.aborted) return
-          const baseItems: VisualTagRow[] = (tagRes.items || []).map((t) => ({
-            id: t.id || t.raw || t.name,
-            raw: t.raw || t.id,
-            name: t.name || t.raw || t.id,
-            site: t.site,
-            count: t.count,
-            coverSrc: t.coverKey ? onlineMediaUrl(t.coverKey) : t.coverUrl,
-          }))
-          if (!term) rootTagsCacheRef.current.set(rootCacheKey, baseItems)
-          setTags(baseItems)
-          setSuggestions(
-            (sugRes || []).slice(0, 8).map((s) => ({
-              id: s.id || s.raw || s.name || '',
-              raw: s.raw || s.id,
-              name: s.name || s.raw || s.id || '',
-              site: s.site,
-              count: s.count,
-            }))
-          )
-          // Request cover thumbnails for online tags missing covers
-          const missing = baseItems.filter((x) => !x.coverSrc).slice(0, 24)
-          if (missing.length > 0) {
-            onlineApi
-              .tagCovers(
-                missing.map((x) => ({ id: x.id, raw: x.raw || x.id, site: x.site })),
-                ac.signal
-              )
-              .then((res) => {
-                if (ac.signal.aborted || !res.covers) return
-                setTags((prev) =>
-                  prev.map((row) => {
-                    const key = res.covers?.[row.id] || res.covers?.[row.raw || '']
-                    return key ? { ...row, coverSrc: onlineMediaUrl(key) } : row
-                  })
-                )
-              })
-              .catch(() => {})
-          }
+          setTags((tagRes.items || []).map((tag) => ({ ...tag, onlineTag: tag })))
+          setSuggestions(suggestions.slice(0, 8).map((s) => ({
+            id: s.id || s.raw || s.name || '',
+            raw: s.raw || s.id,
+            name: s.name || s.raw || s.id || '',
+            site: s.site,
+            count: s.count,
+          })))
         }
       } catch {
         if (!ac.signal.aborted) setTags([])
@@ -196,7 +174,7 @@ export function SearchTagDrawer({
       window.clearTimeout(debounce)
       ac.abort()
     }
-  }, [open, mode, draft, scopeFolder, subTab])
+  }, [open, mode, draft, scopeFolder, subTab, onlineSite, onlineScope])
 
   const includeSet = useMemo(() => new Set(include.map((t) => t.id)), [include])
   const excludeSet = useMemo(() => new Set(exclude.map((t) => t.id)), [exclude])
@@ -467,7 +445,9 @@ export function SearchTagDrawer({
                             : 'border-slate-900/[0.10] hover:border-slate-900/[0.26]'
                       )}
                     >
-                      {tag.coverSrc ? (
+                      {tag.onlineTag ? (
+                        <OnlineTagCover tag={tag.onlineTag} queue={queue} />
+                      ) : tag.coverSrc ? (
                         <img
                           src={tag.coverSrc}
                           alt=""

@@ -40,6 +40,24 @@ fn busy(state: &str) -> bool {
     matches!(state, "waiting" | "downloading" | "verifying" | "importing")
 }
 
+// Site payloads can contain native tag objects or plain strings (e.g. a
+// locally saved online favorite). The host imports these IDs as manual rules.
+fn site_tags(row: &Value) -> (Vec<&str>, Vec<&str>) {
+    row["tags"]
+        .as_array()
+        .filter(|tags| !tags.is_empty())
+        .or_else(|| row["siteTags"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| {
+            let id = field(tag, "id").trim();
+            let raw = tag.as_str().unwrap_or_else(|| field(tag, "raw")).trim();
+            let raw = if raw.is_empty() { id } else { raw };
+            (!raw.is_empty()).then_some((raw, if id.is_empty() { raw } else { id }))
+        })
+        .unzip()
+}
+
 /// Conservatively identifies permanently unfetchable download failures (404/deleted/forbidden/
 /// missing original/oversized/unsupported animated) vs transient network/timeout errors that
 /// should remain available for retry.
@@ -283,6 +301,7 @@ impl Engine {
                         !items.is_empty() && items.len() <= 5000 && (1..=5000).contains(&total),
                         "无效的页序"
                     );
+                    let (tags, tag_ids) = site_tags(row);
                     let mut pending = vec![];
                     for n in items {
                         let page = n.as_u64().context("页码无效")?;
@@ -296,8 +315,7 @@ impl Engine {
                       "title":field(row,"title"),"author":field(row,"author"),"heart":data["heart"]==true,
                       "selected":data["selected"]==true,"redownload":data["redownload"]==true,
                       "rating":field(row,"rating"),"gore":row["gore"]==true,"ai":row["ai"]==true,
-                      "siteTags":row["tags"].as_array().into_iter().flatten().filter_map(|v|v["raw"].as_str()).collect::<Vec<_>>(),
-                      "siteTagIds":row["tags"].as_array().into_iter().flatten().filter_map(|v|v["id"].as_str().or_else(||v["raw"].as_str())).collect::<Vec<_>>()});
+                      "siteTags":tags,"siteTagIds":tag_ids});
                         let id = coordinate(&meta)?;
                         pending.push((id, meta, key.to_owned()));
                     }
@@ -637,6 +655,17 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn download_preserves_site_tag_strings_and_ids() {
+        let row = json!({"tags":[{"id":"long hair","raw":"long_hair"},"sky",{"raw":"flower"}]});
+        assert_eq!(
+            site_tags(&row),
+            (vec!["long_hair", "sky", "flower"], vec!["long hair", "sky", "flower"])
+        );
+        let saved = json!({"tags":[],"siteTags":["sky"]});
+        assert_eq!(site_tags(&saved), (vec!["sky"], vec!["sky"]));
+    }
 
     #[test]
     fn validator_does_not_store_private_urls() {

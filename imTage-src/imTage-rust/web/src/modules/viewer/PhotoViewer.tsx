@@ -23,15 +23,17 @@ import {
   type ViewerFlipTransition,
 } from './viewer-motion'
 import { ViewerFilmstrip } from './ViewerFilmstrip'
+import type { OnlineTagActions } from '@/modules/search/useOnlineTags'
 import { ViewerInspector, type WorkPageEntry } from './ViewerInspector'
 import { ViewerSpine, type ZoomPreset } from './ViewerSpine'
 import { ViewerStage } from './ViewerStage'
 
 export interface PhotoViewerProps {
+  onlineTags: OnlineTagActions
   onToggleFavorite: (item: ViewerItem) => Promise<void>
   onTrashOrRestore: (item: ViewerItem) => Promise<void>
   onDownloadOnline: (item: ViewerItem, pages?: number[]) => Promise<void>
-  onFilterByTag: (tag: TagChip, mode: 'local' | 'online') => void
+  onFilterByTags: (tags: TagChip[], mode: 'local' | 'online') => void
   onOpenArtist: (artistId: number, artistName: string) => void
   onLocalPhotoUpdated: (photo: LocalPhoto) => void
   onScrollWallToKey: (key: string, opts?: { onlyIfOffscreen?: boolean }) => boolean
@@ -88,10 +90,11 @@ export function PhotoViewer(props: PhotoViewerProps) {
 }
 
 function PhotoViewerActive({
+  onlineTags,
   onToggleFavorite,
   onTrashOrRestore,
   onDownloadOnline,
-  onFilterByTag,
+  onFilterByTags,
   onOpenArtist,
   onLocalPhotoUpdated,
   onScrollWallToKey,
@@ -661,7 +664,7 @@ function PhotoViewerActive({
         } else requestClose()
         return
       }
-      if (inInput) return
+      if (inInput || (e.key === ' ' && target?.closest('button'))) return
       const lower = e.key.toLowerCase()
       if (e.key === 'ArrowLeft') {
         e.preventDefault()
@@ -968,6 +971,7 @@ function PhotoViewerActive({
 
       {/* Right Aligned Column (Top-Right Bar with ← Back & Window Controls available from Frame 0!) */}
       <ViewerInspector
+        onlineTags={onlineTags}
         item={enrichedItem}
         onlineDetail={enrichedItem.onlineWork ?? null}
         workPages={workPages}
@@ -980,10 +984,10 @@ function PhotoViewerActive({
         onCloseViewer={requestClose}
         onToggleFullscreen={handleToggleFullscreen}
         onSelectWorkPage={handleSelectWorkPage}
-        onFilterByTag={(tag) => {
+        onFilterByTags={(tags) => {
           closeViewerStore()
           restoreHiddenTrigger()
-          onFilterByTag(tag, currentItem.mode)
+          onFilterByTags(tags, currentItem.mode)
         }}
         onOpenArtist={(artistId, artistName) => {
           closeViewerStore()

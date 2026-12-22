@@ -8,7 +8,9 @@ import {
   LayoutGrid,
   Play,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react'
 import { BottomDock, type DockTab } from '@/components/chrome/BottomDock'
 import { FloatingScrollbar } from '@/components/chrome/FloatingScrollbar'
@@ -37,6 +39,7 @@ import {
   getWorkPageCount,
   getWorkPageUrls,
   ONLINE_SITES,
+  RATING_TIERS,
 } from '@/lib/api/online'
 import type {
   DensityPreset,
@@ -66,11 +69,13 @@ import {
   type MasonryMeasurable,
   type VirtualMasonryHandle,
 } from '@/modules/gallery/VirtualMasonry'
+import { useOnlineTags } from '@/modules/search/useOnlineTags'
 import { SearchTagDrawer } from '@/modules/search/SearchTagDrawer'
 import { FoldersWorkspace } from '@/modules/sections/FoldersWorkspace'
 import { LocalTagsWorkspace } from '@/modules/sections/LocalTagsWorkspace'
 import { OnlineTagsWorkspace } from '@/modules/sections/OnlineTagsWorkspace'
 import { SettingsModal } from '@/modules/settings/SettingsModal'
+import { AI_CHOICES, useOnlineSettings } from '@/modules/settings/useOnlineSettings'
 import { PhotoViewer } from '@/modules/viewer/PhotoViewer'
 import { useAppStore } from '@/store/appStore'
 
@@ -185,6 +190,7 @@ export function App() {
   const clearLocalFolder = useAppStore((s) => s.clearLocalFolder)
   const localInclude = useAppStore((s) => s.localInclude)
   const localExclude = useAppStore((s) => s.localExclude)
+  const applyViewerTags = useAppStore((s) => s.applyViewerTags)
   const toggleLocalTagFilter = useAppStore((s) => s.toggleLocalTagFilter)
   const flipLocalTagFilter = useAppStore((s) => s.flipLocalTagFilter)
   const removeLocalTagFilter = useAppStore((s) => s.removeLocalTagFilter)
@@ -242,17 +248,22 @@ export function App() {
   const masonryRef = useRef<VirtualMasonryHandle>(null)
   const lastShiftAnchorRef = useRef<string | null>(null)
   const [contextMenu, setContextMenu] = useState<PhotoContextMenuState | null>(null)
-  const [confirmTrash, setConfirmTrash] = useState<{
-    photos: LocalPhoto[]
-    system?: boolean
-  } | null>(null)
+  const [systemRecycle, setSystemRecycle] = useState<LocalPhoto | null>(null)
 
   const localGallery = useLocalGallery(mode === 'local')
   const onlineGallery = useOnlineGallery(mode === 'online')
+  const onlineSettings = useOnlineSettings(onlineGallery.cfg, onlineGallery.setCfg, showToast)
+  const onlineTags = useOnlineTags(onlineGallery.cfg, onlineGallery.setCfg, showToast)
+  const tagScope = JSON.stringify([
+    onlineSiteFilter, onlineRefreshTick, onlineGallery.cfg.disabled, onlineGallery.cfg.pixiv,
+    onlineGallery.cfg.route, onlineSettings.currentRatings, onlineGallery.cfg.ai, onlineGallery.cfg.excludedTags,
+  ])
 
   // Adopt the committed gallery result regardless of who requested the next page.
   // Mutations, failures and undo now have one source of truth in both views.
   const viewing = !!viewer
+  const current = viewer?.items[viewer.index]
+  const heldKey = current?.onlineWork && onlineGallery.isExcluded(current.onlineWork) ? current.key : undefined
   const gallery = mode === 'local' ? localGallery : onlineGallery
   const count = mode === 'local' ? localGallery.totalCount : null
   useLayoutEffect(() => {
@@ -260,8 +271,17 @@ export function App() {
     const items = mode === 'local'
       ? localGallery.items.map(localPhotoToViewerItem)
       : onlineGallery.items.map(onlineWorkToViewerItem)
+    // A live global exclusion can remove even the last result. Keep the open
+    // work in the viewer only, until the user navigates away or closes it.
+    if (heldKey && !items.some((item) => item.key === heldKey)) {
+      const session = useAppStore.getState().viewer
+      if (session && session.items[session.index]?.key === heldKey) {
+        items.splice(session.index, 0, session.items[session.index])
+      }
+    }
     updateViewerItems(items, Math.max(count ?? 0, items.length))
-  }, [viewing, mode, localGallery.items, onlineGallery.items, count, gallery.loading, updateViewerItems])
+  }, [viewing, heldKey, mode, localGallery.items, onlineGallery.items,
+    count, gallery.loading, updateViewerItems])
 
   const nearEnd = !!viewer && viewer.index >= viewer.items.length - 5
   useEffect(() => {
@@ -629,34 +649,48 @@ export function App() {
         ))}
 
         <DropdownMenuGlassSeparator />
-        {isOnlineGrid && (
-          <DropdownMenuGlassSub>
-            <DropdownMenuGlassSubTrigger>
-              <LayoutGrid className="size-3.5 text-slate-500" />
-              <span>
-                {prefs.columns !== null ? `网格列数 · ${prefs.columns} 列` : '缩略图密度'}
-              </span>
-            </DropdownMenuGlassSubTrigger>
-            <DropdownMenuGlassSubContent>
-              {([
-                ['large', '大缩略图'],
-                ['standard', '标准缩略图'],
-                ['small', '小缩略图'],
-              ] as Array<[DensityPreset, string]>).map(([val, label]) => (
-                <DropdownMenuGlassItem
-                  key={val}
-                  checked={prefs.columns === null && prefs.density === val}
-                  onSelect={() => {
-                    updatePref('columns', null)
-                    updatePref('density', val)
-                  }}
-                >
-                  {label}
-                </DropdownMenuGlassItem>
-              ))}
-            </DropdownMenuGlassSubContent>
-          </DropdownMenuGlassSub>
-        )}
+        <DropdownMenuGlassSub>
+          <DropdownMenuGlassSubTrigger>
+            <Sparkles className="size-3.5 text-slate-500" />
+            <span>AI 显示</span>
+          </DropdownMenuGlassSubTrigger>
+          <DropdownMenuGlassSubContent>
+            {AI_CHOICES.map(([val, label]) => (
+              <DropdownMenuGlassItem
+                key={val || 'all'}
+                checked={(onlineGallery.cfg.ai || '') === val}
+                disabled={onlineSettings.busy}
+                onSelect={() => {
+                  if ((onlineGallery.cfg.ai || '') !== val) void onlineSettings.patch({ ai: val }, label)
+                }}
+              >
+                {label}
+              </DropdownMenuGlassItem>
+            ))}
+          </DropdownMenuGlassSubContent>
+        </DropdownMenuGlassSub>
+        <DropdownMenuGlassSub>
+          <DropdownMenuGlassSubTrigger>
+            <ShieldCheck className="size-3.5 text-slate-500" />
+            <span>内容分级</span>
+          </DropdownMenuGlassSubTrigger>
+          <DropdownMenuGlassSubContent>
+            {RATING_TIERS.map(([tier, label]) => (
+              <DropdownMenuGlassItem
+                key={tier}
+                checked={onlineSettings.currentRatings.includes(tier)}
+                disabled={onlineSettings.busy}
+                onSelect={(event) => {
+                  event.preventDefault()
+                  onlineSettings.toggleRating(tier)
+                }}
+              >
+                {label}
+              </DropdownMenuGlassItem>
+            ))}
+          </DropdownMenuGlassSubContent>
+        </DropdownMenuGlassSub>
+        <DropdownMenuGlassSeparator />
 
         <DropdownMenuGlassItem onSelect={() => openSettings('downloads')}>
           <Download className="size-3.5 text-slate-500" />
@@ -905,15 +939,14 @@ export function App() {
           )
         )}
 
-        {mode === 'online' && onlineTab === 'tags' && (
+        {mode === 'online' && onlineTab === 'tags' && onlineGallery.started && (
           <OnlineTagsWorkspace
+            key={JSON.stringify([tagScope, onlineQuery])}
             query={onlineQuery}
             siteFilter={onlineSiteFilter}
             cfg={onlineGallery.cfg}
-            refreshTick={onlineRefreshTick}
             onSelectTag={(tag) => toggleOnlineTagFilter(tag, 'include')}
-            onConfigUpdated={onlineGallery.setCfg}
-            onNotify={(msg) => showToast(msg)}
+            actions={onlineTags}
           />
         )}
       </main>
@@ -927,8 +960,10 @@ export function App() {
 
       {/* Unified Right-Side Expanding Search + Visual Tag Filter Drawer */}
       <SearchTagDrawer
-        open={searchDrawerOpen && !viewer}
+        open={searchDrawerOpen && !viewer && (mode === 'local' || onlineGallery.started)}
         mode={mode}
+        onlineSite={mode === 'online' ? onlineSiteFilter : ''}
+        onlineScope={mode === 'online' ? tagScope : ''}
         query={mode === 'local' ? localQuery : onlineQuery}
         scopeFolder={localScopeFolder}
         include={mode === 'local' ? localInclude : onlineInclude}
@@ -973,12 +1008,9 @@ export function App() {
           setLocalSelectMode(false)
         }}
         onBatchTrashOrRestore={() => {
-          if (localPage === 'trash') {
-            void localGallery.restorePhotos(selectedPhotos)
-            setLocalSelectMode(false)
-          } else {
-            setConfirmTrash({ photos: selectedPhotos })
-          }
+          if (localPage === 'trash') void localGallery.restorePhotos(selectedPhotos)
+          else void localGallery.trashPhotos(selectedPhotos)
+          setLocalSelectMode(false)
         }}
         hidden={viewerHidesChrome}
       />
@@ -993,13 +1025,17 @@ export function App() {
         onFavorite={(photos) => void localGallery.toggleFavorite(photos)}
         onTrashOrRestore={(photos) => {
           if (localPage === 'trash') void localGallery.restorePhotos(photos)
-          else setConfirmTrash({ photos })
+          else {
+            void localGallery.trashPhotos(photos)
+            setLocalSelectMode(false)
+          }
         }}
-        onSystemRecycle={(photo) => setConfirmTrash({ photos: [photo], system: true })}
+        onSystemRecycle={setSystemRecycle}
       />
 
       {/* Rebuilt Photo Viewer (FLIP + Spring Swipe + Photo-Derived Aura + Auto-Fade Spine) */}
       <PhotoViewer
+        onlineTags={onlineTags}
         onToggleFavorite={async (item) => {
           if (item.mode === 'local' && item.localPhoto) {
             await localGallery.toggleFavorite([item.localPhoto])
@@ -1015,10 +1051,7 @@ export function App() {
         onDownloadOnline={async (item, pages) => {
           if (item.onlineWork) await onlineGallery.saveWork(item.onlineWork, pages)
         }}
-        onFilterByTag={(tag, tagMode) => {
-          if (tagMode === 'local') toggleLocalTagFilter(tag, 'include')
-          else toggleOnlineTagFilter(tag, 'include')
-        }}
+        onFilterByTags={applyViewerTags}
         onOpenArtist={(artistId, artistName) => enterOnlineArtist(artistId, artistName)}
         onLocalPhotoUpdated={(updated) => localGallery.updateLocalPhotoInList(updated)}
         onScrollWallToKey={(key, opts) =>
@@ -1062,29 +1095,15 @@ export function App() {
         </ModalGlassContent>
       </ModalGlassRoot>
 
-      {/* Trash / System Recycle Confirm Modal */}
       <ConfirmDialogGlass
-        open={Boolean(confirmTrash)}
-        title={confirmTrash?.system ? '移至 Windows 回收站？' : '移入应用回收站？'}
-        description={
-          confirmTrash?.system
-            ? `原文件「${confirmTrash.photos[0]?.title}」将从硬盘原文件夹移至系统回收站。`
-            : confirmTrash && confirmTrash.photos.length > 1
-              ? `确定将选中的 ${confirmTrash.photos.length} 张照片移入应用回收站吗？硬盘原图保留，可随时恢复。`
-              : `确定将「${confirmTrash?.photos[0]?.title || ''}」移入应用回收站吗？硬盘原图保留，可随时恢复。`
-        }
-        confirmLabel={confirmTrash?.system ? '移动原文件' : '移入回收站'}
-        onCancel={() => setConfirmTrash(null)}
+        open={Boolean(systemRecycle)}
+        title="移至 Windows 回收站？"
+        description={`原文件「${systemRecycle?.title || ''}」将从硬盘原文件夹移至系统回收站。`}
+        confirmLabel="移动原文件"
+        onCancel={() => setSystemRecycle(null)}
         onConfirm={() => {
-          if (!confirmTrash) return
-          const target = confirmTrash
-          setConfirmTrash(null)
-          if (target.system && target.photos[0]) {
-            void localGallery.systemRecyclePhoto(target.photos[0])
-          } else {
-            void localGallery.trashPhotos(target.photos)
-            setLocalSelectMode(false)
-          }
+          if (systemRecycle) void localGallery.systemRecyclePhoto(systemRecycle)
+          setSystemRecycle(null)
         }}
       />
 

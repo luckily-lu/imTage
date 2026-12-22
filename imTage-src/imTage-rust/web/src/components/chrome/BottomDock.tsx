@@ -145,7 +145,7 @@ export function BottomDock({
                       <m.span
                         layoutId="im-dock-active-indicator"
                         transition={Spring.presets.snappy}
-                        className="absolute inset-0 rounded-[8px] border border-slate-900/[0.06] bg-white/86 shadow-[0_1px_4px_rgba(15,23,42,0.08)]"
+                        className="absolute inset-0 rounded-[8px] border border-white/30 bg-white/25 shadow-[0_1px_3px_rgba(15,23,42,0.09)]"
                       />
                     )}
                     <span className="relative z-10 whitespace-nowrap">

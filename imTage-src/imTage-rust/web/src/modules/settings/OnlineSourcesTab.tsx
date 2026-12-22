@@ -14,19 +14,12 @@ import {
   ONLINE_SITES,
   ONLINE_SITE_DESCRIPTIONS,
   RATING_TIERS,
-  normRatings,
   onlineApi,
 } from '@/lib/api/online'
-import type { OnlineConfig, OnlineSite, RatingTier } from '@/lib/api/types'
+import type { OnlineConfig, OnlineSite } from '@/lib/api/types'
 import { fmtPath } from '@/lib/utils'
-import { useAppStore } from '@/store/appStore'
+import { AI_CHOICES, useOnlineSettings } from './useOnlineSettings'
 import { SettingsGroup, SettingsRow } from './SettingsPrimitives'
-
-const AI_CHOICES: Array<['' | 'exclude' | 'only', string]> = [
-  ['', '全部显示'],
-  ['exclude', '隐藏 AI 作品'],
-  ['only', '只看 AI 作品'],
-]
 
 export function OnlineSourcesTab({
   cfg,
@@ -37,43 +30,17 @@ export function OnlineSourcesTab({
   onCfgChange: (next: OnlineConfig) => void
   onSay: (msg: string) => void
 }) {
-  const bumpOnlineRefresh = useAppStore((s) => s.bumpOnlineRefresh)
+  const { busy, patch, currentRatings, toggleRating } = useOnlineSettings(cfg, onCfgChange, onSay)
   const [excludeInput, setExcludeInput] = useState('')
-  const [busy, setBusy] = useState(false)
 
   const disabledSet = new Set(cfg.disabled || [])
-  const currentRatings = normRatings(cfg)
   const excludedTags = cfg.excludedTags || []
-
-  const patch = async (changes: Record<string, unknown>, msg?: string) => {
-    setBusy(true)
-    try {
-      const next = await onlineApi.saveConfig(changes)
-      onCfgChange(next)
-      bumpOnlineRefresh()
-      if (msg) onSay(msg)
-    } catch (err) {
-      onSay((err as Error).message || '保存设置失败')
-    } finally {
-      setBusy(false)
-    }
-  }
 
   const toggleSite = (site: OnlineSite, enabled: boolean) => {
     const nextDisabled = enabled
       ? (cfg.disabled || []).filter((s) => s !== site)
       : [...new Set([...(cfg.disabled || []), site])]
     void patch({ disabled: nextDisabled }, enabled ? `已启用 ${ONLINE_SITES[site]}` : `已停用 ${ONLINE_SITES[site]}`)
-  }
-
-  const toggleRating = (tier: RatingTier) => {
-    const has = currentRatings.includes(tier)
-    if (has && currentRatings.length <= 1) {
-      onSay('至少保留一个分级选项')
-      return
-    }
-    const next = has ? currentRatings.filter((t) => t !== tier) : [...currentRatings, tier]
-    void patch({ ratings: next }, '已更新内容分级')
   }
 
   const addExcluded = async (e: React.FormEvent) => {
@@ -115,6 +82,7 @@ export function OnlineSourcesTab({
             {RATING_TIERS.map(([tier, label]) => (
               <label key={tier} className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-800">
                 <CheckboxGlass
+                  disabled={busy}
                   checked={currentRatings.includes(tier)}
                   onCheckedChange={() => toggleRating(tier)}
                 />
@@ -142,6 +110,7 @@ export function OnlineSourcesTab({
                 {AI_CHOICES.map(([val, label]) => (
                   <DropdownMenuGlassItem
                     key={val || 'all'}
+                    disabled={busy}
                     checked={(cfg.ai || '') === val}
                     onSelect={() => void patch({ ai: val }, `AI 过滤：${label}`)}
                   >

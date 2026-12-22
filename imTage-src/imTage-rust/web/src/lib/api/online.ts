@@ -7,6 +7,7 @@ import type {
   OnlineWork,
   RankPeriod,
   RatingTier,
+  TagCover,
 } from './types'
 
 export const ONLINE_SITES: Record<OnlineSite, string> = {
@@ -73,7 +74,9 @@ export function getWorkPageCount(work?: OnlineWork | null): number {
   if (!work) return 1
   return Math.max(
     1,
-    Number(work.total ?? work.pageCount ?? work.pages?.length ?? 1) || 1
+    Number(work.total) || 0,
+    Number(work.pageCount) || 0,
+    work.pages?.length || 0
   )
 }
 
@@ -195,10 +198,7 @@ export function mergeOnlineWorkDetail(
   const fullAuthor = getWorkAuthor(full)
   const mergedAuthor = fullAuthor || prevAuthor
   const mergedArtistId = getWorkArtistId(full) || getWorkArtistId(prev)
-  const mergedTotal = Math.max(
-    getWorkPageCount(prev),
-    Number(full.total ?? full.pageCount ?? full.pages?.length ?? 0) || 0
-  )
+  const mergedTotal = Math.max(getWorkPageCount(prev), getWorkPageCount(full))
 
   return {
     ...prev,
@@ -375,7 +375,10 @@ export async function resolveOnlineWorkDetail(
   if (!prom) {
     prom = onlineApi
       .detail(work.site, work.remote)
-      .then((full) => storeOnlineWorkDetail(mergeOnlineWorkDetail(work, full)))
+      .then((full) => {
+        const detail = mergeOnlineWorkDetail(work, full)
+        return inflightDetailMap.get(key) === prom ? storeOnlineWorkDetail(detail) : detail
+      })
       .finally(() => {
         if (inflightDetailMap.get(key) === prom) inflightDetailMap.delete(key)
       })
@@ -398,8 +401,17 @@ export interface LocalArtworkStatusEntry {
 
 export const onlineApi = {
   getConfig: () => onlineCall<OnlineConfig>('config', {}),
-  saveConfig: (patch: Record<string, unknown>) =>
-    onlineCall<OnlineConfig>('config', { ...patch, save: true }),
+  saveConfig: async (patch: Record<string, unknown>) => {
+    const next = await onlineCall<OnlineConfig>('config', { ...patch, save: true })
+    // Engine::update drops media handles on changes to routing or content
+    // settings. Never let cached detail overwrite fresh page URLs afterwards.
+    const light = ['hoverMotion', 'excludedTags', 'addExcludedTag', 'removeExcludedTag', 'toggleBookmarkedTag']
+    if (Object.keys(patch).some((key) => !light.includes(key))) {
+      onlineDetailCache.clear()
+      inflightDetailMap.clear()
+    }
+    return next
+  },
   pickRoot: () => onlineCall<OnlineConfig & { cancelled?: boolean }>('config', { pick: true }),
   startSession: (consent = true) => onlineCall<OnlineConfig>('session/start', { consent }),
   cancelSession: () => onlineCall<Record<string, unknown>>('session/cancel', {}),
@@ -425,10 +437,11 @@ export const onlineApi = {
     }>('feed', params as Record<string, unknown>, signal),
   detail: (site: OnlineSite, remote: string, signal?: AbortSignal) =>
     onlineCall<OnlineWork>('detail', { site, remote }, signal),
-  suggest: (q: string) =>
+  suggest: (q: string, signal?: AbortSignal) =>
     onlineCall<Array<{ id?: string; raw?: string; name?: string; site?: string; count?: number }>>(
       'suggest',
-      { q }
+      { q },
+      signal
     ),
   tags: (params: {
     site?: string
@@ -440,10 +453,10 @@ export const onlineApi = {
     onlineCall<{
       items?: OnlineTagItem[]
       more?: boolean
-      hasMore?: boolean
+      errors?: Array<{ site: string; error: string }>
     }>('tags', params as Record<string, unknown>, signal),
-  tagCovers: (tags: Array<{ id: string; raw: string; site?: string }>, signal?: AbortSignal) =>
-    onlineCall<{ covers?: Record<string, string> }>('tags/covers', { tags }, signal),
+  tagCovers: (items: Array<OnlineTagItem & { key: string }>, site: string, signal?: AbortSignal) =>
+    onlineCall<{ covers: Record<string, TagCover>; misses?: string[] }>('tags/covers', { items, site }, signal),
   tasteEvent: (payload: Record<string, unknown>) =>
     onlineCall<{ ok: boolean }>('taste/event', payload),
   pixivBookmark: (remote: string, value: boolean) =>

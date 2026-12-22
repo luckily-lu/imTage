@@ -127,6 +127,7 @@ interface AppStoreState {
   setLocalQuery: (q: string) => void
   enterLocalFolder: (folderId: string, folderTitle: string) => void
   clearLocalFolder: () => void
+  applyViewerTags: (tags: TagChip[], mode: 'local' | 'online') => void
   toggleLocalTagFilter: (tag: TagChip, mode: 'include' | 'exclude') => void
   flipLocalTagFilter: (tag: TagChip, currentlyExcluded: boolean) => void
   removeLocalTagFilter: (tagId: string) => void
@@ -250,6 +251,24 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         localFolderTitle: '',
         localSelectMode: false,
         localSelectedIds: [],
+      }),
+
+    applyViewerTags: (tags, mode) =>
+      set((s) => {
+        const online = mode === 'online'
+        const include = new Map((online ? s.onlineInclude : s.localInclude).map((t) => [t.id, t]))
+        for (const tag of tags) include.set(tag.id, tag)
+        const exclude = (online ? s.onlineExclude : s.localExclude).filter((t) => !include.has(t.id))
+        if (online) {
+          return {
+            onlineQuery: '', onlineInclude: [...include.values()], onlineExclude: exclude,
+            onlineTab: s.onlineTab === 'tags' ? 'discover' : s.onlineTab,
+          }
+        }
+        return {
+          localQuery: '', localInclude: [...include.values()], localExclude: exclude,
+          localSort: !s.localInclude.length && s.localSort === 'latest' ? 'fit' : s.localSort,
+        }
       }),
 
     toggleLocalTagFilter: (tag, filterMode) =>

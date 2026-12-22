@@ -11,6 +11,7 @@ pub struct BookmarkedTag {
     pub raw: String,
     pub name: String,
     pub site: String,
+    pub category: String,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -276,6 +277,13 @@ pub fn public(s: &Settings) -> Result<Value> {
     let a = accounts(s)?;
     let mut v = serde_json::to_value(s)?;
     v.as_object_mut().unwrap().remove("accounts");
+    if let Some(tags) = v["bookmarkedTags"].as_array_mut() {
+        for tag in tags {
+            if matches!(field(tag, "category"), "" | "其他") {
+                tag["category"] = json!(sources::translate(field(tag, "id")).2);
+            }
+        }
+    }
     let rs = RatingSet::from_settings(s);
     v["rating"] = json!(rs.to_legacy());
     v["ratings"] = json!(rs.to_vec());
@@ -500,6 +508,7 @@ pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
                     raw: if raw.is_empty() { name.clone() } else { raw },
                     name,
                     site,
+                    category: field(&changes["toggleBookmarkedTag"], "category").trim().to_owned(),
                 });
             }
         }
@@ -557,6 +566,23 @@ pub fn callback(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_bookmarks_keep_categories_and_resolve_legacy_ids() -> Result<()> {
+        let legacy: Settings = serde_json::from_value(json!({
+            "bookmarkedTags": [{"id":"long_hair","raw":"long_hair","name":"长发"}]
+        }))?;
+        let next = patched(&legacy, &json!({
+            "toggleBookmarkedTag": {"id":"demo_artist","category":"画师","site":"danbooru"}
+        }))?;
+        let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&next)?)?;
+        let view = public(&saved)?;
+        assert_eq!(view["bookmarkedTags"][0]["category"], "外貌与神态");
+        assert_eq!(view["bookmarkedTags"][1]["category"], "画师");
+        let removed = patched(&saved, &json!({"toggleBookmarkedTag":{"id":"long hair"}}))?;
+        assert_eq!(removed.bookmarked_tags.len(), 1);
+        Ok(())
+    }
     #[test]
     fn login_requires_pixiv_callback() {
         assert!(callback("https://other.invalid/?code=a").is_none());

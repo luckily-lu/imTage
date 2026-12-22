@@ -3,6 +3,7 @@ import { AnimatePresence, m } from 'motion/react'
 import type { ViewerItem } from '@/lib/api/types'
 import { Spring } from '@/lib/spring'
 import { cn } from '@/lib/utils'
+import { RetryThumbnail } from '@/modules/gallery/RetryThumbnail'
 
 export interface ViewerFilmstripProps {
   open: boolean
@@ -67,27 +68,23 @@ export function ViewerFilmstrip({
               const idx = start + offset
               const active = idx === currentIndex
               return (
-                <button
+                <RetryThumbnail
                   key={item.key}
-                  type="button"
-                  data-active={active}
-                  aria-label={item.title}
-                  onClick={() => onSelect(idx)}
-                  className={cn(
-                    'relative h-12 shrink-0 overflow-hidden rounded-lg transition-all duration-150',
-                    active
-                      ? 'w-14 ring-2 ring-white/95 opacity-100 scale-[1.03]'
-                      : 'w-11 opacity-60 hover:opacity-95'
-                  )}
-                >
-                  <img
-                    src={item.thumbSrc}
-                    alt=""
-                    loading="lazy"
-                    draggable={false}
-                    className="size-full object-cover"
-                  />
-                </button>
+                  src={item.thumbSrc}
+                  alt={item.title}
+                  lazy
+                  button={{
+                    'data-active': active,
+                    'aria-label': item.title,
+                    onClick: () => onSelect(idx),
+                    className: cn(
+                      'relative h-12 shrink-0 overflow-hidden rounded-lg transition-all duration-150',
+                      active
+                        ? 'w-14 ring-2 ring-white/95 opacity-100 scale-[1.03]'
+                        : 'w-11 opacity-60 hover:opacity-95'
+                    ),
+                  }}
+                />
               )
             })}
           </div>
