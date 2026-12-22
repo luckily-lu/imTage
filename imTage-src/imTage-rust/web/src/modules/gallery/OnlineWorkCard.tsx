@@ -29,6 +29,9 @@ export interface OnlineWorkCardProps {
   onToggleFavorite: (work: OnlineWork) => void
 }
 
+const actionButtonClass =
+  'flex size-7 items-center justify-center rounded-lg border opacity-0 backdrop-blur-md transition-[opacity,color,background-color,border-color] duration-200 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:opacity-100'
+
 function preloadImageUrl(url: string) {
   if (!url) return
   const img = new Image()
@@ -340,21 +343,19 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
         </div>
       )}
 
-      {/* Bottom Hover Bar: Soft Dark Gradient + Source Site (left) + Download / Favorite Icons (right) */}
-      <div
-        className={cn(
-          'pointer-events-none absolute inset-x-0 bottom-0 z-10 flex items-end justify-between gap-2 px-2.5 pt-10 pb-2',
-          'bg-gradient-to-t from-black/78 via-black/26 to-transparent',
-          'opacity-0 transition-opacity duration-200 group-hover:opacity-100'
-        )}
-      >
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-[11px] font-medium tracking-wide text-white/90 drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]">
-            {siteName}
-          </span>
-        </div>
+      {/* Fading a parent creates a temporary backdrop root in WebView2.
+          Fade the gradient, caption and glass buttons independently so the
+          buttons sample the same image throughout the transition. */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex items-end justify-between gap-2 px-2.5 pt-10 pb-2">
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 -z-10 bg-gradient-to-t from-black/78 via-black/26 to-transparent opacity-0 transition-opacity duration-200 group-hover:opacity-100"
+        />
+        <span className="truncate text-[11px] font-medium tracking-wide text-white/90 opacity-0 transition-opacity duration-200 group-hover:opacity-100 [text-shadow:0_1px_2px_rgba(0,0,0,0.65)]">
+          {siteName}
+        </span>
 
-        <div data-card-actions="true" className="pointer-events-auto flex items-center gap-1.5">
+        <div data-card-actions="true" className="flex shrink-0 items-center gap-1.5">
           {!effectiveWork.animated && (
             <button
               type="button"
@@ -365,7 +366,7 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
                 onSave(effectiveWork)
               }}
               className={cn(
-                'flex size-7 items-center justify-center rounded-lg border backdrop-blur-md transition-colors duration-150',
+                actionButtonClass,
                 work.saved
                   ? 'border-emerald-400/35 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35'
                   : 'border-white/18 bg-black/45 text-white/88 hover:bg-black/70 hover:text-white'
@@ -389,7 +390,7 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
               onToggleFavorite(effectiveWork)
             }}
             className={cn(
-              'flex size-7 items-center justify-center rounded-lg border backdrop-blur-md transition-colors duration-150',
+              actionButtonClass,
               work.favorite
                 ? 'border-rose-400/35 bg-rose-500/28 text-rose-300 hover:bg-rose-500/40'
                 : 'border-white/18 bg-black/45 text-white/88 hover:bg-black/70 hover:text-white'

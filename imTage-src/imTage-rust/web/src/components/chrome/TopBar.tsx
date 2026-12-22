@@ -125,11 +125,11 @@ export function TopBar({
           )}
 
           <div className="flex min-w-0 items-baseline gap-2">
-            <h1 className="truncate text-[15px] font-semibold tracking-tight text-slate-950 [text-shadow:0_1px_12px_rgba(245,246,249,0.9)]">
+            <h1 className="truncate text-[15px] font-semibold tracking-tight text-slate-950">
               {selectMode ? `已选择 ${selectedCount} 项` : title}
             </h1>
             {!selectMode && countText && (
-              <span className="shrink-0 text-xs font-semibold tabular-nums text-slate-700 [text-shadow:0_1px_10px_rgba(245,246,249,0.9)]">
+              <span className="shrink-0 text-xs font-semibold tabular-nums text-slate-700">
                 {countText}
               </span>
             )}
