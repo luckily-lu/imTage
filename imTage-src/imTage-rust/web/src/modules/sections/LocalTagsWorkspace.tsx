@@ -95,7 +95,7 @@ export function LocalTagsWorkspace({
 
   const handleBookmark = async (item: TagCatalogItem) => {
     try {
-      await applyBookmarkTag(item.id, !item.bookmarked)
+      await applyBookmarkTag(item)
       setReloadNonce((n) => n + 1)
       onNotify(item.bookmarked ? `已取消收藏标签「${item.name}」` : `已收藏标签「${item.name}」`)
     } catch (err) {

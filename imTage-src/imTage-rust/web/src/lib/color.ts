@@ -101,11 +101,11 @@ export async function deriveViewerPalette(src: string): Promise<{ accent: string
             ? clampAccentContrast(rSum / weightSum, gSum / weightSum, bSum / weightSum)
             : '#a1a1aa'
 
-        // Ultra-fast 16x16 bilinear low-pass aura texture (<0.2ms, zero software canvas filter stall!)
+        // Keep this tiny PNG on the CPU. A first-use GPU readback can stall WebView2.
         const aura = document.createElement('canvas')
         aura.width = 16
         aura.height = 16
-        const actx = aura.getContext('2d')
+        const actx = aura.getContext('2d', { willReadFrequently: true })
         let auraDataUrl = ''
         if (actx) {
           actx.imageSmoothingEnabled = true

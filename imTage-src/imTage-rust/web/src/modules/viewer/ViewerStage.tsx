@@ -7,7 +7,7 @@ import { hasDesktopIpc } from '@/lib/ipc'
 import { normalizeMotionKind } from '@/lib/onlineMotion'
 import { clamp, cn } from '@/lib/utils'
 import { OnlineMotionLayer } from '@/modules/gallery/OnlineMotionLayer'
-import { computeViewerStageFrame, type StageFrameResult } from './viewer-motion'
+import { computeViewerStageFrame, findViewerTrigger, type StageFrameResult } from './viewer-motion'
 
 const IMAGE_CACHE_MAX = 16
 const INTERACTIVE_EXCLUDE = 'button, a, input, textarea, [role="button"], .av-film-wrap, .av-edge-zone'
@@ -25,6 +25,18 @@ interface ScopedOriginalState {
   src: string
   w: number
   h: number
+}
+
+async function decodeImage(src: string) {
+  const image = new Image()
+  image.src = src
+  try {
+    await image.decode()
+  } catch {
+    throw new Error('原图解码失败')
+  }
+  if (!image.naturalWidth || !image.naturalHeight) throw new Error('原图解码失败')
+  return image
 }
 
 function isLargePhoto(item: ViewerItem): boolean {
@@ -82,6 +94,60 @@ function clampPanToStage(
     x: clamp(nextPan.x, -maxX, maxX),
     y: clamp(nextPan.y, -maxY, maxY),
   }
+}
+
+// A new <img> can miss a paint even when its URL is already in the wall.
+// Bridge that gap with the matching decoded thumbnail, never the preceding slide.
+function StagePhoto({ src, thumb, item }: { src: string; thumb: string; item: ViewerItem }) {
+  const img = useRef<HTMLImageElement>(null)
+  const preview = useRef<HTMLCanvasElement>(null)
+
+  useLayoutEffect(() => {
+    const canvas = preview.current
+    const primary = img.current
+    if (!canvas || !primary || (primary.complete && primary.naturalWidth)) return
+    canvas.hidden = true
+    const tile = findViewerTrigger(item.key)?.querySelector('img')
+    const source = tile?.getAttribute('src') === thumb
+      ? tile
+      : document.querySelector<HTMLImageElement>(
+          '[data-multipage-strip] img[src="' + CSS.escape(thumb) + '"]'
+        )
+    if (!source?.complete || !source.naturalWidth) return
+    const scale = Math.min(1, 1024 / Math.max(source.naturalWidth, source.naturalHeight))
+    canvas.width = Math.max(1, Math.round(source.naturalWidth * scale))
+    canvas.height = Math.max(1, Math.round(source.naturalHeight * scale))
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    try {
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height)
+      canvas.hidden = false
+    } catch {
+      // The source may have been discarded between the layout read and the blit.
+    }
+  }, [item.key, thumb])
+
+  return (
+    <>
+      <img
+        ref={img}
+        data-viewer-primary-img="true"
+        decoding="sync"
+        src={src}
+        alt={item.title}
+        draggable={false}
+        onLoad={() => { if (preview.current) preview.current.hidden = true }}
+        className="size-full object-contain"
+      />
+      <canvas
+        ref={preview}
+        hidden
+        data-viewer-preview="true"
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 size-full object-contain"
+      />
+    </>
+  )
 }
 
 export interface ViewerStageProps {
@@ -142,12 +208,12 @@ export function ViewerStage({
   neighborUrls,
 }: ViewerStageProps) {
   const stageRef = useRef<HTMLDivElement>(null)
-  const imgRef = useRef<HTMLImageElement>(null)
   const cacheRef = useRef<Map<string, CachedImageEntry>>(new Map())
 
   // Scoped strictly to `pageKey` so Render 1 of a photo switch NEVER shows the previous photo's src or dimensions!
   const [loadedOriginal, setLoadedOriginal] = useState<ScopedOriginalState | null>(null)
-  const [showLoadingPill, setShowLoadingPill] = useState(false)
+  const [loadingPage, setLoadingPage] = useState('')
+  const [retry, setRetry] = useState(0)
   const [errorState, setErrorState] = useState<{ pageKey: string; msg: string } | null>(null)
   const [regionTileSrc, setRegionTileSrc] = useState<string | null>(null)
   const [, bumpViewportTick] = useState(0)
@@ -328,6 +394,8 @@ export function ViewerStage({
 
   const storeCache = useCallback((key: string, entry: CachedImageEntry) => {
     const cache = cacheRef.current
+    const previous = cache.get(key)
+    if (previous?.blobUrl && previous.blobUrl !== entry.blobUrl) URL.revokeObjectURL(previous.blobUrl)
     cache.delete(key)
     cache.set(key, entry)
     const limit = entry.large ? 1 : IMAGE_CACHE_MAX
@@ -344,7 +412,7 @@ export function ViewerStage({
   useEffect(() => {
     setErrorState(null)
     setRegionTileSrc(null)
-    setShowLoadingPill(false)
+    setLoadingPage('')
 
     const cached = targetUrl ? cacheRef.current.get(targetUrl) : undefined
     if (cached) {
@@ -363,7 +431,7 @@ export function ViewerStage({
 
     const ac = new AbortController()
     const pillTimer = window.setTimeout(() => {
-      if (!ac.signal.aborted) setShowLoadingPill(true)
+      if (!ac.signal.aborted) setLoadingPage(pageKey)
     }, 240)
     const large = largePhoto
 
@@ -377,11 +445,7 @@ export function ViewerStage({
         const blob = await res.blob()
         if (ac.signal.aborted) return
         blobUrl = URL.createObjectURL(blob)
-        const probe = new Image()
-        probe.src = blobUrl
-        if (typeof probe.decode === 'function') {
-          await probe.decode().catch(() => {})
-        }
+        const probe = await decodeImage(blobUrl)
         if (ac.signal.aborted) {
           URL.revokeObjectURL(blobUrl)
           return
@@ -401,7 +465,7 @@ export function ViewerStage({
           large,
         })
         window.clearTimeout(pillTimer)
-        setShowLoadingPill(false)
+        setLoadingPage('')
         setLoadedOriginal({
           pageKey,
           src: blobUrl,
@@ -412,7 +476,7 @@ export function ViewerStage({
         if (blobUrl) URL.revokeObjectURL(blobUrl)
         if (ac.signal.aborted) return
         window.clearTimeout(pillTimer)
-        setShowLoadingPill(false)
+        setLoadingPage('')
         setErrorState({ pageKey, msg: (err as Error).message || '加载原图失败' })
       }
     })()
@@ -430,39 +494,50 @@ export function ViewerStage({
     displayHeight,
     displayThumbSrc,
     hasMotionPlayback,
+    retry,
     storeCache,
   ])
 
   // Fast neighbor preload (pre-decodes adjacent originals so ArrowRight hits cacheRef in 0ms!)
   useEffect(() => {
     if (largePhoto) return
+    const ac = new AbortController()
     const timer = window.setTimeout(() => {
+      const seen = new Set([targetUrl])
       for (const n of neighborUrls) {
-        if (n.large || !n.url) continue
-        if (cacheRef.current.has(n.url)) continue
-        fetch(n.url)
-          .then((r) => (r.ok ? r.blob() : null))
-          .then(async (blob) => {
-            if (!blob) return
-            const url = URL.createObjectURL(blob)
-            const probe = new Image()
-            probe.src = url
-            if (typeof probe.decode === 'function') {
-              await probe.decode().catch(() => {})
-            }
+        if (n.large || !n.url || seen.has(n.url) || cacheRef.current.has(n.url)) continue
+        seen.add(n.url)
+        void (async () => {
+          let url = ''
+          try {
+            const res = await fetch(n.url, { signal: ac.signal })
+            if (!res.ok) return
+            const blob = await res.blob()
+            if (ac.signal.aborted) return
+            url = URL.createObjectURL(blob)
+            const probe = await decodeImage(url)
+            if (ac.signal.aborted || cacheRef.current.has(n.url)) return
             storeCache(n.url, {
               src: url,
               blobUrl: url,
-              w: probe.naturalWidth || n.width,
-              h: probe.naturalHeight || n.height,
+              w: probe.naturalWidth,
+              h: probe.naturalHeight,
               large: false,
             })
-          })
-          .catch(() => {})
+            url = ''
+          } catch {
+            // A speculative request must not replace the current preview.
+          } finally {
+            if (url) URL.revokeObjectURL(url)
+          }
+        })()
       }
     }, 90)
-    return () => window.clearTimeout(timer)
-  }, [item.key, pageKey, largePhoto, neighborUrls, storeCache])
+    return () => {
+      window.clearTimeout(timer)
+      ac.abort()
+    }
+  }, [item.key, pageKey, largePhoto, neighborUrls, targetUrl, storeCache])
 
   // Full-resolution JPEG viewport region refinement when zoomed in on giant JPEGs
   useEffect(() => {
@@ -670,7 +745,8 @@ export function ViewerStage({
   const nextEdgeRight = inspectorOpen && liveVw > 520 ? 312 + 24 : 16
   const showRoundedCorners = zoomScale <= 1.03
   const activeErrorMsg = errorState && errorState.pageKey === pageKey ? errorState.msg : ''
-  const skipSlideAnim = slideDirection === 0 || st.isBurst
+  const reduced = document.documentElement.dataset.reduce === 'true'
+  const skipSlideAnim = reduced || slideDirection === 0 || st.isBurst
 
   const compact = liveVw <= 520
   const sLeft = compact ? 64 : 74
@@ -714,7 +790,7 @@ export function ViewerStage({
         data-anchor-height={frame.height}
         className="relative size-full"
       >
-        <AnimatePresence key={st.burstEpoch} initial={false} custom={slideDirection}>
+        <AnimatePresence key={reduced ? pageKey : st.burstEpoch} initial={false} custom={slideDirection}>
           <m.div
             key={pageKey}
             data-viewer-slide={pageKey}
@@ -762,14 +838,7 @@ export function ViewerStage({
                 transformOrigin: 'center center',
               }}
             >
-              <img
-                ref={imgRef}
-                data-viewer-primary-img="true"
-                src={effectiveSrc}
-                alt={item.title}
-                draggable={false}
-                className="size-full object-contain"
-              />
+              <StagePhoto item={item} thumb={displayThumbSrc} src={effectiveSrc} />
 
               {hasMotionPlayback && (
                 <OnlineMotionLayer
@@ -807,7 +876,7 @@ export function ViewerStage({
       )}
 
       {/* Delayed Subtle Loading Indicator (only shown when slow original fetch >240ms) */}
-      {showLoadingPill && (
+      {loadingPage === pageKey && !activeOriginal && (
         <div className="glass-viewer pointer-events-none fixed top-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-xl px-3 py-1 text-[11px] text-white/85">
           <Loader2 className="size-3 animate-spin" />
           <span>加载原图…</span>
@@ -817,6 +886,13 @@ export function ViewerStage({
       {activeErrorMsg && (
         <div className="glass-viewer pointer-events-none fixed bottom-20 left-1/2 z-30 -translate-x-1/2 rounded-xl px-4 py-2 text-xs text-rose-200">
           {activeErrorMsg}
+          <button
+            type="button"
+            className="pointer-events-auto ml-3 font-medium text-white hover:underline"
+            onClick={() => setRetry((attempt) => attempt + 1)}
+          >
+            重试原图
+          </button>
         </div>
       )}
 

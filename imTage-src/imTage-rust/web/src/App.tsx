@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckSquare,
   Download,
@@ -250,6 +250,26 @@ export function App() {
   const localGallery = useLocalGallery(mode === 'local')
   const onlineGallery = useOnlineGallery(mode === 'online')
 
+  // Adopt the committed gallery result regardless of who requested the next page.
+  // Mutations, failures and undo now have one source of truth in both views.
+  const viewing = !!viewer
+  const gallery = mode === 'local' ? localGallery : onlineGallery
+  const count = mode === 'local' ? localGallery.totalCount : null
+  useLayoutEffect(() => {
+    if (!viewing || (gallery.items.length === 0 && gallery.loading)) return
+    const items = mode === 'local'
+      ? localGallery.items.map(localPhotoToViewerItem)
+      : onlineGallery.items.map(onlineWorkToViewerItem)
+    updateViewerItems(items, Math.max(count ?? 0, items.length))
+  }, [viewing, mode, localGallery.items, onlineGallery.items, count, gallery.loading, updateViewerItems])
+
+  const nearEnd = !!viewer && viewer.index >= viewer.items.length - 5
+  useEffect(() => {
+    if (nearEnd && !viewerClosing && gallery.hasMore && !gallery.loading) {
+      void gallery.loadMore()
+    }
+  }, [nearEnd, viewerClosing, gallery.hasMore, gallery.loading, gallery.loadMore, gallery.items.length])
+
   // Sync root document background color while darkroom viewer is active so native fullscreen/resize never flashes light edges
   useEffect(() => {
     const activeDark = Boolean(viewer) && !viewerClosing
@@ -330,10 +350,6 @@ export function App() {
         triggerElement: triggerEl,
         autoplay,
         totalCount: localGallery.totalCount,
-        onLoadMore: async () => {
-          const more = await localGallery.loadMore()
-          return more.map(localPhotoToViewerItem)
-        },
         onIndexSync: (it) => {
           masonryRef.current?.scrollToKey(it.key)
         },
@@ -358,10 +374,6 @@ export function App() {
         triggerElement: triggerEl,
         autoplay: false,
         totalCount: onlineGallery.items.length,
-        onLoadMore: async () => {
-          const more = await onlineGallery.loadMore()
-          return more.map(onlineWorkToViewerItem)
-        },
         onIndexSync: (it) => {
           masonryRef.current?.scrollToKey(it.key)
         },
@@ -829,6 +841,14 @@ export function App() {
         )}
 
         {/* ONLINE MODE VIEWS */}
+        {mode === 'online' && isOnlineGrid && onlineGallery.loading && !onlineGallery.needsConsent && (
+          <div
+            role="status"
+            className="glass-card pointer-events-none fixed top-16 left-1/2 z-20 -translate-x-1/2 rounded-full px-3 py-1.5 text-xs"
+          >
+            正在加载在线作品…
+          </div>
+        )}
         {mode === 'online' && isOnlineGrid && (
           onlineGallery.items.length === 0 && !onlineGallery.loading ? (
             <div className="flex h-full min-h-[70vh] flex-col items-center justify-center gap-3 px-6 text-center">
@@ -983,48 +1003,17 @@ export function App() {
         onToggleFavorite={async (item) => {
           if (item.mode === 'local' && item.localPhoto) {
             await localGallery.toggleFavorite([item.localPhoto])
-            if (viewer) {
-              updateViewerItems(
-                viewer.items.map((x) =>
-                  x.key === item.key ? { ...x, favorite: !x.favorite } : x
-                )
-              )
-            }
-          } else if (item.mode === 'online' && item.onlineWork) {
+          } else if (item.onlineWork) {
             await onlineGallery.toggleFavoriteWork(item.onlineWork)
-            if (viewer) {
-              updateViewerItems(
-                viewer.items.map((x) =>
-                  x.key === item.key
-                    ? { ...x, favorite: !x.favorite, saved: !x.favorite ? true : x.saved }
-                    : x
-                )
-              )
-            }
           }
         }}
         onTrashOrRestore={async (item) => {
-          if (item.mode !== 'local' || !item.localPhoto) return
-          if (item.trashed) {
-            await localGallery.restorePhotos([item.localPhoto])
-          } else {
-            await localGallery.trashPhotos([item.localPhoto])
-          }
-          if (viewer) {
-            const next = viewer.items.filter((x) => x.key !== item.key)
-            if (next.length === 0) useAppStore.getState().closeViewer()
-            else updateViewerItems(next, Math.min(viewer.index, next.length - 1))
-          }
+          if (!item.localPhoto) return
+          if (item.trashed) await localGallery.restorePhotos([item.localPhoto])
+          else await localGallery.trashPhotos([item.localPhoto])
         }}
         onDownloadOnline={async (item, pages) => {
-          if (item.onlineWork) {
-            await onlineGallery.saveWork(item.onlineWork, pages)
-            if (viewer) {
-              updateViewerItems(
-                viewer.items.map((x) => (x.key === item.key ? { ...x, saved: true } : x))
-              )
-            }
-          }
+          if (item.onlineWork) await onlineGallery.saveWork(item.onlineWork, pages)
         }}
         onFilterByTag={(tag, tagMode) => {
           if (tagMode === 'local') toggleLocalTagFilter(tag, 'include')

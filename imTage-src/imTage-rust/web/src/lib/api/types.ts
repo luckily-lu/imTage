@@ -57,6 +57,7 @@ export interface TagChip {
 
 export interface TagCatalogItem {
   id: string
+  version?: number
   name: string
   raw?: string
   count: number

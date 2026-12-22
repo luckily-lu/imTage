@@ -48,7 +48,7 @@ export function findViewerTrigger(itemKey: string, fallback?: HTMLElement | null
   const escaped = CSS.escape(itemKey)
   const found = document.querySelector<HTMLElement>(`[data-viewer-trigger-id="${escaped}"]`)
   if (found && found.isConnected) return found
-  if (fallback && fallback.isConnected) return fallback
+  if (fallback?.isConnected && fallback.dataset.viewerTriggerId === itemKey) return fallback
   return null
 }
 
@@ -121,67 +121,23 @@ export function readCardFlipGeometry(
   }
 }
 
-/**
- * Computes exit starting outer clipping box + inner image box from the current ViewerStage state.
- * Clamps zoomed-in photos cleanly to the stage area so exit FLIP never explodes full-screen over UI chrome.
- */
-export function computeExitStageFlipGeometry(opts: {
-  stageFrame: StageFrameResult
-  zoomScale: number
-  pan: { x: number; y: number }
-  viewportWidth: number
-  viewportHeight: number
-}): { outer: FrameRect; inner: InnerMediaBox } {
-  const { stageFrame, zoomScale, pan, viewportWidth, viewportHeight } = opts
-  const fullW = stageFrame.width * zoomScale
-  const fullH = stageFrame.height * zoomScale
-  const fullLeft = stageFrame.left + (stageFrame.width - fullW) / 2 + pan.x
-  const fullTop = stageFrame.top + (stageFrame.height - fullH) / 2 + pan.y
-
-  if (zoomScale <= 1.03) {
-    return {
-      outer: {
-        left: fullLeft,
-        top: fullTop,
-        width: fullW,
-        height: fullH,
-        borderRadius: 8,
-      },
-      inner: {
-        x: 0,
-        y: 0,
-        width: fullW,
-        height: fullH,
-      },
-    }
-  }
-
-  const clipL = Math.max(8, stageFrame.stageLeft - 12)
-  const clipT = Math.max(8, stageFrame.stageTop - 12)
-  const clipR = Math.min(viewportWidth - 8, stageFrame.stageLeft + stageFrame.stageWidth + 12)
-  const clipB = Math.min(viewportHeight - 8, stageFrame.stageTop + stageFrame.stageHeight + 12)
-
-  const visL = clamp(fullLeft, clipL, Math.max(clipL, clipR - 48))
-  const visT = clamp(fullTop, clipT, Math.max(clipT, clipB - 48))
-  const visR = clamp(fullLeft + fullW, Math.min(clipR, visL + 48), clipR)
-  const visB = clamp(fullTop + fullH, Math.min(clipB, visT + 48), clipB)
-  const visW = Math.max(40, visR - visL)
-  const visH = Math.max(40, visB - visT)
-
+/** Start at the rendered viewport crop, including in-flight zoom and pan. */
+export function computeExitStageFlipGeometry(
+  clip: Element | null,
+  media: Element | null
+): { outer: FrameRect; inner: InnerMediaBox } | null {
+  if (!clip || !media) return null
+  const bounds = clip.getBoundingClientRect()
+  const image = media.getBoundingClientRect()
+  const left = Math.max(0, bounds.left)
+  const top = Math.max(0, bounds.top)
+  const width = Math.min(window.innerWidth, bounds.right) - left
+  const height = Math.min(window.innerHeight, bounds.bottom) - top
+  if (width <= 0 || height <= 0 || !image.width || !image.height) return null
+  const borderRadius = parseFloat(getComputedStyle(clip.parentElement || clip).borderRadius) || 0
   return {
-    outer: {
-      left: visL,
-      top: visT,
-      width: visW,
-      height: visH,
-      borderRadius: 8,
-    },
-    inner: {
-      x: fullLeft - visL,
-      y: fullTop - visT,
-      width: fullW,
-      height: fullH,
-    },
+    outer: { left, top, width, height, borderRadius },
+    inner: { x: image.left - left, y: image.top - top, width: image.width, height: image.height },
   }
 }
 

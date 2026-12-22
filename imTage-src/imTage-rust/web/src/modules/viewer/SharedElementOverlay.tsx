@@ -73,8 +73,8 @@ export function SharedElementOverlay({
           neededScale,
           1920 / Math.max(srcImg.naturalWidth, srcImg.naturalHeight)
         )
-        const cw = Math.max(16, Math.round(srcImg.naturalWidth * Math.max(scale, 0.15)))
-        const ch = Math.max(16, Math.round(srcImg.naturalHeight * Math.max(scale, 0.15)))
+        const cw = Math.max(1, Math.round(srcImg.naturalWidth * scale))
+        const ch = Math.max(1, Math.round(srcImg.naturalHeight * scale))
         canvas.width = cw
         canvas.height = ch
         const ctx = canvas.getContext('2d')
@@ -174,13 +174,16 @@ export function SharedElementOverlay({
       animate(innerH, transition.toInner.height, base)
     )
 
+    let finishTimer = 0
     const safetyTimer = window.setTimeout(() => {
       if (!handoffDone) handoff()
-      window.setTimeout(finish, 120)
+      finishTimer = window.setTimeout(finish, 120)
     }, 430)
 
     return () => {
       window.clearTimeout(safetyTimer)
+      window.clearTimeout(finishTimer)
+      finished = true
       anims.forEach((a) => a.stop())
     }
   }, [
@@ -205,7 +208,7 @@ export function SharedElementOverlay({
         position: 'fixed',
         top: 0,
         left: 0,
-        zIndex: 55,
+        zIndex: 24,
         pointerEvents: 'none',
         overflow: 'hidden',
         x,

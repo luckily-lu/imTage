@@ -32,6 +32,7 @@ export function useLocalGallery(enabled: boolean) {
   const cursorRef = useRef<string | null>(null)
   const seedRef = useRef<string>(localRandomSeed)
   const loadingMoreRef = useRef(false)
+  const generation = useRef(0)
   const queryParamsRef = useRef<LocalPhotoQueryParams | null>(null)
 
   const hasSelectedTags = localInclude.length > 0 || localExclude.length > 0
@@ -103,7 +104,10 @@ export function useLocalGallery(enabled: boolean) {
       })
       .catch(() => {})
 
-    return () => ac.abort()
+    return () => {
+      generation.current += 1
+      ac.abort()
+    }
   }, [
     enabled,
     isGridPage,
@@ -117,8 +121,9 @@ export function useLocalGallery(enabled: boolean) {
     localRefreshTick,
   ])
 
-  const loadMore = useCallback(async (): Promise<LocalPhoto[]> => {
-    if (!cursorRef.current || loadingMoreRef.current || !queryParamsRef.current) return []
+  const loadMore = useCallback(async () => {
+    const request = generation.current
+    if (!cursorRef.current || loadingMoreRef.current || !queryParamsRef.current) return
     loadingMoreRef.current = true
     setLoadingMore(true)
     try {
@@ -128,18 +133,17 @@ export function useLocalGallery(enabled: boolean) {
         randomSeed: seedRef.current,
         limit: 160,
       })
+      if (request !== generation.current) return
       cursorRef.current = res.nextCursor
       if (res.seed) seedRef.current = res.seed
       setHasMore(Boolean(res.nextCursor))
-      let added: LocalPhoto[] = []
       setItems((prev) => {
         const seen = new Set(prev.map((p) => p.id))
-        added = res.items.filter((p) => !seen.has(p.id))
+        const added = res.items.filter((p) => !seen.has(p.id))
         return added.length > 0 ? [...prev, ...added] : prev
       })
-      return added
     } catch {
-      return []
+      // Keep the cursor for a later attempt.
     } finally {
       loadingMoreRef.current = false
       setLoadingMore(false)
@@ -147,7 +151,9 @@ export function useLocalGallery(enabled: boolean) {
   }, [])
 
   const updateLocalPhotoInList = useCallback((updated: LocalPhoto) => {
-    setItems((prev) => prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)))
+    setItems((prev) =>
+      prev.map((p) => p.id === updated.id && p.version <= updated.version ? { ...p, ...updated } : p)
+    )
   }, [])
 
   const toggleFavorite = useCallback(
@@ -157,6 +163,7 @@ export function useLocalGallery(enabled: boolean) {
       const nextVal = !allFav
       try {
         const res = await applyLocalAction('favorite', targets, { value: nextVal })
+        if (res.failed.length) showToast(res.failed[0])
         if (res.succeeded.length > 0) {
           const updatedMap = new Map(res.succeeded.map((r) => [r.id, r]))
           setItems((prev) =>
@@ -195,6 +202,7 @@ export function useLocalGallery(enabled: boolean) {
       if (targets.length === 0) return
       try {
         const res = await applyLocalAction('trash', targets)
+        if (res.failed.length) showToast(res.failed[0])
         if (res.succeeded.length > 0) {
           const idSet = new Set(res.succeeded.map((r) => r.id))
           setItems((prev) => prev.filter((p) => !idSet.has(p.id)))
@@ -220,6 +228,7 @@ export function useLocalGallery(enabled: boolean) {
       if (targets.length === 0) return
       try {
         const res = await applyLocalAction('restore', targets)
+        if (res.failed.length) showToast(res.failed[0])
         if (res.succeeded.length > 0) {
           const idSet = new Set(res.succeeded.map((r) => r.id))
           setItems((prev) => prev.filter((p) => !idSet.has(p.id)))
@@ -244,6 +253,7 @@ export function useLocalGallery(enabled: boolean) {
     async (photo: LocalPhoto) => {
       try {
         const res = await applyLocalAction('system_recycle', [photo])
+        if (res.failed.length) showToast(res.failed[0])
         if (res.succeeded.length > 0) {
           setItems((prev) => prev.filter((p) => p.id !== photo.id))
           setTotalCount((c) => (c !== null ? Math.max(0, c - 1) : c))

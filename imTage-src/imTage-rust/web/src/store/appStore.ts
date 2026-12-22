@@ -68,7 +68,6 @@ export interface ViewerSession {
   triggerElement: HTMLElement | null
   autoplay: boolean
   totalCount?: number | null
-  onLoadMore?: () => Promise<ViewerItem[]>
   onIndexSync?: (item: ViewerItem) => void
   onItemMutated?: () => void
 }
@@ -156,7 +155,7 @@ interface AppStoreState {
   updatePref: <K extends keyof BrowsingPreferences>(key: K, value: BrowsingPreferences[K]) => void
   setViewerInspectorOpen: (open: boolean) => void
   openViewer: (session: ViewerSession) => void
-  updateViewerItems: (items: ViewerItem[], nextIndex?: number) => void
+  updateViewerItems: (items: ViewerItem[], totalCount: number) => void
   setViewerIndex: (index: number) => void
   setViewerClosing: (closing: boolean) => void
   closeViewer: () => void
@@ -424,20 +423,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     openViewer: (viewer) => set({ viewer, viewerClosing: false }),
-    updateViewerItems: (items, nextIndex) =>
+    updateViewerItems: (items, totalCount) =>
       set((s) => {
-        if (!s.viewer) return s
-        return {
-          viewer: {
-            ...s.viewer,
-            items,
-            index: nextIndex !== undefined ? Math.min(Math.max(0, nextIndex), Math.max(0, items.length - 1)) : s.viewer.index,
-          },
-        }
+        const session = s.viewer
+        if (!session || s.viewerClosing) return s
+        if (!items.length) return { viewer: null, viewerClosing: false }
+        const key = session.items[session.index]?.key
+        const current = items.findIndex((it) => it.key === key)
+        const index = current < 0 ? Math.min(session.index, items.length - 1) : current
+        return { viewer: { ...session, items, index, totalCount } }
       }),
     setViewerIndex: (index) =>
       set((s) => {
-        if (!s.viewer) return s
+        if (!s.viewer || s.viewerClosing) return s
         const bounded = Math.min(Math.max(0, index), Math.max(0, s.viewer.items.length - 1))
         const target = s.viewer.items[bounded]
         if (target) s.viewer.onIndexSync?.(target)

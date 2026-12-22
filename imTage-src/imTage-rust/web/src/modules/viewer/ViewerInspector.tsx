@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, m } from 'motion/react'
 import {
   ArrowLeft,
@@ -163,7 +163,9 @@ export function ViewerInspector({
   const winDrag = useWindowControlsCapsuleDrag()
   const { maximized, fullscreen } = useWindowState()
 
-  const [detailPhoto, setDetailPhoto] = useState<LocalPhoto | null>(item.localPhoto || null)
+  const [loadedDetail, setDetailPhoto] = useState<LocalPhoto | null>(item.localPhoto || null)
+  const detailPhoto = loadedDetail?.id === item.id ? loadedDetail : item.localPhoto
+  const editGeneration = useRef(0)
   const [hydratedPhotoId, setHydratedPhotoId] = useState<string>(() =>
     item.mode === 'local' && item.localPhoto?.tagRecords ? item.id : ''
   )
@@ -253,10 +255,16 @@ export function ViewerInspector({
     return () => window.clearTimeout(t)
   }, [activePage, workPages.length, item.key, updateStripFade])
 
-  // Hydrate full tag details for local photo without flashing false "暂无标签" during 15ms IPC round-trip!
-  useEffect(() => {
+  // Scope editor state and asynchronous write completions to this photo.
+  useLayoutEffect(() => {
+    editGeneration.current++
     setTagFilter('')
+    setNewTagInput('')
     setAddOpen(false)
+    setSavingTag(false)
+  }, [item.key, item.trashed])
+
+  useEffect(() => {
     if (item.mode !== 'local') {
       setDetailPhoto(null)
       setHydratedPhotoId('')
@@ -286,7 +294,7 @@ export function ViewerInspector({
 
   // Group local tags by legacy taxonomy order
   const groupedLocalTags = useMemo(() => {
-    const records = detailPhoto?.tagRecords || []
+    const records = detailPhoto?.id === item.id ? detailPhoto.tagRecords || [] : []
     const q = tagFilter.trim().toLowerCase()
     const filtered = q
       ? records.filter(
@@ -294,7 +302,7 @@ export function ViewerInspector({
         )
       : records
     return groupByTaxonomy(filtered, detailPhoto?.categoryOrder)
-  }, [detailPhoto?.tagRecords, detailPhoto?.categoryOrder, tagFilter])
+  }, [item.id, detailPhoto?.id, detailPhoto?.tagRecords, detailPhoto?.categoryOrder, tagFilter])
 
   // Normalize & group online tags using the EXACT SAME local taxonomy order & colors!
   const groupedOnlineTags = useMemo(() => {
@@ -362,54 +370,59 @@ export function ViewerInspector({
     updateTagFade,
   ])
 
-  const handleAddLocalTag = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const val = newTagInput.trim()
-    if (!val || !detailPhoto || savingTag) return
+  const commitTagEdit = async (
+    action: 'tag_add' | 'tag_clear' | 'tag_block' | PhotoTagRecord,
+    tag: string,
+    message: string
+  ) => {
+    if (!detailPhoto || detailPhoto.id !== item.id || savingTag || !tag) return
+    const generation = editGeneration.current
     setSavingTag(true)
     try {
-      await applyLocalAction('tag_add', [detailPhoto], { tag: val })
-      setNewTagInput('')
-      setAddOpen(false)
+      if (typeof action !== 'string') {
+        await applyBookmarkTag(action)
+      } else {
+        const result = await applyLocalAction(action, [detailPhoto], { tag })
+        if (!result.succeeded.length) throw new Error(result.failed[0] || '主机未确认标签修改')
+      }
+      if (action === 'tag_add' && editGeneration.current === generation) {
+        setNewTagInput('')
+        setAddOpen(false)
+      }
       const refreshed = await fetchLocalPhotoDetail(detailPhoto.id)
-      setDetailPhoto(refreshed)
       onLocalPhotoUpdated(refreshed)
-      onNotify(`已添加标签「${val}」`)
-    } catch (err) {
-      onNotify((err as Error).message || '添加标签失败')
-    } finally {
-      setSavingTag(false)
-    }
-  }
-
-  const handleRemoveOrBlockTag = async (rec: PhotoTagRecord) => {
-    if (!detailPhoto || savingTag) return
-    setSavingTag(true)
-    try {
-      const op = rec.source === 'manual' ? 'tag_remove' : 'tag_block'
-      await applyLocalAction(op, [detailPhoto], { tagId: rec.id })
-      const refreshed = await fetchLocalPhotoDetail(detailPhoto.id)
-      setDetailPhoto(refreshed)
-      onLocalPhotoUpdated(refreshed)
-      onNotify(rec.source === 'manual' ? `已移除「${rec.name}」` : `已屏蔽 AI 标签「${rec.name}」`)
+      if (editGeneration.current === generation) {
+        setDetailPhoto(refreshed)
+        onNotify(message)
+      }
     } catch (err) {
       onNotify((err as Error).message || '更新标签失败')
     } finally {
-      setSavingTag(false)
+      if (editGeneration.current === generation) setSavingTag(false)
     }
   }
 
-  const handleToggleBookmarkLocalTag = async (rec: PhotoTagRecord) => {
-    if (!detailPhoto) return
-    try {
-      await applyBookmarkTag(rec.id, !rec.bookmarked)
-      const refreshed = await fetchLocalPhotoDetail(detailPhoto.id)
-      setDetailPhoto(refreshed)
-      onLocalPhotoUpdated(refreshed)
-      onNotify(rec.bookmarked ? `已取消常用标签「${rec.name}」` : `已收藏常用标签「${rec.name}」`)
-    } catch (err) {
-      onNotify((err as Error).message || '操作失败')
-    }
+  const handleAddLocalTag = (e: React.FormEvent) => {
+    e.preventDefault()
+    const val = newTagInput.trim()
+    void commitTagEdit('tag_add', val, `已添加标签「${val}」`)
+  }
+
+  const handleRemoveOrBlockTag = (rec: PhotoTagRecord) => {
+    const manual = rec.source === 'manual'
+    void commitTagEdit(
+      manual ? 'tag_clear' : 'tag_block',
+      rec.id,
+      manual ? `已移除「${rec.name}」` : `已屏蔽 AI 标签「${rec.name}」`
+    )
+  }
+
+  const handleToggleBookmarkLocalTag = (rec: PhotoTagRecord) => {
+    void commitTagEdit(
+      rec,
+      rec.id,
+      rec.bookmarked ? `已取消常用标签「${rec.name}」` : `已收藏常用标签「${rec.name}」`
+    )
   }
 
   const effectiveOnline = onlineDetail || item.onlineWork
@@ -605,7 +618,10 @@ export function ViewerInspector({
                       type="button"
                       aria-label="添加人工标签"
                       aria-expanded={addOpen}
-                      onClick={() => setAddOpen((v) => !v)}
+                      onClick={() => {
+                        setNewTagInput('')
+                        setAddOpen((v) => !v)
+                      }}
                       className={cn(
                         'flex size-7 shrink-0 items-center justify-center rounded-full border border-white/[0.14] transition-colors',
                         addOpen
@@ -642,6 +658,7 @@ export function ViewerInspector({
                       if (e.key === 'Escape') {
                         e.preventDefault()
                         e.stopPropagation()
+                        setNewTagInput('')
                         setAddOpen(false)
                       }
                     }}
@@ -652,7 +669,7 @@ export function ViewerInspector({
                     type="submit"
                     variant="secondary"
                     size="xs"
-                    disabled={!newTagInput.trim() || savingTag}
+                    disabled={!newTagInput.trim() || savingTag || !detailPhoto}
                   >
                     添加
                   </ButtonGlass>

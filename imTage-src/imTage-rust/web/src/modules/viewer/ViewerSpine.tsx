@@ -159,7 +159,7 @@ export function ViewerSpine({
           </button>
         </PopoverGlassTrigger>
       </TooltipGlass>
-      <PopoverGlassContent tone="dark" side="right" align="center" sideOffset={12} className="w-[164px] p-1.5">
+      <PopoverGlassContent onEscapeKeyDown={(event) => event.stopPropagation()} tone="dark" side="right" align="center" sideOffset={12} className="w-[164px] p-1.5">
         <div className="mb-1 flex items-center justify-between gap-1 border-b border-white/[0.1] px-1.5 pb-1.5">
           <button
             type="button"
@@ -245,7 +245,7 @@ export function ViewerSpine({
                   </button>
                 </PopoverGlassTrigger>
               </TooltipGlass>
-              <PopoverGlassContent tone="dark" side="right" align="center" sideOffset={12} className="w-[112px] p-1">
+              <PopoverGlassContent onEscapeKeyDown={(event) => event.stopPropagation()} tone="dark" side="right" align="center" sideOffset={12} className="w-[112px] p-1">
                 {([3, 5, 10] as const).map((sec) => (
                   <button
                     key={sec}

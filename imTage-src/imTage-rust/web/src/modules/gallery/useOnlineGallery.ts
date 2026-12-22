@@ -171,7 +171,8 @@ export function useOnlineGallery(enabled: boolean) {
   const seedRef = useRef(randomKey())
   const loadingMoreRef = useRef(false)
   const itemsRef = useRef<OnlineWork[]>([])
-  const lastScopeKeyRef = useRef('')
+  const committedScope = useRef('')
+  const requestScope = useRef('')
   const lastRefreshTickRef = useRef(onlineRefreshTick)
   const emptyMoreStreakRef = useRef(0)
   itemsRef.current = items
@@ -188,35 +189,31 @@ export function useOnlineGallery(enabled: boolean) {
     []
   )
 
-  // Read initial config silently
+  // Drop results from an obsolete session start, including a late consent prompt.
   useEffect(() => {
-    onlineApi
-      .getConfig()
-      .then((c) => setCfg(c))
-      .catch(() => {})
-  }, [])
-
-  // Start online session when entering online mode
-  useEffect(() => {
-    if (!enabled) return
     if (started) return
-    onlineApi
-      .getConfig()
+    let current = true
+    if (enabled) setError('')
+    onlineApi.getConfig()
       .then(async (c) => {
+        if (!current) return
         setCfg(c)
+        if (!enabled) return
         if (!c.consent) {
           setNeedsConsent(true)
           return
         }
         const activeCfg = await onlineApi.startSession(true)
+        if (!current) return
         setCfg(activeCfg)
         setStarted(true)
         setNeedsConsent(false)
       })
       .catch((err) => {
-        setError((err as Error).message || '无法启动在线引擎')
+        if (current && enabled) setError((err as Error).message || '无法启动在线引擎')
       })
-  }, [enabled, started])
+    return () => { current = false }
+  }, [enabled, started, onlineRefreshTick, setCfg])
 
   const confirmConsent = useCallback(async () => {
     try {
@@ -368,22 +365,27 @@ export function useOnlineGallery(enabled: boolean) {
     if (!enabled || !started || onlineTab === 'tags') return
     const ac = new AbortController()
     const isManualRefresh =
-      lastScopeKeyRef.current === feedScopeKey &&
+      committedScope.current === feedScopeKey &&
       lastRefreshTickRef.current !== onlineRefreshTick &&
       itemsRef.current.length > 0
-    const isSameScope = lastScopeKeyRef.current === feedScopeKey && itemsRef.current.length > 0
-    lastScopeKeyRef.current = feedScopeKey
+    const isSameScope = committedScope.current === feedScopeKey && itemsRef.current.length > 0
+    requestScope.current = feedScopeKey
     lastRefreshTickRef.current = onlineRefreshTick
     emptyMoreStreakRef.current = 0
 
     if (isSameScope && !isManualRefresh) {
-      // Nothing meaningful changed (e.g. unrelated config field update)
+      // A cancelled navigation may still have a pending loading flag.
+      setLoading(false)
+      setRefreshing(false)
+      setError('')
       return () => ac.abort()
     }
 
     if (isManualRefresh) {
+      setLoading(false)
       setRefreshing(true)
     } else {
+      setRefreshing(false)
       setLoading(true)
     }
     setError('')
@@ -435,6 +437,7 @@ export function useOnlineGallery(enabled: boolean) {
               localPhotoId: savedObj?.id ? String(savedObj.id) : coverId || undefined,
             }
           })
+          committedScope.current = feedScopeKey
           setItems(rows)
           setItemsScopeKey(feedScopeKey)
           setSettledScopeKey(feedScopeKey)
@@ -442,6 +445,9 @@ export function useOnlineGallery(enabled: boolean) {
         })
         .catch((err) => {
           if (!ac.signal.aborted) {
+            setItems([])
+            setHasMore(false)
+            committedScope.current = ''
             setError((err as Error).message || '读取在线收藏失败')
             setSettledScopeKey(feedScopeKey)
           }
@@ -507,12 +513,18 @@ export function useOnlineGallery(enabled: boolean) {
         // Background manual refresh: never collapse or scramble already displayed items.
         // Preserve relative order of existing items and place brand-new works at the top
         // (VirtualMasonry compensates scroll offset when scrolled down to keep viewport anchored).
-        let addedCount = 0
+        const prevKeys = new Set(itemsRef.current.map(workUid))
+        const addedCount = freshBatch.filter((w) => !prevKeys.has(workUid(w))).length
+        const failures = freshBuckets.filter((b) => b.error)
+        if (!freshBatch.length && failures.length) {
+          showToast(failures.map((b) => b.error).join(' · '))
+          setRefreshing(false)
+          return
+        }
         setItems((prev) => {
           const freshByKey = new Map(freshBatch.map((w) => [workUid(w), w]))
           const prevKeys = new Set(prev.map(workUid))
           const freshNew = freshBatch.filter((w) => !prevKeys.has(workUid(w)))
-          addedCount = freshNew.length
           const updatedPrev = filterExcluded(
             prev.map((old) => {
               const updated = freshByKey.get(workUid(old))
@@ -546,6 +558,7 @@ export function useOnlineGallery(enabled: boolean) {
         setRefreshing(false)
       } else {
         bucketsRef.current = freshBuckets
+        committedScope.current = feedScopeKey
         setItems(freshBatch)
         setItemsScopeKey(feedScopeKey)
         setSettledScopeKey(feedScopeKey)
@@ -577,14 +590,15 @@ export function useOnlineGallery(enabled: boolean) {
     showToast,
   ])
 
-  const loadMore = useCallback(async (): Promise<OnlineWork[]> => {
-    if (onlineTab === 'favorites' || onlineTab === 'tags' || loadingMoreRef.current) return []
+  const loadMore = useCallback(async () => {
+    if (onlineTab === 'favorites' || onlineTab === 'tags' || loadingMoreRef.current) return
     const active = bucketsRef.current.filter((b) => !b.done)
     if (active.length === 0) {
       setHasMore(false)
-      return []
+      return
     }
-    const reqScope = lastScopeKeyRef.current
+    const reqScope = requestScope.current
+    const reqBuckets = bucketsRef.current
     loadingMoreRef.current = true
     setLoadingMore(true)
     const mode = effectiveQuery || onlineArtistId > 0 ? 'search' : onlineTab
@@ -615,14 +629,14 @@ export function useOnlineGallery(enabled: boolean) {
           }
         })
       )
-      if (lastScopeKeyRef.current !== reqScope) return []
+      if (requestScope.current !== reqScope || bucketsRef.current !== reqBuckets) return
 
       // Merge & sort ONLY the newly fetched batch, then append strictly to the tail
       const newBatch = mergeFeedBatch(batchResults, mode)
       const existingKeys = new Set(itemsRef.current.map(workUid))
       const unseenOnly = newBatch.filter((w) => !existingKeys.has(workUid(w)))
       const overlaid = await overlayLocalStatus(unseenOnly)
-      if (lastScopeKeyRef.current !== reqScope) return []
+      if (requestScope.current !== reqScope || bucketsRef.current !== reqBuckets) return
 
       if (overlaid.length > 0) {
         emptyMoreStreakRef.current = 0
@@ -633,15 +647,13 @@ export function useOnlineGallery(enabled: boolean) {
         bucketsRef.current.some((b) => !b.done) && emptyMoreStreakRef.current < 3
       setHasMore(stillMore)
 
-      let appended: OnlineWork[] = []
       if (overlaid.length > 0) {
         setItems((prev) => {
           const seen = new Set(prev.map(workUid))
-          appended = overlaid.filter((m) => !seen.has(workUid(m)))
+          const appended = overlaid.filter((m) => !seen.has(workUid(m)))
           return appended.length > 0 ? [...prev, ...appended] : prev
         })
       }
-      return appended
     } finally {
       loadingMoreRef.current = false
       setLoadingMore(false)
@@ -745,10 +757,8 @@ export function useOnlineGallery(enabled: boolean) {
 
   const isPendingSession = !started && !needsConsent && !error
   const effectiveLoading =
-    loading ||
-    (enabled &&
-      onlineTab !== 'tags' &&
-      (isPendingSession || settledScopeKey !== feedScopeKey))
+    loading || (enabled && isPendingSession) ||
+    (enabled && started && onlineTab !== 'tags' && settledScopeKey !== feedScopeKey)
 
   return {
     cfg,

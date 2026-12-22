@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { flushSync } from 'react-dom'
 import {
   useCallback,
   useEffect,
@@ -216,17 +217,20 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     }
   }, [scrollerRef, paddingTop, extraTopOffset])
 
-  // Track scroll position inside rAF (zero layout thrash), while syncing resize height immediately
-  useLayoutEffect(() => {
+  // The parent <main> ref is attached after its children's layout effects.
+  // Subscribe after all refs are committed, including on a cold first mount.
+  useEffect(() => {
     const scroller = scrollerRef.current
     if (!scroller) return
     let raf = 0
+    let syncedTop = scroller.scrollTop
     const syncImmediate = () => {
       if (raf) {
         cancelAnimationFrame(raf)
         raf = 0
       }
       const nextTop = scroller.scrollTop
+      syncedTop = nextTop
       const nextH = scroller.clientHeight || window.innerHeight || 800
       setViewport((prev) =>
         prev.scrollTop === nextTop && prev.height === nextH
@@ -240,7 +244,13 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       }
     }
     const onScroll = () => {
-      if (!raf) raf = requestAnimationFrame(syncImmediate)
+      // A scrollbar jump can cross the entire overscan in one event.
+      // Commit it before paint. Normal wheel events still share one frame.
+      if (Math.abs(scroller.scrollTop - syncedTop) > scroller.clientHeight * 0.8) {
+        flushSync(syncImmediate)
+      } else if (!raf) {
+        raf = requestAnimationFrame(syncImmediate)
+      }
     }
     const ro = new ResizeObserver(syncImmediate)
     ro.observe(scroller)
@@ -369,7 +379,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
   const predictedScrollTop = useMemo(() => {
     const prev = lastCommitRef.current
     const scroller = scrollerRef.current
-    if (!prev || !scroller || prev.scopeKey !== scopeKey) return viewport.scrollTop
+    if (!prev || !scroller) return viewport.scrollTop
+    if (prev.scopeKey !== scopeKey) return 0
     const curScrollTop = scroller.scrollTop
     const viewH = scroller.clientHeight || viewport.height || 800
     const topOffset = domOffsetTop + paddingTop + extraTopOffset
@@ -408,7 +419,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         if (nextBox) {
           const maxScroll = Math.max(
             0,
-            layout.totalHeight + paddingTop + paddingBottom + extraTopOffset - viewH
+            layout.totalHeight + topOffset + paddingBottom - viewH
           )
           return clamp(
             Math.round(topOffset + nextBox.y + nextBox.h * anchor.relYInBox - anchor.viewportY),
@@ -441,7 +452,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
           const deltaY = topOffset + anchorNew.y - (prev.topOffset + anchorOld.y)
           const maxScroll = Math.max(
             0,
-            layout.totalHeight + paddingTop + paddingBottom + extraTopOffset - viewH
+            layout.totalHeight + topOffset + paddingBottom - viewH
           )
           return clamp(Math.round(curScrollTop + deltaY), 0, maxScroll)
         }
@@ -497,15 +508,13 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       cancelAllAnims()
       pendingAnchorRef.current = null
       liveRectsSnapshotRef.current = null
-      if (!reduced && wallRef.current && items.length > 0) {
-        wallRef.current.animate(
-          [
-            { opacity: 0.92, transform: 'translate3d(0, 4px, 0)' },
-            { opacity: 1, transform: 'translate3d(0, 0, 0)' },
-          ],
-          { duration: 150, easing: LAYOUT_EASE }
-        )
+      // The new result starts at the filter chips, even after a deep scroll.
+      if (scroller) {
+        scroller.scrollTop = 0
+        setViewport((v) => v.scrollTop ? { ...v, scrollTop: 0 } : v)
       }
+      // Never restart a wall-wide fade when the search scope changes.
+      // Retained cards should remain at full opacity under the drawer.
       saveCommit()
       return
     }
@@ -551,7 +560,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         if (nextAnchorBox) {
           const maxScroll = Math.max(
             0,
-            layout.totalHeight + paddingTop + paddingBottom + extraTopOffset - viewH
+            layout.totalHeight + topOffset + paddingBottom - viewH
           )
           targetScrollTop = clamp(
             Math.round(
@@ -664,7 +673,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
             const deltaY = topOffset + anchorNew.y - (prev.topOffset + anchorOld.y)
             const maxScroll = Math.max(
               0,
-              layout.totalHeight + paddingTop + paddingBottom + extraTopOffset - viewH
+              layout.totalHeight + topOffset + paddingBottom - viewH
             )
             targetScrollTop = clamp(Math.round(oldScrollTop + deltaY), 0, maxScroll)
           }
@@ -778,6 +787,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     loadingMore,
     onEndReached,
     layout.totalHeight,
+    domOffsetTop,
     paddingTop,
     extraTopOffset,
     viewport.scrollTop,

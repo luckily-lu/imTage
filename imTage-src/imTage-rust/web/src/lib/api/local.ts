@@ -226,10 +226,8 @@ export async function applyLocalAction(
     | 'restore'
     | 'system_recycle'
     | 'tag_add'
-    | 'tag_remove'
-    | 'tag_block'
-    | 'tag_unblock'
-    | 'bookmark',
+    | 'tag_clear'
+    | 'tag_block',
   records: LocalPhoto[],
   options: Record<string, unknown> = {}
 ): Promise<ActionApplyResult> {
@@ -273,8 +271,18 @@ export async function applyLocalAction(
   return { succeeded, failed, revision, previousRevision }
 }
 
-export async function applyBookmarkTag(tagId: string, value: boolean): Promise<void> {
-  await apiPost('/v1/actions', { action: 'bookmark', tagId, value }, { idempotencyKey: randomKey() })
+export async function applyBookmarkTag(
+  record: { id: string; version?: number; bookmarked?: boolean }
+): Promise<void> {
+  const { id: tag, version } = record
+  if (!Number.isInteger(version)) throw new Error('标签版本缺失，请刷新后重试')
+  const res = await apiPost<{ items: ActionItemOutcome[] }>(
+    '/v1/actions',
+    { action: 'bookmark', tag, value: !record.bookmarked, versions: { [tag]: version } },
+    { idempotencyKey: randomKey() }
+  )
+  const result = res.items?.find((it) => it.id === tag)
+  if (!result?.ok) throw new Error(result?.error || '主机未确认收藏操作')
 }
 
 export async function fetchLocalArtworkPages(workId: number | string): Promise<{

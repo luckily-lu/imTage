@@ -30,6 +30,19 @@ export function ViewerFilmstrip({
     activeEl?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
   }, [open, currentIndex])
 
+  useEffect(() => {
+    const strip = stripRef.current
+    if (!open || !strip) return
+    const scroll = (event: WheelEvent) => {
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
+      event.preventDefault()
+      event.stopPropagation()
+      strip.scrollLeft += event.deltaY
+    }
+    strip.addEventListener('wheel', scroll, { passive: false })
+    return () => strip.removeEventListener('wheel', scroll)
+  }, [open])
+
   return (
     <AnimatePresence>
       {open && (
@@ -48,12 +61,6 @@ export function ViewerFilmstrip({
         >
           <div
             ref={stripRef}
-            onWheel={(e) => {
-              if (!stripRef.current || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
-              e.preventDefault()
-              e.stopPropagation()
-              stripRef.current.scrollLeft += e.deltaY
-            }}
             className="glass-viewer viewer-accent-surface scrollbar-hide pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto rounded-xl p-1.5"
           >
             {slice.map((item, offset) => {
