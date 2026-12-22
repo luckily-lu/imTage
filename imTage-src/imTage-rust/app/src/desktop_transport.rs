@@ -956,7 +956,11 @@ fn open_external_url(raw: &str) -> Result<(), String> {
 fn winhttp_get(connect: *mut c_void, path: &str) -> Result<(u16, Vec<u8>), String> {
     let verb = to_wide("GET");
     let object = to_wide(path);
-    let headers = to_wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+    let headers = to_wide(if path == GITHUB_LATEST_RELEASE_PATH {
+        "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
+    } else {
+        "Accept: text/html\r\n"
+    });
     unsafe {
         let req = WinHttpHandle(WinHttpOpenRequest(
             connect,
@@ -1126,10 +1130,9 @@ fn release_result(data: &Value, current: &str) -> Result<Value, &'static str> {
     }))
 }
 
-fn check_github_update() -> Result<Value, (StatusCode, String)> {
-    const RATE_LIMIT_MSG: &str = "GitHub API 访问受限，请稍后再试或直接打开源站查看";
+fn github_get(domain: &str, path: &str) -> Result<(u16, Vec<u8>), (StatusCode, String)> {
     let agent = to_wide(&format!("imTage/{APP_VERSION}"));
-    let host = to_wide(GITHUB_API_HOST);
+    let host = to_wide(domain);
     let (_session, connect) = unsafe {
         let session = WinHttpHandle(WinHttpOpen(
             agent.as_ptr(),
@@ -1154,8 +1157,46 @@ fn check_github_update() -> Result<Value, (StatusCode, String)> {
         (session, connect)
     };
 
-    let (status, body) =
-        winhttp_get(connect.0, GITHUB_LATEST_RELEASE_PATH).map_err(|m| (StatusCode::BAD_GATEWAY, m))?;
+    winhttp_get(connect.0, path).map_err(|m| (StatusCode::BAD_GATEWAY, m))
+}
+
+fn web_release(html: &str) -> Option<Value> {
+    // Only accept the project's own release metadata; never follow an arbitrary link in the notes.
+    let head = html.split_once("</head>")?.0;
+    let meta = |name: &str| head.split_once(&format!("property=\"og:{name}\" content=\""))?
+        .1.split_once('"').map(|(value, _)| value);
+    let href = meta("url")?;
+    let path = href.strip_prefix("https://github.com").unwrap_or(href);
+    let tag = path.strip_prefix("/luckily-lu/imTage/releases/tag/")?;
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return None;
+    }
+    let title = meta("title")?.strip_prefix("Release ")?.strip_suffix(" · luckily-lu/imTage")?;
+    let version = title.strip_prefix("imTage ").unwrap_or(title);
+    let version = stable_version(version).or_else(|| stable_version(tag))?;
+    let mut result = release_result(&json!({
+        "name":title, "tag_name":version, "html_url":format!("https://github.com{path}")
+    }), APP_VERSION).ok()?;
+    result["source"] = json!("release-page");
+    Some(result)
+}
+
+fn check_github_update() -> Result<Value, (StatusCode, String)> {
+    check_update_with(github_get)
+}
+
+fn check_update_with(
+    get: impl Fn(&str, &str) -> Result<(u16, Vec<u8>), (StatusCode, String)>,
+) -> Result<Value, (StatusCode, String)> {
+    let response = get(GITHUB_API_HOST, GITHUB_LATEST_RELEASE_PATH);
+    if !matches!(response, Ok((200, _))) {
+        if let Ok((200, body)) = get("github.com", "/luckily-lu/imTage/releases/latest") {
+            if let Some(result) = web_release(&String::from_utf8_lossy(&body)) {
+                return Ok(result);
+            }
+        }
+    }
+    let (status, body) = response?;
     match status {
         200 => {
             let data: Value = serde_json::from_slice(&body)
@@ -1163,7 +1204,7 @@ fn check_github_update() -> Result<Value, (StatusCode, String)> {
             release_result(&data, APP_VERSION)
                 .map_err(|msg| (StatusCode::BAD_GATEWAY, msg.to_owned()))
         }
-        403 | 429 => Err((StatusCode::TOO_MANY_REQUESTS, RATE_LIMIT_MSG.to_owned())),
+        403 | 429 => Err((StatusCode::TOO_MANY_REQUESTS, "GitHub 访问受限，请稍后重试".to_owned())),
         404 => Ok(update_none("暂未找到可用的公开发行版，请查看 GitHub 发行页")),
         _ => Err((StatusCode::BAD_GATEWAY, format!("GitHub 返回异常状态（HTTP {status}）"))),
     }
@@ -1179,9 +1220,26 @@ pub fn handle(client: &LocalHost, request: Request<Vec<u8>>, owner: &Window) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{compare_versions, release_result, validate_external_url, RELEASES_URL};
+    use super::{check_update_with, compare_versions, release_result, validate_external_url, web_release, RELEASES_URL};
     use serde_json::json;
     use std::cmp::Ordering;
+
+    #[test]
+    fn rate_limited_api_uses_verified_release_page() {
+        let html = r#"<head>
+            <meta property="og:title" content="Release imTage v2.0.1 · luckily-lu/imTage" />
+            <meta property="og:url" content="/luckily-lu/imTage/releases/tag/v2.0.0" /></head>"#;
+        let result = check_update_with(|host, _| match host {
+            "api.github.com" => Ok((429, vec![])),
+            "github.com" => Ok((200, html.as_bytes().to_vec())),
+            _ => unreachable!(),
+        }).unwrap();
+        assert_eq!(result["source"], "release-page");
+        assert_eq!(result["latestVersion"], "2.0.1");
+        assert_eq!(result["releaseUrl"], "https://github.com/luckily-lu/imTage/releases/tag/v2.0.0");
+        assert!(web_release(&html.replace("/luckily-lu/", "/unknown/")).is_none());
+        assert!(check_update_with(|_, _| Ok((403, vec![]))).is_err());
+    }
 
     #[test]
     fn update_uses_the_shipped_version_and_original_release_url() {
