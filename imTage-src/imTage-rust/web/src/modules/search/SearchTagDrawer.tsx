@@ -59,6 +59,7 @@ export function SearchTagDrawer({
   const [tags, setTags] = useState<VisualTagRow[]>([])
   const [suggestions, setSuggestions] = useState<VisualTagRow[]>([])
   const [loading, setLoading] = useState(false)
+  const rootTagsCacheRef = useRef<Map<string, VisualTagRow[]>>(new Map())
 
   const hasSelectedTags = include.length > 0 || exclude.length > 0
 
@@ -104,7 +105,13 @@ export function SearchTagDrawer({
     if (!open) return
     const ac = new AbortController()
     const term = draft.trim()
-    setLoading(true)
+    const rootCacheKey = `${mode}|${scopeFolder}|${subTab}`
+    if (!term && rootTagsCacheRef.current.has(rootCacheKey)) {
+      setTags(rootTagsCacheRef.current.get(rootCacheKey)!)
+      setSuggestions([])
+    } else {
+      setLoading(true)
+    }
 
     const load = async () => {
       try {
@@ -128,6 +135,7 @@ export function SearchTagDrawer({
             coverSrc: item.coverId ? thumbUrl(item.coverId, item.thumbnailVersion) : undefined,
           })
           const rows = (catalog.items || []).map(mapLocal)
+          if (!term) rootTagsCacheRef.current.set(rootCacheKey, rows)
           setTags(rows)
           setSuggestions(term ? rows.slice(0, 8) : [])
         } else {
@@ -145,6 +153,7 @@ export function SearchTagDrawer({
             count: t.count,
             coverSrc: t.coverKey ? onlineMediaUrl(t.coverKey) : t.coverUrl,
           }))
+          if (!term) rootTagsCacheRef.current.set(rootCacheKey, baseItems)
           setTags(baseItems)
           setSuggestions(
             (sugRes || []).slice(0, 8).map((s) => ({

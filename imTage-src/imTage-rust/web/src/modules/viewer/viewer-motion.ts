@@ -1,5 +1,7 @@
-// Single-source-of-truth viewer stage geometry & FLIP transition types.
-// Shared identically by SharedElementOverlay and ViewerStage so entry/exit handoff has 0px displacement.
+// Single-source-of-truth viewer stage geometry & crop-morphing FLIP transition types.
+// Shared identically by SharedElementOverlay and ViewerStage so entry/exit handoff has 0px displacement & 0 crop jump.
+
+import { clamp } from '@/lib/utils'
 
 export interface FrameRect {
   left: number
@@ -7,6 +9,13 @@ export interface FrameRect {
   width: number
   height: number
   borderRadius: number
+}
+
+export interface InnerMediaBox {
+  x: number
+  y: number
+  width: number
+  height: number
 }
 
 export interface StageFrameResult extends FrameRect {
@@ -24,8 +33,12 @@ export interface ViewerFlipTransition {
   variant: 'entry' | 'exit'
   itemKey: string
   imageSrc: string
+  sourceImage?: HTMLImageElement | null
+  targetElement?: HTMLElement | null
   from: FrameRect
   to: FrameRect
+  fromInner: InnerMediaBox
+  toInner: InnerMediaBox
 }
 
 export const INSPECTOR_WIDTH = 312
@@ -40,9 +53,7 @@ export function findViewerTrigger(itemKey: string, fallback?: HTMLElement | null
 }
 
 export function readElementFrame(el: HTMLElement): FrameRect | null {
-  const img = el.querySelector<HTMLImageElement>('img')
-  const target = img || el
-  const rect = target.getBoundingClientRect()
+  const rect = el.getBoundingClientRect()
   if (rect.width <= 0 || rect.height <= 0) return null
   const radius = parseFloat(getComputedStyle(el).borderRadius) || 6
   return {
@@ -51,6 +62,126 @@ export function readElementFrame(el: HTMLElement): FrameRect | null {
     width: rect.width,
     height: rect.height,
     borderRadius: radius,
+  }
+}
+
+/**
+ * Computes exact outer card clipping box + inner `object-cover` media box
+ * (accounting for active hover scale on entry vs resting 1.0x scale on exit).
+ */
+export function readCardFlipGeometry(
+  el: HTMLElement,
+  fallbackNatW: number,
+  fallbackNatH: number,
+  includeHoverScale = true
+): {
+  outer: FrameRect
+  inner: InnerMediaBox
+  imgEl: HTMLImageElement | null
+} | null {
+  const cardRect = el.getBoundingClientRect()
+  if (cardRect.width <= 0 || cardRect.height <= 0) return null
+  const radius = parseFloat(getComputedStyle(el).borderRadius) || 6
+  const imgEl = el.querySelector<HTMLImageElement>('img')
+
+  const natW =
+    (imgEl && imgEl.naturalWidth > 1 ? imgEl.naturalWidth : fallbackNatW) || cardRect.width
+  const natH =
+    (imgEl && imgEl.naturalHeight > 1 ? imgEl.naturalHeight : fallbackNatH) || cardRect.height
+
+  let hoverScale = 1
+  if (includeHoverScale && imgEl) {
+    const imgRect = imgEl.getBoundingClientRect()
+    if (imgRect.width > 1 && cardRect.width > 1) {
+      hoverScale = clamp(imgRect.width / cardRect.width, 1, 1.12)
+    }
+  }
+
+  const coverScale = Math.max(cardRect.width / natW, cardRect.height / natH) * hoverScale
+  const innerW = natW * coverScale
+  const innerH = natH * coverScale
+  const innerX = (cardRect.width - innerW) / 2
+  const innerY = (cardRect.height - innerH) / 2
+
+  return {
+    outer: {
+      left: cardRect.left,
+      top: cardRect.top,
+      width: cardRect.width,
+      height: cardRect.height,
+      borderRadius: radius,
+    },
+    inner: {
+      x: innerX,
+      y: innerY,
+      width: innerW,
+      height: innerH,
+    },
+    imgEl,
+  }
+}
+
+/**
+ * Computes exit starting outer clipping box + inner image box from the current ViewerStage state.
+ * Clamps zoomed-in photos cleanly to the stage area so exit FLIP never explodes full-screen over UI chrome.
+ */
+export function computeExitStageFlipGeometry(opts: {
+  stageFrame: StageFrameResult
+  zoomScale: number
+  pan: { x: number; y: number }
+  viewportWidth: number
+  viewportHeight: number
+}): { outer: FrameRect; inner: InnerMediaBox } {
+  const { stageFrame, zoomScale, pan, viewportWidth, viewportHeight } = opts
+  const fullW = stageFrame.width * zoomScale
+  const fullH = stageFrame.height * zoomScale
+  const fullLeft = stageFrame.left + (stageFrame.width - fullW) / 2 + pan.x
+  const fullTop = stageFrame.top + (stageFrame.height - fullH) / 2 + pan.y
+
+  if (zoomScale <= 1.03) {
+    return {
+      outer: {
+        left: fullLeft,
+        top: fullTop,
+        width: fullW,
+        height: fullH,
+        borderRadius: 8,
+      },
+      inner: {
+        x: 0,
+        y: 0,
+        width: fullW,
+        height: fullH,
+      },
+    }
+  }
+
+  const clipL = Math.max(8, stageFrame.stageLeft - 12)
+  const clipT = Math.max(8, stageFrame.stageTop - 12)
+  const clipR = Math.min(viewportWidth - 8, stageFrame.stageLeft + stageFrame.stageWidth + 12)
+  const clipB = Math.min(viewportHeight - 8, stageFrame.stageTop + stageFrame.stageHeight + 12)
+
+  const visL = clamp(fullLeft, clipL, Math.max(clipL, clipR - 48))
+  const visT = clamp(fullTop, clipT, Math.max(clipT, clipB - 48))
+  const visR = clamp(fullLeft + fullW, Math.min(clipR, visL + 48), clipR)
+  const visB = clamp(fullTop + fullH, Math.min(clipB, visT + 48), clipB)
+  const visW = Math.max(40, visR - visL)
+  const visH = Math.max(40, visB - visT)
+
+  return {
+    outer: {
+      left: visL,
+      top: visT,
+      width: visW,
+      height: visH,
+      borderRadius: 8,
+    },
+    inner: {
+      x: fullLeft - visL,
+      y: fullTop - visT,
+      width: fullW,
+      height: fullH,
+    },
   }
 }
 

@@ -101,8 +101,7 @@ export const LocalPhotoCard = memo(function LocalPhotoCard({
       <img
         src={photo.src}
         alt={photo.title}
-        loading="lazy"
-        decoding="async"
+        decoding="sync"
         draggable={false}
         className="size-full object-cover transition-transform duration-300 ease-out will-change-transform group-hover:scale-[1.045]"
       />

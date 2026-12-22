@@ -17,7 +17,7 @@ export const PopoverGlassContent = React.forwardRef<
       align={align}
       sideOffset={sideOffset}
       className={cn(
-        'z-[70] rounded-xl p-3 outline-none',
+        'im-radix-pop z-[70] rounded-xl p-3 outline-none',
         tone === 'dark' ? 'glass-viewer text-white/92' : 'glass-panel text-slate-900',
         className
       )}

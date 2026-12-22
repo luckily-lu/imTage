@@ -1,5 +1,6 @@
 import { AnimatePresence, m } from 'motion/react'
 import { Spring } from '@/lib/spring'
+import { cn } from '@/lib/utils'
 
 export interface ToastState {
   id: number
@@ -8,7 +9,16 @@ export interface ToastState {
   onUndo?: () => void
 }
 
-export function ToastBanner({ toast, onDismiss }: { toast: ToastState | null; onDismiss: () => void }) {
+export function ToastBanner({
+  toast,
+  tone = 'light',
+  onDismiss,
+}: {
+  toast: ToastState | null
+  tone?: 'light' | 'dark'
+  onDismiss: () => void
+}) {
+  const isDark = tone === 'dark'
   return (
     <AnimatePresence>
       {toast && (
@@ -20,7 +30,10 @@ export function ToastBanner({ toast, onDismiss }: { toast: ToastState | null; on
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={{ opacity: 0, y: 8, scale: 0.96 }}
           transition={Spring.presets.snappy}
-          className="glass-panel fixed bottom-[64px] left-1/2 z-[65] flex -translate-x-1/2 items-center gap-3 rounded-xl px-3.5 py-2 text-xs font-medium text-slate-900"
+          className={cn(
+            'fixed bottom-[64px] left-1/2 z-[65] flex -translate-x-1/2 items-center gap-3 rounded-xl px-3.5 py-2 text-xs font-medium',
+            isDark ? 'glass-viewer text-white/92' : 'glass-panel text-slate-900'
+          )}
         >
           <span className="max-w-[380px] truncate">{toast.message}</span>
           {toast.onUndo && (
@@ -30,7 +43,12 @@ export function ToastBanner({ toast, onDismiss }: { toast: ToastState | null; on
                 toast.onUndo?.()
                 onDismiss()
               }}
-              className="rounded-lg bg-slate-900/[0.09] px-2.5 py-1 text-[11px] font-semibold text-slate-900 transition-colors hover:bg-slate-900/[0.16]"
+              className={cn(
+                'rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors',
+                isDark
+                  ? 'bg-white/[0.14] text-white hover:bg-white/[0.24]'
+                  : 'bg-slate-900/[0.09] text-slate-900 hover:bg-slate-900/[0.16]'
+              )}
             >
               {toast.undoLabel || '撤销'}
             </button>

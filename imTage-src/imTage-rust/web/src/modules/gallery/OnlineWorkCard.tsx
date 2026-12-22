@@ -13,6 +13,7 @@ import {
   rememberWorkPage,
   resolveOnlineWorkDetail,
   subscribeOnlineDetail,
+  subscribeRememberedWorkPage,
 } from '@/lib/api/online'
 import type { OnlineWork } from '@/lib/api/types'
 import { normalizeMotionKind, resolveOnlineBadges } from '@/lib/onlineMotion'
@@ -106,9 +107,17 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
     queuedFlipRef.current = 0
     setResolvedDetail(getCachedOnlineDetail(work.site, work.remote) || null)
     setPageIdx(getRememberedWorkPage(workKey))
-    return subscribeOnlineDetail(work.site, work.remote, (full) => {
+    const unsubDetail = subscribeOnlineDetail(work.site, work.remote, (full) => {
       setResolvedDetail(full)
     })
+    const unsubPage = subscribeRememberedWorkPage(workKey, (nextPage) => {
+      setFellBack(false)
+      setPageIdx(nextPage)
+    })
+    return () => {
+      unsubDetail()
+      unsubPage()
+    }
   }, [workKey, work.site, work.remote])
 
   useEffect(() => {
@@ -234,8 +243,7 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
         <img
           src={thumbSrc}
           alt={work.title || work.remote}
-          loading="lazy"
-          decoding="async"
+          decoding="sync"
           draggable={false}
           onError={() => {
             if (!fellBack && fallbackThumb && fallbackThumb !== primaryThumb) {

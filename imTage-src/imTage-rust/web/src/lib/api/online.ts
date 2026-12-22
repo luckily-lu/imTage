@@ -48,7 +48,17 @@ export function normRatings(cfg?: OnlineConfig | null): RatingTier[] {
 }
 
 export function onlineMediaUrl(key?: string | null): string {
-  return key ? `/desktop/online/media/${key}` : ''
+  if (!key) return ''
+  if (
+    key.startsWith('/') ||
+    key.startsWith('http://') ||
+    key.startsWith('https://') ||
+    key.startsWith('blob:') ||
+    key.startsWith('data:')
+  ) {
+    return key
+  }
+  return `/desktop/online/media/${key}`
 }
 
 export function onlineMotionUrl(key?: string | null): string {
@@ -239,6 +249,7 @@ const onlineDetailCache = new Map<string, OnlineWork>()
 const inflightDetailMap = new Map<string, Promise<OnlineWork>>()
 const onlineDetailListeners = new Map<string, Set<OnlineDetailListener>>()
 const rememberedWorkPages = new Map<string, number>()
+const rememberedPageListeners = new Map<string, Set<(pageIdx: number) => void>>()
 
 export function onlineWorkCacheKey(site: string, remote: string): string {
   return `${site}-${remote}`
@@ -296,15 +307,48 @@ export function subscribeOnlineDetail(
 
 export function rememberWorkPage(workKey: string, pageIdx: number): void {
   if (!workKey) return
-  rememberedWorkPages.set(workKey, Math.max(0, pageIdx))
+  const next = Math.max(0, pageIdx)
+  const prev = rememberedWorkPages.get(workKey)
+  rememberedWorkPages.set(workKey, next)
   if (rememberedWorkPages.size > 400) {
     const oldest = rememberedWorkPages.keys().next().value
     if (oldest) rememberedWorkPages.delete(oldest)
+  }
+  if (prev !== next) {
+    const listeners = rememberedPageListeners.get(workKey)
+    if (listeners && listeners.size > 0) {
+      for (const fn of listeners) {
+        try {
+          fn(next)
+        } catch {
+          // isolate subscriber error
+        }
+      }
+    }
   }
 }
 
 export function getRememberedWorkPage(workKey: string): number {
   return rememberedWorkPages.get(workKey) ?? 0
+}
+
+export function subscribeRememberedWorkPage(
+  workKey: string,
+  listener: (pageIdx: number) => void
+): () => void {
+  if (!workKey) return () => {}
+  let set = rememberedPageListeners.get(workKey)
+  if (!set) {
+    set = new Set()
+    rememberedPageListeners.set(workKey, set)
+  }
+  set.add(listener)
+  return () => {
+    const cur = rememberedPageListeners.get(workKey)
+    if (!cur) return
+    cur.delete(listener)
+    if (cur.size === 0) rememberedPageListeners.delete(workKey)
+  }
 }
 
 /**

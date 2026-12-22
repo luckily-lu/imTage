@@ -250,6 +250,17 @@ export function App() {
   const localGallery = useLocalGallery(mode === 'local')
   const onlineGallery = useOnlineGallery(mode === 'online')
 
+  // Sync root document background color while darkroom viewer is active so native fullscreen/resize never flashes light edges
+  useEffect(() => {
+    const activeDark = Boolean(viewer) && !viewerClosing
+    document.documentElement.style.backgroundColor = activeDark ? '#1a1c22' : ''
+    document.body.style.backgroundColor = activeDark ? '#1a1c22' : ''
+    return () => {
+      document.documentElement.style.backgroundColor = ''
+      document.body.style.backgroundColor = ''
+    }
+  }, [viewer, viewerClosing])
+
   // Listen to native Windows folder drop events
   useEffect(() => {
     const onDrop = (e: Event) => {
@@ -773,7 +784,7 @@ export function App() {
               hasMore={localGallery.hasMore}
               loadingMore={localGallery.loading || localGallery.loadingMore}
               onEndReached={() => void localGallery.loadMore()}
-              scopeKey={`local|${localPage}|${localSort}|${localQuery}|${localScopeFolder}|${localInclude.map((t) => t.id).join(',')}|${localExclude.map((t) => t.id).join(',')}`}
+              scopeKey={localGallery.itemsScopeKey}
               paddingTop={hasFilterChips ? 10 : 58}
               gutter={6}
               insetX={12}
@@ -852,7 +863,7 @@ export function App() {
               hasMore={onlineGallery.hasMore}
               loadingMore={onlineGallery.loading || onlineGallery.refreshing || onlineGallery.loadingMore}
               onEndReached={() => void onlineGallery.loadMore()}
-              scopeKey={`online|${onlineGallery.feedScopeKey}`}
+              scopeKey={onlineGallery.itemsScopeKey}
               paddingTop={hasFilterChips ? 10 : 58}
               gutter={6}
               insetX={12}
@@ -891,7 +902,7 @@ export function App() {
       <FloatingScrollbar
         scrollerRef={scrollerRef}
         contentVersion={`${mode}-${localPage}-${onlineTab}-${localGallery.items.length}-${onlineGallery.items.length}`}
-        hidden={viewerHidesChrome || settingsOpen}
+        hidden={viewerHidesChrome}
       />
 
       {/* Unified Right-Side Expanding Search + Visual Tag Filter Drawer */}
@@ -949,7 +960,7 @@ export function App() {
             setConfirmTrash({ photos: selectedPhotos })
           }
         }}
-        hidden={viewerHidesChrome || settingsOpen}
+        hidden={viewerHidesChrome}
       />
 
       {/* Right-Click Context Menu for Local Cards */}
@@ -1090,7 +1101,7 @@ export function App() {
 
       {/* Transient Density HUD & Bottom Toast with Undo */}
       <DensityHud columns={densityHudCols} />
-      <ToastBanner toast={toast} onDismiss={dismissToast} />
+      <ToastBanner toast={toast} tone={viewer ? 'dark' : 'light'} onDismiss={dismissToast} />
     </div>
   )
 }

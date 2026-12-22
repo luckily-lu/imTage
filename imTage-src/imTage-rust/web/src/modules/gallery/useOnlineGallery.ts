@@ -164,6 +164,8 @@ export function useOnlineGallery(enabled: boolean) {
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState('')
   const [downloadingKeys, setDownloadingKeys] = useState<Set<string>>(new Set())
+  const [settledScopeKey, setSettledScopeKey] = useState<string>('')
+  const [itemsScopeKey, setItemsScopeKey] = useState<string>('')
 
   const bucketsRef = useRef<SiteFeedBucket[]>([])
   const seedRef = useRef(randomKey())
@@ -434,10 +436,15 @@ export function useOnlineGallery(enabled: boolean) {
             }
           })
           setItems(rows)
+          setItemsScopeKey(feedScopeKey)
+          setSettledScopeKey(feedScopeKey)
           setHasMore(false)
         })
         .catch((err) => {
-          if (!ac.signal.aborted) setError((err as Error).message || '读取在线收藏失败')
+          if (!ac.signal.aborted) {
+            setError((err as Error).message || '读取在线收藏失败')
+            setSettledScopeKey(feedScopeKey)
+          }
         })
         .finally(() => {
           if (!ac.signal.aborted) {
@@ -540,6 +547,8 @@ export function useOnlineGallery(enabled: boolean) {
       } else {
         bucketsRef.current = freshBuckets
         setItems(freshBatch)
+        setItemsScopeKey(feedScopeKey)
+        setSettledScopeKey(feedScopeKey)
         setHasMore(freshBuckets.some((b) => !b.done))
         if (freshBatch.length === 0) {
           const errs = freshBuckets
@@ -734,6 +743,13 @@ export function useOnlineGallery(enabled: boolean) {
     [cfg.pixiv, onlineTab, resolveForDownload, showToast]
   )
 
+  const isPendingSession = !started && !needsConsent && !error
+  const effectiveLoading =
+    loading ||
+    (enabled &&
+      onlineTab !== 'tags' &&
+      (isPendingSession || settledScopeKey !== feedScopeKey))
+
   return {
     cfg,
     setCfg,
@@ -741,7 +757,8 @@ export function useOnlineGallery(enabled: boolean) {
     needsConsent,
     confirmConsent,
     items,
-    loading,
+    itemsScopeKey: `online|${itemsScopeKey || feedScopeKey}`,
+    loading: effectiveLoading,
     refreshing,
     loadingMore,
     hasMore,

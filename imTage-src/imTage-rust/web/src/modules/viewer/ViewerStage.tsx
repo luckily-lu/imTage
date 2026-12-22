@@ -1,16 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { AnimatePresence, m } from 'motion/react'
 import { ChevronLeft, ChevronRight, Loader2 } from 'lucide-react'
 import { regionUrl } from '@/lib/api/local'
 import type { ViewerItem } from '@/lib/api/types'
 import { hasDesktopIpc } from '@/lib/ipc'
 import { normalizeMotionKind } from '@/lib/onlineMotion'
-import { Spring } from '@/lib/spring'
 import { clamp, cn } from '@/lib/utils'
 import { OnlineMotionLayer } from '@/modules/gallery/OnlineMotionLayer'
 import { computeViewerStageFrame, type StageFrameResult } from './viewer-motion'
 
-const IMAGE_CACHE_MAX = 12
+const IMAGE_CACHE_MAX = 16
 const INTERACTIVE_EXCLUDE = 'button, a, input, textarea, [role="button"], .av-film-wrap, .av-edge-zone'
 
 interface CachedImageEntry {
@@ -19,6 +18,13 @@ interface CachedImageEntry {
   w: number
   h: number
   large: boolean
+}
+
+interface ScopedOriginalState {
+  pageKey: string
+  src: string
+  w: number
+  h: number
 }
 
 function isLargePhoto(item: ViewerItem): boolean {
@@ -138,18 +144,65 @@ export function ViewerStage({
   const stageRef = useRef<HTMLDivElement>(null)
   const imgRef = useRef<HTMLImageElement>(null)
   const cacheRef = useRef<Map<string, CachedImageEntry>>(new Map())
-  const [resolvedSrc, setResolvedSrc] = useState<string>(displayThumbSrc || displayPreviewSrc)
-  const [loadedDims, setLoadedDims] = useState<{ w: number; h: number } | null>(null)
-  const [loadingOriginal, setLoadingOriginal] = useState(false)
-  const [errorMsg, setErrorMsg] = useState('')
+
+  // Scoped strictly to `pageKey` so Render 1 of a photo switch NEVER shows the previous photo's src or dimensions!
+  const [loadedOriginal, setLoadedOriginal] = useState<ScopedOriginalState | null>(null)
+  const [showLoadingPill, setShowLoadingPill] = useState(false)
+  const [errorState, setErrorState] = useState<{ pageKey: string; msg: string } | null>(null)
   const [regionTileSrc, setRegionTileSrc] = useState<string | null>(null)
-  const [viewport, setViewport] = useState(() => ({
-    w: window.innerWidth || 1160,
-    h: window.innerHeight || 811,
-  }))
-  const [chromeLayoutAnim, setChromeLayoutAnim] = useState(false)
-  const prevChromeLayoutRef = useRef({ inspectorOpen, filmstripOpen })
+  const [, bumpViewportTick] = useState(0)
   const [dragging, setDragging] = useState(false)
+
+  // Render-time synchronous chrome-layout transition & rapid-switch burst detection
+  const layoutTrackRef = useRef({
+    inspectorOpen,
+    filmstripOpen,
+    pageKey,
+    animUntil: 0,
+  })
+  const switchTrackRef = useRef({
+    pageKey,
+    lastSwitchAt: 0,
+    burstEpoch: 0,
+    isBurst: false,
+  })
+  const layoutClearTimerRef = useRef<number>(0)
+
+  const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  const lt = layoutTrackRef.current
+  if (lt.pageKey !== pageKey) {
+    lt.pageKey = pageKey
+    lt.inspectorOpen = inspectorOpen
+    lt.filmstripOpen = filmstripOpen
+    lt.animUntil = 0
+  } else if (lt.inspectorOpen !== inspectorOpen || lt.filmstripOpen !== filmstripOpen) {
+    lt.inspectorOpen = inspectorOpen
+    lt.filmstripOpen = filmstripOpen
+    lt.animUntil = nowMs + 280
+  }
+  const chromeLayoutAnim = nowMs < lt.animUntil
+
+  const st = switchTrackRef.current
+  if (st.pageKey !== pageKey) {
+    const delta = nowMs - st.lastSwitchAt
+    st.isBurst = st.lastSwitchAt > 0 && delta < 210
+    if (st.isBurst) {
+      st.burstEpoch += 1
+    }
+    st.lastSwitchAt = nowMs
+    st.pageKey = pageKey
+  }
+
+  // Schedule a clean re-render after chrome layout transition completes to drop transition class
+  useEffect(() => {
+    if (!chromeLayoutAnim) return
+    window.clearTimeout(layoutClearTimerRef.current)
+    layoutClearTimerRef.current = window.setTimeout(() => {
+      layoutTrackRef.current.animUntil = 0
+      bumpViewportTick((n) => n + 1)
+    }, 285)
+    return () => window.clearTimeout(layoutClearTimerRef.current)
+  }, [chromeLayoutAnim, inspectorOpen, filmstripOpen])
 
   const clickTimerRef = useRef<number>(0)
   const dragRef = useRef<{
@@ -161,7 +214,6 @@ export function ViewerStage({
     moved: boolean
   } | null>(null)
 
-  // Keep live refs for native non-passive wheel listener & stable loader effects
   const zoomRef = useRef(zoomScale)
   const panRef = useRef(pan)
   const itemRef = useRef(item)
@@ -169,37 +221,65 @@ export function ViewerStage({
   panRef.current = pan
   itemRef.current = item
 
-  // Track window viewport dimensions synchronously on resize
-  useEffect(() => {
+  // Track window viewport & fullscreen changes synchronously (live window.innerWidth/innerHeight read on render!)
+  useLayoutEffect(() => {
     const onResize = () => {
-      setViewport({ w: window.innerWidth || 1160, h: window.innerHeight || 811 })
+      bumpViewportTick((n) => n + 1)
     }
     window.addEventListener('resize', onResize)
+    document.addEventListener('fullscreenchange', onResize)
     return () => {
       window.removeEventListener('resize', onResize)
+      document.removeEventListener('fullscreenchange', onResize)
       window.clearTimeout(clickTimerRef.current)
     }
   }, [])
 
-  // Smoothly animate stage geometry ONLY when Inspector / Filmstrip chrome toggles
-  // (never lag/letterbox during entry FLIP, page switches, window resize, or natural aspect-ratio snap)
-  useEffect(() => {
-    const prev = prevChromeLayoutRef.current
-    if (prev.inspectorOpen !== inspectorOpen || prev.filmstripOpen !== filmstripOpen) {
-      prevChromeLayoutRef.current = { inspectorOpen, filmstripOpen }
-      setChromeLayoutAnim(true)
-      const t = window.setTimeout(() => setChromeLayoutAnim(false), 280)
-      return () => window.clearTimeout(t)
-    }
-  }, [inspectorOpen, filmstripOpen])
+  const liveVw = typeof window !== 'undefined' ? window.innerWidth || 1160 : 1160
+  const liveVh = typeof window !== 'undefined' ? window.innerHeight || 811 : 811
 
-  // Compute exact same StageFrame as SharedElementOverlay (uses real decoded natural dims if feed lacked accurate dimensions)
-  const useNatural = !usesRegionTiles(item) && loadedDims && loadedDims.w > 1 && loadedDims.h > 1
+  const regionMode = usesRegionTiles(item)
+  const largePhoto = isLargePhoto(item)
+  const motionKind = item.mode === 'online' && item.animated ? normalizeMotionKind(item.motionKind) : ''
+  const hasMotionPlayback =
+    Boolean(motionKind) && (motionKind === 'ugoira' ? Boolean(item.remote) : Boolean(item.motionKey))
+
+  const targetUrl = regionMode
+    ? `${displayPreviewSrc}&detail=1`
+    : displayOriginalSrc || displayPreviewSrc || displayThumbSrc
+
+  const cachedHit = targetUrl ? cacheRef.current.get(targetUrl) : undefined
+  const activeOriginal: ScopedOriginalState | null =
+    loadedOriginal && loadedOriginal.pageKey === pageKey
+      ? loadedOriginal
+      : cachedHit
+        ? { pageKey, src: cachedHit.src, w: cachedHit.w, h: cachedHit.h }
+        : null
+
+  // Immediate synchronous render-time image URL for `pageKey` (NEVER stale from previous photo!)
+  const effectiveSrc = activeOriginal?.src || displayThumbSrc || displayPreviewSrc || targetUrl
+
+  // Compute stage geometry: NEVER shrink a high-res artwork's stage box down to a low-res thumbnail's pixel size!
+  const metaW = displayWidth || item.width
+  const metaH = displayHeight || item.height
+  let stageItemW = metaW
+  let stageItemH = metaH
+  if (!regionMode && activeOriginal && activeOriginal.w > 1 && activeOriginal.h > 1) {
+    if (metaW <= 1 || metaH <= 1 || activeOriginal.w >= metaW * 0.85) {
+      stageItemW = activeOriginal.w
+      stageItemH = activeOriginal.h
+    } else {
+      // Preserve metadata scale while adopting exact decoded aspect ratio
+      stageItemW = metaW
+      stageItemH = Math.max(1, Math.round(metaW * (activeOriginal.h / activeOriginal.w)))
+    }
+  }
+
   const frame = computeViewerStageFrame({
-    itemWidth: useNatural ? loadedDims.w : displayWidth || item.width,
-    itemHeight: useNatural ? loadedDims.h : displayHeight || item.height,
-    viewportWidth: viewport.w,
-    viewportHeight: viewport.h,
+    itemWidth: stageItemW,
+    itemHeight: stageItemH,
+    viewportWidth: liveVw,
+    viewportHeight: liveVh,
     inspectorOpen,
     filmstripOpen,
   })
@@ -219,7 +299,6 @@ export function ViewerStage({
     onFrameChange,
   ])
 
-  // Keep panned image strictly within stage bounds whenever window / panel / zoom changes
   useEffect(() => {
     const clamped = clampPanToStage(panRef.current, frameRef.current, zoomScale)
     if (
@@ -237,7 +316,6 @@ export function ViewerStage({
     onZoomChange,
   ])
 
-  // Revoke all blob URLs on unmount
   useEffect(() => {
     const cache = cacheRef.current
     return () => {
@@ -262,38 +340,31 @@ export function ViewerStage({
     }
   }, [])
 
-  const regionMode = usesRegionTiles(item)
-  const largePhoto = isLargePhoto(item)
-  const motionKind = item.mode === 'online' && item.animated ? normalizeMotionKind(item.motionKind) : ''
-  const hasMotionPlayback =
-    Boolean(motionKind) && (motionKind === 'ugoira' ? Boolean(item.remote) : Boolean(item.motionKey))
-
-  // Progressive full-res loader (keyed on stable primitive media identity so parent re-renders never wipe loadedDims!)
+  // Progressive full-res loader with 240ms delayed loading pill (zero strobe on fast local photo switching!)
   useEffect(() => {
-    setErrorMsg('')
+    setErrorState(null)
     setRegionTileSrc(null)
-    setLoadedDims(null)
+    setShowLoadingPill(false)
 
-    const targetUrl = regionMode
-      ? `${displayPreviewSrc}&detail=1`
-      : displayOriginalSrc || displayPreviewSrc || displayThumbSrc
-
-    const cached = cacheRef.current.get(targetUrl)
+    const cached = targetUrl ? cacheRef.current.get(targetUrl) : undefined
     if (cached) {
-      setResolvedSrc(cached.src)
-      if (!cached.large && cached.w > 1 && cached.h > 1) setLoadedDims({ w: cached.w, h: cached.h })
-      setLoadingOriginal(false)
+      setLoadedOriginal({
+        pageKey,
+        src: cached.src,
+        w: cached.w,
+        h: cached.h,
+      })
       return
     }
 
-    setResolvedSrc(displayThumbSrc || displayPreviewSrc || targetUrl)
     if (!targetUrl || targetUrl === displayThumbSrc || hasMotionPlayback) {
-      setLoadingOriginal(false)
       return
     }
 
     const ac = new AbortController()
-    setLoadingOriginal(true)
+    const pillTimer = window.setTimeout(() => {
+      if (!ac.signal.aborted) setShowLoadingPill(true)
+    }, 240)
     const large = largePhoto
 
     ;(async () => {
@@ -316,55 +387,53 @@ export function ViewerStage({
           return
         }
         const curItem = itemRef.current
+        const realW = large
+          ? displayWidth || curItem.width
+          : probe.naturalWidth || displayWidth || curItem.width
+        const realH = large
+          ? displayHeight || curItem.height
+          : probe.naturalHeight || displayHeight || curItem.height
         storeCache(targetUrl, {
           src: blobUrl,
           blobUrl,
-          w: large ? displayWidth || curItem.width : probe.naturalWidth || displayWidth || curItem.width,
-          h: large ? displayHeight || curItem.height : probe.naturalHeight || displayHeight || curItem.height,
+          w: realW,
+          h: realH,
           large,
         })
-        if (!large && probe.naturalWidth > 1 && probe.naturalHeight > 1) {
-          setLoadedDims({ w: probe.naturalWidth, h: probe.naturalHeight })
-        }
-        setResolvedSrc(blobUrl)
-        setLoadingOriginal(false)
+        window.clearTimeout(pillTimer)
+        setShowLoadingPill(false)
+        setLoadedOriginal({
+          pageKey,
+          src: blobUrl,
+          w: realW,
+          h: realH,
+        })
       } catch (err) {
         if (blobUrl) URL.revokeObjectURL(blobUrl)
         if (ac.signal.aborted) return
-        setLoadingOriginal(false)
-        setErrorMsg((err as Error).message || '加载原图失败')
+        window.clearTimeout(pillTimer)
+        setShowLoadingPill(false)
+        setErrorState({ pageKey, msg: (err as Error).message || '加载原图失败' })
       }
     })()
 
-    return () => ac.abort()
+    return () => {
+      window.clearTimeout(pillTimer)
+      ac.abort()
+    }
   }, [
     item.key,
     pageKey,
-    regionMode,
+    targetUrl,
     largePhoto,
     displayWidth,
     displayHeight,
-    displayOriginalSrc,
-    displayPreviewSrc,
     displayThumbSrc,
     hasMotionPlayback,
     storeCache,
   ])
 
-  // Sync natural dimensions for already-complete / cached images (guarantees 8px frame strictly hugs image pixels!)
-  useEffect(() => {
-    if (regionMode) return
-    const img = imgRef.current
-    if (img && img.complete && img.naturalWidth > 1 && img.naturalHeight > 1) {
-      setLoadedDims((prev) =>
-        prev && prev.w === img.naturalWidth && prev.h === img.naturalHeight
-          ? prev
-          : { w: img.naturalWidth, h: img.naturalHeight }
-      )
-    }
-  }, [regionMode, resolvedSrc, pageKey])
-
-  // Low-priority neighbor preload (works AND multi-page neighbors; skips giant photos)
+  // Fast neighbor preload (pre-decodes adjacent originals so ArrowRight hits cacheRef in 0ms!)
   useEffect(() => {
     if (largePhoto) return
     const timer = window.setTimeout(() => {
@@ -373,20 +442,25 @@ export function ViewerStage({
         if (cacheRef.current.has(n.url)) continue
         fetch(n.url)
           .then((r) => (r.ok ? r.blob() : null))
-          .then((blob) => {
+          .then(async (blob) => {
             if (!blob) return
             const url = URL.createObjectURL(blob)
+            const probe = new Image()
+            probe.src = url
+            if (typeof probe.decode === 'function') {
+              await probe.decode().catch(() => {})
+            }
             storeCache(n.url, {
               src: url,
               blobUrl: url,
-              w: n.width,
-              h: n.height,
+              w: probe.naturalWidth || n.width,
+              h: probe.naturalHeight || n.height,
               large: false,
             })
           })
           .catch(() => {})
       }
-    }, 260)
+    }, 90)
     return () => window.clearTimeout(timer)
   }, [item.key, pageKey, largePhoto, neighborUrls, storeCache])
 
@@ -406,8 +480,8 @@ export function ViewerStage({
       const imgTop = imgCenterY - dispH / 2
       const visLeft = Math.max(0, imgLeft)
       const visTop = Math.max(0, imgTop)
-      const visRight = Math.min(viewport.w, imgLeft + dispW)
-      const visBottom = Math.min(viewport.h, imgTop + dispH)
+      const visRight = Math.min(liveVw, imgLeft + dispW)
+      const visBottom = Math.min(liveVh, imgTop + dispH)
       if (visRight <= visLeft || visBottom <= visTop) return
 
       const rx = clamp(((visLeft - imgLeft) / dispW) * f.natW, 0, f.natW)
@@ -426,9 +500,9 @@ export function ViewerStage({
       setRegionTileSrc(url)
     }, 180)
     return () => window.clearTimeout(timer)
-  }, [item, zoomScale, pan.x, pan.y, viewport.w, viewport.h])
+  }, [item, zoomScale, pan.x, pan.y, liveVw, liveVh])
 
-  // Native non-passive wheel zoom listener across the entire stage (works over photo AND lower area!)
+  // Native non-passive wheel zoom listener across the entire stage
   const onZoomChangeRef = useRef(onZoomChange)
   const onPrevRef = useRef(onPrev)
   const onNextRef = useRef(onNext)
@@ -452,7 +526,6 @@ export function ViewerStage({
       const curScale = zoomRef.current
       const curPan = panRef.current
 
-      // Horizontal trackpad flick when not zoomed
       if (
         !e.ctrlKey &&
         !e.metaKey &&
@@ -473,7 +546,6 @@ export function ViewerStage({
           : 1 / 1.18
       const nextScale = clamp(curScale * stepFactor, 0.5, 16)
 
-      // Cleanly snap back to 1.0x centered when zooming down past fit
       if (nextScale <= 1.03 && curScale > 1.03 && e.deltaY > 0) {
         onZoomChangeRef.current(1, { x: 0, y: 0 }, false)
         return
@@ -551,7 +623,6 @@ export function ViewerStage({
     dragRef.current = null
     setDragging(false)
 
-    // Single click without drag toggles HUD / toolbar chrome cleanly (drag only pans image)
     if (!d.moved) {
       window.clearTimeout(clickTimerRef.current)
       clickTimerRef.current = window.setTimeout(() => {
@@ -581,7 +652,6 @@ export function ViewerStage({
     }
   }
 
-  // Right-click left half = previous page, right half = next page inside multi-page artworks!
   const handleStageContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!hasMultiPages) return
     if (e.target instanceof Element && e.target.closest(`${INTERACTIVE_EXCLUDE}, .av-panel, .av-spine`)) {
@@ -597,8 +667,22 @@ export function ViewerStage({
     }
   }
 
-  const nextEdgeRight = inspectorOpen && viewport.w > 520 ? 312 + 24 : 16
+  const nextEdgeRight = inspectorOpen && liveVw > 520 ? 312 + 24 : 16
   const showRoundedCorners = zoomScale <= 1.03
+  const activeErrorMsg = errorState && errorState.pageKey === pageKey ? errorState.msg : ''
+  const skipSlideAnim = slideDirection === 0 || st.isBurst
+
+  const compact = liveVw <= 520
+  const sLeft = compact ? 64 : 74
+  const sRight = compact ? 16 : inspectorOpen ? 346 : 74
+  const sTop = compact ? 62 : inspectorOpen ? 24 : 58
+  const sBottom = filmstripOpen ? 96 : compact ? 16 : 24
+  const hPad = sLeft + sRight
+  const vPad = sTop + sBottom
+  const safeW = Math.max(1, stageItemW)
+  const safeH = Math.max(1, stageItemH)
+  const ratioWH = (safeW / safeH).toFixed(6)
+  const ratioHW = (safeH / safeW).toFixed(6)
 
   return (
     <div
@@ -619,72 +703,74 @@ export function ViewerStage({
       )}
       style={{ opacity: contentVisible ? 1 : 0 }}
     >
-      {/* Exact Analytical Frame Anchor (Matches SharedElementOverlay 1:1 — Zero Entry/Exit Displacement!) */}
+      {/* Pure CSS 100vw/100vh Stage Host:
+          - Blink C++ layout engine resizes & centers the media frame synchronously on Frame 0 of Win32 WM_SIZE / F11 fullscreen!
+          - Each slide owns its own frozen aspect ratio & stage inset so exiting landscape photos never squish into portrait frames. */}
       <div
-        className={cn(
-          'absolute',
-          chromeLayoutAnim && 'transition-[left,top,width,height] duration-250 ease-out'
-        )}
-        style={{
-          left: frame.left,
-          top: frame.top,
-          width: frame.width,
-          height: frame.height,
-        }}
+        data-viewer-anchor="true"
+        data-anchor-left={frame.left}
+        data-anchor-top={frame.top}
+        data-anchor-width={frame.width}
+        data-anchor-height={frame.height}
+        className="relative size-full"
       >
-        {/* Outer Layer: Motion Slide Transition ONLY (never touches zoomScale!) */}
-        <AnimatePresence initial={false} custom={slideDirection} mode="popLayout">
+        <AnimatePresence key={st.burstEpoch} initial={false} custom={slideDirection}>
           <m.div
             key={pageKey}
+            data-viewer-slide={pageKey}
             custom={slideDirection}
             variants={{
               enter: (dir: number) =>
-                dir === 0 ? { opacity: 1, x: 0 } : { opacity: 0.25, x: dir * 68 },
+                dir === 0 ? { opacity: 1, x: 0 } : { opacity: 0, x: dir * 26 },
               center: { opacity: 1, x: 0 },
               exit: (dir: number) =>
-                dir === 0 ? { opacity: 0, x: 0 } : { opacity: 0, x: -dir * 68 },
+                dir === 0 ? { opacity: 0, x: 0 } : { opacity: 0, x: -dir * 26 },
             }}
-            initial={slideDirection === 0 ? false : 'enter'}
+            initial={skipSlideAnim ? false : 'enter'}
             animate="center"
             exit="exit"
-            transition={Spring.presets.smooth}
-            className="size-full"
+            transition={{ duration: 0.145, ease: [0.22, 1, 0.36, 1] }}
+            className={cn(
+              'absolute flex items-center justify-center',
+              chromeLayoutAnim &&
+                'transition-[left,right,top,bottom] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]'
+            )}
+            style={{
+              left: sLeft,
+              right: sRight,
+              top: sTop,
+              bottom: sBottom,
+            }}
           >
-            {/* Inner Camera Layer: Pure GPU Zoom + Pan + Pull-to-Dismiss + Window-Matched 8px Rounded Corners */}
+            {/* Inner Camera Layer: Exact CSS min() analytical fit + GPU Zoom + Pan + 8px Rounded Corners */}
             <div
               data-viewer-camera="true"
               data-viewer-media-frame="true"
               className={cn(
-                'relative size-full overflow-hidden shadow-[0_24px_80px_rgba(0,0,0,0.45)] will-change-transform transition-[border-radius] duration-200',
+                'relative shrink-0 overflow-hidden shadow-[0_24px_80px_rgba(0,0,0,0.45)] will-change-transform',
                 showRoundedCorners ? 'rounded-[8px]' : 'rounded-none',
-                smoothZoom && 'transition-[transform,border-radius] duration-200 ease-out'
+                chromeLayoutAnim
+                  ? 'transition-[width,height,border-radius] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]'
+                  : smoothZoom
+                    ? 'transition-[transform,border-radius] duration-200 ease-out'
+                    : 'transition-[border-radius] duration-200'
               )}
               style={{
+                width: `min(100%, calc((100vh - ${vPad}px) * ${ratioWH}), ${safeW}px)`,
+                height: `min(100%, calc((100vw - ${hPad}px) * ${ratioHW}), ${safeH}px)`,
                 transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoomScale})`,
                 transformOrigin: 'center center',
               }}
             >
-              {/* Static Base / Poster Frame */}
               <img
                 ref={imgRef}
-                src={resolvedSrc}
+                data-viewer-primary-img="true"
+                src={effectiveSrc}
                 alt={item.title}
                 draggable={false}
-                onLoad={(e) => {
-                  if (usesRegionTiles(item)) return
-                  const img = e.currentTarget
-                  if (img.naturalWidth > 1 && img.naturalHeight > 1) {
-                    setLoadedDims((prev) =>
-                      prev && prev.w === img.naturalWidth && prev.h === img.naturalHeight
-                        ? prev
-                        : { w: img.naturalWidth, h: img.naturalHeight }
-                    )
-                  }
-                }}
                 className="size-full object-contain"
               />
 
-              {/* Online Motion Overlay inside Viewer (Pixiv Ugoira Canvas + Booru MP4/WebM/GIF) */}
               {hasMotionPlayback && (
                 <OnlineMotionLayer
                   animated={item.animated}
@@ -693,11 +779,15 @@ export function ViewerStage({
                   remote={item.remote}
                   active={contentVisible}
                   fit="contain"
-                  onDimensions={(dims) =>
-                    setLoadedDims((prev) =>
-                      prev && prev.w === dims.w && prev.h === dims.h ? prev : dims
-                    )
-                  }
+                  onDimensions={(dims) => {
+                    if (dims.w > 1 && dims.h > 1) {
+                      setLoadedOriginal((prev) =>
+                        prev && prev.pageKey === pageKey && prev.w === dims.w && prev.h === dims.h
+                          ? prev
+                          : { pageKey, src: effectiveSrc, w: dims.w, h: dims.h }
+                      )
+                    }
+                  }}
                 />
               )}
             </div>
@@ -705,7 +795,7 @@ export function ViewerStage({
         </AnimatePresence>
       </div>
 
-      {/* Giant JPEG High-Res Viewport Region Overlay (fixed viewport aligned when zoomed) */}
+      {/* Giant JPEG High-Res Viewport Region Overlay */}
       {regionTileSrc && zoomScale > 1.25 && (
         <img
           src={regionTileSrc}
@@ -716,21 +806,21 @@ export function ViewerStage({
         />
       )}
 
-      {/* Subtle Loading Indicator */}
-      {loadingOriginal && (
+      {/* Delayed Subtle Loading Indicator (only shown when slow original fetch >240ms) */}
+      {showLoadingPill && (
         <div className="glass-viewer pointer-events-none fixed top-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-xl px-3 py-1 text-[11px] text-white/85">
           <Loader2 className="size-3 animate-spin" />
           <span>加载原图…</span>
         </div>
       )}
 
-      {errorMsg && (
+      {activeErrorMsg && (
         <div className="glass-viewer pointer-events-none fixed bottom-20 left-1/2 z-30 -translate-x-1/2 rounded-xl px-4 py-2 text-xs text-rose-200">
-          {errorMsg}
+          {activeErrorMsg}
         </div>
       )}
 
-      {/* Legacy Prev / Next Edge Navigation Zones (Hover-revealed frosted chevrons) */}
+      {/* Prev / Next Edge Navigation Zones */}
       {canPrev && (
         <button
           type="button"
@@ -740,7 +830,7 @@ export function ViewerStage({
             onPrev()
           }}
           className={cn(
-            'av-edge-zone group fixed top-[72px] bottom-[72px] left-[66px] z-25 flex w-14 items-center justify-start pl-1.5 transition-opacity duration-200',
+            'av-edge-zone group fixed top-[72px] bottom-[72px] left-[66px] z-25 flex w-14 items-center justify-start pl-1.5 transition-opacity duration-160',
             chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
           )}
         >
@@ -759,7 +849,7 @@ export function ViewerStage({
           }}
           style={{ right: nextEdgeRight }}
           className={cn(
-            'av-edge-zone group fixed top-[72px] bottom-[72px] z-25 flex w-14 items-center justify-end pr-1.5 transition-[right,opacity] duration-250',
+            'av-edge-zone group fixed top-[72px] bottom-[72px] z-25 flex w-14 items-center justify-end pr-1.5 transition-[right,opacity] duration-220',
             chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
           )}
         >

@@ -32,7 +32,6 @@ import type { LocalPhoto, OnlineWork, PhotoTagRecord, TagChip, ViewerItem } from
 import { desktopWindow } from '@/lib/ipc'
 import { useWindowControlsCapsuleDrag, useWindowDragHandlers } from '@/lib/hooks/useWindowDrag'
 import { useWindowState } from '@/lib/hooks/useWindowState'
-import { Spring } from '@/lib/spring'
 import { cn, fmtBytes, fmtDate } from '@/lib/utils'
 
 export interface WorkPageEntry {
@@ -123,6 +122,7 @@ export interface ViewerInspectorProps {
   totalCount: number
   open: boolean
   chromeVisible: boolean
+  closing?: boolean
   activePage: number
   onCloseViewer: () => void
   onToggleFullscreen: () => void
@@ -148,6 +148,7 @@ export function ViewerInspector({
   totalCount,
   open,
   chromeVisible,
+  closing = false,
   activePage,
   onCloseViewer,
   onToggleFullscreen,
@@ -163,6 +164,9 @@ export function ViewerInspector({
   const { maximized, fullscreen } = useWindowState()
 
   const [detailPhoto, setDetailPhoto] = useState<LocalPhoto | null>(item.localPhoto || null)
+  const [hydratedPhotoId, setHydratedPhotoId] = useState<string>(() =>
+    item.mode === 'local' && item.localPhoto?.tagRecords ? item.id : ''
+  )
   const [tagFilter, setTagFilter] = useState('')
   const [addOpen, setAddOpen] = useState(false)
   const [newTagInput, setNewTagInput] = useState('')
@@ -249,24 +253,34 @@ export function ViewerInspector({
     return () => window.clearTimeout(t)
   }, [activePage, workPages.length, item.key, updateStripFade])
 
-  // Hydrate full tag details for local photo (online detail is hydrated once in PhotoViewer!)
+  // Hydrate full tag details for local photo without flashing false "暂无标签" during 15ms IPC round-trip!
   useEffect(() => {
     setTagFilter('')
     setAddOpen(false)
     if (item.mode !== 'local') {
       setDetailPhoto(null)
+      setHydratedPhotoId('')
       return
     }
     const ac = new AbortController()
-    setDetailPhoto(item.localPhoto || null)
+    if (item.localPhoto?.tagRecords) {
+      setDetailPhoto(item.localPhoto)
+      setHydratedPhotoId(item.id)
+    }
     fetchLocalPhotoDetail(item.id, ac.signal)
       .then((full) => {
         if (!ac.signal.aborted) {
           setDetailPhoto(full)
+          setHydratedPhotoId(item.id)
           onLocalPhotoUpdated(full)
         }
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!ac.signal.aborted) {
+          setDetailPhoto(item.localPhoto || null)
+          setHydratedPhotoId(item.id)
+        }
+      })
     return () => ac.abort()
   }, [item.key, item.id, item.mode, item.trashed])
 
@@ -426,12 +440,13 @@ export function ViewerInspector({
           : undefined
 
   return (
-    <div className="pointer-events-none fixed top-4 right-4 bottom-4 z-30 flex w-[312px] flex-col items-end gap-2">
+    <div className="pointer-events-none fixed top-4 right-4 bottom-4 z-30 flex w-[312px] flex-col items-end">
       {/* 1. Aligned Top-Right Legacy Bar (312px wide × 38px tall) */}
       <header
         aria-label="看图器顶栏"
         className={cn(
-          'glass-viewer viewer-accent-surface relative flex h-[38px] w-full shrink-0 items-center rounded-[19px] px-[5px] transition-all duration-250',
+          'glass-viewer viewer-accent-surface relative flex h-[38px] w-full shrink-0 items-center rounded-[19px] px-[5px] ease-[cubic-bezier(0.22,1,0.36,1)]',
+          closing ? 'transition-all duration-75' : 'transition-all duration-200',
           chromeVisible
             ? 'pointer-events-auto translate-y-0 opacity-100'
             : 'pointer-events-none -translate-y-2.5 opacity-0'
@@ -537,20 +552,23 @@ export function ViewerInspector({
         </div>
       </header>
 
-      {/* 2. Floating Right Tag Sheet (glides up symmetrically when HUD hides!) */}
+      {/* 2. Floating Right Tag Sheet (pure GPU transform when HUD hides — zero margin-top layout reflow!) */}
       <AnimatePresence>
         {open && (
           <m.aside
             key="viewer-inspector"
             aria-label="照片标签与信息"
-            initial={{ opacity: 0, x: 24, scale: 0.98 }}
-            animate={{ opacity: 1, x: 0, scale: 1 }}
-            exit={{ opacity: 0, x: 24, scale: 0.98 }}
-            transition={Spring.presets.panel}
-            className={cn(
-              'av-panel glass-viewer viewer-accent-surface pointer-events-auto flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-[20px] transition-[margin-top] duration-250',
-              !chromeVisible && '-mt-[46px]'
-            )}
+            initial={{ opacity: 0, x: 18, y: chromeVisible ? 0 : -46, scale: 0.985 }}
+            animate={{ opacity: 1, x: 0, y: chromeVisible ? 0 : -46, scale: 1 }}
+            exit={{
+              opacity: 0,
+              x: 10,
+              scale: 0.985,
+              transition: { duration: closing ? 0.08 : 0.16, ease: [0.22, 1, 0.36, 1] },
+            }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            style={{ top: 46 }}
+            className="av-panel glass-viewer viewer-accent-surface pointer-events-auto absolute right-0 bottom-0 left-0 flex min-h-0 flex-col overflow-hidden rounded-[20px] will-change-transform"
           >
             {/* Compact Legacy Top Search Pill (with right-aligned tag count + inline local add button) */}
             <div className="shrink-0 px-3 pt-2.5 pb-2">
@@ -720,9 +738,13 @@ export function ViewerInspector({
               <div ref={tagContentRef}>
               {item.mode === 'local' ? (
                 groupedLocalTags.length === 0 ? (
-                  <div className="py-10 text-center text-xs text-white/50">
-                    {tagFilter ? '没有匹配的标签' : '暂无标签'}
-                  </div>
+                  hydratedPhotoId !== item.id ? (
+                    <div className="py-10 text-center text-xs text-white/30" />
+                  ) : (
+                    <div className="py-10 text-center text-xs text-white/50">
+                      {tagFilter ? '没有匹配的标签' : '暂无标签'}
+                    </div>
+                  )
                 ) : (
                   <div className="space-y-3.5 pb-2.5">
                     {groupedLocalTags.map(([category, list]) => (

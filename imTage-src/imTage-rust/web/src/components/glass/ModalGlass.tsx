@@ -20,14 +20,14 @@ export const ModalGlassContent = React.forwardRef<
   <DialogPrimitive.Portal>
     <DialogPrimitive.Overlay
       className={cn(
-        'fixed inset-0 z-50 bg-slate-950/28 backdrop-blur-[16px] backdrop-saturate-75 transition-opacity duration-200',
+        'im-radix-overlay fixed inset-0 z-50 bg-slate-950/28 backdrop-blur-[16px] backdrop-saturate-75',
         overlayClassName
       )}
     />
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        'fixed top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2',
+        'im-radix-modal fixed top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2',
         'glass-modal rounded-2xl text-slate-900 outline-none',
         className
       )}

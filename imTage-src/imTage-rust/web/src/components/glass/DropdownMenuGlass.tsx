@@ -18,10 +18,7 @@ export const DropdownMenuGlassContent = React.forwardRef<
       ref={ref}
       sideOffset={sideOffset}
       className={cn(
-        'z-[60] min-w-[180px] overflow-hidden rounded-xl p-1.5 glass-panel text-slate-900',
-        'data-[state=open]:animate-in data-[state=closed]:animate-out',
-        'data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0',
-        'data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95',
+        'im-radix-pop z-[60] min-w-[180px] overflow-hidden rounded-xl p-1.5 glass-panel text-slate-900',
         className
       )}
       {...props}
@@ -39,7 +36,7 @@ export const DropdownMenuGlassSubContent = React.forwardRef<
       ref={ref}
       sideOffset={sideOffset}
       className={cn(
-        'z-[65] min-w-[160px] overflow-hidden rounded-xl p-1.5 glass-panel text-slate-900',
+        'im-radix-pop z-[65] min-w-[160px] overflow-hidden rounded-xl p-1.5 glass-panel text-slate-900',
         className
       )}
       {...props}

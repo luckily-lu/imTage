@@ -69,6 +69,7 @@ interface PendingAnchor {
 
 interface CommitSnapshot<T extends MasonryMeasurable> {
   byKey: Map<string, MasonryBox<T>>
+  orderedKeys: string[]
   colCount: number
   topOffset: number
   firstKey: string | null
@@ -85,7 +86,6 @@ const TARGET_WIDTH: Record<DensityPreset, number> = {
 const LAYOUT_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'
 const COLUMN_ANIM_MS = 300
 const PREPEND_ANIM_MS = 280
-const APPEND_ANIM_MS = 230
 
 function computeColumns(
   containerWidth: number,
@@ -131,8 +131,17 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
 ) {
   const containerRef = useRef<HTMLDivElement>(null)
   const wallRef = useRef<HTMLDivElement>(null)
-  const [containerWidth, setContainerWidth] = useState(1120)
-  const [viewport, setViewport] = useState({ scrollTop: 0, height: 800 })
+  const [containerWidth, setContainerWidth] = useState(() =>
+    scrollerRef.current?.clientWidth ||
+    (typeof window !== 'undefined' ? window.innerWidth : 1120)
+  )
+  const [domOffsetTop, setDomOffsetTop] = useState(0)
+  const [viewport, setViewport] = useState(() => ({
+    scrollTop: scrollerRef.current?.scrollTop || 0,
+    height:
+      scrollerRef.current?.clientHeight ||
+      (typeof window !== 'undefined' ? window.innerHeight : 800),
+  }))
   const wheelAccRef = useRef(0)
   const wheelResetRef = useRef(0)
 
@@ -187,39 +196,61 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
 
   useEffect(() => () => cancelAllAnims(), [cancelAllAnims])
 
-  // Track container width cleanly
-  useEffect(() => {
+  // Track container width & vertical offset synchronously on mount & resize (zero 2-frame maximize white lag)
+  useLayoutEffect(() => {
     const el = containerRef.current
     if (!el) return
     const update = () => {
-      const w = el.clientWidth
-      if (w > 0) setContainerWidth(w)
+      const w = el.clientWidth || scrollerRef.current?.clientWidth || window.innerWidth
+      if (w > 0) setContainerWidth((prev) => (prev === w ? prev : w))
+      const off = el.offsetTop || 0
+      setDomOffsetTop((prev) => (prev === off ? prev : off))
     }
     update()
     const ro = new ResizeObserver(update)
     ro.observe(el)
-    return () => ro.disconnect()
-  }, [])
+    window.addEventListener('resize', update)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', update)
+    }
+  }, [scrollerRef, paddingTop, extraTopOffset])
 
-  // Track scroll position inside rAF (zero layout thrash)
-  useEffect(() => {
+  // Track scroll position inside rAF (zero layout thrash), while syncing resize height immediately
+  useLayoutEffect(() => {
     const scroller = scrollerRef.current
     if (!scroller) return
     let raf = 0
-    const sync = () => {
-      raf = 0
-      setViewport({ scrollTop: scroller.scrollTop, height: scroller.clientHeight || 800 })
+    const syncImmediate = () => {
+      if (raf) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      }
+      const nextTop = scroller.scrollTop
+      const nextH = scroller.clientHeight || window.innerHeight || 800
+      setViewport((prev) =>
+        prev.scrollTop === nextTop && prev.height === nextH
+          ? prev
+          : { scrollTop: nextTop, height: nextH }
+      )
+      const el = containerRef.current
+      if (el) {
+        const off = el.offsetTop || 0
+        setDomOffsetTop((prev) => (prev === off ? prev : off))
+      }
     }
     const onScroll = () => {
-      if (!raf) raf = requestAnimationFrame(sync)
+      if (!raf) raf = requestAnimationFrame(syncImmediate)
     }
-    const ro = new ResizeObserver(onScroll)
+    const ro = new ResizeObserver(syncImmediate)
     ro.observe(scroller)
+    window.addEventListener('resize', syncImmediate)
     scroller.addEventListener('scroll', onScroll, { passive: true })
-    sync()
+    syncImmediate()
     return () => {
       if (raf) cancelAnimationFrame(raf)
       ro.disconnect()
+      window.removeEventListener('resize', syncImmediate)
       scroller.removeEventListener('scroll', onScroll)
     }
   }, [scrollerRef])
@@ -341,10 +372,13 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     if (!prev || !scroller || prev.scopeKey !== scopeKey) return viewport.scrollTop
     const curScrollTop = scroller.scrollTop
     const viewH = scroller.clientHeight || viewport.height || 800
-    const topOffset = paddingTop + extraTopOffset
+    const topOffset = domOffsetTop + paddingTop + extraTopOffset
 
     if (prev.colCount !== colCount) {
       let anchor = pendingAnchorRef.current
+      if (!anchor && curScrollTop <= 8) {
+        return 0
+      }
       if (!anchor) {
         const targetX = containerWidth * 0.5
         const targetY = curScrollTop + viewH * 0.4
@@ -421,6 +455,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     scopeKey,
     items,
     containerWidth,
+    domOffsetTop,
     paddingTop,
     paddingBottom,
     extraTopOffset,
@@ -432,15 +467,18 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
   // Synchronized scroll anchoring + GPU FLIP layout transitions (column change, top prepend, tail append, scope switch)
   useLayoutEffect(() => {
     const prev = lastCommitRef.current
-    const topOffset = paddingTop + extraTopOffset
+    const measuredOffset = containerRef.current?.offsetTop ?? domOffsetTop
+    const topOffset = measuredOffset + paddingTop + extraTopOffset
     const scroller = scrollerRef.current
     const reduced = isReducedMotion()
     const firstKey = items[0]?.key ?? null
-    const nextKeySet = new Set(items.map((it) => it.key))
+    const orderedKeys = items.map((it) => it.key)
+    const nextKeySet = new Set(orderedKeys)
 
     const saveCommit = () => {
       lastCommitRef.current = {
         byKey: layout.byKey,
+        orderedKeys,
         colCount,
         topOffset,
         firstKey,
@@ -454,7 +492,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       return
     }
 
-    // 1. Scope switched (tab / search / filter changed): reset smoothly with subtle fade-in
+    // 1. Scope switched (tab / search / filter / sort changed): reset cleanly without blinding white opacity drop
     if (prev.scopeKey !== scopeKey) {
       cancelAllAnims()
       pendingAnchorRef.current = null
@@ -462,17 +500,17 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       if (!reduced && wallRef.current && items.length > 0) {
         wallRef.current.animate(
           [
-            { opacity: 0.45, transform: 'translate3d(0, 6px, 0)' },
+            { opacity: 0.92, transform: 'translate3d(0, 4px, 0)' },
             { opacity: 1, transform: 'translate3d(0, 0, 0)' },
           ],
-          { duration: 220, easing: LAYOUT_EASE }
+          { duration: 150, easing: LAYOUT_EASE }
         )
       }
       saveCommit()
       return
     }
 
-    // 2. Column count changed (Ctrl+Wheel or Density preset): anchor cursor/viewport + interruptible GPU FLIP
+    // 2. Column count changed (Ctrl+Wheel or Density preset or Window Maximize/Restore)
     if (prev.colCount !== colCount) {
       let anchor = pendingAnchorRef.current
       pendingAnchorRef.current = null
@@ -482,7 +520,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       const oldScrollTop = scroller?.scrollTop ?? 0
       const viewH = scroller?.clientHeight || 800
 
-      if (!anchor && scroller) {
+      if (!anchor && scroller && oldScrollTop > 8) {
         // Fallback viewport-center anchor for TopBar / Settings density preset changes
         const targetX = containerWidth * 0.5
         const targetY = oldScrollTop + viewH * 0.4
@@ -589,12 +627,19 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       return
     }
 
-    // 3. Same columns & scope: detect top prepend (e.g. latest / manual refresh adding new items at top)
+    // 3. Same columns & scope: detect genuine top prepend (relative order of existing head items preserved!)
+    const prevFirstIdx = prev.firstKey ? orderedKeys.indexOf(prev.firstKey) : -1
+    const isGenuineOrderPreserved =
+      prevFirstIdx > 0 &&
+      prevFirstIdx <= 64 &&
+      prev.orderedKeys
+        .slice(1, Math.min(4, prev.orderedKeys.length))
+        .every((k, offset) => orderedKeys[prevFirstIdx + 1 + offset] === k)
     const isTopPrepend =
       prev.firstKey !== null &&
       firstKey !== null &&
       firstKey !== prev.firstKey &&
-      layout.byKey.has(prev.firstKey)
+      isGenuineOrderPreserved
 
     if (isTopPrepend) {
       const oldScrollTop = scroller?.scrollTop ?? 0
@@ -679,27 +724,24 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       return
     }
 
-    // 4. Tail append (infinite scroll loadMore): existing tiles stay 100% still; new tiles fade gently in
+    // 4. Tail append (infinite scroll loadMore): existing tiles stay 100% still; new tiles settle crisply without blank gap
     if (!reduced && items.length > prev.keySet.size) {
-      let freshIdx = 0
       for (const [key, el] of tileNodesRef.current.entries()) {
         if (!el.isConnected || prev.keySet.has(key)) continue
         const newBox = layout.byKey.get(key)
         if (!newBox) continue
-        const delay = Math.min(freshIdx * 14, 84)
-        freshIdx += 1
         const anim = el.animate(
           [
             {
-              opacity: 0,
-              transform: `translate3d(${newBox.x}px, ${newBox.y + 12}px, 0)`,
+              opacity: 0.88,
+              transform: `translate3d(${newBox.x}px, ${newBox.y + 6}px, 0)`,
             },
             {
               opacity: 1,
               transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0)`,
             },
           ],
-          { duration: APPEND_ANIM_MS, delay, easing: LAYOUT_EASE, fill: 'backwards' }
+          { duration: 130, easing: LAYOUT_EASE }
         )
         trackAnim(key, anim)
       }
@@ -712,6 +754,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     scopeKey,
     items,
     containerWidth,
+    domOffsetTop,
     paddingTop,
     paddingBottom,
     extraTopOffset,
@@ -726,8 +769,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     const scroller = scrollerRef.current
     if (!scroller) return
     const remaining =
-      layout.totalHeight + paddingTop + extraTopOffset - (viewport.scrollTop + viewport.height)
-    if (remaining < viewport.height * 2.2) {
+      layout.totalHeight + domOffsetTop + paddingTop + extraTopOffset - (viewport.scrollTop + viewport.height)
+    if (remaining < viewport.height * 3.5) {
       onEndReached()
     }
   }, [
@@ -747,7 +790,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       const box = layout.byKey.get(key)
       const scroller = scrollerRef.current
       if (!box || !scroller) return false
-      const topY = paddingTop + extraTopOffset + box.y
+      const measuredOffset = containerRef.current?.offsetTop ?? domOffsetTop
+      const topY = measuredOffset + paddingTop + extraTopOffset + box.y
       const bottomY = topY + box.h
       const viewH = scroller.clientHeight || 800
 
@@ -776,7 +820,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       }
       return false
     },
-    [layout.byKey, scrollerRef, paddingTop, extraTopOffset]
+    [layout.byKey, scrollerRef, domOffsetTop, paddingTop, extraTopOffset]
   )
 
   useImperativeHandle(
@@ -788,9 +832,9 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     [scrollToKey, colCount]
   )
 
-  // Virtual window filter (uses predictedScrollTop so deep-scroll column changes mount tiles immediately!)
+  // Virtual window filter (uses predictedScrollTop & domOffsetTop so deep-scroll & filterbar mount tiles immediately!)
   const overscan = Math.max(600, viewport.height * 1.1)
-  const localScrollTop = Math.max(0, predictedScrollTop - paddingTop - extraTopOffset)
+  const localScrollTop = Math.max(0, predictedScrollTop - domOffsetTop - paddingTop - extraTopOffset)
   const minY = localScrollTop - overscan
   const maxY = localScrollTop + viewport.height + overscan
 

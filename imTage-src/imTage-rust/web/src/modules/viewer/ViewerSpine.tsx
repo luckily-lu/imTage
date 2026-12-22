@@ -23,7 +23,9 @@ export type ZoomPreset = 'fit' | 'width' | 'raw' | '125' | '150' | '200'
 
 export interface ViewerSpineProps {
   item: ViewerItem
+  activePage: number
   visible: boolean
+  closing?: boolean
   totalCount: number
   inspectorOpen: boolean
   filmstripOpen: boolean
@@ -112,7 +114,9 @@ const ZOOM_PRESETS: Array<[ZoomPreset, string]> = [
  */
 export function ViewerSpine({
   item,
+  activePage,
   visible,
+  closing = false,
   totalCount,
   inspectorOpen,
   filmstripOpen,
@@ -201,8 +205,9 @@ export function ViewerSpine({
     <nav
       aria-label="看图器工具栏"
       className={cn(
-        'av-spine fixed top-1/2 left-4 z-30 -translate-y-1/2 transition-all duration-250',
-        visible ? 'opacity-100 translate-x-0' : 'pointer-events-none opacity-0 -translate-x-4'
+        'av-spine fixed top-1/2 left-4 z-30 -translate-y-1/2 ease-[cubic-bezier(0.22,1,0.36,1)]',
+        closing ? 'transition-all duration-75' : 'transition-all duration-220',
+        visible ? 'opacity-100 translate-x-0' : 'pointer-events-none opacity-0 -translate-x-3'
       )}
     >
       <div className="glass-viewer viewer-accent-surface flex w-[44px] flex-col items-center gap-[3px] rounded-[22px] py-[5px]">
@@ -286,7 +291,7 @@ export function ViewerSpine({
                 {(item.pageCount || 1) > 1 && (
                   <SpineButton
                     label="保存当前页"
-                    onClick={() => onDownloadOnline()}
+                    onClick={() => onDownloadOnline([activePage])}
                   >
                     <Layers className="size-[17px]" />
                   </SpineButton>

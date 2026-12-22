@@ -24,7 +24,7 @@ export function useLocalGallery(enabled: boolean) {
 
   const [items, setItems] = useState<LocalPhoto[]>([])
   const [totalCount, setTotalCount] = useState<number | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState('')
@@ -36,6 +36,10 @@ export function useLocalGallery(enabled: boolean) {
 
   const hasSelectedTags = localInclude.length > 0 || localExclude.length > 0
   const effectiveLocalQuery = hasSelectedTags ? '' : localQuery
+
+  const requestScopeKey = `${localPage}|${localSort}|${effectiveLocalQuery}|${localScopeFolder}|${localInclude.map((t) => t.id).join(',')}|${localExclude.map((t) => t.id).join(',')}`
+  const [settledScopeKey, setSettledScopeKey] = useState<string>('')
+  const [itemsScopeKey, setItemsScopeKey] = useState<string>(requestScopeKey)
 
   const currentQuery: LocalPhotoQueryParams = {
     page: localPage,
@@ -64,13 +68,15 @@ export function useLocalGallery(enabled: boolean) {
       include: localInclude,
       exclude: localExclude,
       randomSeed: localRandomSeed,
-      limit: 96,
+      limit: 192,
     }
 
     fetchLocalPhotos(params, ac.signal)
       .then((res) => {
         if (ac.signal.aborted) return
         setItems(res.items)
+        setItemsScopeKey(requestScopeKey)
+        setSettledScopeKey(requestScopeKey)
         cursorRef.current = res.nextCursor
         if (res.seed) seedRef.current = res.seed
         const more = Boolean(res.nextCursor)
@@ -81,6 +87,8 @@ export function useLocalGallery(enabled: boolean) {
         if (ac.signal.aborted || err?.name === 'AbortError') return
         setError((err as Error).message || '读取图库失败')
         setItems([])
+        setItemsScopeKey(requestScopeKey)
+        setSettledScopeKey(requestScopeKey)
         setHasMore(false)
       })
       .finally(() => {
@@ -118,7 +126,7 @@ export function useLocalGallery(enabled: boolean) {
         ...queryParamsRef.current,
         cursor: cursorRef.current,
         randomSeed: seedRef.current,
-        limit: 96,
+        limit: 160,
       })
       cursorRef.current = res.nextCursor
       if (res.seed) seedRef.current = res.seed
@@ -248,10 +256,14 @@ export function useLocalGallery(enabled: boolean) {
     [showToast]
   )
 
+  const effectiveLoading =
+    loading || (enabled && isGridPage && settledScopeKey !== requestScopeKey)
+
   return {
     items,
+    itemsScopeKey: `local|${itemsScopeKey}`,
     totalCount,
-    loading,
+    loading: effectiveLoading,
     loadingMore,
     hasMore,
     error,
