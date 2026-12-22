@@ -5,7 +5,7 @@
 #define StartMenuShortcut "{app}\qa-shortcuts\Start Menu\imTage"
 #else
 #define DesktopShortcut "{userdesktop}\imTage"
-#define StartMenuShortcut "{group}\imTage"
+#define StartMenuShortcut "{userprograms}\imTage\imTage"
 #endif
 
 [Setup]
@@ -31,6 +31,7 @@ WizardSmallImageFile={#Assets}\imTage-icon.png
 DisableStartupPrompt=yes
 DisableProgramGroupPage=yes
 UsePreviousGroup=no
+UsePreviousTasks=yes
 DisableWelcomePage=no
 DisableDirPage=no
 AppendDefaultDirName=no
@@ -59,10 +60,13 @@ zh.WelcomeLabel1=安装 imTage 完整版
 #endif
 zh.WizardLicense=模型许可
 zh.LicenseLabel=CL Tagger v2 的作者 cella110n 提供了以下许可。
-zh.LicenseLabel3=请阅读原文并确认是否同意。
+zh.LicenseLabel3=请阅读中文参考译文及英文版，并确认是否同意。
 zh.WizardSelectDir=安装位置
 zh.SelectDirDesc=选择保存应用和打标组件的文件夹。
 zh.ButtonWizardBrowse=浏览(&R)…
+zh.WizardSelectTasks=快捷方式
+zh.SelectTasksDesc=选择要在哪些位置创建 imTage 快捷方式。
+zh.SelectTasksLabel2=可以选择一项、两项，或全部取消勾选。
 zh.WizardReady=确认安装
 zh.ReadyLabel1=请确认安装位置和随附组件。
 zh.ButtonInstall=开始安装(&I)
@@ -99,9 +103,13 @@ Source: "{#BuildDir}\tag-backend.txt"; DestDir: "{app}"; Flags: ignoreversion; A
 [UninstallDelete]
 Type: files; Name: "{app}\licenses\model-consent.txt"
 
+[Tasks]
+Name: "desktopicon"; Description: "在桌面创建快捷方式"; Flags: unchecked
+Name: "startmenuicon"; Description: "在开始菜单创建快捷方式"
+
 [Icons]
-Name: "{#DesktopShortcut}"; Filename: "{app}\imtage.exe"; WorkingDir: "{app}"; IconFilename: "{app}\imTage.ico"; AppUserModelID: "{#WindowsAppId}"
-Name: "{#StartMenuShortcut}"; Filename: "{app}\imtage.exe"; WorkingDir: "{app}"; IconFilename: "{app}\imTage.ico"; AppUserModelID: "{#WindowsAppId}"
+Name: "{#DesktopShortcut}"; Filename: "{app}\imtage.exe"; WorkingDir: "{app}"; IconFilename: "{app}\imTage.ico"; AppUserModelID: "{#WindowsAppId}"; Tasks: desktopicon
+Name: "{#StartMenuShortcut}"; Filename: "{app}\imtage.exe"; WorkingDir: "{app}"; IconFilename: "{app}\imTage.ico"; AppUserModelID: "{#WindowsAppId}"; Tasks: startmenuicon
 
 [Run]
 Filename: "{app}\imtage.exe"; Description: "打开 imTage"; Flags: postinstall nowait skipifsilent; Check: CanOpenApp
@@ -339,6 +347,26 @@ begin
   Rule.SetBounds(0, ScaleY(Top), Page.ClientWidth, ScaleY(2));
 end;
 
+function InstallLocation(Value: String): String;
+var
+  Dir: String;
+begin
+  Dir := RemoveBackslashUnlessRoot(Trim(Value));
+  Result := Dir;
+  if (Dir = '') or (CompareText(ExtractFileName(Dir), 'imTage') = 0) then Exit;
+  { Preserve existing installations made under a custom name by earlier versions. }
+  if FileExists(AddBackslash(Dir) + 'imtage.exe') and
+     FileExists(AddBackslash(Dir) + 'imtage-host.exe') then Exit;
+  Result := AddBackslash(Dir) + 'imTage';
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then
+    WizardForm.DirEdit.Text := InstallLocation(WizardForm.DirEdit.Text);
+end;
+
 procedure LayoutDirectoryPage;
 var
   Page: TWinControl;
@@ -351,7 +379,7 @@ begin
   WizardForm.SelectDirBrowseLabel.Visible := False;
   WizardForm.DiskSpaceLabel.Visible := False;
   PageText(Page, 3, 23, 11, '安装文件夹', True);
-  PageText(Page, 31, 24, 10, '可直接输入路径，也可以浏览选择文件夹。', False);
+  PageText(Page, 31, 28, 10, '将自动添加 imTage 子文件夹。已选 imTage 或原安装目录时直接使用。', False);
   WizardForm.DirEdit.Anchors := [akLeft, akTop, akRight];
   WizardForm.DirEdit.SetBounds(0, ScaleY(66), Page.ClientWidth - ButtonWidth - ScaleX(10), ScaleY(27));
   WizardForm.DirBrowseButton.Anchors := [akTop, akRight];
@@ -370,6 +398,8 @@ end;
 procedure ChangeInstallLocation(Sender: TObject);
 begin
   WizardForm.BackButton.OnClick(WizardForm.BackButton);
+  if WizardForm.CurPageID = wpSelectTasks then
+    WizardForm.BackButton.OnClick(WizardForm.BackButton);
 #ifdef NoModel
   if WizardForm.CurPageID = ConsentPage.ID then
     WizardForm.BackButton.OnClick(WizardForm.BackButton);
@@ -454,12 +484,17 @@ begin
   WizardForm.RunList.Left := WizardForm.FinishedLabel.Left;
   WizardForm.RunList.Top := ScaleY(260);
   WizardForm.RunList.Width := WizardForm.FinishedLabel.Width;
-  WizardForm.PageNameLabel.Left := WizardForm.PageDescriptionLabel.Left;
+  WizardForm.PageNameLabel.AutoSize := False;
+  WizardForm.PageNameLabel.WordWrap := False;
   WizardForm.PageNameLabel.Font.Name := 'Microsoft YaHei UI';
   WizardForm.PageNameLabel.Font.Size := 13;
-  WizardForm.PageNameLabel.Top := ScaleY(7);
+  WizardForm.PageNameLabel.SetBounds(WizardForm.PageDescriptionLabel.Left,
+    ScaleY(2), WizardForm.PageDescriptionLabel.Width, ScaleY(29));
+  WizardForm.PageDescriptionLabel.AutoSize := False;
   WizardForm.PageDescriptionLabel.Font.Name := 'Microsoft YaHei UI';
-  WizardForm.PageDescriptionLabel.Top := ScaleY(32);
+  WizardForm.PageDescriptionLabel.Top := ScaleY(31);
+  WizardForm.PageDescriptionLabel.Height := ScaleY(28);
+  WizardForm.DirEdit.Text := InstallLocation(WizardForm.DirEdit.Text);
   LayoutDirectoryPage;
   LayoutReviewPage;
 end;

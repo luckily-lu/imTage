@@ -102,16 +102,24 @@ $defines.VocabHash = $modelHashes['model_vocabulary.json']
 $license = Get-Item -LiteralPath (Join-Path (Split-Path -Parent $model) 'LICENSE.md')
 $defines.LicenseHash = (Get-FileHash -LiteralPath $license.FullName).Hash.ToLowerInvariant()
 if ($defines.LicenseHash -ne '8251b26d8ffa77f159465216715f2f43bd06a28b9ef3c996f8c2cfcfca75cd69') { throw 'Model license differs from the reviewed copy; review before building.' }
-Copy-Item -LiteralPath $license.FullName -Destination "$scratch/model-license.txt"
-$licensePage = @'
-# CL Tagger v2.00 · cella110n
-
-官方模型仓库 https://huggingface.co/cella110n/cl_tagger_v2
-模型许可 https://huggingface.co/cella110n/cl_tagger_v2/blob/main/LICENSE.md
-imTage 源代码采用 MIT 许可 https://github.com/luckily-lu/imTage/blob/main/LICENSE
-
+# Consent stays tied to the reviewed upstream document, including for upgrades.
+$original = [IO.File]::ReadAllText($license.FullName)
+$english = $original.IndexOf('# English Version (Reference Translation)', [StringComparison]::Ordinal)
+if ($english -lt 0) { throw 'English license section missing' }
+$chinese = [IO.File]::ReadAllText("$PSScriptRoot/model-license-zh.md").Trim()
+foreach ($section in 0..9) {
+    if (!$chinese.Contains("## 第 $section 条")) { throw "Missing Chinese license section $section" }
+}
+$header = @'
+# CL Tagger v2 Model License v1.0
+Licensor: cella110n · Effective Date: 2026-06-14
+Governing Law: Laws of Japan · Jurisdiction: Osaka District Court, Japan
+The author provides Japanese and English versions. In case of discrepancies, the Japanese original prevails.
 '@
-Write-LicensePage ($licensePage + "`n" + [IO.File]::ReadAllText($license.FullName)) "$scratch/model-license.rtf"
+$licensePage = $chinese + "`n`n" + $header + "`n" + $original.Substring($english)
+$licensePage += "`n`nOfficial repository https://huggingface.co/cella110n/cl_tagger_v2`nimTage MIT https://github.com/luckily-lu/imTage/blob/main/LICENSE"
+[IO.File]::WriteAllText("$scratch/model-license.txt", $licensePage, [Text.UTF8Encoding]::new($true))
+Write-LicensePage $licensePage "$scratch/model-license.rtf"
 $runtimeBytes = 0L
 $runtimeEntries = foreach ($name in $directMlFiles) {
     $file = Get-Item -LiteralPath "$desktop/runtime-amd/$name"
@@ -124,7 +132,7 @@ $dictionary = Get-Item -LiteralPath "$root/imTage-assets/imTage-tag-zh/imTage-cl
 $defines.Dictionary = $dictionary.FullName
 $mit = Get-Item -LiteralPath "$root/LICENSE"
 $defines.MitLicense = $mit.FullName
-$programBytes = $license.Length + $dictionary.Length + $mit.Length + (Get-Item -LiteralPath "$root/imTage-assets/imTage-icon.ico").Length
+$programBytes = (Get-Item -LiteralPath "$scratch/model-license.txt").Length + $dictionary.Length + $mit.Length + (Get-Item -LiteralPath "$root/imTage-assets/imTage-icon.ico").Length
 foreach ($name in 'imtage','imtage-host','imtage-worker') {
     $programBytes += (Get-Item -LiteralPath "$binaries/$name.exe").Length
 }
