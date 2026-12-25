@@ -41,7 +41,7 @@ export function ActiveFilterBar({
   return (
     <div
       aria-label="当前筛选条件"
-      className="flex flex-wrap items-center gap-1.5 px-3.5 pt-[56px] pb-1"
+      className="relative z-[15] flex flex-wrap items-center gap-1.5 px-3.5 pt-[56px] pb-1"
     >
       {folderName && onClearFolder && (
         <span className="glass-chrome inline-flex h-6 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-slate-800">

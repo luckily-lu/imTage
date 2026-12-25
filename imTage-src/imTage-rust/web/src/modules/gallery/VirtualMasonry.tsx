@@ -25,6 +25,8 @@ export interface MasonryBox<T extends MasonryMeasurable> {
   y: number
   w: number
   h: number
+  col: number
+  row: number
 }
 
 export interface ScrollToKeyOptions {
@@ -53,6 +55,8 @@ export interface VirtualMasonryProps<T extends MasonryMeasurable> {
   extraTopOffset?: number
   wallId?: string
   scopeKey?: string
+  revealOnMount?: boolean
+  animateScopeSwap?: boolean
 }
 
 interface RectSnapshot {
@@ -101,7 +105,7 @@ function dismissFloatingTooltips() {
   }
 }
 
-function computeColumns(
+export function computeMasonryColumns(
   containerWidth: number,
   density: DensityPreset,
   customCols: number | null,
@@ -140,6 +144,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     extraTopOffset = 0,
     wallId = 'wall',
     scopeKey = '',
+    revealOnMount = false,
+    animateScopeSwap = false,
   }: VirtualMasonryProps<T>,
   ref: React.Ref<VirtualMasonryHandle>
 ) {
@@ -343,7 +349,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
 
   const innerWidth = Math.max(200, containerWidth - insetX * 2)
   const colCount = useMemo(
-    () => computeColumns(innerWidth, density, customColumns, gutter),
+    () => computeMasonryColumns(innerWidth, density, customColumns, gutter),
     [innerWidth, density, customColumns, gutter]
   )
 
@@ -423,6 +429,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
   const layout = useMemo(() => {
     const colWidth = (innerWidth - gutter * (colCount - 1)) / colCount
     const colHeights = new Array<number>(colCount).fill(0)
+    const colRows = new Array<number>(colCount).fill(0)
     const boxes: MasonryBox<T>[] = new Array(items.length)
     const byKey = new Map<string, MasonryBox<T>>()
 
@@ -438,10 +445,12 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       const h = Math.max(48, Math.round(colWidth * ratio))
       const x = insetX + shortest * (colWidth + gutter)
       const y = colHeights[shortest]
-      const box: MasonryBox<T> = { item, index: i, x, y, w: colWidth, h }
+      const row = colRows[shortest]
+      const box: MasonryBox<T> = { item, index: i, x, y, w: colWidth, h, col: shortest, row }
       boxes[i] = box
       byKey.set(item.key, box)
       colHeights[shortest] = y + h + gutter
+      colRows[shortest] = row + 1
     }
 
     const totalHeight = Math.max(0, ...colHeights)
@@ -576,6 +585,32 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
 
     if (!prev) {
       mountedAtRef.current = performance.now()
+      if (revealOnMount && !reduced && items.length > 0) {
+        const curScrollTop = scroller?.scrollTop ?? 0
+        const viewH = scroller?.clientHeight || 800
+        const visMinY = curScrollTop - topOffset - 60
+        const visMaxY = curScrollTop - topOffset + viewH + 80
+        for (const [key, el] of tileNodesRef.current.entries()) {
+          if (!el.isConnected) continue
+          const box = layout.byKey.get(key)
+          if (!box || box.y + box.h < visMinY || box.y > visMaxY) continue
+          const delay = Math.min((box.col + box.row) * 24, 145)
+          const anim = el.animate(
+            [
+              {
+                opacity: 0.22,
+                transform: `translate3d(${box.x}px, ${box.y + 8}px, 0) scale(0.988)`,
+              },
+              {
+                opacity: 1,
+                transform: `translate3d(${box.x}px, ${box.y}px, 0) scale(1)`,
+              },
+            ],
+            { duration: 260, delay, easing: LAYOUT_EASE, fill: 'backwards' }
+          )
+          trackAnim(key, anim)
+        }
+      }
       saveCommit()
       return
     }
@@ -589,8 +624,32 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         scroller.scrollTop = 0
         setViewport((v) => v.scrollTop ? { ...v, scrollTop: 0 } : v)
       }
-      // Never restart a wall-wide fade when the search scope changes.
-      // Retained cards should remain at full opacity under the drawer.
+      // Never restart a wall-wide fade when the search scope changes under the drawer.
+      // For explicit online period/filter swaps outside the drawer, the alabaster yield veil
+      // already lifts smoothly (0.18 -> 0) to handle the brightness reveal; keep tiles at
+      // opacity: 1 and run a pure GPU transform settle so brightness never double-dips.
+      if (animateScopeSwap && !reduced && items.length > 0) {
+        const viewH = scroller?.clientHeight || 800
+        const visMaxY = viewH + 80
+        for (const [key, el] of tileNodesRef.current.entries()) {
+          if (!el.isConnected) continue
+          const box = layout.byKey.get(key)
+          if (!box || box.y > visMaxY) continue
+          const delay = Math.min((box.col + box.row) * 16, 90)
+          const anim = el.animate(
+            [
+              {
+                transform: `translate3d(${box.x}px, ${box.y + 5}px, 0) scale(0.995)`,
+              },
+              {
+                transform: `translate3d(${box.x}px, ${box.y}px, 0) scale(1)`,
+              },
+            ],
+            { duration: 220, delay, easing: LAYOUT_EASE, fill: 'backwards' }
+          )
+          trackAnim(key, anim)
+        }
+      }
       saveCommit()
       return
     }
@@ -889,6 +948,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     scrollerRef,
     cancelAllAnims,
     trackAnim,
+    revealOnMount,
+    animateScopeSwap,
   ])
 
   // Infinite load-more when approaching bottom
@@ -990,7 +1051,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         data-masonry-cols={colCount}
         aria-label="照片墙"
         onPointerEnter={dismissFloatingTooltips}
-        className="relative w-full"
+        className="relative z-0 w-full"
         style={{ height: layout.totalHeight }}
       >
         {visibleBoxes.map((box) => (

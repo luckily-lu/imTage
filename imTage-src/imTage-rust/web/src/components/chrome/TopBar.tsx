@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { m } from 'motion/react'
+import { AnimatePresence, m } from 'motion/react'
 import {
   ArrowLeft,
   Copy,
@@ -39,6 +39,8 @@ export interface TopBarProps {
   selectedCount?: number
   onSelectAll?: () => void
   onCancelSelection?: () => void
+  loading?: boolean
+  loadingLabel?: string
   hidden?: boolean
 }
 
@@ -69,6 +71,8 @@ export function TopBar({
   selectedCount = 0,
   onSelectAll,
   onCancelSelection,
+  loading = false,
+  loadingLabel = '加载中',
   hidden = false,
 }: TopBarProps) {
   const dragHandlers = useWindowDragHandlers()
@@ -77,6 +81,32 @@ export function TopBar({
   const reduceMotion = useAppStore((s) => s.prefs.reduceMotion)
   const [handleHovered, setHandleHovered] = React.useState(false)
   const [handlePressed, setHandlePressed] = React.useState(false)
+  const [beamPhase, setBeamPhase] = React.useState<'idle' | 'active' | 'finishing'>(
+    loading ? 'active' : 'idle'
+  )
+  const prevLoadingRef = React.useRef(loading)
+  const loadingStartedAtRef = React.useRef<number>(loading ? performance.now() : 0)
+
+  React.useEffect(() => {
+    const wasLoading = prevLoadingRef.current
+    prevLoadingRef.current = loading
+    if (loading) {
+      loadingStartedAtRef.current = performance.now()
+      setBeamPhase('active')
+      return
+    }
+    const elapsed = performance.now() - loadingStartedAtRef.current
+    if (wasLoading && elapsed >= 100 && !reduceMotion && !hidden) {
+      setBeamPhase('finishing')
+      const timer = window.setTimeout(() => {
+        setBeamPhase('idle')
+      }, 360)
+      return () => window.clearTimeout(timer)
+    }
+    setBeamPhase('idle')
+  }, [loading, reduceMotion, hidden])
+
+  const showInlineLoading = loading && !selectMode && !hidden
 
   // Unified top-left exit stack: batch selection takes priority over folder/artist back,
   // keeping the ← icon stable with zero flicker when toggling selection inside a folder.
@@ -122,6 +152,24 @@ export function TopBar({
         aria-hidden="true"
         className="pointer-events-none absolute inset-x-0 top-0 z-[-1] h-[56px] bg-gradient-to-b from-[#f5f6f9]/44 via-[#f5f6f9]/18 to-transparent"
       />
+
+      {/* Top-Edge 2px Indeterminate Optical Progress Beam (A-Scheme Zero-Overlay Chrome Feedback) */}
+      <div
+        aria-hidden="true"
+        data-topbar-loading-beam={beamPhase}
+        className={cn(
+          'pointer-events-none absolute top-0 right-0 left-0 z-20 h-[2px] overflow-hidden',
+          reduceMotion ? 'transition-none' : 'transition-opacity duration-200',
+          beamPhase !== 'idle' && !hidden ? 'opacity-100' : 'opacity-0'
+        )}
+      >
+        {beamPhase === 'active' && (
+          <div className="im-top-beam-runner h-full w-[42%] rounded-full" />
+        )}
+        {beamPhase === 'finishing' && (
+          <div className="im-top-beam-finish h-full rounded-full" />
+        )}
+      </div>
 
       <div
         className="relative flex h-[50px] items-center justify-between gap-3 px-3.5"
@@ -180,7 +228,7 @@ export function TopBar({
             </button>
           </TooltipGlass>
 
-          <div className="flex min-w-0 items-baseline gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             <h1
               data-topbar-title="true"
               className="truncate text-[15px] font-semibold tracking-tight text-slate-950"
@@ -195,6 +243,43 @@ export function TopBar({
                 {countText}
               </span>
             )}
+            <AnimatePresence initial={false}>
+              {showInlineLoading && (
+                <m.div
+                  key="topbar-loading-indicator"
+                  role="status"
+                  aria-live="polite"
+                  data-topbar-loading-indicator="true"
+                  initial={reduceMotion ? { opacity: 1, x: 0 } : { opacity: 0, x: -4 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={reduceMotion ? { opacity: 0 } : { opacity: 0, x: -3 }}
+                  transition={
+                    reduceMotion
+                      ? { duration: 0 }
+                      : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }
+                  }
+                  className="pointer-events-none flex shrink-0 items-center gap-1.5"
+                >
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    className="im-thin-spinner size-[13px] shrink-0 text-sky-600"
+                  >
+                    <circle cx="8" cy="8" r="6" stroke="rgba(15,23,42,0.12)" strokeWidth="1.8" />
+                    <path
+                      d="M14 8a6 6 0 0 0-6-6"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                  <span className="text-[11px] font-medium whitespace-nowrap text-slate-500">
+                    {loadingLabel}
+                  </span>
+                </m.div>
+              )}
+            </AnimatePresence>
           </div>
         </div>
 

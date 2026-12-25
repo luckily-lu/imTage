@@ -145,6 +145,8 @@ function mergeRefreshedItem(existing: OnlineWork, incoming: OnlineWork): OnlineW
   }
 }
 
+export type OnlineLoadingKind = 'idle' | 'cold' | 'period' | 'filter' | 'refresh'
+
 export function useOnlineGallery(enabled: boolean) {
   const onlineTab = useAppStore((s) => s.onlineTab)
   const onlinePeriod = useAppStore((s) => s.onlinePeriod)
@@ -169,6 +171,7 @@ export function useOnlineGallery(enabled: boolean) {
   const [settledScopeKey, setSettledScopeKey] = useState<string>('')
   const [itemsScopeKey, setItemsScopeKey] = useState<string>('')
   const [itemsViewGroupKey, setItemsViewGroupKey] = useState<string>('')
+  const [itemsPeriod, setItemsPeriod] = useState<string>(onlinePeriod)
 
   const bucketsRef = useRef<SiteFeedBucket[]>([])
   const seedRef = useRef(randomKey())
@@ -581,6 +584,7 @@ export function useOnlineGallery(enabled: boolean) {
         setItems(freshBatch)
         setItemsScopeKey(feedScopeKey)
         setItemsViewGroupKey(viewGroupKey)
+        setItemsPeriod(onlinePeriod)
         setSettledScopeKey(feedScopeKey)
         setHasMore(freshBuckets.some((b) => !b.done))
         if (freshBatch.length === 0) {
@@ -790,6 +794,18 @@ export function useOnlineGallery(enabled: boolean) {
     isCrossTabLoading ||
     (enabled && started && onlineTab !== 'tags' && settledScopeKey !== feedScopeKey)
 
+  const loadingKind: OnlineLoadingKind = !enabled
+    ? 'idle'
+    : refreshing
+      ? 'refresh'
+      : effectiveLoading
+        ? isCrossTabLoading || items.length === 0
+          ? 'cold'
+          : onlineTab === 'rank' && itemsPeriod !== onlinePeriod
+            ? 'period'
+            : 'filter'
+        : 'idle'
+
   return {
     cfg,
     setCfg,
@@ -802,6 +818,7 @@ export function useOnlineGallery(enabled: boolean) {
     isCrossTabLoading,
     isScopeTransitioning,
     loading: effectiveLoading,
+    loadingKind,
     refreshing,
     loadingMore,
     hasMore: isCrossTabLoading ? false : hasMore,

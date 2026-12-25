@@ -61,9 +61,10 @@ import {
 } from '@/modules/gallery/ContextMenuGlass'
 import { DensityHud } from '@/modules/gallery/DensityHud'
 import { LocalPhotoCard } from '@/modules/gallery/LocalPhotoCard'
+import { OnlineMasonrySkeleton } from '@/modules/gallery/OnlineMasonrySkeleton'
 import { OnlineWorkCard } from '@/modules/gallery/OnlineWorkCard'
 import { useLocalGallery } from '@/modules/gallery/useLocalGallery'
-import { useOnlineGallery } from '@/modules/gallery/useOnlineGallery'
+import { useOnlineGallery, type OnlineLoadingKind } from '@/modules/gallery/useOnlineGallery'
 import {
   VirtualMasonry,
   type MasonryMeasurable,
@@ -121,6 +122,13 @@ const LOCAL_SORT_SHORT: Record<LocalSort, string> = {
   latest: '最新',
   random: '随机',
   fit: '匹配',
+}
+
+const ONLINE_LOADING_LABELS: Record<Exclude<OnlineLoadingKind, 'idle'>, string> = {
+  cold: '加载中',
+  period: '切榜中',
+  filter: '筛选中',
+  refresh: '刷新中',
 }
 
 function localPhotoToViewerItem(p: LocalPhoto): ViewerItem {
@@ -616,6 +624,39 @@ export function App() {
     (onlineGallery.needsConsent || (!onlineGallery.started && onlineGallery.cfg.consent === false))
   const onlinePreSession = mode === 'online' && !onlineGallery.started && !onlineGallery.error
 
+  const showOnlineSkeleton =
+    mode === 'online' &&
+    isOnlineGrid &&
+    (onlineAwaitingConsent ||
+      onlinePreSession ||
+      (onlineGallery.items.length === 0 &&
+        (onlineGallery.isCrossTabLoading || onlineGallery.loading)))
+
+  const prevOnlineSkeletonRef = useRef(false)
+  const onlineRevealFromSkeleton = !showOnlineSkeleton && prevOnlineSkeletonRef.current
+  useEffect(() => {
+    prevOnlineSkeletonRef.current = showOnlineSkeleton
+  }, [showOnlineSkeleton])
+
+  const onlineChromeLoading =
+    mode === 'online' &&
+    isOnlineGrid &&
+    !onlineAwaitingConsent &&
+    (onlineGallery.started || onlineGallery.cfg.consent === true) &&
+    onlineGallery.loadingKind !== 'idle'
+
+  const onlineLoadingLabel =
+    onlineGallery.loadingKind !== 'idle'
+      ? ONLINE_LOADING_LABELS[onlineGallery.loadingKind]
+      : '加载中'
+
+  const onlineYieldVeilMode: 'none' | 'soft' | 'subtle' =
+    onlineChromeLoading && !showOnlineSkeleton && onlineGallery.items.length > 0 && !viewerHidesChrome
+      ? onlineGallery.loadingKind === 'refresh'
+        ? 'subtle'
+        : 'soft'
+      : 'none'
+
   const headerTitle = useMemo(() => {
     if (mode === 'online') {
       if (onlineArtistName) return onlineArtistName
@@ -956,6 +997,8 @@ export function App() {
         selectedCount={localSelectedIds.length}
         onSelectAll={() => setLocalSelectedIds(localGallery.items.map((p) => p.id))}
         onCancelSelection={() => setLocalSelectMode(false)}
+        loading={onlineChromeLoading}
+        loadingLabel={onlineLoadingLabel}
         hidden={viewerHidesChrome}
       />
 
@@ -1080,36 +1123,17 @@ export function App() {
         )}
 
         {/* ONLINE MODE VIEWS */}
-        {mode === 'online' &&
-          isOnlineGrid &&
-          onlineGallery.loading &&
-          onlineGallery.started &&
-          !onlineAwaitingConsent && (
-            <div
-              role="status"
-              className="glass-card pointer-events-none fixed top-16 left-1/2 z-20 -translate-x-1/2 rounded-full px-3 py-1.5 text-xs"
-            >
-              正在加载在线作品…
-            </div>
-          )}
         {mode === 'online' && isOnlineGrid && (
-          onlineAwaitingConsent ||
-          onlinePreSession ||
-          (onlineGallery.items.length === 0 &&
-            (onlineGallery.isCrossTabLoading || onlineGallery.loading)) ? (
-            <div
-              aria-hidden="true"
-              data-online-skeleton="true"
-              className={`pointer-events-none grid min-h-full grid-cols-5 gap-1.5 bg-[#e6eaf1] px-3 pb-20 ${hasFilterChips ? 'pt-[10px]' : 'pt-[58px]'}`}
-            >
-              {Array.from({ length: 15 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="rounded-lg bg-slate-300/45"
-                  style={{ height: i % 3 === 0 ? 220 : i % 3 === 1 ? 180 : 250 }}
-                />
-              ))}
-            </div>
+          showOnlineSkeleton ? (
+            <OnlineMasonrySkeleton
+              scrollerRef={scrollerRef}
+              density={prefs.density}
+              customColumns={prefs.columns}
+              paddingTop={hasFilterChips ? 10 : 58}
+              paddingBottom={76}
+              gutter={6}
+              insetX={12}
+            />
           ) : onlineGallery.items.length === 0 &&
             !onlineGallery.loading &&
             !onlineGallery.isCrossTabLoading &&
@@ -1147,6 +1171,8 @@ export function App() {
               loadingMore={onlineGallery.loading || onlineGallery.refreshing || onlineGallery.loadingMore}
               onEndReached={() => void onlineGallery.loadMore()}
               scopeKey={onlineGallery.itemsScopeKey}
+              revealOnMount={onlineRevealFromSkeleton}
+              animateScopeSwap={!searchDrawerOpen}
               paddingTop={hasFilterChips ? 10 : 58}
               gutter={6}
               insetX={12}
@@ -1179,6 +1205,27 @@ export function App() {
           />
         )}
       </main>
+
+      {/* WebView2-Backdrop-Safe Alabaster Soft-Yield Veil for In-Place Online Period/Filter/Refresh Transitions */}
+      <div
+        aria-hidden="true"
+        data-online-yield-veil={onlineYieldVeilMode}
+        className={
+          prefs.reduceMotion
+            ? 'pointer-events-none fixed inset-0 z-10 bg-[#f5f6f9]'
+            : onlineYieldVeilMode === 'none'
+              ? 'pointer-events-none fixed inset-0 z-10 bg-[#f5f6f9] transition-opacity duration-220 ease-[cubic-bezier(0.22,1,0.36,1)]'
+              : 'pointer-events-none fixed inset-0 z-10 bg-[#f5f6f9] transition-opacity duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]'
+        }
+        style={{
+          opacity:
+            onlineYieldVeilMode === 'soft'
+              ? 0.18
+              : onlineYieldVeilMode === 'subtle'
+                ? 0.08
+                : 0,
+        }}
+      />
 
       {/* Overlay Floating Thin Scrollbar */}
       <FloatingScrollbar
