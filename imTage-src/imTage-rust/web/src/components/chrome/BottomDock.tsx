@@ -14,7 +14,6 @@ export interface DockTabMenuOption {
 
 export interface DockTabMenu {
   value: string
-  tooltip: string
   options: DockTabMenuOption[]
   onSelect: (value: string) => void
 }
@@ -213,17 +212,7 @@ export function BottomDock({
                         if (!open) setOpenMenuTabId(null)
                       }}
                     >
-                      <PopoverPrimitive.Anchor asChild>
-                        <span className="relative flex">
-                          <TooltipGlass
-                            side="top"
-                            content={menu.tooltip}
-                            disabled={!selected || isMenuOpen}
-                          >
-                            {buttonEl}
-                          </TooltipGlass>
-                        </span>
-                      </PopoverPrimitive.Anchor>
+                      <PopoverPrimitive.Anchor asChild>{buttonEl}</PopoverPrimitive.Anchor>
                       <PopoverPrimitive.Portal>
                         <PopoverPrimitive.Content
                           role="menu"

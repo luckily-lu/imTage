@@ -677,7 +677,6 @@ export function App() {
             ...tab,
             menu: {
               value: localSort,
-              tooltip: '点击切换排序',
               options: localSortMenuOptions,
               onSelect: handleSelectLocalSort,
             },
@@ -692,7 +691,6 @@ export function App() {
           ...tab,
           menu: {
             value: onlinePeriod,
-            tooltip: '点击切换榜单',
             options: onlinePeriodMenuOptions,
             onSelect: handleSelectOnlinePeriod,
           },
