@@ -249,6 +249,7 @@ export function App() {
   const lastShiftAnchorRef = useRef<string | null>(null)
   const [contextMenu, setContextMenu] = useState<PhotoContextMenuState | null>(null)
   const [systemRecycle, setSystemRecycle] = useState<LocalPhoto | null>(null)
+  const [recycleDialogOpen, setRecycleDialogOpen] = useState(false)
 
   const localGallery = useLocalGallery(mode === 'local')
   const onlineGallery = useOnlineGallery(mode === 'online')
@@ -256,8 +257,85 @@ export function App() {
   const onlineTags = useOnlineTags(onlineGallery.cfg, onlineGallery.setCfg, showToast)
   const tagScope = JSON.stringify([
     onlineSiteFilter, onlineRefreshTick, onlineGallery.cfg.disabled, onlineGallery.cfg.pixiv,
-    onlineGallery.cfg.route, onlineSettings.currentRatings, onlineGallery.cfg.ai, onlineGallery.cfg.excludedTags,
+    onlineGallery.cfg.route, onlineSettings.currentRatings, onlineGallery.cfg.ai,
   ])
+
+  // Per-mode / per-tab #scroller scrollTop isolation & restoration (O-03)
+  const viewScrollKey =
+    mode === 'local'
+      ? `local:${localPage}:${localScopeFolder}`
+      : `online:${onlineTab}:${onlineArtistId}`
+  const viewFilterKey = useMemo(
+    () =>
+      mode === 'local'
+        ? `${localSort}|${localQuery}|${localInclude.map((t) => t.id).join(',')}|${localExclude.map((t) => t.id).join(',')}`
+        : `${onlinePeriod}|${onlineQuery}|${onlineSiteFilter}|${onlineInclude.map((t) => t.id).join(',')}|${onlineExclude.map((t) => t.id).join(',')}`,
+    [
+      mode,
+      localSort,
+      localQuery,
+      localInclude,
+      localExclude,
+      onlinePeriod,
+      onlineQuery,
+      onlineSiteFilter,
+      onlineInclude,
+      onlineExclude,
+    ]
+  )
+  const scrollPositionsRef = useRef<Map<string, number>>(new Map())
+  const activeScrollKeyRef = useRef(viewScrollKey)
+  const lastCommittedViewKeyRef = useRef(viewScrollKey)
+  const prevFilterKeyRef = useRef(viewFilterKey)
+  const pendingRestoreRef = useRef<{ key: string; top: number } | null>(null)
+  const suppressScrollSaveRef = useRef(false)
+  const suppressRafRef = useRef(0)
+
+  const armSuppressScrollSave = useCallback(() => {
+    suppressScrollSaveRef.current = true
+    cancelAnimationFrame(suppressRafRef.current)
+    suppressRafRef.current = requestAnimationFrame(() => {
+      suppressScrollSaveRef.current = false
+    })
+  }, [])
+
+  const prepareScrollSwitch = useCallback(
+    (nextKey: string) => {
+      const scroller = scrollerRef.current
+      if (!scroller) return
+      const curKey = activeScrollKeyRef.current
+      if (!suppressScrollSaveRef.current) {
+        scrollPositionsRef.current.set(curKey, scroller.scrollTop)
+      }
+      const targetTop = scrollPositionsRef.current.get(nextKey) ?? 0
+      activeScrollKeyRef.current = nextKey
+      pendingRestoreRef.current = { key: nextKey, top: targetTop }
+      armSuppressScrollSave()
+      scroller.scrollTop = targetTop
+    },
+    [armSuppressScrollSave]
+  )
+
+  useEffect(() => {
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    const onScroll = () => {
+      if (suppressScrollSaveRef.current) return
+      scrollPositionsRef.current.set(activeScrollKeyRef.current, scroller.scrollTop)
+    }
+    const cancelPendingRestore = () => {
+      pendingRestoreRef.current = null
+    }
+    scroller.addEventListener('scroll', onScroll, { passive: true })
+    scroller.addEventListener('wheel', cancelPendingRestore, { passive: true })
+    scroller.addEventListener('pointerdown', cancelPendingRestore, { passive: true })
+    return () => {
+      cancelAnimationFrame(suppressRafRef.current)
+      scroller.removeEventListener('scroll', onScroll)
+      scroller.removeEventListener('wheel', cancelPendingRestore)
+      scroller.removeEventListener('pointerdown', cancelPendingRestore)
+    }
+  }, [])
 
   // Adopt the committed gallery result regardless of who requested the next page.
   // Mutations, failures and undo now have one source of truth in both views.
@@ -267,7 +345,7 @@ export function App() {
   const gallery = mode === 'local' ? localGallery : onlineGallery
   const count = mode === 'local' ? localGallery.totalCount : null
   useLayoutEffect(() => {
-    if (!viewing || (gallery.items.length === 0 && gallery.loading)) return
+    if (!viewing || viewerClosing || (gallery.items.length === 0 && gallery.loading)) return
     const items = mode === 'local'
       ? localGallery.items.map(localPhotoToViewerItem)
       : onlineGallery.items.map(onlineWorkToViewerItem)
@@ -280,7 +358,7 @@ export function App() {
       }
     }
     updateViewerItems(items, Math.max(count ?? 0, items.length))
-  }, [viewing, heldKey, mode, localGallery.items, onlineGallery.items,
+  }, [viewing, viewerClosing, heldKey, mode, localGallery.items, onlineGallery.items,
     count, gallery.loading, updateViewerItems])
 
   const nearEnd = !!viewer && viewer.index >= viewer.items.length - 5
@@ -431,6 +509,12 @@ export function App() {
         }
         return
       }
+      if (e.key === 'F11') {
+        e.preventDefault()
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
+        else document.documentElement.requestFullscreen().catch(() => {})
+        return
+      }
       if (inInput) return
 
       if (cmd && !e.shiftKey && k === 'r') {
@@ -485,6 +569,15 @@ export function App() {
   // Determine TopBar title, count, sort options, and More menu contents
   const isLocalGrid = mode === 'local' && (localPage === 'photos' || localPage === 'favorites' || localPage === 'trash')
   const isOnlineGrid = mode === 'online' && onlineTab !== 'tags'
+  const onlineAwaitingConsent =
+    mode === 'online' &&
+    (onlineGallery.needsConsent || (!onlineGallery.started && onlineGallery.cfg.consent === false))
+  const onlinePreSession = mode === 'online' && !onlineGallery.started && !onlineGallery.error
+  const onlineScopeReady =
+    !onlineAwaitingConsent &&
+    !onlinePreSession &&
+    !onlineGallery.isCrossTabLoading &&
+    !onlineGallery.isScopeTransitioning
 
   const headerTitle =
     mode === 'local'
@@ -498,7 +591,7 @@ export function App() {
   const headerCount =
     mode === 'local' && isLocalGrid && localGallery.totalCount !== null
       ? `${fmtNum(localGallery.totalCount)}`
-      : mode === 'online' && isOnlineGrid && onlineGallery.items.length > 0
+      : mode === 'online' && isOnlineGrid && onlineScopeReady && onlineGallery.items.length > 0
         ? `${fmtNum(onlineGallery.items.length)}${onlineGallery.hasMore ? '+' : ''}`
         : undefined
 
@@ -530,6 +623,44 @@ export function App() {
 
   const hasFilterChips =
     hasActiveFilter || Boolean(mode === 'local' && localScopeFolder) || Boolean(mode === 'online' && onlineArtistName)
+
+  const activeItemCount = mode === 'local' ? localGallery.items.length : onlineGallery.items.length
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current
+    if (!scroller) return
+
+    if (lastCommittedViewKeyRef.current !== viewScrollKey) {
+      if (activeScrollKeyRef.current !== viewScrollKey) {
+        if (!suppressScrollSaveRef.current) {
+          scrollPositionsRef.current.set(lastCommittedViewKeyRef.current, scroller.scrollTop)
+        }
+        activeScrollKeyRef.current = viewScrollKey
+        const targetTop = scrollPositionsRef.current.get(viewScrollKey) ?? 0
+        pendingRestoreRef.current = { key: viewScrollKey, top: targetTop }
+      }
+      lastCommittedViewKeyRef.current = viewScrollKey
+      prevFilterKeyRef.current = viewFilterKey
+    } else if (prevFilterKeyRef.current !== viewFilterKey) {
+      prevFilterKeyRef.current = viewFilterKey
+      scrollPositionsRef.current.set(viewScrollKey, 0)
+      pendingRestoreRef.current = { key: viewScrollKey, top: 0 }
+    }
+
+    const pending = pendingRestoreRef.current
+    if (!pending || pending.key !== viewScrollKey) return
+
+    armSuppressScrollSave()
+    const before = scroller.scrollTop
+    scroller.scrollTop = pending.top
+    if (scroller.scrollTop !== before) {
+      scroller.dispatchEvent(new Event('scroll'))
+    }
+
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+    if (pending.top === 0 || maxScroll >= pending.top - 2) {
+      pendingRestoreRef.current = null
+    }
+  }, [viewScrollKey, viewFilterKey, activeItemCount, hasFilterChips, armSuppressScrollSave])
 
   const localMasonryItems = useMemo<Array<MasonryMeasurable & { photo: LocalPhoto }>>(
     () =>
@@ -875,16 +1006,40 @@ export function App() {
         )}
 
         {/* ONLINE MODE VIEWS */}
-        {mode === 'online' && isOnlineGrid && onlineGallery.loading && !onlineGallery.needsConsent && (
-          <div
-            role="status"
-            className="glass-card pointer-events-none fixed top-16 left-1/2 z-20 -translate-x-1/2 rounded-full px-3 py-1.5 text-xs"
-          >
-            正在加载在线作品…
-          </div>
-        )}
+        {mode === 'online' &&
+          isOnlineGrid &&
+          onlineGallery.loading &&
+          onlineGallery.started &&
+          !onlineAwaitingConsent && (
+            <div
+              role="status"
+              className="glass-card pointer-events-none fixed top-16 left-1/2 z-20 -translate-x-1/2 rounded-full px-3 py-1.5 text-xs"
+            >
+              正在加载在线作品…
+            </div>
+          )}
         {mode === 'online' && isOnlineGrid && (
-          onlineGallery.items.length === 0 && !onlineGallery.loading ? (
+          onlineAwaitingConsent ||
+          onlinePreSession ||
+          (onlineGallery.items.length === 0 &&
+            (onlineGallery.isCrossTabLoading || onlineGallery.loading)) ? (
+            <div
+              aria-hidden="true"
+              data-online-skeleton="true"
+              className={`pointer-events-none grid min-h-full grid-cols-5 gap-1.5 bg-[#e6eaf1] px-3 pb-20 ${hasFilterChips ? 'pt-[10px]' : 'pt-[58px]'}`}
+            >
+              {Array.from({ length: 15 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="rounded-lg bg-slate-300/45"
+                  style={{ height: i % 3 === 0 ? 220 : i % 3 === 1 ? 180 : 250 }}
+                />
+              ))}
+            </div>
+          ) : onlineGallery.items.length === 0 &&
+            !onlineGallery.loading &&
+            !onlineGallery.isCrossTabLoading &&
+            !onlineGallery.isScopeTransitioning ? (
             <div className="flex h-full min-h-[70vh] flex-col items-center justify-center gap-3 px-6 text-center">
               <div className="glass-card flex size-14 items-center justify-center rounded-2xl text-slate-400">
                 <Globe className="size-6" />
@@ -989,11 +1144,31 @@ export function App() {
       {/* Slim Bottom Navigation Large-Rounded-Rectangle + Independent Settings Block */}
       <BottomDock
         mode={mode}
-        onToggleMode={() => setMode(mode === 'local' ? 'online' : 'local')}
+        onToggleMode={() => {
+          const nextMode = mode === 'local' ? 'online' : 'local'
+          const nextKey =
+            nextMode === 'local'
+              ? `local:${localPage}:${localScopeFolder}`
+              : `online:${onlineTab}:${onlineArtistId}`
+          prepareScrollSwitch(nextKey)
+          setMode(nextMode)
+        }}
         tabs={mode === 'local' ? LOCAL_TABS : ONLINE_TABS}
         activeTab={mode === 'local' ? localPage : onlineTab}
         onSelectTab={(id) => {
-          scrollerRef.current?.scrollTo({ top: 0 })
+          const currentTab = mode === 'local' ? localPage : onlineTab
+          if (id === currentTab) {
+            scrollPositionsRef.current.set(viewScrollKey, 0)
+            pendingRestoreRef.current = null
+            scrollerRef.current?.scrollTo({
+              top: 0,
+              behavior: prefs.reduceMotion ? 'auto' : 'smooth',
+            })
+            return
+          }
+          const nextKey =
+            mode === 'local' ? `local:${id}:${localScopeFolder}` : `online:${id}:0`
+          prepareScrollSwitch(nextKey)
           if (mode === 'local') setLocalPage(id as LocalPage)
           else setOnlineTab(id as OnlineTab)
         }}
@@ -1030,7 +1205,10 @@ export function App() {
             setLocalSelectMode(false)
           }
         }}
-        onSystemRecycle={setSystemRecycle}
+        onSystemRecycle={(photo) => {
+          setSystemRecycle(photo)
+          setRecycleDialogOpen(true)
+        }}
       />
 
       {/* Rebuilt Photo Viewer (FLIP + Spring Swipe + Photo-Derived Aura + Auto-Fade Spine) */}
@@ -1062,14 +1240,18 @@ export function App() {
       {/* 8-Tab Frosted Glass Settings Modal */}
       <SettingsModal
         onlineCfg={onlineGallery.cfg}
+        onlineStarted={onlineGallery.started}
         onOnlineCfgChange={onlineGallery.setCfg}
       />
 
       {/* First-Time Online Browsing Consent Modal */}
       <ModalGlassRoot
-        open={mode === 'online' && onlineGallery.needsConsent}
+        open={onlineAwaitingConsent}
         onOpenChange={(open) => {
-          if (!open) setMode('local')
+          if (!open) {
+            prepareScrollSwitch(`local:${localPage}:${localScopeFolder}`)
+            setMode('local')
+          }
         }}
       >
         <ModalGlassContent showCloseButton={false} className="w-[min(440px,calc(100vw-32px))] p-5">
@@ -1085,7 +1267,14 @@ export function App() {
             </p>
           </ModalGlassDescription>
           <div className="mt-5 flex justify-end gap-2">
-            <ButtonGlass variant="ghost" size="sm" onClick={() => setMode('local')}>
+            <ButtonGlass
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                prepareScrollSwitch(`local:${localPage}:${localScopeFolder}`)
+                setMode('local')
+              }}
+            >
               返回本地
             </ButtonGlass>
             <ButtonGlass variant="default" size="sm" onClick={() => void onlineGallery.confirmConsent()}>
@@ -1096,14 +1285,14 @@ export function App() {
       </ModalGlassRoot>
 
       <ConfirmDialogGlass
-        open={Boolean(systemRecycle)}
+        open={recycleDialogOpen}
         title="移至 Windows 回收站？"
         description={`原文件「${systemRecycle?.title || ''}」将从硬盘原文件夹移至系统回收站。`}
         confirmLabel="移动原文件"
-        onCancel={() => setSystemRecycle(null)}
+        onCancel={() => setRecycleDialogOpen(false)}
         onConfirm={() => {
           if (systemRecycle) void localGallery.systemRecyclePhoto(systemRecycle)
-          setSystemRecycle(null)
+          setRecycleDialogOpen(false)
         }}
       />
 

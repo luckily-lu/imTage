@@ -72,6 +72,8 @@ interface CommitSnapshot<T extends MasonryMeasurable> {
   byKey: Map<string, MasonryBox<T>>
   orderedKeys: string[]
   colCount: number
+  containerWidth: number
+  scrollTop: number
   topOffset: number
   firstKey: string | null
   keySet: Set<string>
@@ -85,8 +87,19 @@ const TARGET_WIDTH: Record<DensityPreset, number> = {
 }
 
 const LAYOUT_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'
-const COLUMN_ANIM_MS = 300
-const PREPEND_ANIM_MS = 280
+const WALL_SETTLE_MS = 120
+const PREPEND_ANIM_MS = 220
+const DELETE_ANIM_MS = 200
+const COLD_MOUNT_SUPPRESS_MS = 800
+
+function dismissFloatingTooltips() {
+  if (typeof document === 'undefined') return
+  document.dispatchEvent(new CustomEvent('tooltip.open'))
+  const active = document.activeElement
+  if (active instanceof HTMLButtonElement && !active.closest('aside, [role="dialog"]')) {
+    active.blur()
+  }
+}
 
 function computeColumns(
   containerWidth: number,
@@ -149,11 +162,30 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
   // Live tile DOM nodes & FLIP animation registries
   const tileNodesRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const activeAnimsRef = useRef<Map<string, Animation>>(new Map())
+  const wallAnimRef = useRef<Animation | null>(null)
   const pendingAnchorRef = useRef<PendingAnchor | null>(null)
-  const liveRectsSnapshotRef = useRef<Map<string, RectSnapshot> | null>(null)
   const lastCommitRef = useRef<CommitSnapshot<T> | null>(null)
+  const mountedAtRef = useRef<number>(performance.now())
+  const dimsRef = useRef({
+    width: containerWidth,
+    height: viewport.height,
+    offsetTop: domOffsetTop,
+  })
+  dimsRef.current = {
+    width: containerWidth,
+    height: viewport.height,
+    offsetTop: domOffsetTop,
+  }
 
   const cancelAllAnims = useCallback(() => {
+    if (wallAnimRef.current) {
+      try {
+        wallAnimRef.current.cancel()
+      } catch {
+        // ignore
+      }
+      wallAnimRef.current = null
+    }
     for (const anim of activeAnimsRef.current.values()) {
       try {
         anim.cancel()
@@ -197,23 +229,52 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
 
   useEffect(() => () => cancelAllAnims(), [cancelAllAnims])
 
-  // Track container width & vertical offset synchronously on mount & resize (zero 2-frame maximize white lag)
+  // Track container width, viewport height & vertical offset synchronously via flushSync
+  // on window.resize & ResizeObserver so masonry recomputes columns in the exact same
+  // paint frame as Win32 WM_SIZE (eliminating L-06 maximize white void & restore clipping).
   useLayoutEffect(() => {
     const el = containerRef.current
     if (!el) return
-    const update = () => {
-      const w = el.clientWidth || scrollerRef.current?.clientWidth || window.innerWidth
-      if (w > 0) setContainerWidth((prev) => (prev === w ? prev : w))
-      const off = el.offsetTop || 0
-      setDomOffsetTop((prev) => (prev === off ? prev : off))
+
+    const syncGeometry = (synchronous: boolean) => {
+      const scroller = scrollerRef.current
+      const nextW = el.clientWidth || scroller?.clientWidth || window.innerWidth
+      const nextOff = el.offsetTop || 0
+      const nextH = scroller?.clientHeight || window.innerHeight || 800
+      const nextTop = scroller?.scrollTop ?? 0
+      const prev = dimsRef.current
+      if (
+        nextW === prev.width &&
+        nextOff === prev.offsetTop &&
+        nextH === prev.height &&
+        synchronous
+      ) {
+        return
+      }
+      const commit = () => {
+        if (nextW > 0) setContainerWidth((w) => (w === nextW ? w : nextW))
+        setDomOffsetTop((off) => (off === nextOff ? off : nextOff))
+        setViewport((vp) =>
+          vp.scrollTop === nextTop && vp.height === nextH
+            ? vp
+            : { scrollTop: nextTop, height: nextH }
+        )
+      }
+      if (synchronous) {
+        flushSync(commit)
+      } else {
+        commit()
+      }
     }
-    update()
-    const ro = new ResizeObserver(update)
+
+    syncGeometry(false)
+    const onExternalResize = () => syncGeometry(true)
+    const ro = new ResizeObserver(onExternalResize)
     ro.observe(el)
-    window.addEventListener('resize', update)
+    window.addEventListener('resize', onExternalResize)
     return () => {
       ro.disconnect()
-      window.removeEventListener('resize', update)
+      window.removeEventListener('resize', onExternalResize)
     }
   }, [scrollerRef, paddingTop, extraTopOffset])
 
@@ -239,28 +300,43 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       )
       const el = containerRef.current
       if (el) {
+        const nextW = el.clientWidth || scroller.clientWidth || window.innerWidth
+        if (nextW > 0) setContainerWidth((prev) => (prev === nextW ? prev : nextW))
         const off = el.offsetTop || 0
         setDomOffsetTop((prev) => (prev === off ? prev : off))
       }
     }
-    const onScroll = () => {
-      // A scrollbar jump can cross the entire overscan in one event.
-      // Commit it before paint. Normal wheel events still share one frame.
-      if (Math.abs(scroller.scrollTop - syncedTop) > scroller.clientHeight * 0.8) {
-        flushSync(syncImmediate)
+    const onResizeFlush = () => {
+      const el = containerRef.current
+      const nextW = el?.clientWidth || scroller.clientWidth || window.innerWidth
+      const nextH = scroller.clientHeight || window.innerHeight || 800
+      const nextOff = el?.offsetTop || 0
+      const prev = dimsRef.current
+      if (nextW === prev.width && nextH === prev.height && nextOff === prev.offsetTop) return
+      flushSync(syncImmediate)
+    }
+    const onScroll = (e: Event) => {
+      // A scrollbar jump or fast drag can cross the overscan in one event.
+      // Commit it before paint. Only invoke flushSync on trusted browser events;
+      // synthetic scroll events dispatched from a parent useLayoutEffect already
+      // flush synchronously before paint via plain setState (no React warning).
+      if (Math.abs(scroller.scrollTop - syncedTop) > scroller.clientHeight * 0.55) {
+        if (e.isTrusted) flushSync(syncImmediate)
+        else syncImmediate()
       } else if (!raf) {
-        raf = requestAnimationFrame(syncImmediate)
+        if (e.isTrusted) raf = requestAnimationFrame(syncImmediate)
+        else syncImmediate()
       }
     }
-    const ro = new ResizeObserver(syncImmediate)
+    const ro = new ResizeObserver(onResizeFlush)
     ro.observe(scroller)
-    window.addEventListener('resize', syncImmediate)
+    window.addEventListener('resize', onResizeFlush)
     scroller.addEventListener('scroll', onScroll, { passive: true })
     syncImmediate()
     return () => {
       if (raf) cancelAnimationFrame(raf)
       ro.disconnect()
-      window.removeEventListener('resize', syncImmediate)
+      window.removeEventListener('resize', onResizeFlush)
       scroller.removeEventListener('scroll', onScroll)
     }
   }, [scrollerRef])
@@ -278,6 +354,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return
       e.preventDefault()
+      dismissFloatingTooltips()
       let dy = e.deltaY
       if (e.deltaMode === WheelEvent.DOM_DELTA_LINE) dy *= 20
       else if (e.deltaMode === WheelEvent.DOM_DELTA_PAGE) dy *= (scroller.clientHeight || 800) * 0.4
@@ -299,11 +376,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         return
       }
 
-      // Snapshot exact live mid-flight visual rects BEFORE state update so rapid wheel ticks stay continuous!
-      const liveRects = captureLiveTileRects()
-      liveRectsSnapshotRef.current = liveRects
-
       // Pick the card directly under the mouse cursor (or nearest card center if cursor is over a gutter)
+      const liveRects = captureLiveTileRects()
       let bestKey = ''
       let bestRect: RectSnapshot | null = null
       let bestDist = Infinity
@@ -491,6 +565,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         byKey: layout.byKey,
         orderedKeys,
         colCount,
+        containerWidth,
+        scrollTop: scroller?.scrollTop ?? 0,
         topOffset,
         firstKey,
         keySet: nextKeySet,
@@ -499,6 +575,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     }
 
     if (!prev) {
+      mountedAtRef.current = performance.now()
       saveCommit()
       return
     }
@@ -507,7 +584,6 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     if (prev.scopeKey !== scopeKey) {
       cancelAllAnims()
       pendingAnchorRef.current = null
-      liveRectsSnapshotRef.current = null
       // The new result starts at the filter chips, even after a deep scroll.
       if (scroller) {
         scroller.scrollTop = 0
@@ -519,19 +595,19 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       return
     }
 
-    // 2. Column count changed (Ctrl+Wheel or Density preset or Window Maximize/Restore)
+    const isContainerResize = prev.containerWidth !== containerWidth
+
+    // 2. Column count changed (Ctrl+Wheel / Density preset / Window Maximize & Restore)
     if (prev.colCount !== colCount) {
       let anchor = pendingAnchorRef.current
       pendingAnchorRef.current = null
-      const liveRects = liveRectsSnapshotRef.current
-      liveRectsSnapshotRef.current = null
 
       const oldScrollTop = scroller?.scrollTop ?? 0
       const viewH = scroller?.clientHeight || 800
 
       if (!anchor && scroller && oldScrollTop > 8) {
-        // Fallback viewport-center anchor for TopBar / Settings density preset changes
-        const targetX = containerWidth * 0.5
+        // Fallback viewport-center anchor for TopBar / Settings density preset & window resize
+        const targetX = prev.containerWidth * 0.5
         const targetY = oldScrollTop + viewH * 0.4
         let bestBox: MasonryBox<T> | null = null
         let bestDist = Infinity
@@ -578,63 +654,43 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         setViewport({ scrollTop: targetScrollTop, height: viewH })
       }
 
-      if (!reduced) {
-        cancelAllAnims()
-        const wallRect = wallRef.current?.getBoundingClientRect()
-        for (const [key, el] of tileNodesRef.current.entries()) {
-          if (!el.isConnected) continue
-          const newBox = layout.byKey.get(key)
-          if (!newBox) continue
-
-          let oldRect = liveRects?.get(key)
-          if (!oldRect && prev.byKey.has(key) && wallRect) {
-            const ob = prev.byKey.get(key)!
-            oldRect = {
-              left: wallRect.left + ob.x,
-              top: wallRect.top + scrollDelta + (prev.topOffset - topOffset) + ob.y,
-              width: ob.w,
-              height: ob.h,
-            }
-          }
-
-          if (oldRect) {
-            const newRect = el.getBoundingClientRect()
-            const dx = oldRect.left - newRect.left
-            const dy = oldRect.top - newRect.top
-            const sx = oldRect.width / Math.max(1, newRect.width)
-            const sy = oldRect.height / Math.max(1, newRect.height)
-            if (
-              Math.abs(dx) > 0.5 ||
-              Math.abs(dy) > 0.5 ||
-              Math.abs(sx - 1) > 0.004 ||
-              Math.abs(sy - 1) > 0.004
-            ) {
-              const anim = el.animate(
-                [
-                  {
-                    transform: `translate3d(${newBox.x + dx}px, ${newBox.y + dy}px, 0) scale(${sx}, ${sy})`,
-                  },
-                  {
-                    transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0) scale(1, 1)`,
-                  },
-                ],
-                { duration: COLUMN_ANIM_MS, easing: LAYOUT_EASE }
-              )
-              trackAnim(key, anim)
-            }
-          } else {
-            const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], {
-              duration: 220,
-              easing: 'ease-out',
-            })
-            trackAnim(key, anim)
-          }
+      // On window resize/maximize/restore, commit immediately (L-06).
+      // On user Ctrl+Wheel / density change, disable per-tile cross-column FLIP
+      // completely (which vacated #f5f6f9 holes and piled cards diagonally in L-16)
+      // and run a single calm wall-level unified settle centered on the viewport.
+      cancelAllAnims()
+      const wall = wallRef.current
+      if (!reduced && !isContainerResize && wall) {
+        const originY = Math.max(0, Math.round(targetScrollTop - topOffset + viewH * 0.5))
+        wall.style.transformOrigin = `50% ${originY}px`
+        const startScale = colCount > prev.colCount ? 1.012 : 0.992
+        const anim = wall.animate(
+          [
+            { opacity: 0.94, transform: `scale(${startScale})` },
+            { opacity: 1, transform: 'scale(1)' },
+          ],
+          { duration: WALL_SETTLE_MS, easing: LAYOUT_EASE }
+        )
+        wallAnimRef.current = anim
+        const clear = () => {
+          if (wallAnimRef.current === anim) wallAnimRef.current = null
         }
+        anim.onfinish = clear
+        anim.oncancel = clear
       }
 
       saveCommit()
       return
     }
+
+    // Same colCount during window width change (custom columns): drop any stale FLIP transform cleanly.
+    if (isContainerResize) {
+      cancelAllAnims()
+      saveCommit()
+      return
+    }
+
+    const isColdMountWindow = performance.now() - mountedAtRef.current < COLD_MOUNT_SUPPRESS_MS
 
     // 3. Same columns & scope: detect genuine top prepend (relative order of existing head items preserved!)
     const prevFirstIdx = prev.firstKey ? orderedKeys.indexOf(prev.firstKey) : -1
@@ -686,22 +742,29 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         setViewport({ scrollTop: targetScrollTop, height: viewH })
       }
 
-      if (!reduced) {
+      // Suppress prepend FLIP during cold mount / mode-switch remount so returning Online -> Local
+      // never animates chaotic cross-column card collisions (O-08).
+      if (!reduced && !isColdMountWindow) {
         cancelAllAnims()
+        const visMinY = targetScrollTop - topOffset - 80
+        const visMaxY = targetScrollTop - topOffset + viewH + 80
         let freshIdx = 0
         for (const [key, el] of tileNodesRef.current.entries()) {
           if (!el.isConnected) continue
           const newBox = layout.byKey.get(key)
           if (!newBox) continue
+          if (newBox.y + newBox.h < visMinY || newBox.y > visMaxY) continue
           const oldBox = prev.byKey.get(key)
           if (oldBox) {
-            const dx = oldBox.x - newBox.x
-            const dy =
+            const rawDx = oldBox.x - newBox.x
+            const rawDy =
               prev.topOffset + oldBox.y - oldScrollTop - (topOffset + newBox.y - targetScrollTop)
-            if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+            // Only glide pure vertical same-column shifts; cross-column wraps settle immediately
+            // in their final slot so prepends never collide diagonally or open white column voids.
+            if (Math.abs(rawDx) < 2 && Math.abs(rawDy) > 0.5) {
               const anim = el.animate(
                 [
-                  { transform: `translate3d(${newBox.x + dx}px, ${newBox.y + dy}px, 0)` },
+                  { transform: `translate3d(${newBox.x}px, ${newBox.y + rawDy}px, 0)` },
                   { transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0)` },
                 ],
                 { duration: PREPEND_ANIM_MS, easing: LAYOUT_EASE }
@@ -722,7 +785,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
                   transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0) scale(1)`,
                 },
               ],
-              { duration: 260, delay, easing: LAYOUT_EASE, fill: 'backwards' }
+              { duration: 240, delay, easing: LAYOUT_EASE, fill: 'backwards' }
             )
             trackAnim(key, anim)
           }
@@ -733,8 +796,64 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       return
     }
 
-    // 4. Tail append (infinite scroll loadMore): existing tiles stay 100% still; new tiles settle crisply without blank gap
-    if (!reduced && items.length > prev.keySet.size) {
+    // 4. Item deletion / removal reflow within the same scope & column count (L-18-3):
+    // ONLY animate pure vertical same-column slides (|dx| < 2); tiles switching columns stay
+    // immediately in their final non-overlapping slot at opacity: 1 so deletions never leave
+    // an empty white column void or semi-transparent cross-column overlap (A28 f0012).
+    if (
+      !reduced &&
+      !isColdMountWindow &&
+      items.length > 0 &&
+      items.length < prev.keySet.size
+    ) {
+      cancelAllAnims()
+      const curScrollTop = scroller?.scrollTop ?? 0
+      const viewH = scroller?.clientHeight || 800
+      const visMinY = curScrollTop - topOffset - 80
+      const visMaxY = curScrollTop - topOffset + viewH + 80
+      for (const [key, el] of tileNodesRef.current.entries()) {
+        if (!el.isConnected) continue
+        const newBox = layout.byKey.get(key)
+        if (!newBox) continue
+        if (newBox.y + newBox.h < visMinY || newBox.y > visMaxY) continue
+        const oldBox = prev.byKey.get(key)
+        if (oldBox) {
+          const rawDx = oldBox.x - newBox.x
+          const rawDy =
+            prev.topOffset + oldBox.y - prev.scrollTop - (topOffset + newBox.y - curScrollTop)
+          if (Math.abs(rawDx) < 2 && Math.abs(rawDy) > 0.5) {
+            const anim = el.animate(
+              [
+                { transform: `translate3d(${newBox.x}px, ${newBox.y + rawDy}px, 0)` },
+                { transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0)` },
+              ],
+              { duration: DELETE_ANIM_MS, easing: LAYOUT_EASE }
+            )
+            trackAnim(key, anim)
+          }
+        } else {
+          const anim = el.animate(
+            [
+              {
+                opacity: 0.9,
+                transform: `translate3d(${newBox.x}px, ${newBox.y + 8}px, 0)`,
+              },
+              {
+                opacity: 1,
+                transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0)`,
+              },
+            ],
+            { duration: 150, easing: LAYOUT_EASE }
+          )
+          trackAnim(key, anim)
+        }
+      }
+      saveCommit()
+      return
+    }
+
+    // 5. Tail append (infinite scroll loadMore): existing tiles stay 100% still; new tiles settle crisply without blank gap
+    if (!reduced && prev.keySet.size > 0 && items.length > prev.keySet.size) {
       for (const [key, el] of tileNodesRef.current.entries()) {
         if (!el.isConnected || prev.keySet.has(key)) continue
         const newBox = layout.byKey.get(key)
@@ -843,7 +962,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
   )
 
   // Virtual window filter (uses predictedScrollTop & domOffsetTop so deep-scroll & filterbar mount tiles immediately!)
-  const overscan = Math.max(600, viewport.height * 1.1)
+  const overscan = Math.max(960, viewport.height * 1.6)
   const localScrollTop = Math.max(0, predictedScrollTop - domOffsetTop - paddingTop - extraTopOffset)
   const minY = localScrollTop - overscan
   const maxY = localScrollTop + viewport.height + overscan
@@ -870,6 +989,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         ref={wallRef}
         data-masonry-cols={colCount}
         aria-label="照片墙"
+        onPointerEnter={dismissFloatingTooltips}
         className="relative w-full"
         style={{ height: layout.totalHeight }}
       >

@@ -189,6 +189,19 @@ impl Queue {
             job.state = "paused".into();
         }
     }
+    fn skip(&mut self, root: &Path, id: &str) {
+        if let Some(job) = self.jobs.get_mut(id)
+            && !matches!(job.state.as_str(), "done" | "skipped")
+        {
+            if let Some(cancel) = self.active.remove(id) {
+                cancel.send_replace(true);
+            }
+            job.sequence = job.sequence.wrapping_add(1);
+            job.state = "skipped".into();
+            job.error.clear();
+            remove_stage_files(root, id);
+        }
+    }
 }
 impl Engine {
     pub(crate) fn active_download_count(&self) -> usize {
@@ -371,15 +384,14 @@ impl Engine {
                             q.pause(&k);
                             continue;
                         }
-                        let j = q.jobs.get_mut(&k).unwrap();
-                        if busy(&j.state) || matches!(j.state.as_str(), "done" | "skipped") {
-                            continue;
-                        }
                         if op == "downloads/skip" {
                             if !target.is_empty() {
-                                j.state = "skipped".into();
-                                remove_stage_files(&root, &k);
+                                q.skip(&root, &k);
                             }
+                            continue;
+                        }
+                        let j = q.jobs.get_mut(&k).unwrap();
+                        if busy(&j.state) || matches!(j.state.as_str(), "done" | "skipped") {
                             continue;
                         }
                         if op == "downloads/resume" && target.is_empty() && j.state != "paused" {
@@ -921,6 +933,15 @@ mod tests {
             let q = engine.queue.lock().unwrap();
             assert_eq!(q.jobs["pixiv_99_p3"].state, "waiting");
             assert_eq!(q.jobs["pixiv_99_p4"].state, "paused");
+        }
+        // downloads/skip must cancel active/waiting jobs and keep completed jobs untouched
+        engine.jobs("downloads/skip", &json!({"id":"pixiv_99_p3"})).await.unwrap();
+        engine.jobs("downloads/skip", &json!({"id":"pixiv_99_p0"})).await.unwrap();
+        {
+            let q = engine.queue.lock().unwrap();
+            assert_eq!(q.jobs["pixiv_99_p3"].state, "skipped");
+            assert!(!q.active.contains_key("pixiv_99_p3"));
+            assert_eq!(q.jobs["pixiv_99_p0"].state, "done");
         }
         engine.pause().unwrap();
         drop(hold);

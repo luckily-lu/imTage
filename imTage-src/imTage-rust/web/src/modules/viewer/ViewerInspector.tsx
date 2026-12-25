@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, m } from 'motion/react'
 import {
   ArrowLeft,
@@ -130,7 +130,9 @@ export interface ViewerInspectorProps {
   open: boolean
   chromeVisible: boolean
   closing?: boolean
+  entryFlying?: boolean
   activePage: number
+  liveDimensions?: { w: number; h: number } | null
   onCloseViewer: () => void
   onToggleFullscreen: () => void
   onSelectWorkPage?: (pageIndex: number) => void
@@ -157,7 +159,9 @@ export function ViewerInspector({
   open,
   chromeVisible,
   closing = false,
+  entryFlying = false,
   activePage,
+  liveDimensions,
   onCloseViewer,
   onToggleFullscreen,
   onSelectWorkPage,
@@ -171,8 +175,39 @@ export function ViewerInspector({
   const winDrag = useWindowControlsCapsuleDrag()
   const { maximized, fullscreen } = useWindowState()
 
+  const headerRef = useRef<HTMLElement>(null)
   const [loadedDetail, setDetailPhoto] = useState<LocalPhoto | null>(item.localPhoto || null)
-  const detailPhoto = loadedDetail?.id === item.id ? loadedDetail : item.localPhoto
+  const loadedDetailRef = useRef<LocalPhoto | null>(loadedDetail)
+  loadedDetailRef.current = loadedDetail
+
+  // Always keep detailPhoto synced with the newest item.localPhoto.version (L-02)
+  // while preserving hydrated tagRecords/categoryOrder until re-fetch settles.
+  const detailPhoto = useMemo<LocalPhoto | undefined>(() => {
+    const live = item.localPhoto
+    const loaded = loadedDetail?.id === item.id ? loadedDetail : null
+    if (!loaded) return live
+    if (!live) return loaded
+    if (live.version > loaded.version) {
+      return {
+        ...loaded,
+        ...live,
+        tagRecords: live.tagRecords ?? loaded.tagRecords,
+        categoryOrder: live.categoryOrder ?? loaded.categoryOrder,
+      }
+    }
+    if (loaded.version > live.version) {
+      return loaded
+    }
+    return {
+      ...live,
+      ...loaded,
+      favorite: live.favorite,
+      trashed: live.trashed,
+      tagRecords: loaded.tagRecords ?? live.tagRecords,
+      categoryOrder: loaded.categoryOrder ?? live.categoryOrder,
+    }
+  }, [loadedDetail, item.id, item.localPhoto])
+
   const editGeneration = useRef(0)
   const [hydratedPhotoId, setHydratedPhotoId] = useState<string>(() =>
     item.mode === 'local' && item.localPhoto?.tagRecords ? item.id : ''
@@ -285,33 +320,77 @@ export function ViewerInspector({
     setSavingTag(false)
   }, [item.key, item.trashed])
 
+  // Release focus inside the top-right bar whenever HUD hides so tooltips never linger
+  useEffect(() => {
+    if (!chromeVisible) {
+      const activeEl = document.activeElement
+      if (activeEl instanceof HTMLElement && headerRef.current?.contains(activeEl)) {
+        activeEl.blur()
+      }
+    }
+  }, [chromeVisible])
+
+  const localVersion = item.mode === 'local' ? item.localPhoto?.version : undefined
+
   useEffect(() => {
     if (item.mode !== 'local') {
       setDetailPhoto(null)
       setHydratedPhotoId('')
       return
     }
+    // L-18-1: Defer cold first-open detail fetch & tag hydration past entry FLIP frames
+    if (entryFlying) return
+    const existing = loadedDetailRef.current
+    // Skip redundant network round-trip if we already hold hydrated details for this exact version
+    if (
+      existing &&
+      existing.id === item.id &&
+      localVersion !== undefined &&
+      existing.version >= localVersion &&
+      existing.tagRecords
+    ) {
+      setHydratedPhotoId(item.id)
+      return
+    }
     const ac = new AbortController()
     if (item.localPhoto?.tagRecords) {
-      setDetailPhoto(item.localPhoto)
+      setDetailPhoto((prev) =>
+        prev && prev.id === item.id && prev.version > (item.localPhoto?.version ?? 0)
+          ? prev
+          : item.localPhoto || null
+      )
       setHydratedPhotoId(item.id)
     }
     fetchLocalPhotoDetail(item.id, ac.signal)
       .then((full) => {
         if (!ac.signal.aborted) {
-          setDetailPhoto(full)
-          setHydratedPhotoId(item.id)
+          startTransition(() => {
+            setDetailPhoto((prev) =>
+              prev && prev.id === full.id && prev.version > full.version ? prev : full
+            )
+            setHydratedPhotoId(item.id)
+          })
           onLocalPhotoUpdated(full)
         }
       })
       .catch(() => {
         if (!ac.signal.aborted) {
-          setDetailPhoto(item.localPhoto || null)
+          setDetailPhoto((prev) => {
+            if (prev && prev.id === item.id && item.localPhoto && item.localPhoto.version > prev.version) {
+              return {
+                ...prev,
+                ...item.localPhoto,
+                tagRecords: item.localPhoto.tagRecords ?? prev.tagRecords,
+                categoryOrder: item.localPhoto.categoryOrder ?? prev.categoryOrder,
+              }
+            }
+            return prev?.id === item.id ? prev : item.localPhoto || null
+          })
           setHydratedPhotoId(item.id)
         }
       })
     return () => ac.abort()
-  }, [item.key, item.id, item.mode, item.trashed])
+  }, [item.key, item.id, item.mode, item.trashed, localVersion, entryFlying])
 
   const effectiveOnline = onlineDetail || item.onlineWork
   const tags = useMemo<InspectorTag[]>(() => {
@@ -421,8 +500,8 @@ export function ViewerInspector({
   const onlineArtistId = getWorkArtistId(effectiveOnline)
   const totalPages = Math.max(workPages.length, item.pageCount || 1)
   const activePageEntry = workPages[activePage]
-  const displayW = activePageEntry?.width || item.width
-  const displayH = activePageEntry?.height || item.height
+  const displayW = liveDimensions?.w || activePageEntry?.width || item.width
+  const displayH = liveDimensions?.h || activePageEntry?.height || item.height
 
   const metaBrief = [
     displayW > 0 && displayH > 0 ? `${displayW} × ${displayH}` : '',
@@ -444,13 +523,14 @@ export function ViewerInspector({
           : undefined
 
   return (
-    <div className="pointer-events-none fixed top-4 right-4 bottom-4 z-30 flex w-[312px] flex-col items-end">
-      {/* 1. Aligned Top-Right Legacy Bar (312px wide × 38px tall) */}
+    <div className="pointer-events-none fixed top-[8px] right-[14px] bottom-4 z-30 flex w-[312px] flex-col items-end">
+      {/* 1. Aligned Top-Right Bar (312px × 34px at y=8px, right=14px — exact pixel match with Gallery TopBar - □ ×) */}
       <header
+        ref={headerRef}
         aria-label="看图器顶栏"
         className={cn(
-          'glass-viewer viewer-accent-surface relative flex h-[38px] w-full shrink-0 items-center rounded-[19px] px-[5px] ease-[cubic-bezier(0.22,1,0.36,1)]',
-          closing ? 'transition-all duration-75' : 'transition-all duration-200',
+          'glass-viewer viewer-accent-surface relative flex h-[34px] w-full shrink-0 items-center rounded-[17px] px-[3px] ease-[cubic-bezier(0.22,1,0.36,1)]',
+          closing ? 'transition-[transform,opacity] duration-75' : 'transition-[transform,opacity] duration-200',
           chromeVisible
             ? 'pointer-events-auto translate-y-0 opacity-100'
             : 'pointer-events-none -translate-y-2.5 opacity-0'
@@ -458,12 +538,12 @@ export function ViewerInspector({
       >
         {/* Left: Original Back/Close Viewer Button + Work/Page Counter with Portaled Frosted Tooltip */}
         <div className="relative flex min-w-0 shrink items-center gap-0.5">
-          <TooltipGlass tone="dark" side="bottom" content="返回相册" shortcut="Esc">
+          <TooltipGlass tone="dark" side="bottom" content={chromeVisible ? '返回相册' : ''} shortcut="Esc">
             <button
               type="button"
               aria-label="返回相册"
               onClick={onCloseViewer}
-              className="flex size-[28px] shrink-0 items-center justify-center rounded-full text-white/90 transition-all duration-150 hover:bg-white/[0.13] hover:text-white active:scale-[0.92]"
+              className="flex size-[26px] shrink-0 items-center justify-center rounded-full text-white/90 transition-all duration-150 hover:bg-white/[0.13] hover:text-white active:scale-[0.92]"
             >
               <ArrowLeft className="size-4" />
             </button>
@@ -474,12 +554,12 @@ export function ViewerInspector({
             side="bottom"
             align="start"
             delayDuration={200}
-            content={item.title}
+            content={chromeVisible ? item.title : ''}
           >
             <span
               tabIndex={0}
               data-viewer-counter="true"
-              className="cursor-default truncate rounded-full px-1.5 py-1 text-[12px] font-medium tabular-nums text-white/90 transition-colors hover:bg-white/[0.12] hover:text-white"
+              className="cursor-default truncate rounded-full px-1.5 py-0.5 text-[12px] font-medium tabular-nums text-white/90 transition-colors hover:bg-white/[0.12] hover:text-white"
             >
               {index + 1} / {Math.max(totalCount, index + 1)}
               {totalPages > 1 && (
@@ -504,14 +584,19 @@ export function ViewerInspector({
           )}
         </div>
 
-        {/* Right: Fullscreen + Divider + Window Controls */}
+        {/* Right: Fullscreen + Divider + Window Controls (concentric 26px buttons, 2px gap matching Gallery TopBar) */}
         <div className="flex shrink-0 items-center gap-0.5">
-          <TooltipGlass tone="dark" side="bottom" content={fullscreen ? '退出全屏' : '全屏'} shortcut="F11">
+          <TooltipGlass
+            tone="dark"
+            side="bottom"
+            content={chromeVisible ? (fullscreen ? '退出全屏' : '全屏') : ''}
+            shortcut="F11"
+          >
             <button
               type="button"
               aria-label={fullscreen ? '退出全屏' : '全屏'}
               onClick={onToggleFullscreen}
-              className="flex size-7 items-center justify-center rounded-full text-white/85 transition-all duration-150 hover:bg-white/[0.13] hover:text-white active:scale-[0.92]"
+              className="flex size-[26px] items-center justify-center rounded-full text-white/85 transition-all duration-150 hover:bg-white/[0.13] hover:text-white active:scale-[0.92]"
             >
               {fullscreen ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
             </button>
@@ -523,32 +608,32 @@ export function ViewerInspector({
               <div
                 role="group"
                 aria-label="窗口控制"
-                className="flex items-center gap-px"
+                className="flex items-center gap-[2px]"
                 {...winDrag}
               >
                 <button
                   type="button"
                   aria-label="最小化"
                   onClick={() => desktopWindow.minimize()}
-                  className="flex size-7 items-center justify-center rounded-full text-white/82 transition-all hover:bg-white/[0.13] hover:text-white active:scale-[0.92]"
+                  className="flex size-[26px] items-center justify-center rounded-full text-white/82 transition-all hover:bg-white/[0.13] hover:text-white active:scale-[0.92]"
                 >
-                  <Minus className="size-3.5" />
+                  <Minus className="size-[13px]" />
                 </button>
                 <button
                   type="button"
                   aria-label={maximized ? '还原' : '最大化'}
                   onClick={() => desktopWindow.toggleMaximize()}
-                  className="flex size-7 items-center justify-center rounded-full text-white/82 transition-all hover:bg-white/[0.13] hover:text-white active:scale-[0.92]"
+                  className="flex size-[26px] items-center justify-center rounded-full text-white/82 transition-all hover:bg-white/[0.13] hover:text-white active:scale-[0.92]"
                 >
-                  {maximized ? <Copy className="size-3" /> : <Square className="size-3" />}
+                  {maximized ? <Copy className="size-[12px]" /> : <Square className="size-[11.5px]" />}
                 </button>
                 <button
                   type="button"
                   aria-label="关闭"
                   onClick={() => desktopWindow.close()}
-                  className="flex size-7 items-center justify-center rounded-full text-white/82 transition-all hover:bg-rose-500/80 hover:text-white active:scale-[0.92]"
+                  className="flex size-[26px] items-center justify-center rounded-full text-white/82 transition-all hover:bg-rose-500/80 hover:text-white active:scale-[0.92]"
                 >
-                  <X className="size-3.5" />
+                  <X className="size-[13.5px]" />
                 </button>
               </div>
             </>
@@ -556,14 +641,14 @@ export function ViewerInspector({
         </div>
       </header>
 
-      {/* 2. Floating Right Tag Sheet (pure GPU transform when HUD hides — zero margin-top layout reflow!) */}
+      {/* 2. Floating Right Tag Sheet: bottom stays flush to bottom edge while top expands smoothly when HUD hides (L-09/O-12a) */}
       <AnimatePresence>
         {open && (
           <m.aside
             key="viewer-inspector"
             aria-label="照片标签与信息"
-            initial={{ opacity: 0, x: 18, y: chromeVisible ? 0 : -46, scale: 0.985 }}
-            animate={{ opacity: 1, x: 0, y: chromeVisible ? 0 : -46, scale: 1 }}
+            initial={{ opacity: 0, x: 18, scale: 0.985 }}
+            animate={{ opacity: 1, x: 0, scale: 1 }}
             exit={{
               opacity: 0,
               x: 10,
@@ -571,8 +656,12 @@ export function ViewerInspector({
               transition: { duration: closing ? 0.08 : 0.16, ease: [0.22, 1, 0.36, 1] },
             }}
             transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            style={{ top: 46 }}
-            className="av-panel glass-viewer viewer-accent-surface pointer-events-auto absolute right-0 bottom-0 left-0 flex min-h-0 flex-col overflow-hidden rounded-[20px] will-change-transform"
+            style={{ top: chromeVisible ? 42 : 8 }}
+            className={cn(
+              'av-panel glass-viewer viewer-accent-surface pointer-events-auto absolute right-0 bottom-0 left-0 flex min-h-0 flex-col overflow-hidden rounded-[20px] will-change-transform',
+              document.documentElement.dataset.reduce !== 'true' &&
+                'transition-[top] duration-220 ease-[cubic-bezier(0.22,1,0.36,1)]'
+            )}
           >
             {/* Compact Legacy Top Search Pill (with right-aligned tag count + inline local add button) */}
             <div className="shrink-0 px-3 pt-2.5 pb-2">
@@ -776,12 +865,12 @@ export function ViewerInspector({
               className="im-scroll im-scroll-fade-y min-h-0 flex-1 overflow-y-auto px-3 py-2"
             >
               <div ref={tagContentRef} className="space-y-3.5 pb-2.5">
-                {!groupedTags.length && (item.mode === 'online' || hydratedPhotoId === item.id) && (
+                {!entryFlying && !groupedTags.length && (item.mode === 'online' || hydratedPhotoId === item.id) && (
                   <div className="py-10 text-center text-xs text-white/50">
                     {tagFilter ? '没有匹配的标签' : '暂无标签'}
                   </div>
                 )}
-                {groupedTags.map(([category, list]) => (
+                {!entryFlying && groupedTags.map(([category, list]) => (
                   <div key={category}>
                     <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold text-white/60">
                       <span>{category}</span>
@@ -825,6 +914,7 @@ export function ViewerInspector({
                   <span className="pointer-events-none absolute size-px" style={{ left: menu.x, top: menu.y }} />
                 </DropdownMenuGlassTrigger>
                 <DropdownMenuGlassContent
+                  tone="dark"
                   align="start"
                   aria-label="管理标签"
                   onEscapeKeyDown={(event) => event.stopPropagation()}
@@ -836,7 +926,7 @@ export function ViewerInspector({
                       ? handleToggleBookmarkLocalTag(menu.tag.local)
                       : void onlineTags.toggleBookmark(menu.tag)}
                   >
-                    <Bookmark className={cn('size-3.5', bookmarked && 'fill-amber-400 text-amber-600')} />
+                    <Bookmark className={cn('size-3.5', bookmarked && 'fill-amber-400 text-amber-300')} />
                     {bookmarked ? '取消收藏标签' : '收藏标签'}
                   </DropdownMenuGlassItem>
                   {menu.tag.local && !item.trashed && (

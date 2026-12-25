@@ -8,6 +8,60 @@ import {
 import type { LocalPhoto } from '@/lib/api/types'
 import { useAppStore } from '@/store/appStore'
 
+// Track whether an online save/favorite occurred while away from Local mode so
+// returning Online -> Local awaits the fresh list cleanly instead of flashing
+// the stale pre-switch wall and firing a chaotic cross-column prepend FLIP (O-08).
+let onlineSaveDirty = false
+
+export function markLocalDirtyFromOnline() {
+  onlineSaveDirty = true
+}
+
+export function notifyLocalTagsDirty() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('imtage-local-tags-dirty'))
+  }
+}
+
+// Bounded idle thumbnail pre-warmer so distant scrollbar jumps & deep scrolls
+// (L-15) hit Chromium's MemoryCache synchronously with zero blank grey frames.
+const MAX_WARM_THUMBS = 240
+const warmThumbCache = new Map<string, HTMLImageElement>()
+
+function prewarmLocalThumb(url: string): Promise<void> {
+  if (!url) return Promise.resolve()
+  const existing = warmThumbCache.get(url)
+  if (existing) {
+    warmThumbCache.delete(url)
+    warmThumbCache.set(url, existing)
+    return Promise.resolve()
+  }
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.decoding = 'async'
+    const finish = () => {
+      if (img.naturalWidth > 0) {
+        warmThumbCache.set(url, img)
+        while (warmThumbCache.size > MAX_WARM_THUMBS) {
+          const oldest = warmThumbCache.keys().next().value
+          if (oldest !== undefined) warmThumbCache.delete(oldest)
+          else break
+        }
+      }
+      resolve()
+    }
+    img.onload = () => {
+      if (typeof img.decode === 'function') {
+        img.decode().then(finish, finish)
+      } else {
+        finish()
+      }
+    }
+    img.onerror = () => resolve()
+    img.src = url
+  })
+}
+
 export function useLocalGallery(enabled: boolean) {
   const localPage = useAppStore((s) => s.localPage)
   const localSort = useAppStore((s) => s.localSort)
@@ -75,6 +129,7 @@ export function useLocalGallery(enabled: boolean) {
     fetchLocalPhotos(params, ac.signal)
       .then((res) => {
         if (ac.signal.aborted) return
+        onlineSaveDirty = false
         setItems(res.items)
         setItemsScopeKey(requestScopeKey)
         setSettledScopeKey(requestScopeKey)
@@ -86,6 +141,7 @@ export function useLocalGallery(enabled: boolean) {
       })
       .catch((err) => {
         if (ac.signal.aborted || err?.name === 'AbortError') return
+        onlineSaveDirty = false
         setError((err as Error).message || '读取图库失败')
         setItems([])
         setItemsScopeKey(requestScopeKey)
@@ -150,10 +206,46 @@ export function useLocalGallery(enabled: boolean) {
     }
   }, [])
 
+  // Idle background pre-warm for loaded local thumbnails (L-15): starts after
+  // first-screen paint settles and decodes 4 thumbnails per idle slice so deep
+  // jumps & scrollbar track clicks render decoded bitmaps immediately.
+  useEffect(() => {
+    if (!enabled || !isGridPage || items.length === 0) return
+    const urls = items
+      .slice(0, MAX_WARM_THUMBS)
+      .map((p) => p.src)
+      .filter((u) => Boolean(u) && !warmThumbCache.has(u))
+    if (urls.length === 0) return
+
+    let cancelled = false
+    let timer = 0
+    const run = async () => {
+      for (let i = 0; i < urls.length; i += 4) {
+        if (cancelled) return
+        await Promise.all(urls.slice(i, i + 4).map(prewarmLocalThumb))
+        if (cancelled) return
+        await new Promise<void>((resolve) => {
+          timer = window.setTimeout(resolve, 16)
+        })
+      }
+    }
+    timer = window.setTimeout(() => {
+      void run()
+    }, 120)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [enabled, isGridPage, items])
+
   const updateLocalPhotoInList = useCallback((updated: LocalPhoto) => {
     setItems((prev) =>
       prev.map((p) => p.id === updated.id && p.version <= updated.version ? { ...p, ...updated } : p)
     )
+    if (updated.tagRecords) {
+      notifyLocalTagsDirty()
+    }
   }, [])
 
   const toggleFavorite = useCallback(
@@ -207,6 +299,7 @@ export function useLocalGallery(enabled: boolean) {
           const idSet = new Set(res.succeeded.map((r) => r.id))
           setItems((prev) => prev.filter((p) => !idSet.has(p.id)))
           setTotalCount((c) => (c !== null ? Math.max(0, c - res.succeeded.length) : c))
+          notifyLocalTagsDirty()
           showToast(
             `已移入回收站${res.succeeded.length > 1 ? `（${res.succeeded.length} 张）` : ''}`,
             {
@@ -233,6 +326,7 @@ export function useLocalGallery(enabled: boolean) {
           const idSet = new Set(res.succeeded.map((r) => r.id))
           setItems((prev) => prev.filter((p) => !idSet.has(p.id)))
           setTotalCount((c) => (c !== null ? Math.max(0, c - res.succeeded.length) : c))
+          notifyLocalTagsDirty()
           showToast(
             `已恢复到原文件夹${res.succeeded.length > 1 ? `（${res.succeeded.length} 张）` : ''}`,
             {
@@ -252,11 +346,12 @@ export function useLocalGallery(enabled: boolean) {
   const systemRecyclePhoto = useCallback(
     async (photo: LocalPhoto) => {
       try {
-        const res = await applyLocalAction('system_recycle', [photo])
+        const res = await applyLocalAction('system_recycle', [photo], { confirmed: true })
         if (res.failed.length) showToast(res.failed[0])
         if (res.succeeded.length > 0) {
           setItems((prev) => prev.filter((p) => p.id !== photo.id))
           setTotalCount((c) => (c !== null ? Math.max(0, c - 1) : c))
+          notifyLocalTagsDirty()
           showToast(`已将「${photo.title}」移至 Windows 回收站`)
         }
       } catch (err) {
@@ -266,16 +361,17 @@ export function useLocalGallery(enabled: boolean) {
     [showToast]
   )
 
+  const reentryDirty = enabled && isGridPage && onlineSaveDirty
   const effectiveLoading =
-    loading || (enabled && isGridPage && settledScopeKey !== requestScopeKey)
+    loading || reentryDirty || (enabled && isGridPage && settledScopeKey !== requestScopeKey)
 
   return {
-    items,
-    itemsScopeKey: `local|${itemsScopeKey}`,
-    totalCount,
+    items: reentryDirty ? [] : items,
+    itemsScopeKey: `local|${reentryDirty ? requestScopeKey : itemsScopeKey}`,
+    totalCount: reentryDirty ? null : totalCount,
     loading: effectiveLoading,
     loadingMore,
-    hasMore,
+    hasMore: reentryDirty ? false : hasMore,
     error,
     loadMore,
     updateLocalPhotoInList,

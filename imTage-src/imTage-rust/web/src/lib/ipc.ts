@@ -35,5 +35,5 @@ export const desktopWindow = {
 }
 
 export function getAppVersion(): string {
-  return document.documentElement.dataset.appVersion || '2.1.0'
+  return document.documentElement.dataset.appVersion || '2.1.1'
 }

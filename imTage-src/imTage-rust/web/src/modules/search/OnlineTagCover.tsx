@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ImageOff, RotateCw } from 'lucide-react'
 import { onlineApi, onlineMediaUrl } from '@/lib/api/online'
 import type { OnlineTagItem, TagCover } from '@/lib/api/types'
@@ -16,6 +16,7 @@ interface Request {
 function createCoverQueue(site: string) {
   const requests = new Map<Element, Request>()
   const visible = new Set<Element>()
+  const resolved = new Map<string, TagCover | 'missing'>()
   let observer: IntersectionObserver | undefined
   let active: AbortController | undefined
 
@@ -38,7 +39,15 @@ function createCoverQueue(site: string) {
       const { covers, misses } = await onlineApi.tagCovers(items, site, ac.signal)
       if (!ac.signal.aborted) {
         for (const { tag, complete } of batch) {
-          complete(covers[tag.id] ?? (misses?.includes(tag.id) ? 'missing' : 'failed'))
+          const next: Result = Object.prototype.hasOwnProperty.call(covers, tag.id)
+            ? covers[tag.id]
+            : misses?.includes(tag.id)
+              ? 'missing'
+              : 'failed'
+          if (next !== 'failed') {
+            resolved.set(`${tag.site || ''}|${tag.id}`, next)
+          }
+          complete(next)
         }
       }
     } catch {
@@ -52,6 +61,9 @@ function createCoverQueue(site: string) {
   }
 
   return {
+    getCached(tagId: string, tagSite?: string) {
+      return resolved.get(`${tagSite || ''}|${tagId}`)
+    },
     observe(el: Element, request: Request) {
       observer ??= new IntersectionObserver((entries) => {
         for (const entry of entries) {
@@ -59,7 +71,7 @@ function createCoverQueue(site: string) {
           else visible.delete(entry.target)
         }
         void drain()
-      }, { rootMargin: '120px 0px' })
+      }, { rootMargin: '80px 0px' })
       requests.set(el, request)
       observer.observe(el)
       return () => {
@@ -84,48 +96,91 @@ export function useTagCoverQueue(site: string, scope: string) {
   return queue
 }
 
-export function OnlineTagCover({ tag, queue }: {
+export const OnlineTagCover = memo(function OnlineTagCover({
+  tag,
+  queue,
+  excluded,
+  compact,
+}: {
   tag: OnlineTagItem
   queue: ReturnType<typeof createCoverQueue>
+  excluded?: boolean
+  compact?: boolean
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  const [result, setResult] = useState<Result>()
+  const tagRef = useRef(tag)
+  tagRef.current = tag
+
+  const isExcluded = excluded ?? Boolean(tag.excluded)
+  const tagId = tag.id
+  const tagRaw = tag.raw
+  const tagName = tag.name
+  const tagSite = tag.site
+  const tagThumb = tag.thumb
+  const tagThumbFallback = tag.thumbFallback
+
+  const [result, setResult] = useState<Result | undefined>(() =>
+    queue.getCached(tagId, tagSite)
+  )
   const [attempt, setAttempt] = useState(0)
+  const hasResolvedThumb = Boolean(tagThumb || (typeof result === 'object' && result?.thumb))
+
+  // Stabilize dependencies on primitive tag keys (R16-5) so parent re-renders
+  // with cloned tag objects never reset cover state or re-query, and preserve
+  // already-loaded bitmaps when a tag is globally excluded in-place (O-04).
   useEffect(() => {
     const el = ref.current
-    if (!el || tag.excluded || tag.thumb) return
+    if (!el || tagThumb) return
+    if (attempt === 0) {
+      const cached = queue.getCached(tagId, tagSite)
+      if (cached) {
+        setResult(cached)
+        return
+      }
+    }
+    if (isExcluded) return
     let active = true
-    setResult(undefined)
-    const stop = queue.observe(el, { tag, complete: (next) => { if (active) setResult(next) } })
+    setResult((prev) => (attempt > 0 ? undefined : prev))
+    const stop = queue.observe(el, {
+      tag: tagRef.current,
+      complete: (next) => {
+        if (active) setResult(next)
+      },
+    })
     return () => {
       active = false
       stop()
     }
-  }, [tag, queue, attempt])
+  }, [tagId, tagRaw, tagName, tagSite, tagThumb, isExcluded, queue, attempt])
 
   const cover = typeof result === 'object' ? result : undefined
-  const thumb = tag.thumb || cover?.thumb
-  const fallback = tag.thumbFallback || cover?.fallback
+  const thumb = tagThumb || cover?.thumb
+  const fallback = tagThumbFallback || cover?.fallback
+
   return (
-    <div ref={ref} className="absolute inset-0 bg-slate-700">
-      {tag.excluded ? null : thumb ? (
+    <div ref={ref} style={{ contain: 'layout style paint' }} className="absolute inset-0 bg-slate-700">
+      {thumb ? (
         <RetryThumbnail
           src={onlineMediaUrl(thumb)}
           fallback={onlineMediaUrl(fallback)}
-          alt={`${tag.name}封面`}
+          alt={`${tagName}封面`}
           lazy
+          compact={compact}
           className="size-full object-cover transition-transform duration-300 group-hover:scale-105"
         />
-      ) : result === undefined ? (
-        <div className="size-full animate-pulse bg-white/10" />
+      ) : isExcluded && !hasResolvedThumb ? null : result === undefined ? (
+        <div className="size-full bg-gradient-to-br from-slate-700/95 via-slate-600/75 to-slate-800/95" />
       ) : result === 'failed' ? (
         <button
           type="button"
-          aria-label={`重试加载${tag.name}封面`}
+          aria-label={`重试加载${tagName}封面`}
           title="重试加载封面"
           onKeyDown={(event) => event.stopPropagation()}
-          onClick={(event) => { event.stopPropagation(); setAttempt((n) => n + 1) }}
-          className="absolute top-1.5 left-1.5 z-10 rounded-lg bg-black/40 p-1.5 text-white/80 hover:bg-black/65"
+          onClick={(event) => {
+            event.stopPropagation()
+            setAttempt((n) => n + 1)
+          }}
+          className="absolute top-1.5 left-1.5 z-10 rounded-lg bg-black/45 p-1.5 text-white/85 hover:bg-black/70"
         >
           <RotateCw className="size-3.5" />
         </button>
@@ -136,4 +191,4 @@ export function OnlineTagCover({ tag, queue }: {
       )}
     </div>
   )
-}
+})

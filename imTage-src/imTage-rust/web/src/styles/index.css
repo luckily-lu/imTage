@@ -205,46 +205,110 @@ html[data-reduce="true"] * {
 }
 
 /* ==========================================================================
-   Radix Presence GPU Entrance & Exit Keyframes (Modals, Dropdowns, Popovers)
+   Radix Presence Backdrop-Safe Entrance & Exit Keyframes (Modals, Popovers)
+   Note: Never animate opacity < 1 directly on WebView2 backdrop-filter shells,
+   which creates a temporary backdrop root and snaps Gaussian blur to 0px!
+   Instead interpolate --im-glass-alpha + backdrop-filter at opacity: 1 and
+   fade modal content children cleanly.
    ========================================================================== */
+
+@property --im-glass-alpha {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 1;
+}
+
+.im-radix-overlay {
+  --im-glass-alpha: 1;
+  background-color: rgb(2 6 23 / calc(0.28 * var(--im-glass-alpha)));
+  -webkit-backdrop-filter: blur(16px) saturate(75%);
+  backdrop-filter: blur(16px) saturate(75%);
+}
+
+.im-radix-modal {
+  --im-glass-alpha: 1;
+  background: linear-gradient(
+    180deg,
+    rgb(253 254 255 / calc(0.66 * var(--im-glass-alpha))) 0%,
+    rgb(245 247 251 / calc(0.58 * var(--im-glass-alpha))) 100%
+  );
+  border-color: rgb(15 23 42 / calc(0.10 * var(--im-glass-alpha)));
+  box-shadow:
+    0 24px 64px rgb(15 23 42 / calc(0.18 * var(--im-glass-alpha))),
+    0 6px 20px rgb(15 23 42 / calc(0.08 * var(--im-glass-alpha)));
+}
 
 @keyframes im-overlay-in {
   from {
-    opacity: 0;
+    --im-glass-alpha: 0;
+    -webkit-backdrop-filter: blur(0.01px) saturate(99%);
+    backdrop-filter: blur(0.01px) saturate(99%);
   }
   to {
-    opacity: 1;
+    --im-glass-alpha: 1;
+    -webkit-backdrop-filter: blur(16px) saturate(75%);
+    backdrop-filter: blur(16px) saturate(75%);
   }
 }
 
 @keyframes im-overlay-out {
   from {
-    opacity: 1;
+    --im-glass-alpha: 1;
+    -webkit-backdrop-filter: blur(16px) saturate(75%);
+    backdrop-filter: blur(16px) saturate(75%);
   }
   to {
-    opacity: 0;
+    --im-glass-alpha: 0;
+    -webkit-backdrop-filter: blur(0.01px) saturate(99%);
+    backdrop-filter: blur(0.01px) saturate(99%);
   }
 }
 
 @keyframes im-modal-in {
   from {
-    opacity: 0;
+    --im-glass-alpha: 0;
     scale: 0.968;
+    -webkit-backdrop-filter: blur(0.01px) saturate(101%);
+    backdrop-filter: blur(0.01px) saturate(101%);
   }
   to {
-    opacity: 1;
+    --im-glass-alpha: 1;
     scale: 1;
+    -webkit-backdrop-filter: blur(48px) saturate(110%);
+    backdrop-filter: blur(48px) saturate(110%);
   }
 }
 
 @keyframes im-modal-out {
   from {
-    opacity: 1;
+    --im-glass-alpha: 1;
     scale: 1;
+    -webkit-backdrop-filter: blur(48px) saturate(110%);
+    backdrop-filter: blur(48px) saturate(110%);
+  }
+  to {
+    --im-glass-alpha: 0;
+    scale: 0.978;
+    -webkit-backdrop-filter: blur(0.01px) saturate(101%);
+    backdrop-filter: blur(0.01px) saturate(101%);
+  }
+}
+
+@keyframes im-modal-content-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes im-modal-content-out {
+  from {
+    opacity: 1;
   }
   to {
     opacity: 0;
-    scale: 0.978;
   }
 }
 
@@ -286,10 +350,25 @@ html[data-reduce="true"] * {
   animation: im-modal-out 140ms cubic-bezier(0.4, 0, 1, 1) both;
 }
 
+.im-radix-modal[data-state="open"] > * {
+  animation: im-modal-content-in 175ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.im-radix-modal[data-state="closed"] > * {
+  animation: im-modal-content-out 120ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
 .im-radix-pop[data-state="open"] {
   animation: im-pop-in 145ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .im-radix-pop[data-state="closed"] {
   animation: im-pop-out 110ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+html[data-reduce="true"] .im-radix-overlay,
+html[data-reduce="true"] .im-radix-modal,
+html[data-reduce="true"] .im-radix-modal > *,
+html[data-reduce="true"] .im-radix-pop {
+  animation-duration: 0ms !important;
 }

@@ -11,11 +11,10 @@ import {
 } from 'lucide-react'
 import { ModalGlassContent, ModalGlassRoot, ModalGlassTitle } from '@/components/glass'
 import { adminApi } from '@/lib/api/admin'
-import { onlineApi } from '@/lib/api/online'
+import { isBusyDownloadState, onlineApi, type OnlineDownloadTask } from '@/lib/api/online'
 import type {
   AdminStatus,
   AdminTasksResponse,
-  DownloadTask,
   OnlineConfig,
   TaggingStatus,
 } from '@/lib/api/types'
@@ -77,9 +76,11 @@ const ALL_TABS = NAV_GROUPS.flatMap((g) => g.items)
 
 export function SettingsModal({
   onlineCfg,
+  onlineStarted = false,
   onOnlineCfgChange,
 }: {
   onlineCfg: OnlineConfig
+  onlineStarted?: boolean
   onOnlineCfgChange: (cfg: OnlineConfig) => void
 }) {
   const settings = useAppStore((s) => s.settings)
@@ -91,7 +92,7 @@ export function SettingsModal({
   const [status, setStatus] = useState<AdminStatus | null>(null)
   const [tasks, setTasks] = useState<AdminTasksResponse | null>(null)
   const [tagging, setTagging] = useState<TaggingStatus | null>(null)
-  const [downloads, setDownloads] = useState<DownloadTask[]>([])
+  const [downloads, setDownloads] = useState<OnlineDownloadTask[]>([])
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const lastOnlineCfgJsonRef = useRef('')
@@ -125,7 +126,9 @@ export function SettingsModal({
       adminApi.getTasks().catch(() => null),
       adminApi.getTagging().catch(() => null),
       onlineApi.getConfig().catch(() => null),
-      onlineApi.listDownloads().catch(() => ({ tasks: [] as DownloadTask[] })),
+      onlineStarted
+        ? onlineApi.listDownloads().catch(() => ({ tasks: [] as OnlineDownloadTask[] }))
+        : Promise.resolve({ tasks: [] as OnlineDownloadTask[] }),
     ])
     if (st) setStatus(st)
     if (tk) setTasks(tk)
@@ -138,7 +141,7 @@ export function SettingsModal({
       }
     }
     if (dl?.tasks) setDownloads(dl.tasks)
-  }, [onOnlineCfgChange])
+  }, [onlineStarted, onOnlineCfgChange])
 
   // Initial load + adaptive polling while modal is open
   useEffect(() => {
@@ -169,7 +172,7 @@ export function SettingsModal({
   const currentMeta = ALL_TABS.find((t) => t.id === activeTab) || ALL_TABS[0]
   const libActive = Boolean(status?.activeScans)
   const tagActive = ['loading_model', 'running', 'stopping'].includes(tagging?.state || '')
-  const dlActive = downloads.some((d) => d.state === 'running' || d.state === 'queued')
+  const dlActive = downloads.some((d) => isBusyDownloadState(d.state))
 
   return (
     <ModalGlassRoot open={settings.open} onOpenChange={(open) => !open && closeSettings()}>

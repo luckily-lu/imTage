@@ -298,6 +298,7 @@ pub fn public(s: &Settings) -> Result<Value> {
     v["pixivUser"] = json!(field(&a, "userName"));
     v["pixivUserId"] = json!(field(&a, "userId"));
     v["danbooru"] = json!(!field(&a, "key").is_empty());
+    v["danbooruUser"] = json!(field(&a, "login"));
     v["oauth"] = json!(!field(&a, "clientId").is_empty());
     v["proxySet"] = json!(!field(&a, "proxy").is_empty());
     Ok(v)

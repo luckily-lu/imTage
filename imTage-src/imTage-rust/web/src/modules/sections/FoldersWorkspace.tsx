@@ -4,6 +4,19 @@ import { fetchLocalFolders, previewUrl } from '@/lib/api/local'
 import type { FolderItem } from '@/lib/api/types'
 import { fmtNum, fmtPath } from '@/lib/utils'
 
+const MAX_FOLDER_CACHE_ENTRIES = 16
+const localFoldersCache = new Map<string, FolderItem[]>()
+
+function putFoldersCache(key: string, items: FolderItem[]) {
+  localFoldersCache.delete(key)
+  localFoldersCache.set(key, items)
+  while (localFoldersCache.size > MAX_FOLDER_CACHE_ENTRIES) {
+    const oldest = localFoldersCache.keys().next().value
+    if (oldest !== undefined) localFoldersCache.delete(oldest)
+    else break
+  }
+}
+
 export interface FoldersWorkspaceProps {
   query: string
   refreshTick: number
@@ -17,24 +30,37 @@ export function FoldersWorkspace({
   onOpenFolder,
   onOpenSettingsImport,
 }: FoldersWorkspaceProps) {
-  const [items, setItems] = useState<FolderItem[]>([])
-  const [loading, setLoading] = useState(true)
+  const cacheKey = query.trim()
+  const [items, setItems] = useState<FolderItem[]>(
+    () => localFoldersCache.get(cacheKey) ?? []
+  )
+  const [loading, setLoading] = useState(() => !localFoldersCache.has(cacheKey))
 
   useEffect(() => {
     const ac = new AbortController()
-    setLoading(true)
-    fetchLocalFolders({ q: query.trim() || undefined }, ac.signal)
+    const cached = localFoldersCache.get(cacheKey)
+    if (cached) {
+      setItems(cached)
+      setLoading(false)
+    } else {
+      setLoading(true)
+    }
+    fetchLocalFolders({ q: cacheKey || undefined }, ac.signal)
       .then((res) => {
-        if (!ac.signal.aborted) setItems(res.items || [])
+        if (!ac.signal.aborted) {
+          const next = res.items || []
+          putFoldersCache(cacheKey, next)
+          setItems(next)
+        }
       })
       .catch(() => {
-        if (!ac.signal.aborted) setItems([])
+        if (!ac.signal.aborted && !cached) setItems([])
       })
       .finally(() => {
         if (!ac.signal.aborted) setLoading(false)
       })
     return () => ac.abort()
-  }, [query, refreshTick])
+  }, [cacheKey, refreshTick])
 
   return (
     <div className="mx-auto max-w-[1440px] px-4 pt-[64px] pb-[82px]">

@@ -4,6 +4,30 @@ import { ButtonGlass } from '@/components/glass'
 import { applyBookmarkTag, fetchLocalTags, previewUrl, thumbUrl } from '@/lib/api/local'
 import type { TagCatalog, TagCatalogItem, TagCategoryNode, TagChip } from '@/lib/api/types'
 import { cn, fmtNum } from '@/lib/utils'
+import { notifyLocalTagsDirty } from '@/modules/gallery/useLocalGallery'
+
+const MAX_TAG_CACHE_ENTRIES = 24
+const localTagsCache = new Map<string, TagCatalog>()
+
+function putLocalTagsCache(key: string, value: TagCatalog) {
+  localTagsCache.delete(key)
+  localTagsCache.set(key, value)
+  while (localTagsCache.size > MAX_TAG_CACHE_ENTRIES) {
+    const oldest = localTagsCache.keys().next().value
+    if (oldest !== undefined) localTagsCache.delete(oldest)
+    else break
+  }
+}
+
+function buildTagCacheKey(
+  query: string,
+  scopeFolder: string,
+  savedOnly: boolean,
+  categoryPath: string[],
+  sort: 'count' | 'name'
+) {
+  return `${query.trim()}|${scopeFolder}|${savedOnly ? '1' : '0'}|${categoryPath.join('/')}|${sort}`
+}
 
 export interface LocalTagsWorkspaceProps {
   query: string
@@ -24,18 +48,36 @@ export function LocalTagsWorkspace({
   onToggleTag,
   onNotify,
 }: LocalTagsWorkspaceProps) {
-  const [catalog, setCatalog] = useState<TagCatalog | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [loadingMore, setLoadingMore] = useState(false)
   const [savedOnly, setSavedOnly] = useState(false)
   const [sort, setSort] = useState<'count' | 'name'>('count')
   const [categoryPath, setCategoryPath] = useState<string[]>([])
   const [reloadNonce, setReloadNonce] = useState(0)
+  const cacheKey = buildTagCacheKey(query, scopeFolder, savedOnly, categoryPath, sort)
+  const [catalog, setCatalog] = useState<TagCatalog | null>(
+    () => localTagsCache.get(cacheKey) ?? null
+  )
+  const [loading, setLoading] = useState(() => !localTagsCache.has(cacheKey))
+  const [loadingMore, setLoadingMore] = useState(false)
   const sentinelRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    const onDirty = () => {
+      localTagsCache.clear()
+      setReloadNonce((n) => n + 1)
+    }
+    window.addEventListener('imtage-local-tags-dirty', onDirty)
+    return () => window.removeEventListener('imtage-local-tags-dirty', onDirty)
+  }, [])
+
+  useEffect(() => {
     const ac = new AbortController()
-    setLoading(true)
+    const cached = localTagsCache.get(cacheKey)
+    if (cached) {
+      setCatalog(cached)
+      setLoading(false)
+    } else {
+      setLoading(true)
+    }
     fetchLocalTags(
       {
         q: query.trim() || undefined,
@@ -50,16 +92,19 @@ export function LocalTagsWorkspace({
       ac.signal
     )
       .then((res) => {
-        if (!ac.signal.aborted) setCatalog(res)
+        if (!ac.signal.aborted) {
+          putLocalTagsCache(cacheKey, res)
+          setCatalog(res)
+        }
       })
       .catch(() => {
-        if (!ac.signal.aborted) setCatalog(null)
+        if (!ac.signal.aborted && !cached) setCatalog(null)
       })
       .finally(() => {
         if (!ac.signal.aborted) setLoading(false)
       })
     return () => ac.abort()
-  }, [query, scopeFolder, savedOnly, categoryPath, sort, refreshTick, reloadNonce])
+  }, [cacheKey, query, scopeFolder, savedOnly, categoryPath, sort, refreshTick, reloadNonce])
 
   const loadMore = async () => {
     if (!catalog || !catalog.hasMore || loadingMore) return
@@ -76,14 +121,19 @@ export function LocalTagsWorkspace({
         offset: catalog.items.length,
       })
       setCatalog((prev) => {
-        if (!prev) return next
+        if (!prev) {
+          putLocalTagsCache(cacheKey, next)
+          return next
+        }
         const seen = new Set(prev.items.map((x) => x.id))
         const added = (next.items || []).filter((x) => !seen.has(x.id))
-        return {
+        const merged = {
           ...prev,
           items: [...prev.items, ...added],
           hasMore: next.hasMore && added.length > 0,
         }
+        putLocalTagsCache(cacheKey, merged)
+        return merged
       })
     } finally {
       setLoadingMore(false)
@@ -96,7 +146,7 @@ export function LocalTagsWorkspace({
   const handleBookmark = async (item: TagCatalogItem) => {
     try {
       await applyBookmarkTag(item)
-      setReloadNonce((n) => n + 1)
+      notifyLocalTagsDirty()
       onNotify(item.bookmarked ? `已取消收藏标签「${item.name}」` : `已收藏标签「${item.name}」`)
     } catch (err) {
       onNotify((err as Error).message || '操作失败')
@@ -287,8 +337,13 @@ export function LocalTagsWorkspace({
                         onToggleTag(chip, 'include')
                       }
                     }}
+                    style={{
+                      contain: 'layout style paint',
+                      contentVisibility: 'auto',
+                      containIntrinsicSize: 'auto 118px',
+                    }}
                     className={cn(
-                      'group relative h-[118px] cursor-pointer overflow-hidden rounded-xl border shadow-xs transition-all duration-150',
+                      'group relative h-[118px] cursor-pointer overflow-hidden rounded-xl border shadow-xs transition-colors duration-150',
                       isInc
                         ? 'border-slate-900/75 ring-1 ring-slate-900/35'
                         : isExc
@@ -319,10 +374,10 @@ export function LocalTagsWorkspace({
                           void handleBookmark(item)
                         }}
                         className={cn(
-                          'flex size-6 items-center justify-center rounded-lg border border-white/15 bg-black/45 backdrop-blur-md transition-opacity',
+                          'flex size-6 items-center justify-center rounded-lg border border-white/15 bg-black/58 transition-opacity',
                           item.bookmarked
                             ? 'text-amber-300 opacity-100'
-                            : 'text-white/75 opacity-0 group-hover:opacity-100 hover:text-amber-300'
+                            : 'text-white/80 opacity-0 group-hover:opacity-100 hover:bg-black/78 hover:text-amber-300'
                         )}
                       >
                         <Bookmark className={cn('size-3', item.bookmarked && 'fill-current')} />
@@ -335,10 +390,10 @@ export function LocalTagsWorkspace({
                           onToggleTag(chip, 'include')
                         }}
                         className={cn(
-                          'flex size-6 items-center justify-center rounded-lg border backdrop-blur-md transition-opacity',
+                          'flex size-6 items-center justify-center rounded-lg border transition-opacity',
                           isInc
                             ? 'border-white/60 bg-white text-[#121214] opacity-100'
-                            : 'border-white/15 bg-black/45 text-white/80 opacity-0 group-hover:opacity-100 hover:bg-black/75'
+                            : 'border-white/15 bg-black/58 text-white/85 opacity-0 group-hover:opacity-100 hover:bg-black/80'
                         )}
                       >
                         {isInc ? <Check className="size-3 stroke-[2.8]" /> : <Plus className="size-3" />}
@@ -351,10 +406,10 @@ export function LocalTagsWorkspace({
                           onToggleTag(chip, 'exclude')
                         }}
                         className={cn(
-                          'flex size-6 items-center justify-center rounded-lg border backdrop-blur-md transition-opacity',
+                          'flex size-6 items-center justify-center rounded-lg border transition-opacity',
                           isExc
                             ? 'border-rose-300 bg-rose-500 text-white opacity-100'
-                            : 'border-white/15 bg-black/45 text-white/80 opacity-0 group-hover:opacity-100 hover:bg-rose-500/80'
+                            : 'border-white/15 bg-black/58 text-white/85 opacity-0 group-hover:opacity-100 hover:bg-rose-500/85'
                         )}
                       >
                         <Minus className="size-3" />

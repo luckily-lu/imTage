@@ -260,6 +260,8 @@ pub fn dispatch(
                     }
                     return Ok((Some(config::public(&s)?), data));
                 }
+            } else if path == "downloads/list" {
+                return Ok((Some(json!({"ok": true, "tasks": []})), data));
             } else {
                 ensure!(path == "session/start", "请先进入在线模式");
                 let _ = ensure_started(client.clone(), true, Some(&data))?;

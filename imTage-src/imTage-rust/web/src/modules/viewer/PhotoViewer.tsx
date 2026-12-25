@@ -26,7 +26,7 @@ import { ViewerFilmstrip } from './ViewerFilmstrip'
 import type { OnlineTagActions } from '@/modules/search/useOnlineTags'
 import { ViewerInspector, type WorkPageEntry } from './ViewerInspector'
 import { ViewerSpine, type ZoomPreset } from './ViewerSpine'
-import { ViewerStage } from './ViewerStage'
+import { ViewerStage, type EntryFlipLock } from './ViewerStage'
 
 export interface PhotoViewerProps {
   onlineTags: OnlineTagActions
@@ -75,6 +75,43 @@ function resolveInitialSeed(item: ViewerItem | null, initialPage?: number): {
   return { seedWork: null, seedPages: [], startPage: 0 }
 }
 
+const softAuraCache = new Map<string, string>()
+
+function softenAuraDataUrl(auraDataUrl: string): Promise<string> {
+  if (!auraDataUrl) return Promise.resolve('')
+  const hit = softAuraCache.get(auraDataUrl)
+  if (hit) return Promise.resolve(hit)
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = () => {
+      try {
+        const c = document.createElement('canvas')
+        c.width = 6
+        c.height = 6
+        const ctx = c.getContext('2d', { willReadFrequently: true })
+        if (!ctx) {
+          resolve(auraDataUrl)
+          return
+        }
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(img, 0, 0, 6, 6)
+        const soft = c.toDataURL('image/png')
+        if (softAuraCache.size >= 48) {
+          const oldest = softAuraCache.keys().next().value
+          if (oldest) softAuraCache.delete(oldest)
+        }
+        softAuraCache.set(auraDataUrl, soft)
+        resolve(soft)
+      } catch {
+        resolve(auraDataUrl)
+      }
+    }
+    img.onerror = () => resolve(auraDataUrl)
+    img.src = auraDataUrl
+  })
+}
+
 export function PhotoViewer(props: PhotoViewerProps) {
   const session = useAppStore((s) => s.viewer)
   const sessionEpochRef = useRef(0)
@@ -100,8 +137,10 @@ function PhotoViewerActive({
   onScrollWallToKey,
 }: PhotoViewerProps) {
   const session = useAppStore((s) => s.viewer)
+  const storeViewerClosing = useAppStore((s) => s.viewerClosing)
   const setViewerIndex = useAppStore((s) => s.setViewerIndex)
   const setViewerClosing = useAppStore((s) => s.setViewerClosing)
+  const fadeCloseViewer = useAppStore((s) => s.fadeCloseViewer)
   const closeViewerStore = useAppStore((s) => s.closeViewer)
   const inspectorOpen = useAppStore((s) => s.viewerInspectorOpen)
   const setInspectorOpen = useAppStore((s) => s.setViewerInspectorOpen)
@@ -115,6 +154,7 @@ function PhotoViewerActive({
 
   const [closing, setClosing] = useState(false)
   const [flipTransition, setFlipTransition] = useState<ViewerFlipTransition | null>(null)
+  const [entryFlipLock, setEntryFlipLock] = useState<EntryFlipLock | null>(null)
   const [contentVisible, setContentVisible] = useState(false)
   const [slideDir, setSlideDir] = useState(0)
   const [chromeVisible, setChromeVisible] = useState(true)
@@ -127,6 +167,7 @@ function PhotoViewerActive({
   const [zoomPreset, setZoomPreset] = useState<ZoomPreset | 'custom'>('fit')
   const [smoothZoom, setSmoothZoom] = useState(false)
   const [pan, setPan] = useState({ x: 0, y: 0 })
+  const [liveMediaDims, setLiveMediaDims] = useState<{ pageKey: string; w: number; h: number } | null>(null)
   const [palette, setPalette] = useState<{ accent: string; auraDataUrl: string }>({
     accent: '#b4b8c5',
     auraDataUrl: '',
@@ -150,6 +191,7 @@ function PhotoViewerActive({
   const pendingTriggerRef = useRef<HTMLElement | null>(null)
   const enterFromRightRef = useRef(false)
   const pendingInitialPageRef = useRef<number | null>(null)
+  const closePendingRef = useRef(false)
 
   const restoreHiddenTrigger = useCallback(() => {
     pendingTriggerRef.current = null
@@ -181,13 +223,16 @@ function PhotoViewerActive({
   useLayoutEffect(() => {
     if (!session || !currentItem) {
       setFlipTransition(null)
+      setEntryFlipLock(null)
       setContentVisible(false)
       setClosing(false)
+      closePendingRef.current = false
       enterFromRightRef.current = false
       restoreHiddenTrigger()
       return
     }
     setClosing(false)
+    closePendingRef.current = false
     setSlideDir(0)
     enterFromRightRef.current = false
 
@@ -210,6 +255,7 @@ function PhotoViewerActive({
     if (prefs.reduceMotion) {
       setContentVisible(true)
       setFlipTransition(null)
+      setEntryFlipLock(null)
       return
     }
 
@@ -231,7 +277,21 @@ function PhotoViewerActive({
     if (!triggerEl || !cardGeom) {
       setContentVisible(true)
       setFlipTransition(null)
+      setEntryFlipLock(null)
       return
+    }
+
+    // O-06: Ensure entry FLIP target aspect matches the actual card thumbnail pixels (preventing stretched FLIP / `+` cross)
+    const cardImg = cardGeom.imgEl
+    if (cardImg && cardImg.complete && cardImg.naturalWidth > 1 && cardImg.naturalHeight > 1) {
+      const imgAspect = cardImg.naturalWidth / cardImg.naturalHeight
+      const metaAspect = Math.max(1, flipW) / Math.max(1, flipH)
+      if (Math.abs(imgAspect / metaAspect - 1) > 0.04) {
+        const area = Math.max(1, flipW * flipH)
+        const scale = Math.max(1, Math.sqrt(area / Math.max(1, cardImg.naturalWidth * cardImg.naturalHeight)))
+        flipW = Math.max(1, Math.round(cardImg.naturalWidth * scale))
+        flipH = Math.max(1, Math.round(cardImg.naturalHeight * scale))
+      }
     }
 
     restoreHiddenTrigger()
@@ -248,6 +308,11 @@ function PhotoViewerActive({
     })
 
     setContentVisible(false)
+    setEntryFlipLock({
+      itemW: flipW,
+      itemH: flipH,
+      aspect: Math.max(1, flipW) / Math.max(1, flipH),
+    })
     setFlipTransition({
       variant: 'entry',
       itemKey: currentItem.key,
@@ -299,6 +364,7 @@ function PhotoViewerActive({
     if (moved || changedLayout) {
       restoreHiddenTrigger()
       setContentVisible(true)
+      setEntryFlipLock(null)
       setFlipTransition(null)
     }
   }, [flipTransition, currentItem?.key, activePage, session?.initialPage,
@@ -406,22 +472,56 @@ function PhotoViewerActive({
   const dispWidth = activePageEntry?.width || currentItem?.width || 1
   const dispHeight = activePageEntry?.height || currentItem?.height || 1
 
-  // The entry layout effect can schedule a second render on mount. Defer
-  // sampling so the stale first effect never starts a readback during flight.
-  const isEntryFlying = flipTransition?.variant === 'entry'
+  // Publish stage-center & filmstrip CSS vars for ToastBanner alignment (L-10 / O-12b)
+  const effectiveInspectorForVars = inspectorOpen && !playing
+  const effectiveFilmstripForVars = filmstripOpen && !playing
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    const updateVars = () => {
+      const vw = window.innerWidth || 1160
+      // Desktop stage spans [74 .. vw - 346] when inspector open -> center shifts by -(346 - 74)/2 = -272px/2
+      const inspectorShift = effectiveInspectorForVars && vw > 520 ? 272 : 0
+      root.style.setProperty('--im-viewer-inspector-w', `${inspectorShift}px`)
+      root.style.setProperty('--im-viewer-filmstrip-open', effectiveFilmstripForVars ? '1' : '0')
+    }
+    updateVars()
+    window.addEventListener('resize', updateVars)
+    return () => window.removeEventListener('resize', updateVars)
+  }, [effectiveInspectorForVars, effectiveFilmstripForVars])
+
   useEffect(() => {
-    if (!currentItem || isEntryFlying || closing) return
+    return () => {
+      const root = document.documentElement
+      root.style.setProperty('--im-viewer-inspector-w', '0px')
+      root.style.setProperty('--im-viewer-filmstrip-open', '0')
+    }
+  }, [])
+
+  // Defer ambient aura extraction past entry FLIP + handoff and pre-soften to 6×6 PNG
+  // (eliminating the ~42ms first-time Skia full-viewport CSS blur shader compile in A03, L-18-1).
+  // Include synchronous isPendingEntryFlip on Render 1 before useLayoutEffect runs so neither
+  // ViewerStage nor ViewerInspector fires a phantom Commit-1 fetch that Commit 2 immediately aborts (NEW-R2-01).
+  const isEntryFlying = flipTransition?.variant === 'entry'
+  const effectiveClosing = closing || storeViewerClosing
+  const isPendingEntryFlip = Boolean(
+    session && !prefs.reduceMotion && !contentVisible && !effectiveClosing && !flipTransition
+  )
+  const entryFlying = isEntryFlying || isPendingEntryFlip
+  useEffect(() => {
+    if (!currentItem || entryFlying || effectiveClosing) return
     let cancelled = false
-    const frame = requestAnimationFrame(() => {
-      deriveViewerPalette(dispThumb || dispPreview).then((res) => {
-        if (!cancelled && res) setPalette(res)
+    const timer = window.setTimeout(() => {
+      deriveViewerPalette(dispThumb || dispPreview).then(async (res) => {
+        if (cancelled || !res) return
+        const softAura = await softenAuraDataUrl(res.auraDataUrl)
+        if (!cancelled) setPalette({ accent: res.accent, auraDataUrl: softAura })
       })
-    })
+    }, 150)
     return () => {
       cancelled = true
-      cancelAnimationFrame(frame)
+      window.clearTimeout(timer)
     }
-  }, [currentItem?.key, dispThumb, dispPreview, isEntryFlying, closing])
+  }, [currentItem?.key, dispThumb, dispPreview, entryFlying, effectiveClosing])
 
   const wakePlayChrome = useCallback(() => {
     if (!playing || playPaused) return
@@ -547,7 +647,7 @@ function PhotoViewerActive({
 
   // Zero-blank-frame Exit FLIP animation back to the current card in the waterfall wall
   const requestClose = useCallback(() => {
-    if (!session || !currentItem || closing) return
+    if (!session || !currentItem || closing || storeViewerClosing || closePendingRef.current) return
     setPlaying(false)
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {})
@@ -573,23 +673,22 @@ function PhotoViewerActive({
     )
     if (!exitStageGeom) {
       restoreHiddenTrigger()
-      closeViewerStore()
+      fadeCloseViewer()
       return
     }
 
-    const didScroll = onScrollWallToKey(currentItem.key, { onlyIfOffscreen: true })
-    setClosing(true)
-    setViewerClosing(true)
+    closePendingRef.current = true
 
     const launchExitFlip = () => {
-      if (!useAppStore.getState().viewerClosing) return
+      closePendingRef.current = false
+      if (!useAppStore.getState().viewer) return
       const targetEl = findViewerTrigger(currentItem.key, session.triggerElement)
       const cardGeom = targetEl
         ? readCardFlipGeometry(targetEl, dispWidth, dispHeight, false)
         : null
       if (!targetEl || !cardGeom) {
         restoreHiddenTrigger()
-        closeViewerStore()
+        fadeCloseViewer()
         return
       }
 
@@ -605,36 +704,81 @@ function PhotoViewerActive({
         tile.naturalWidth >= Math.max(exitStageGeom.inner.width, cardGeom.inner.width) * dpr &&
         tile.naturalHeight >= Math.max(exitStageGeom.inner.height, cardGeom.inner.height) * dpr
       const readyStage = liveStageImg?.complete && liveStageImg.naturalWidth > 0
+      const chosenSource = canUseTile || !readyStage ? tile : liveStageImg
+
+      // Preserve aspect of the chosen exit bitmap when card thumb aspect differs from decoded original (O-06)
+      let exitToInner = cardGeom.inner
+      if (
+        chosenSource &&
+        chosenSource === liveStageImg &&
+        chosenSource.naturalWidth > 1 &&
+        chosenSource.naturalHeight > 1
+      ) {
+        const srcAspect = chosenSource.naturalWidth / chosenSource.naturalHeight
+        const innerAspect = Math.max(1, cardGeom.inner.width) / Math.max(1, cardGeom.inner.height)
+        if (Math.abs(srcAspect / innerAspect - 1) > 0.04) {
+          const coverScale = Math.max(
+            cardGeom.outer.width / chosenSource.naturalWidth,
+            cardGeom.outer.height / chosenSource.naturalHeight
+          )
+          const iw = chosenSource.naturalWidth * coverScale
+          const ih = chosenSource.naturalHeight * coverScale
+          exitToInner = {
+            x: (cardGeom.outer.width - iw) / 2,
+            y: (cardGeom.outer.height - ih) / 2,
+            width: iw,
+            height: ih,
+          }
+        }
+      }
+
+      // O-11a: Synchronize closing/viewerClosing + backdrop fade + SharedElementOverlay in the EXACT same frame!
+      setClosing(true)
+      setViewerClosing(true)
       setContentVisible(false)
+      setEntryFlipLock(null)
       setFlipTransition({
         variant: 'exit',
         itemKey: currentItem.key,
         imageSrc: dispThumb || dispPreview,
-        sourceImage: canUseTile || !readyStage ? tile : liveStageImg,
+        sourceImage: chosenSource,
         targetElement: targetEl,
         from: exitStageGeom.outer,
         fromInner: exitStageGeom.inner,
         to: cardGeom.outer,
-        toInner: cardGeom.inner,
+        toInner: exitToInner,
       })
     }
 
+    const didScroll = onScrollWallToKey(currentItem.key, { onlyIfOffscreen: true })
     if (!didScroll) {
       // Synchronous same-frame handoff: ZERO blank frame between ViewerStage and SharedElementOverlay!
       launchExitFlip()
     } else {
-      // Wait 1 layout frame for VirtualMasonry to mount the scrolled-to card while keeping ViewerStage 100% visible!
-      requestAnimationFrame(launchExitFlip)
+      // O-11a: Keep viewer opaque until VirtualMasonry commits the scrolled-to card so backdrop fade & FLIP launch together!
+      requestAnimationFrame(() => {
+        if (!useAppStore.getState().viewer) {
+          closePendingRef.current = false
+          return
+        }
+        if (findViewerTrigger(currentItem.key, session.triggerElement)) {
+          launchExitFlip()
+        } else {
+          requestAnimationFrame(launchExitFlip)
+        }
+      })
     }
   }, [
     session,
     currentItem,
     closing,
+    storeViewerClosing,
     prefs.reduceMotion,
     activePage,
     flipTransition,
     onScrollWallToKey,
     setViewerClosing,
+    fadeCloseViewer,
     dispWidth,
     dispHeight,
     dispThumb,
@@ -647,11 +791,14 @@ function PhotoViewerActive({
   useEffect(() => {
     if (!session || !currentItem) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (useAppStore.getState().viewerClosing) return
+      if (useAppStore.getState().viewerClosing || closePendingRef.current) return
       // Radix tooltips also prevent Escape when a trigger regains focus.
       // Only an actual open popover owns that key.
       if (e.defaultPrevented && e.key !== 'Escape') return
-      if (document.querySelector('.im-radix-pop[data-state="open"]')) return
+      const openOverlay = document.querySelector(
+        '.im-radix-pop[data-state="open"], [role="menu"][data-state="open"]'
+      )
+      if (openOverlay) return
       const target = e.target instanceof Element ? e.target : null
       const inInput = Boolean(target?.closest('input, textarea, [contenteditable]'))
       if (e.key === 'Escape') {
@@ -664,7 +811,27 @@ function PhotoViewerActive({
         } else requestClose()
         return
       }
-      if (inInput || (e.key === ' ' && target?.closest('button'))) return
+      if (inInput) return
+      // L-11: When slideshow is active, Space always toggles pause/play unless focus is inside
+      // a text input or open popover/menu (even if a spine trigger button previously held focus).
+      if (e.key === ' ') {
+        const inNestedPopup = Boolean(
+          target?.closest('[role="dialog"]:not([data-viewer-root]), [role="menu"], [data-radix-popper-content-wrapper]')
+        )
+        if (inNestedPopup) return
+        if (playing) {
+          e.preventDefault()
+          setPlayPaused((p) => !p)
+          return
+        }
+        if (target?.closest('button')) return
+        if (currentItem.mode === 'local' && !currentItem.trashed) {
+          e.preventDefault()
+          setPlaying(true)
+          setPlayPaused(false)
+        }
+        return
+      }
       const lower = e.key.toLowerCase()
       if (e.key === 'ArrowLeft') {
         e.preventDefault()
@@ -672,16 +839,6 @@ function PhotoViewerActive({
       } else if (e.key === 'ArrowRight') {
         e.preventDefault()
         goNext()
-      } else if (e.key === ' ') {
-        if (currentItem.mode === 'local' && !currentItem.trashed) {
-          e.preventDefault()
-          if (!playing) {
-            setPlaying(true)
-            setPlayPaused(false)
-          } else {
-            setPlayPaused((p) => !p)
-          }
-        }
       } else if (e.key === 'F5' && currentItem.mode === 'local' && !currentItem.trashed) {
         e.preventDefault()
         setPlaying(true)
@@ -774,8 +931,17 @@ function PhotoViewerActive({
     restoreHiddenTrigger()
     if (flipTransition?.variant === 'exit') closeViewerStore()
     else setContentVisible(true)
+    setEntryFlipLock(null)
     setFlipTransition(null)
   }, [flipTransition, restoreHiddenTrigger, closeViewerStore])
+
+  const handleMediaDimensions = useCallback((pk: string, dims: { w: number; h: number }) => {
+    setLiveMediaDims((prev) =>
+      prev && prev.pageKey === pk && prev.w === dims.w && prev.h === dims.h
+        ? prev
+        : { pageKey: pk, w: dims.w, h: dims.h }
+    )
+  }, [])
 
   const enrichedItem: ViewerItem | null = useMemo(() => {
     if (!currentItem) return null
@@ -798,7 +964,7 @@ function PhotoViewerActive({
   return (
     <div
       data-viewer-root="true"
-      data-viewer-closing={closing ? 'true' : 'false'}
+      data-viewer-closing={effectiveClosing ? 'true' : 'false'}
       data-theme="imtage-dark"
       role="dialog"
       aria-modal="true"
@@ -807,17 +973,17 @@ function PhotoViewerActive({
       style={{ '--viewer-accent': palette.accent } as React.CSSProperties}
       className={cn(
         'dark fixed inset-0 z-50 select-none overflow-hidden text-white/95',
-        closing && '[&_*]:pointer-events-none!'
+        effectiveClosing && '[&_*]:pointer-events-none!'
       )}
     >
       {/* Lighter Luminous Frosted Darkroom Backdrop + Photo-Derived Ambient Aura */}
       <m.div
         data-viewer-backdrop="true"
         initial={prefs.reduceMotion ? false : { opacity: 0 }}
-        animate={{ opacity: closing ? 0 : 1 }}
+        animate={{ opacity: effectiveClosing ? 0 : 1 }}
         transition={
-          closing
-            ? { duration: 0.23, ease: [0.36, 0, 0.66, 1] }
+          effectiveClosing
+            ? { duration: 0.21, ease: [0.36, 0, 0.66, 1] }
             : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }
         }
         className="fixed inset-0 bg-[#1a1c22]"
@@ -833,7 +999,7 @@ function PhotoViewerActive({
               animate={{ opacity: 0.42 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.38 }}
-              className="pointer-events-none fixed inset-0 size-full scale-115 object-cover blur-[68px] saturate-145"
+              className="pointer-events-none fixed inset-0 size-full scale-125 object-cover"
             />
           )}
         </AnimatePresence>
@@ -864,6 +1030,7 @@ function PhotoViewerActive({
       <ViewerStage
         item={enrichedItem}
         pageKey={pageKey}
+        isFirstPage={activePage === 0}
         displayWidth={dispWidth}
         displayHeight={dispHeight}
         displayThumbSrc={dispThumb}
@@ -873,12 +1040,15 @@ function PhotoViewerActive({
         hasMultiPages={workPages.length > 1}
         canPrev={canPrev}
         canNext={canNext}
-        chromeVisible={chromeVisible && !closing}
+        chromeVisible={chromeVisible && !effectiveClosing}
         inspectorOpen={effectiveInspectorOpen}
         filmstripOpen={filmstripOpen && !playing}
         zoomScale={zoomScale}
         pan={pan}
         smoothZoom={smoothZoom}
+        entryFlying={entryFlying}
+        entryFlipLock={isEntryFlying ? entryFlipLock : null}
+        fadeClosing={effectiveClosing && !isExitFlipMounted}
         onZoomChange={handleZoomChange}
         onPrev={goPrev}
         onNext={goNext}
@@ -898,6 +1068,7 @@ function PhotoViewerActive({
         }}
         onToggleChrome={handleToggleChrome}
         onFrameChange={handleFrameChange}
+        onMediaDimensions={handleMediaDimensions}
         contentVisible={contentVisible && !isExitFlipMounted}
         neighborUrls={neighborUrls}
       />
@@ -906,8 +1077,8 @@ function PhotoViewerActive({
       <ViewerSpine
         item={enrichedItem}
         activePage={activePage}
-        visible={!closing && chromeVisible}
-        closing={closing}
+        visible={!effectiveClosing && chromeVisible}
+        closing={effectiveClosing}
         totalCount={session.totalCount || session.items.length}
         inspectorOpen={effectiveInspectorOpen}
         filmstripOpen={filmstripOpen}
@@ -958,7 +1129,7 @@ function PhotoViewerActive({
 
       {/* Bottom Collapsible Filmstrip */}
       <ViewerFilmstrip
-        open={!closing && filmstripOpen && !playing}
+        open={!effectiveClosing && filmstripOpen && !playing}
         items={session.items}
         currentIndex={session.index}
         inspectorOpen={effectiveInspectorOpen}
@@ -977,20 +1148,22 @@ function PhotoViewerActive({
         workPages={workPages}
         index={session.index}
         totalCount={session.totalCount || session.items.length}
-        open={effectiveInspectorOpen && !closing}
-        chromeVisible={chromeVisible && !closing}
-        closing={closing}
+        open={effectiveInspectorOpen && !effectiveClosing}
+        chromeVisible={chromeVisible && !effectiveClosing}
+        closing={effectiveClosing}
+        entryFlying={entryFlying}
         activePage={activePage}
+        liveDimensions={liveMediaDims?.pageKey === pageKey ? { w: liveMediaDims.w, h: liveMediaDims.h } : null}
         onCloseViewer={requestClose}
         onToggleFullscreen={handleToggleFullscreen}
         onSelectWorkPage={handleSelectWorkPage}
         onFilterByTags={(tags) => {
-          closeViewerStore()
+          fadeCloseViewer()
           restoreHiddenTrigger()
           onFilterByTags(tags, currentItem.mode)
         }}
         onOpenArtist={(artistId, artistName) => {
-          closeViewerStore()
+          fadeCloseViewer()
           restoreHiddenTrigger()
           onOpenArtist(artistId, artistName)
         }}

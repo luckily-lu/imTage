@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, m } from 'motion/react'
 import { Bookmark, Check, Minus, Plus, Search, Sparkles, Tags, X } from 'lucide-react'
 import { InputGlass } from '@/components/glass'
@@ -6,8 +6,11 @@ import { fetchLocalTags, thumbUrl } from '@/lib/api/local'
 import { onlineApi } from '@/lib/api/online'
 import { OnlineTagCover, useTagCoverQueue } from './OnlineTagCover'
 import type { OnlineTagItem, TagCatalogItem, TagChip } from '@/lib/api/types'
-import { Spring } from '@/lib/spring'
 import { cn, fmtTagNum } from '@/lib/utils'
+import { useAppStore } from '@/store/appStore'
+
+const DRAWER_CHUNK_SIZE = 8
+const DRAWER_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1]
 
 export interface SearchTagDrawerProps {
   open: boolean
@@ -36,6 +39,120 @@ interface VisualTagRow {
   onlineTag?: OnlineTagItem
 }
 
+const DrawerTagCard = memo(function DrawerTagCard({
+  tag,
+  isInc,
+  isExc,
+  queue,
+  onSelectTag,
+}: {
+  tag: VisualTagRow
+  isInc: boolean
+  isExc: boolean
+  queue: ReturnType<typeof useTagCoverQueue>
+  onSelectTag: (chip: TagChip, filterMode: 'include' | 'exclude') => void
+}) {
+  const chip: TagChip = {
+    id: tag.id,
+    name: tag.name,
+    raw: tag.raw,
+    site: tag.site,
+  }
+  return (
+    <div
+      onClick={() => onSelectTag(chip, 'include')}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        onSelectTag(chip, 'exclude')
+      }}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onSelectTag(chip, 'include')
+        }
+      }}
+      style={{
+        contain: 'layout style paint',
+        contentVisibility: 'auto',
+        containIntrinsicSize: 'auto 76px',
+      }}
+      className={cn(
+        'group relative h-[76px] cursor-pointer overflow-hidden rounded-xl border transition-colors duration-150',
+        isInc
+          ? 'border-slate-900/70 ring-1 ring-slate-900/40'
+          : isExc
+            ? 'border-rose-500/70 ring-1 ring-rose-500/40'
+            : 'border-slate-900/[0.10] hover:border-slate-900/[0.26]'
+      )}
+    >
+      {tag.onlineTag ? (
+        <OnlineTagCover tag={tag.onlineTag} queue={queue} compact />
+      ) : tag.coverSrc ? (
+        <img
+          src={tag.coverSrc}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          className="absolute inset-0 size-full object-cover transition-transform duration-300 group-hover:scale-105"
+        />
+      ) : (
+        <div className="absolute inset-0 bg-slate-800/75" />
+      )}
+      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-black/35 to-black/15" />
+
+      {/* Include / Exclude Quick Toggle Buttons (avoid nested backdrop-filter inside 44px glass drawer — O-13) */}
+      <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
+        <button
+          type="button"
+          title={isInc ? '取消包含' : '包含此标签'}
+          onClick={(e) => {
+            e.stopPropagation()
+            onSelectTag(chip, 'include')
+          }}
+          className={cn(
+            'flex size-5 items-center justify-center rounded-md border transition-opacity',
+            isInc
+              ? 'border-white/50 bg-white text-[#121214]'
+              : 'border-white/15 bg-black/62 text-white/80 opacity-0 group-hover:opacity-100 hover:bg-black/82 hover:text-white'
+          )}
+        >
+          {isInc ? <Check className="size-3 stroke-[2.8]" /> : <Plus className="size-3" />}
+        </button>
+        <button
+          type="button"
+          title={isExc ? '取消排除' : '排除此标签'}
+          onClick={(e) => {
+            e.stopPropagation()
+            onSelectTag(chip, 'exclude')
+          }}
+          className={cn(
+            'flex size-5 items-center justify-center rounded-md border transition-opacity',
+            isExc
+              ? 'border-rose-300/60 bg-rose-500 text-white'
+              : 'border-white/15 bg-black/62 text-white/80 opacity-0 group-hover:opacity-100 hover:bg-rose-500/85 hover:text-white'
+          )}
+        >
+          <Minus className="size-3" />
+        </button>
+      </div>
+
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 px-2 pb-1.5">
+        <div className="truncate text-xs font-medium text-white/95 drop-shadow">
+          {tag.name}
+        </div>
+        {tag.count !== undefined && tag.count > 0 && (
+          <div className="text-[10px] tabular-nums text-white/60">
+            {fmtTagNum(tag.count)} 张
+          </div>
+        )}
+      </div>
+    </div>
+  )
+})
+
 /**
  * Unified Search + Visual Tag Filter Drawer:
  * Expands from right side directly below TopBar.
@@ -59,16 +176,34 @@ export function SearchTagDrawer({
   onClose,
 }: SearchTagDrawerProps) {
   const inputRef = useRef<HTMLInputElement>(null)
+  const localRefreshTick = useAppStore((s) => s.localRefreshTick)
+  const reduceMotion = useAppStore((s) => s.prefs.reduceMotion)
   const [draft, setDraft] = useState(query)
   const [composing, setComposing] = useState(false)
   const [subTab, setSubTab] = useState<'all' | 'bookmarked'>('all')
   const [tags, setTags] = useState<VisualTagRow[]>([])
+  const [renderedCount, setRenderedCount] = useState(0)
   const [suggestions, setSuggestions] = useState<VisualTagRow[]>([])
   const [loading, setLoading] = useState(false)
+  const [dirtyNonce, setDirtyNonce] = useState(0)
   const rootTagsCacheRef = useRef<Map<string, VisualTagRow[]>>(new Map())
 
   const queue = useTagCoverQueue(onlineSite, JSON.stringify([open, mode, onlineScope, draft.trim()]))
   const hasSelectedTags = include.length > 0 || exclude.length > 0
+
+  // Invalidate local root tag cache whenever localRefreshTick bumps or tag/bookmark mutations fire (L-18-4).
+  useEffect(() => {
+    rootTagsCacheRef.current.clear()
+  }, [localRefreshTick])
+
+  useEffect(() => {
+    const onDirty = () => {
+      rootTagsCacheRef.current.clear()
+      setDirtyNonce((n) => n + 1)
+    }
+    window.addEventListener('imtage-local-tags-dirty', onDirty)
+    return () => window.removeEventListener('imtage-local-tags-dirty', onDirty)
+  }, [])
 
   useEffect(() => {
     if (!hasSelectedTags) setDraft(query)
@@ -100,12 +235,32 @@ export function SearchTagDrawer({
     return () => window.clearTimeout(timer)
   }, [draft, query, open, composing, hasSelectedTags, onQueryChange])
 
-  const handleSelectTag = (chip: TagChip, filterMode: 'include' | 'exclude') => {
-    // Selecting a tag immediately invalidates/clears the text search query
-    setDraft('')
-    if (query) onQueryChange('')
-    onToggleTag(chip, filterMode)
-  }
+  const handleSelectTag = useCallback(
+    (chip: TagChip, filterMode: 'include' | 'exclude') => {
+      // Selecting a tag immediately invalidates/clears the text search query
+      setDraft('')
+      if (query) onQueryChange('')
+      onToggleTag(chip, filterMode)
+    },
+    [query, onQueryChange, onToggleTag]
+  )
+
+  const listScopeKey = `${mode}|${draft.trim()}|${scopeFolder}|${subTab}|${onlineSite}|${onlineScope}`
+  // Defer tag grid mount by 1 frame after drawer open so the GPU slide starts at 4.2ms rAF,
+  // then stream 8 cards per rAF (O-13).
+  useEffect(() => {
+    setRenderedCount(0)
+  }, [listScopeKey, open])
+
+  // Progressively mount tag cards in small rAF chunks inside the 44px backdrop-filter
+  // glass drawer to eliminate 150ms mount/decode stutters (O-13).
+  useEffect(() => {
+    if (!open || renderedCount >= tags.length) return
+    const raf = requestAnimationFrame(() => {
+      setRenderedCount((prev) => Math.min(tags.length, prev + DRAWER_CHUNK_SIZE))
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [open, renderedCount, tags.length])
 
   // Load visual tags + live tag suggestions based on current draft input
   useEffect(() => {
@@ -174,10 +329,14 @@ export function SearchTagDrawer({
       window.clearTimeout(debounce)
       ac.abort()
     }
-  }, [open, mode, draft, scopeFolder, subTab, onlineSite, onlineScope])
+  }, [open, mode, draft, scopeFolder, subTab, onlineSite, onlineScope, localRefreshTick, dirtyNonce])
 
   const includeSet = useMemo(() => new Set(include.map((t) => t.id)), [include])
   const excludeSet = useMemo(() => new Set(exclude.map((t) => t.id)), [exclude])
+  const visibleTags = useMemo(
+    () => (renderedCount >= tags.length ? tags : tags.slice(0, renderedCount)),
+    [tags, renderedCount]
+  )
 
   return (
     <AnimatePresence>
@@ -185,11 +344,17 @@ export function SearchTagDrawer({
         <m.aside
           key="search-tag-drawer"
           aria-label="搜索与标签筛选"
-          initial={{ opacity: 0, x: 24, scale: 0.98 }}
-          animate={{ opacity: 1, x: 0, scale: 1 }}
-          exit={{ opacity: 0, x: 20, scale: 0.98 }}
-          transition={Spring.presets.snappy}
-          className="glass-panel fixed top-[54px] right-3 bottom-[66px] z-40 flex w-[min(368px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl"
+          // Slide purely on transform at opacity: 1 so WebView2 never collapses
+          // .glass-panel's 44px backdrop-filter to 0px blur mid-transition (L-08).
+          initial={{ x: 'calc(100% + 24px)' }}
+          animate={{ x: 0 }}
+          exit={{ x: 'calc(100% + 24px)' }}
+          transition={
+            reduceMotion
+              ? { duration: 0 }
+              : { duration: 0.22, ease: DRAWER_EASE }
+          }
+          className="glass-panel fixed top-[54px] right-3 bottom-[66px] z-40 flex w-[min(368px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl will-change-transform"
         >
           {/* Top Search Bar: Filename / ID / Artist + Tag Autocomplete */}
           <div className="shrink-0 border-b border-slate-900/[0.08] p-3">
@@ -400,7 +565,7 @@ export function SearchTagDrawer({
                 {Array.from({ length: 8 }).map((_, i) => (
                   <div
                     key={i}
-                    className="h-[74px] animate-pulse rounded-xl bg-slate-900/[0.06]"
+                    className="h-[74px] rounded-xl bg-slate-900/[0.06]"
                   />
                 ))}
               </div>
@@ -411,105 +576,16 @@ export function SearchTagDrawer({
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2 pt-1">
-                {tags.map((tag) => {
-                  const isInc = includeSet.has(tag.id)
-                  const isExc = excludeSet.has(tag.id)
-                  const chip: TagChip = {
-                    id: tag.id,
-                    name: tag.name,
-                    raw: tag.raw,
-                    site: tag.site,
-                  }
-                  return (
-                    <div
-                      key={tag.id}
-                      onClick={() => handleSelectTag(chip, 'include')}
-                      onContextMenu={(e) => {
-                        e.preventDefault()
-                        handleSelectTag(chip, 'exclude')
-                      }}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault()
-                          handleSelectTag(chip, 'include')
-                        }
-                      }}
-                      className={cn(
-                        'group relative h-[76px] cursor-pointer overflow-hidden rounded-xl border transition-all duration-150',
-                        isInc
-                          ? 'border-slate-900/70 ring-1 ring-slate-900/40'
-                          : isExc
-                            ? 'border-rose-500/70 ring-1 ring-rose-500/40'
-                            : 'border-slate-900/[0.10] hover:border-slate-900/[0.26]'
-                      )}
-                    >
-                      {tag.onlineTag ? (
-                        <OnlineTagCover tag={tag.onlineTag} queue={queue} />
-                      ) : tag.coverSrc ? (
-                        <img
-                          src={tag.coverSrc}
-                          alt=""
-                          loading="lazy"
-                          decoding="async"
-                          draggable={false}
-                          className="absolute inset-0 size-full object-cover transition-transform duration-300 group-hover:scale-105"
-                        />
-                      ) : (
-                        <div className="absolute inset-0 bg-slate-800/75" />
-                      )}
-                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-black/35 to-black/15" />
-
-                      {/* Include / Exclude Quick Toggle Buttons */}
-                      <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
-                        <button
-                          type="button"
-                          title={isInc ? '取消包含' : '包含此标签'}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            handleSelectTag(chip, 'include')
-                          }}
-                          className={cn(
-                            'flex size-5 items-center justify-center rounded-md border backdrop-blur-md transition-all',
-                            isInc
-                              ? 'border-white/50 bg-white text-[#121214]'
-                              : 'border-white/15 bg-black/45 text-white/75 opacity-0 group-hover:opacity-100 hover:bg-black/75 hover:text-white'
-                          )}
-                        >
-                          {isInc ? <Check className="size-3 stroke-[2.8]" /> : <Plus className="size-3" />}
-                        </button>
-                        <button
-                          type="button"
-                          title={isExc ? '取消排除' : '排除此标签'}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            handleSelectTag(chip, 'exclude')
-                          }}
-                          className={cn(
-                            'flex size-5 items-center justify-center rounded-md border backdrop-blur-md transition-all',
-                            isExc
-                              ? 'border-rose-300/60 bg-rose-500 text-white'
-                              : 'border-white/15 bg-black/45 text-white/75 opacity-0 group-hover:opacity-100 hover:bg-rose-500/75 hover:text-white'
-                          )}
-                        >
-                          <Minus className="size-3" />
-                        </button>
-                      </div>
-
-                      <div className="pointer-events-none absolute inset-x-0 bottom-0 px-2 pb-1.5">
-                        <div className="truncate text-xs font-medium text-white/95 drop-shadow">
-                          {tag.name}
-                        </div>
-                        {tag.count !== undefined && tag.count > 0 && (
-                          <div className="text-[10px] tabular-nums text-white/60">
-                            {fmtTagNum(tag.count)} 张
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )
-                })}
+                {visibleTags.map((tag) => (
+                  <DrawerTagCard
+                    key={tag.id}
+                    tag={tag}
+                    isInc={includeSet.has(tag.id)}
+                    isExc={excludeSet.has(tag.id)}
+                    queue={queue}
+                    onSelectTag={handleSelectTag}
+                  />
+                ))}
               </div>
             )}
           </div>

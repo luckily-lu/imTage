@@ -25,20 +25,38 @@ export function originalUrl(id: string, version?: number): string {
   return `${photoPath(id)}/original?v=${encodeURIComponent(version || 0)}`
 }
 
+export interface RegionRect {
+  x: number
+  y: number
+  w: number
+  h: number
+  d?: number
+  outW?: number
+  outH?: number
+}
+
 export function regionUrl(
   id: string,
   version: number | undefined,
-  rect: { x: number; y: number; w: number; h: number; outW: number; outH: number }
+  rect: RegionRect
 ): string {
-  return buildEndpoint(`${photoPath(id)}/region`, {
+  const params: Record<string, string | number | undefined> = {
     v: version || 0,
     x: Math.round(rect.x),
     y: Math.round(rect.y),
     w: Math.round(rect.w),
     h: Math.round(rect.h),
-    outW: Math.round(rect.outW),
-    outH: Math.round(rect.outH),
-  })
+  }
+  if (rect.d !== undefined) {
+    params.d = Math.round(rect.d)
+  }
+  if (rect.outW !== undefined) {
+    params.outW = Math.round(rect.outW)
+  }
+  if (rect.outH !== undefined) {
+    params.outH = Math.round(rect.outH)
+  }
+  return buildEndpoint(`${photoPath(id)}/region`, params)
 }
 
 export function normalizeLocalPhoto(raw: Record<string, unknown>, existing?: LocalPhoto): LocalPhoto {
@@ -47,6 +65,10 @@ export function normalizeLocalPhoto(raw: Record<string, unknown>, existing?: Loc
   const id = String(raw.id || existing?.id || '')
   const coverId = String(raw.coverId || id)
   const tv = Number(raw.thumbnailVersion) || 0
+  const rawPageCount = Number(raw.pageCount ?? raw.total ?? existing?.pageCount ?? 1)
+  const pageCount = Number.isFinite(rawPageCount) && rawPageCount > 0 ? Math.floor(rawPageCount) : 1
+  const rawArtist = raw.artist ?? raw.author ?? existing?.artist
+  const artist = typeof rawArtist === 'string' && rawArtist.trim() ? rawArtist.trim() : undefined
   const merged = {
     ...(existing || {}),
     ...raw,
@@ -56,6 +78,9 @@ export function normalizeLocalPhoto(raw: Record<string, unknown>, existing?: Loc
     title: String(raw.title || raw.name || existing?.title || ''),
     folder: String(raw.folder || existing?.folder || ''),
     folderId: String(raw.folderId || existing?.folderId || ''),
+    artist,
+    pageCount,
+    totalPages: pageCount,
     width: Number(raw.width) || existing?.width || 1,
     height: Number(raw.height) || existing?.height || 1,
     bytes: Number(raw.bytes) || existing?.bytes || 0,
@@ -219,6 +244,13 @@ export interface ActionApplyResult {
   previousRevision?: number
 }
 
+export interface LocalActionOptions {
+  value?: unknown
+  tag?: string
+  confirmed?: boolean
+  [key: string]: unknown
+}
+
 export async function applyLocalAction(
   action:
     | 'favorite'
@@ -229,7 +261,7 @@ export async function applyLocalAction(
     | 'tag_clear'
     | 'tag_block',
   records: LocalPhoto[],
-  options: Record<string, unknown> = {}
+  options: LocalActionOptions = {}
 ): Promise<ActionApplyResult> {
   const succeeded: Array<LocalPhoto & { undoPages?: unknown }> = []
   const failed: string[] = []

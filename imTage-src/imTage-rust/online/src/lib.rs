@@ -728,14 +728,17 @@ impl Engine {
                 .is_none_or(|t| *t <= Instant::now()),
             "图源冷却中，请稍后重试"
         );
+        // Separate API and media rate-limit buckets so single-host sites like
+        // safebooru.org never starve cover/thumbnail fetches behind API ticks.
+        let limit_key = format!("{target}:{}", if api { "api" } else { "media" });
         let limiter = self
             .limits
             .lock()
             .unwrap()
-            .entry(target.clone())
+            .entry(limit_key)
             .or_insert_with(|| {
                 Arc::new(Limit {
-                    slots: Semaphore::new(6),
+                    slots: Semaphore::new(if api { 4 } else { 8 }),
                     next: AsyncMutex::new(Instant::now()),
                 })
             })
@@ -744,7 +747,12 @@ impl Engine {
         {
             let mut tick = limiter.next.lock().await;
             tokio::time::sleep_until((*tick).into()).await;
-            *tick = Instant::now() + Duration::from_millis(if api { 350 } else { 90 });
+            let gap_ms = if api {
+                if site == "safebooru" { 200 } else { 350 }
+            } else {
+                60
+            };
+            *tick = Instant::now() + Duration::from_millis(gap_ms);
         }
         let direct_route = settings.route == "nosni";
         let network = self.network_for(site, &settings.route)?;
@@ -800,7 +808,7 @@ impl Engine {
         if let Some(file) = partial {
             return file.read(res, max).await;
         }
-        read_body(res, max).await
+        read_body_inner(res, max, site == "safebooru" && api).await
     }
     fn handle(&self, site: &str, url: &str, original: bool) -> Value {
         self.handle_kind(site, url, original, false)
@@ -1097,7 +1105,15 @@ impl Engine {
         }
     }
 }
-async fn read_body(mut res: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+async fn read_body(res: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    read_body_inner(res, max, false).await
+}
+
+async fn read_body_inner(
+    mut res: reqwest::Response,
+    max: usize,
+    allow_empty: bool,
+) -> Result<Vec<u8>> {
     ensure!(
         res.status().is_success(),
         "站点返回 HTTP {}",
@@ -1111,7 +1127,7 @@ async fn read_body(mut res: reqwest::Response, max: usize) -> Result<Vec<u8>> {
         out.extend_from_slice(&chunk);
     }
     ensure!(
-        !out.is_empty() && (len == 0 || out.len() == len as usize),
+        (allow_empty || !out.is_empty()) && (len == 0 || out.len() == len as usize),
         "数据不完整"
     );
     Ok(out)

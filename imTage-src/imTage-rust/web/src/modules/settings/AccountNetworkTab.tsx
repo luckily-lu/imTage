@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 import {
   BadgeGlass,
@@ -14,7 +14,9 @@ import type { OnlineConfig } from '@/lib/api/types'
 import { desktopWindow } from '@/lib/ipc'
 import { SettingsGroup, SettingsRow } from './SettingsPrimitives'
 
-const ROUTES: Array<['' | 'direct' | 'custom' | 'nosni', string]> = [
+type RouteValue = '' | 'direct' | 'custom' | 'nosni'
+
+const ROUTES: Array<[RouteValue, string]> = [
   ['', '跟随系统'],
   ['direct', '直连'],
   ['custom', '自定义代理'],
@@ -33,8 +35,37 @@ export function AccountNetworkTab({
   const [busy, setBusy] = useState(false)
   const [danUser, setDanUser] = useState(cfg.danbooruUser || '')
   const [danKey, setDanKey] = useState('')
+  const [draftRoute, setDraftRoute] = useState<RouteValue>(cfg.route || '')
   const [proxyInput, setProxyInput] = useState(cfg.proxy || '')
   const [mirrorInput, setMirrorInput] = useState(cfg.mirror || '')
+  const prevCfgRouteRef = useRef<RouteValue>(cfg.route || '')
+  const prevCfgMirrorRef = useRef<string>(cfg.mirror || '')
+  const prevCfgDanUserRef = useRef<string>(cfg.danbooruUser || '')
+
+  // Sync draft route only when backend route genuinely changes (so 1.8s polling never clears an unsaved 'custom' draft)
+  useEffect(() => {
+    const serverRoute: RouteValue = cfg.route || ''
+    if (serverRoute !== prevCfgRouteRef.current) {
+      prevCfgRouteRef.current = serverRoute
+      setDraftRoute(serverRoute)
+    }
+  }, [cfg.route])
+
+  useEffect(() => {
+    const serverMirror = cfg.mirror || ''
+    if (serverMirror !== prevCfgMirrorRef.current) {
+      prevCfgMirrorRef.current = serverMirror
+      setMirrorInput(serverMirror)
+    }
+  }, [cfg.mirror])
+
+  useEffect(() => {
+    const serverDanUser = cfg.danbooruUser || ''
+    if (serverDanUser !== prevCfgDanUserRef.current) {
+      prevCfgDanUserRef.current = serverDanUser
+      setDanUser(serverDanUser)
+    }
+  }, [cfg.danbooruUser])
 
   useEffect(() => {
     const onAuth = (e: Event) => {
@@ -50,17 +81,60 @@ export function AccountNetworkTab({
     return () => window.removeEventListener('imtage-online-auth', onAuth)
   }, [onCfgChange, onSay])
 
-  const save = async (patch: Record<string, unknown>, msg: string) => {
+  const save = async (patch: Record<string, unknown>, msg: string): Promise<boolean> => {
     setBusy(true)
     try {
       const next = await onlineApi.saveConfig(patch)
       onCfgChange(next)
       onSay(msg)
+      return true
     } catch (err) {
       onSay((err as Error).message || '保存失败')
+      return false
     } finally {
       setBusy(false)
     }
+  }
+
+  const handleSelectRoute = (val: RouteValue, label: string) => {
+    if (val === 'custom') {
+      setDraftRoute('custom')
+      if (cfg.proxySet) {
+        void save({ route: 'custom' }, `路由已切换：${label}`)
+      }
+      return
+    }
+    setDraftRoute(val)
+    void save({ route: val }, `路由已切换：${label}`).then((ok) => {
+      if (!ok) setDraftRoute(cfg.route || '')
+    })
+  }
+
+  const handleSaveProxy = async () => {
+    const trimmed = proxyInput.trim()
+    if (!trimmed) {
+      onSay('请输入有效的代理地址，例如 http://127.0.0.1:7890')
+      return
+    }
+    const ok = await save({ route: 'custom', proxy: trimmed }, '已保存并启用自定义代理')
+    if (ok) {
+      prevCfgRouteRef.current = 'custom'
+      setDraftRoute('custom')
+    }
+  }
+
+  const handleSaveDanbooru = async () => {
+    const login = danUser.trim()
+    const key = danKey.trim()
+    if (!cfg.danbooru && !key) {
+      onSay('请填写 Danbooru API Key')
+      return
+    }
+    const patch: Record<string, unknown> = {}
+    if (login) patch.login = login
+    if (key) patch.key = key
+    const ok = await save(patch, '已保存 Danbooru 凭据')
+    if (ok) setDanKey('')
   }
 
   return (
@@ -141,7 +215,14 @@ export function AccountNetworkTab({
                 variant="ghost"
                 size="xs"
                 disabled={busy}
-                onClick={() => void save({ clearDanbooru: true }, '已清除 Danbooru 凭据')}
+                onClick={() =>
+                  void save({ clearDan: true }, '已清除 Danbooru 凭据').then((ok) => {
+                    if (ok) {
+                      setDanUser('')
+                      setDanKey('')
+                    }
+                  })
+                }
               >
                 清除
               </ButtonGlass>
@@ -150,12 +231,7 @@ export function AccountNetworkTab({
               variant="secondary"
               size="xs"
               disabled={busy || (!danUser.trim() && !danKey.trim())}
-              onClick={() =>
-                void save(
-                  { danbooruUser: danUser.trim(), ...(danKey.trim() ? { danbooruKey: danKey.trim() } : {}) },
-                  '已保存 Danbooru 凭据'
-                ).then(() => setDanKey(''))
-              }
+              onClick={() => void handleSaveDanbooru()}
             >
               保存凭据
             </ButtonGlass>
@@ -174,7 +250,7 @@ export function AccountNetworkTab({
                   type="button"
                   className="flex h-8 items-center gap-1.5 rounded-lg border border-slate-900/[0.12] bg-white/75 px-3 text-xs text-slate-800 hover:bg-white"
                 >
-                  <span>{ROUTES.find(([k]) => k === (cfg.route || ''))?.[1] || '跟随系统'}</span>
+                  <span>{ROUTES.find(([k]) => k === draftRoute)?.[1] || '跟随系统'}</span>
                   <ChevronDown className="size-3.5 text-slate-500" />
                 </button>
               </DropdownMenuGlassTrigger>
@@ -182,8 +258,8 @@ export function AccountNetworkTab({
                 {ROUTES.map(([val, label]) => (
                   <DropdownMenuGlassItem
                     key={val || 'sys'}
-                    checked={(cfg.route || '') === val}
-                    onSelect={() => void save({ route: val }, `路由已切换：${label}`)}
+                    checked={draftRoute === val}
+                    onSelect={() => handleSelectRoute(val, label)}
                   >
                     {label}
                   </DropdownMenuGlassItem>
@@ -193,10 +269,19 @@ export function AccountNetworkTab({
           }
         />
 
-        {cfg.route === 'custom' && (
+        {draftRoute === 'custom' && (
           <SettingsRow
-            label="自定义代理地址"
-            detail="支持 http:// 或 socks5:// 代理地址"
+            label={
+              <span className="inline-flex items-center gap-2">
+                <span>自定义代理地址</span>
+                {cfg.proxySet ? (
+                  <BadgeGlass variant="success">已配置</BadgeGlass>
+                ) : (
+                  <BadgeGlass variant="warning">待保存</BadgeGlass>
+                )}
+              </span>
+            }
+            detail="支持 http:// 或 socks5:// 代理地址；填写并点击保存后立即启用"
           >
             <div className="mt-2 flex gap-2">
               <InputGlass
@@ -206,11 +291,29 @@ export function AccountNetworkTab({
                 containerClassName="flex-1"
                 className="py-1.5 font-mono text-xs"
               />
+              {cfg.proxySet && (
+                <ButtonGlass
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() =>
+                    void save({ clearProxy: true }, '已清除自定义代理').then((ok) => {
+                      if (ok) {
+                        prevCfgRouteRef.current = ''
+                        setDraftRoute('')
+                        setProxyInput('')
+                      }
+                    })
+                  }
+                >
+                  清除
+                </ButtonGlass>
+              )}
               <ButtonGlass
                 variant="secondary"
                 size="sm"
-                disabled={busy}
-                onClick={() => void save({ proxy: proxyInput.trim() }, '已保存代理地址')}
+                disabled={busy || !proxyInput.trim()}
+                onClick={() => void handleSaveProxy()}
               >
                 保存
               </ButtonGlass>
@@ -220,13 +323,13 @@ export function AccountNetworkTab({
 
         <SettingsRow
           label="Pixiv 图片镜像域名（可选）"
-          detail="仅替换 pximg.net 图片拉取域名，留空使用默认"
+          detail="仅替换 pximg.net 图片拉取域名，需填写完整 https:// 地址，留空使用默认"
         >
           <div className="mt-2 flex gap-2">
             <InputGlass
               value={mirrorInput}
               onChange={(e) => setMirrorInput(e.target.value)}
-              placeholder="例如 i.pixiv.re"
+              placeholder="例如 https://i.pixiv.re"
               containerClassName="flex-1"
               className="py-1.5 font-mono text-xs"
             />

@@ -47,21 +47,21 @@ export function ViewerFilmstrip({
   return (
     <AnimatePresence>
       {open && (
-        <m.div
+        <div
           key="viewer-filmstrip"
           aria-label="缩略图导航条"
-          initial={{ opacity: 0, y: 18 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: 16 }}
-          transition={Spring.presets.snappy}
           className="av-film-wrap pointer-events-none fixed bottom-4 z-30 flex justify-center transition-[right] duration-300"
           style={{
             left: 72,
             right: inspectorOpen ? 344 : 72,
           }}
         >
-          <div
+          <m.div
             ref={stripRef}
+            initial={{ opacity: 0, y: 18 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 16 }}
+            transition={Spring.presets.snappy}
             className="glass-viewer viewer-accent-surface scrollbar-hide pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto rounded-xl p-1.5"
           >
             {slice.map((item, offset) => {
@@ -87,8 +87,8 @@ export function ViewerFilmstrip({
                 />
               )
             })}
-          </div>
-        </m.div>
+          </m.div>
+        </div>
       )}
     </AnimatePresence>
   )

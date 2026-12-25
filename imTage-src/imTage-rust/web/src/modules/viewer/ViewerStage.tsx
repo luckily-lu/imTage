@@ -10,11 +10,81 @@ import { OnlineMotionLayer } from '@/modules/gallery/OnlineMotionLayer'
 import { computeViewerStageFrame, findViewerTrigger, type StageFrameResult } from './viewer-motion'
 
 const IMAGE_CACHE_MAX = 16
+const THUMB_DIMS_CACHE_MAX = 160
+const DECODED_URL_CACHE_MAX = 128
+const MAX_REGION_PIXELS_SAFE = 8_500_000
 const INTERACTIVE_EXCLUDE = 'button, a, input, textarea, [role="button"], .av-film-wrap, .av-edge-zone'
+
+const thumbDimsCache = new Map<string, { w: number; h: number }>()
+const decodedUrlCache = new Set<string>()
+
+function recordThumbDims(src: string, w: number, h: number) {
+  if (!src || w <= 1 || h <= 1) return
+  if (thumbDimsCache.has(src)) thumbDimsCache.delete(src)
+  thumbDimsCache.set(src, { w, h })
+  while (thumbDimsCache.size > THUMB_DIMS_CACHE_MAX) {
+    const oldest = thumbDimsCache.keys().next().value
+    if (!oldest) break
+    thumbDimsCache.delete(oldest)
+  }
+}
+
+function markUrlDecoded(src: string) {
+  if (!src) return
+  if (decodedUrlCache.has(src)) decodedUrlCache.delete(src)
+  decodedUrlCache.add(src)
+  while (decodedUrlCache.size > DECODED_URL_CACHE_MAX) {
+    const oldest = decodedUrlCache.keys().next().value
+    if (!oldest) break
+    decodedUrlCache.delete(oldest)
+  }
+}
+
+function findMatchingDomImage(itemKey: string, src: string): HTMLImageElement | null {
+  if (!src) return null
+  const tile = findViewerTrigger(itemKey)?.querySelector('img')
+  if (tile?.getAttribute('src') === src && tile.complete && tile.naturalWidth > 0) {
+    return tile
+  }
+  const stripImg = document.querySelector<HTMLImageElement>(
+    '[data-multipage-strip] img[src="' + CSS.escape(src) + '"]'
+  )
+  if (stripImg && stripImg.complete && stripImg.naturalWidth > 0) {
+    return stripImg
+  }
+  return null
+}
+
+function lookupThumbDims(itemKey: string, thumbSrc: string): { w: number; h: number } | null {
+  if (!thumbSrc) return null
+  const cached = thumbDimsCache.get(thumbSrc)
+  if (cached) return cached
+  const domImg = findMatchingDomImage(itemKey, thumbSrc)
+  if (domImg && domImg.naturalWidth > 1 && domImg.naturalHeight > 1) {
+    recordThumbDims(thumbSrc, domImg.naturalWidth, domImg.naturalHeight)
+    return { w: domImg.naturalWidth, h: domImg.naturalHeight }
+  }
+  return null
+}
+
+function isHttpUrlSynchronouslyDecoded(src: string, itemKey: string): boolean {
+  if (!src || src.startsWith('blob:')) return false
+  if (decodedUrlCache.has(src)) return true
+  const domImg = findMatchingDomImage(itemKey, src)
+  if (domImg) {
+    markUrlDecoded(src)
+    if (domImg.naturalWidth > 1 && domImg.naturalHeight > 1) {
+      recordThumbDims(src, domImg.naturalWidth, domImg.naturalHeight)
+    }
+    return true
+  }
+  return false
+}
 
 interface CachedImageEntry {
   src: string
   blobUrl: string | null
+  img: HTMLImageElement
   w: number
   h: number
   large: boolean
@@ -25,6 +95,16 @@ interface ScopedOriginalState {
   src: string
   w: number
   h: number
+}
+
+interface RegionTileState {
+  cameraKey: string
+  requestUrl: string
+  blobUrl: string
+  left: number
+  top: number
+  width: number
+  height: number
 }
 
 async function decodeImage(src: string) {
@@ -96,23 +176,227 @@ function clampPanToStage(
   }
 }
 
-// A new <img> can miss a paint even when its URL is already in the wall.
-// Bridge that gap with the matching decoded thumbnail, never the preceding slide.
-function StagePhoto({ src, thumb, item }: { src: string; thumb: string; item: ViewerItem }) {
-  const img = useRef<HTMLImageElement>(null)
-  const preview = useRef<HTMLCanvasElement>(null)
+interface ActiveBufferState {
+  activeSlot: 0 | 1
+  activeSrc: string
+  activeStageW: number
+  activeStageH: number
+}
 
+interface StageSlideProps {
+  item: ViewerItem
+  pageKey: string
+  desiredSrc: string
+  desiredW: number
+  desiredH: number
+  thumbSrc: string
+  thumbDims: { w: number; h: number } | null
+  fallbackHttpSlot: { src: string; stageW: number; stageH: number } | null
+  cachedImg: HTMLImageElement | null
+  slideDirection: number
+  skipSlideAnim: boolean
+  reduced: boolean
+  chromeLayoutAnim: boolean
+  dragging: boolean
+  smoothZoom: boolean
+  showRoundedCorners: boolean
+  sLeft: number
+  sRight: number
+  sTop: number
+  sBottom: number
+  hPad: number
+  vPad: number
+  pan: { x: number; y: number }
+  zoomScale: number
+  hasMotionPlayback: boolean
+  contentVisible: boolean
+  onImageDecoded: (src: string, natW: number, natH: number, stageW: number, stageH: number) => void
+  onMotionDimensions: (dims: { w: number; h: number }) => void
+}
+
+// Double-buffered slide host: keeps two permanent <img> slots so neither blob: upgrades,
+// reduced-motion cuts (NEW-L-R1-01), rapid bursts (O-11b), nor aspect-mismatched originals (O-06)
+// can ever expose a `complete: false / naturalWidth: 0` or mismatched-aspect frame.
+function StageSlide({
+  item,
+  pageKey,
+  desiredSrc,
+  desiredW,
+  desiredH,
+  thumbSrc,
+  thumbDims,
+  fallbackHttpSlot,
+  cachedImg,
+  slideDirection,
+  skipSlideAnim,
+  reduced,
+  chromeLayoutAnim,
+  dragging,
+  smoothZoom,
+  showRoundedCorners,
+  sLeft,
+  sRight,
+  sTop,
+  sBottom,
+  hPad,
+  vPad,
+  pan,
+  zoomScale,
+  hasMotionPlayback,
+  contentVisible,
+  onImageDecoded,
+  onMotionDimensions,
+}: StageSlideProps) {
+  const slot0Ref = useRef<HTMLImageElement>(null)
+  const slot1Ref = useRef<HTMLImageElement>(null)
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null)
+  const failedStagingRef = useRef<Set<string>>(new Set())
+
+  const onImageDecodedRef = useRef(onImageDecoded)
+  onImageDecodedRef.current = onImageDecoded
+
+  // Seed slot 0 with a synchronously-ready HTTP image whenever desiredSrc is a blob: URL
+  // (Chromium resets img.complete=false for 1 frame on fresh blob: assignment!) or uncached offscreen URL.
+  const [buffer, setBuffer] = useState<ActiveBufferState>(() => {
+    if (desiredSrc && isHttpUrlSynchronouslyDecoded(desiredSrc, item.key)) {
+      return { activeSlot: 0, activeSrc: desiredSrc, activeStageW: desiredW, activeStageH: desiredH }
+    }
+    if (thumbSrc && thumbSrc !== desiredSrc && isHttpUrlSynchronouslyDecoded(thumbSrc, item.key)) {
+      let tw = desiredW
+      let th = desiredH
+      if (thumbDims && thumbDims.w > 1 && thumbDims.h > 1) {
+        const tAspect = thumbDims.w / thumbDims.h
+        const dAspect = Math.max(1, desiredW) / Math.max(1, desiredH)
+        if (Math.abs(tAspect / dAspect - 1) > 0.04) {
+          const area = Math.max(1, desiredW * desiredH)
+          const scale = Math.max(1, Math.sqrt(area / Math.max(1, thumbDims.w * thumbDims.h)))
+          tw = Math.max(1, Math.round(thumbDims.w * scale))
+          th = Math.max(1, Math.round(thumbDims.h * scale))
+        }
+      }
+      return { activeSlot: 0, activeSrc: thumbSrc, activeStageW: tw, activeStageH: th }
+    }
+    if (fallbackHttpSlot && fallbackHttpSlot.src && fallbackHttpSlot.src !== desiredSrc) {
+      return {
+        activeSlot: 0,
+        activeSrc: fallbackHttpSlot.src,
+        activeStageW: fallbackHttpSlot.stageW,
+        activeStageH: fallbackHttpSlot.stageH,
+      }
+    }
+    return { activeSlot: 0, activeSrc: desiredSrc, activeStageW: desiredW, activeStageH: desiredH }
+  })
+
+  const needsStaging = Boolean(
+    desiredSrc &&
+      desiredSrc !== buffer.activeSrc &&
+      !failedStagingRef.current.has(desiredSrc)
+  )
+  const stagingSlotSrc = needsStaging ? desiredSrc : ''
+  const activeSlotSrc = buffer.activeSrc || desiredSrc
+
+  const desiredTargetRef = useRef({ src: desiredSrc, w: desiredW, h: desiredH })
+  desiredTargetRef.current = { src: desiredSrc, w: desiredW, h: desiredH }
+
+  // Hold activeSlot's exact stage dimensions while stagingSlot is loading a different image,
+  // and track live desiredW/H immediately once activeSlot matches desiredSrc (e.g. animated GIF resize).
+  const shownW = needsStaging ? buffer.activeStageW : desiredW
+  const shownH = needsStaging ? buffer.activeStageH : desiredH
+
+  const commitStaging = useCallback((loadedSrc: string, natW: number, natH: number) => {
+    const target = desiredTargetRef.current
+    if (!loadedSrc || target.src !== loadedSrc) return
+    if (natW > 0 && natH > 0) {
+      onImageDecodedRef.current(loadedSrc, natW, natH, target.w, target.h)
+    }
+    setBuffer((prev) => {
+      if (prev.activeSrc === loadedSrc) return prev
+      return {
+        activeSlot: prev.activeSlot === 0 ? 1 : 0,
+        activeSrc: loadedSrc,
+        activeStageW: target.w,
+        activeStageH: target.h,
+      }
+    })
+  }, [])
+
+  const handleStagingLoaded = useCallback(
+    (loadedSrc: string, el: HTMLImageElement) => {
+      if (!loadedSrc || desiredTargetRef.current.src !== loadedSrc) return
+      const finish = () => {
+        if (desiredTargetRef.current.src !== loadedSrc) return
+        commitStaging(loadedSrc, el.naturalWidth, el.naturalHeight)
+      }
+      if (typeof el.decode === 'function') {
+        el.decode().catch(() => {}).finally(finish)
+      } else {
+        finish()
+      }
+    },
+    [commitStaging]
+  )
+
+  const handleStagingError = useCallback((failedSrc: string) => {
+    if (!failedSrc) return
+    failedStagingRef.current.add(failedSrc)
+    const target = desiredTargetRef.current
+    if (target.src !== failedSrc) return
+    setBuffer((prev) => ({
+      activeSlot: prev.activeSlot === 0 ? 1 : 0,
+      activeSrc: failedSrc,
+      activeStageW: target.w,
+      activeStageH: target.h,
+    }))
+  }, [])
+
+  // Synchronous commit BEFORE paint when staging <img> is already complete in Blink's HTTP MemoryCache
   useLayoutEffect(() => {
-    const canvas = preview.current
-    const primary = img.current
-    if (!canvas || !primary || (primary.complete && primary.naturalWidth)) return
+    if (!stagingSlotSrc) return
+    const stagingEl = buffer.activeSlot === 0 ? slot1Ref.current : slot0Ref.current
+    if (
+      stagingEl &&
+      stagingEl.complete &&
+      stagingEl.naturalWidth > 0 &&
+      stagingEl.getAttribute('src') === stagingSlotSrc
+    ) {
+      commitStaging(stagingSlotSrc, stagingEl.naturalWidth, stagingEl.naturalHeight)
+    }
+  }, [stagingSlotSrc, buffer.activeSlot, commitStaging])
+
+  // Safety timeout so a stalled staging URL never freezes an old slide forever
+  useEffect(() => {
+    if (!stagingSlotSrc) return
+    const timer = window.setTimeout(() => {
+      if (desiredTargetRef.current.src === stagingSlotSrc) {
+        handleStagingError(stagingSlotSrc)
+      }
+    }, 450)
+    return () => window.clearTimeout(timer)
+  }, [stagingSlotSrc, handleStagingError])
+
+  // Canvas bridge on cold first mount if active <img> is not yet synchronously decoded
+  useLayoutEffect(() => {
+    const canvas = previewCanvasRef.current
+    const activeEl = buffer.activeSlot === 0 ? slot0Ref.current : slot1Ref.current
+    if (!canvas || !activeEl) return
+    if (activeEl.complete && activeEl.naturalWidth > 0) {
+      canvas.hidden = true
+      onImageDecodedRef.current(
+        activeSlotSrc,
+        activeEl.naturalWidth,
+        activeEl.naturalHeight,
+        shownW,
+        shownH
+      )
+      return
+    }
     canvas.hidden = true
-    const tile = findViewerTrigger(item.key)?.querySelector('img')
-    const source = tile?.getAttribute('src') === thumb
-      ? tile
-      : document.querySelector<HTMLImageElement>(
-          '[data-multipage-strip] img[src="' + CSS.escape(thumb) + '"]'
-        )
+    const source =
+      activeSlotSrc === thumbSrc
+        ? findMatchingDomImage(item.key, thumbSrc)
+        : cachedImg && cachedImg.complete && cachedImg.naturalWidth > 0
+          ? cachedImg
+          : null
     if (!source?.complete || !source.naturalWidth) return
     const scale = Math.min(1, 1024 / Math.max(source.naturalWidth, source.naturalHeight))
     canvas.width = Math.max(1, Math.round(source.naturalWidth * scale))
@@ -123,36 +407,150 @@ function StagePhoto({ src, thumb, item }: { src: string; thumb: string; item: Vi
       ctx.drawImage(source, 0, 0, canvas.width, canvas.height)
       canvas.hidden = false
     } catch {
-      // The source may have been discarded between the layout read and the blit.
+      // ignore discarded source
     }
-  }, [item.key, thumb])
+  }, [item.key, thumbSrc, activeSlotSrc, buffer.activeSlot, cachedImg, shownW, shownH])
+
+  const safeW = Math.max(1, shownW)
+  const safeH = Math.max(1, shownH)
+  const ratioWH = (safeW / safeH).toFixed(6)
+  const ratioHW = (safeH / safeW).toFixed(6)
 
   return (
-    <>
-      <img
-        ref={img}
-        data-viewer-primary-img="true"
-        decoding="sync"
-        src={src}
-        alt={item.title}
-        draggable={false}
-        onLoad={() => { if (preview.current) preview.current.hidden = true }}
-        className="size-full object-contain"
-      />
-      <canvas
-        ref={preview}
-        hidden
-        data-viewer-preview="true"
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 size-full object-contain"
-      />
-    </>
+    <m.div
+      data-viewer-slide={pageKey}
+      custom={slideDirection}
+      variants={{
+        enter: (dir: number) =>
+          dir === 0 ? { opacity: 1, x: 0 } : { opacity: 0, x: dir * 26 },
+        center: { opacity: 1, x: 0 },
+        exit: (dir: number) =>
+          dir === 0 ? { opacity: 0, x: 0 } : { opacity: 0, x: -dir * 26 },
+      }}
+      initial={skipSlideAnim ? false : 'enter'}
+      animate="center"
+      exit="exit"
+      transition={{ duration: reduced ? 0 : 0.145, ease: [0.22, 1, 0.36, 1] }}
+      className={cn(
+        'absolute flex items-center justify-center',
+        chromeLayoutAnim &&
+          'transition-[left,right,top,bottom] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]'
+      )}
+      style={{
+        left: sLeft,
+        right: sRight,
+        top: sTop,
+        bottom: sBottom,
+      }}
+    >
+      {/* Inner Camera Layer: Exact CSS min() analytical fit + GPU Zoom + Pan + 8px Rounded Corners */}
+      <div
+        data-viewer-camera="true"
+        data-viewer-media-frame="true"
+        className={cn(
+          'relative shrink-0 overflow-hidden shadow-[0_24px_80px_rgba(0,0,0,0.45)] will-change-transform',
+          showRoundedCorners ? 'rounded-[8px]' : 'rounded-none',
+          chromeLayoutAnim && !dragging
+            ? 'transition-[width,height,transform,border-radius] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]'
+            : smoothZoom
+              ? 'transition-[transform,border-radius] duration-200 ease-out'
+              : 'transition-[border-radius] duration-200'
+        )}
+        style={{
+          width: `min(100%, calc((100vh - ${vPad}px) * ${ratioWH}), ${safeW}px)`,
+          height: `min(100%, calc((100vw - ${hPad}px) * ${ratioHW}), ${safeH}px)`,
+          transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoomScale})`,
+          transformOrigin: 'center center',
+        }}
+      >
+        {([0, 1] as const).map((slotIdx) => {
+          const isActive = slotIdx === buffer.activeSlot
+          const slotSrc = isActive ? activeSlotSrc : stagingSlotSrc
+          const slotRef = slotIdx === 0 ? slot0Ref : slot1Ref
+          if (!slotSrc) {
+            return (
+              <img
+                key={slotIdx}
+                ref={slotRef}
+                alt=""
+                aria-hidden="true"
+                className="pointer-events-none hidden"
+              />
+            )
+          }
+          return (
+            <img
+              key={slotIdx}
+              ref={slotRef}
+              data-viewer-primary-img={isActive ? 'true' : undefined}
+              aria-hidden={isActive ? undefined : true}
+              decoding={isActive ? 'sync' : 'async'}
+              src={slotSrc}
+              alt={isActive ? item.title : ''}
+              draggable={false}
+              onLoad={(e) => {
+                const el = e.currentTarget
+                if (isActive) {
+                  if (previewCanvasRef.current) previewCanvasRef.current.hidden = true
+                  if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                    onImageDecodedRef.current(
+                      slotSrc,
+                      el.naturalWidth,
+                      el.naturalHeight,
+                      shownW,
+                      shownH
+                    )
+                  }
+                } else {
+                  handleStagingLoaded(slotSrc, el)
+                }
+              }}
+              onError={() => {
+                if (!isActive) handleStagingError(slotSrc)
+              }}
+              className={
+                isActive
+                  ? 'relative z-[1] size-full object-contain'
+                  : 'pointer-events-none absolute inset-0 z-0 size-full object-contain opacity-0'
+              }
+            />
+          )
+        })}
+
+        <canvas
+          ref={previewCanvasRef}
+          hidden
+          data-viewer-preview="true"
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-[2] size-full object-contain"
+        />
+
+        {hasMotionPlayback && (
+          <OnlineMotionLayer
+            animated={item.animated}
+            motionKind={item.motionKind}
+            motionHandle={item.motionKey}
+            remote={item.remote}
+            active={contentVisible}
+            fit="contain"
+            onDimensions={onMotionDimensions}
+          />
+        )}
+      </div>
+    </m.div>
   )
+}
+
+export interface EntryFlipLock {
+  itemW: number
+  itemH: number
+  aspect: number
 }
 
 export interface ViewerStageProps {
   item: ViewerItem
   pageKey: string
+  isFirstPage?: boolean
   displayWidth: number
   displayHeight: number
   displayOriginalSrc: string
@@ -168,6 +566,9 @@ export interface ViewerStageProps {
   zoomScale: number
   pan: { x: number; y: number }
   smoothZoom: boolean
+  entryFlying?: boolean
+  entryFlipLock?: EntryFlipLock | null
+  fadeClosing?: boolean
   onZoomChange: (nextScale: number, nextPan: { x: number; y: number }, smooth?: boolean) => void
   onPrev: () => void
   onNext: () => void
@@ -175,6 +576,7 @@ export interface ViewerStageProps {
   onNextPage?: () => void
   onToggleChrome: () => void
   onFrameChange: (frame: StageFrameResult) => void
+  onMediaDimensions?: (pageKey: string, dims: { w: number; h: number }) => void
   contentVisible: boolean
   neighborUrls: Array<{ url: string; width: number; height: number; large?: boolean }>
 }
@@ -182,6 +584,7 @@ export interface ViewerStageProps {
 export function ViewerStage({
   item,
   pageKey,
+  isFirstPage = true,
   displayWidth,
   displayHeight,
   displayOriginalSrc,
@@ -197,6 +600,9 @@ export function ViewerStage({
   zoomScale,
   pan,
   smoothZoom,
+  entryFlying = false,
+  entryFlipLock = null,
+  fadeClosing = false,
   onZoomChange,
   onPrev,
   onNext,
@@ -204,20 +610,35 @@ export function ViewerStage({
   onNextPage,
   onToggleChrome,
   onFrameChange,
+  onMediaDimensions,
   contentVisible,
   neighborUrls,
 }: ViewerStageProps) {
   const stageRef = useRef<HTMLDivElement>(null)
   const cacheRef = useRef<Map<string, CachedImageEntry>>(new Map())
+  const lastPaintedHttpRef = useRef<{ src: string; stageW: number; stageH: number } | null>(null)
+  const regionBlobRef = useRef<string | null>(null)
+  const onMediaDimensionsRef = useRef(onMediaDimensions)
+  onMediaDimensionsRef.current = onMediaDimensions
 
   // Scoped strictly to `pageKey` so Render 1 of a photo switch NEVER shows the previous photo's src or dimensions!
   const [loadedOriginal, setLoadedOriginal] = useState<ScopedOriginalState | null>(null)
   const [loadingPage, setLoadingPage] = useState('')
   const [retry, setRetry] = useState(0)
   const [errorState, setErrorState] = useState<{ pageKey: string; msg: string } | null>(null)
-  const [regionTileSrc, setRegionTileSrc] = useState<string | null>(null)
+  const [regionTile, setRegionTile] = useState<RegionTileState | null>(null)
   const [, bumpViewportTick] = useState(0)
   const [dragging, setDragging] = useState(false)
+
+  const replaceRegionTile = useCallback((next: RegionTileState | null) => {
+    setRegionTile((prev) => {
+      if (prev?.blobUrl && prev.blobUrl !== next?.blobUrl) {
+        URL.revokeObjectURL(prev.blobUrl)
+      }
+      regionBlobRef.current = next?.blobUrl ?? null
+      return next
+    })
+  }, [])
 
   // Render-time synchronous chrome-layout transition & rapid-switch burst detection
   const layoutTrackRef = useRef({
@@ -251,10 +672,12 @@ export function ViewerStage({
   const st = switchTrackRef.current
   if (st.pageKey !== pageKey) {
     const delta = nowMs - st.lastSwitchAt
-    st.isBurst = st.lastSwitchAt > 0 && delta < 210
-    if (st.isBurst) {
+    const nextBurst = st.lastSwitchAt > 0 && delta < 210
+    if (nextBurst && !st.isBurst) {
+      // Flush any exiting crossfade slide once on burst entry without tearing down <StagePhoto> on every burst step (O-11b)
       st.burstEpoch += 1
     }
+    st.isBurst = nextBurst
     st.lastSwitchAt = nowMs
     st.pageKey = pageKey
   }
@@ -315,31 +738,97 @@ export function ViewerStage({
     : displayOriginalSrc || displayPreviewSrc || displayThumbSrc
 
   const cachedHit = targetUrl ? cacheRef.current.get(targetUrl) : undefined
-  const activeOriginal: ScopedOriginalState | null =
+  const rawOriginal: ScopedOriginalState | null =
     loadedOriginal && loadedOriginal.pageKey === pageKey
       ? loadedOriginal
       : cachedHit
         ? { pageKey, src: cachedHit.src, w: cachedHit.w, h: cachedHit.h }
         : null
 
-  // Immediate synchronous render-time image URL for `pageKey` (NEVER stale from previous photo!)
-  const effectiveSrc = activeOriginal?.src || displayThumbSrc || displayPreviewSrc || targetUrl
+  // O-06: During entry FLIP handoff, defer swapping to an aspect-mismatched original until
+  // SharedElementOverlay finishes fading out so an orthogonal `+` cross overlap is impossible.
+  const deferOriginalForEntryFlip = Boolean(
+    entryFlipLock &&
+      rawOriginal &&
+      rawOriginal.w > 1 &&
+      rawOriginal.h > 1 &&
+      Math.abs(rawOriginal.w / rawOriginal.h / entryFlipLock.aspect - 1) > 0.04
+  )
+  const activeOriginal: ScopedOriginalState | null = deferOriginalForEntryFlip ? null : rawOriginal
 
-  // Compute stage geometry: NEVER shrink a high-res artwork's stage box down to a low-res thumbnail's pixel size!
+  // Immediate synchronous render-time target URL for `pageKey` (NEVER stale from previous photo!)
+  const desiredSrc = activeOriginal?.src || displayThumbSrc || displayPreviewSrc || targetUrl
+
+  // Compute stage geometry matched strictly to the currently displayed image's aspect ratio (O-06):
+  // NEVER size `[data-viewer-camera]` to detail/original aspect while still painting a differently-proportioned thumbnail!
   const metaW = displayWidth || item.width
   const metaH = displayHeight || item.height
-  let stageItemW = metaW
-  let stageItemH = metaH
-  if (!regionMode && activeOriginal && activeOriginal.w > 1 && activeOriginal.h > 1) {
+  let desiredW = metaW
+  let desiredH = metaH
+
+  const knownThumbDims = !regionMode && !hasMotionPlayback
+    ? lookupThumbDims(item.key, displayThumbSrc)
+    : null
+
+  if (entryFlipLock && (!activeOriginal || deferOriginalForEntryFlip)) {
+    desiredW = entryFlipLock.itemW
+    desiredH = entryFlipLock.itemH
+  } else if (!regionMode && activeOriginal && activeOriginal.w > 1 && activeOriginal.h > 1) {
     if (metaW <= 1 || metaH <= 1 || activeOriginal.w >= metaW * 0.85) {
-      stageItemW = activeOriginal.w
-      stageItemH = activeOriginal.h
+      desiredW = activeOriginal.w
+      desiredH = activeOriginal.h
     } else {
       // Preserve metadata scale while adopting exact decoded aspect ratio
-      stageItemW = metaW
-      stageItemH = Math.max(1, Math.round(metaW * (activeOriginal.h / activeOriginal.w)))
+      desiredW = metaW
+      desiredH = Math.max(1, Math.round(metaW * (activeOriginal.h / activeOriginal.w)))
+    }
+  } else if (!regionMode && !hasMotionPlayback) {
+    if (knownThumbDims) {
+      const thumbAspect = knownThumbDims.w / knownThumbDims.h
+      const metaAspect = Math.max(1, metaW) / Math.max(1, metaH)
+      if (Math.abs(thumbAspect / metaAspect - 1) > 0.04) {
+        const area = Math.max(1, metaW * metaH)
+        const scale = Math.max(1, Math.sqrt(area / Math.max(1, knownThumbDims.w * knownThumbDims.h)))
+        desiredW = Math.max(1, Math.round(knownThumbDims.w * scale))
+        desiredH = Math.max(1, Math.round(knownThumbDims.h * scale))
+      }
+    } else if (isFirstPage && item.width > 1 && item.height > 1) {
+      const feedAspect = item.width / item.height
+      const metaAspect = Math.max(1, metaW) / Math.max(1, metaH)
+      if (Math.abs(feedAspect / metaAspect - 1) > 0.04) {
+        desiredW = item.width
+        desiredH = item.height
+      }
     }
   }
+
+  const stageItemW = desiredW
+  const stageItemH = desiredH
+
+  const handlePrimaryImageDecoded = useCallback(
+    (decodedSrc: string, w: number, h: number, stageW: number, stageH: number) => {
+      if (!decodedSrc || w <= 0 || h <= 0) return
+      if (!decodedSrc.startsWith('blob:')) {
+        markUrlDecoded(decodedSrc)
+        lastPaintedHttpRef.current = {
+          src: decodedSrc,
+          stageW: stageW > 1 ? stageW : w,
+          stageH: stageH > 1 ? stageH : h,
+        }
+      }
+      if (decodedSrc === displayThumbSrc) {
+        const prev = thumbDimsCache.get(decodedSrc)
+        recordThumbDims(decodedSrc, w, h)
+        if (!prev || prev.w !== w || prev.h !== h) {
+          const metaAspect = Math.max(1, displayWidth || item.width) / Math.max(1, displayHeight || item.height)
+          if (Math.abs(w / h / metaAspect - 1) > 0.04) {
+            bumpViewportTick((n) => n + 1)
+          }
+        }
+      }
+    },
+    [displayThumbSrc, displayWidth, displayHeight, item.width, item.height]
+  )
 
   const frame = computeViewerStageFrame({
     itemWidth: stageItemW,
@@ -371,7 +860,9 @@ export function ViewerStage({
       Math.abs(clamped.x - panRef.current.x) > 0.5 ||
       Math.abs(clamped.y - panRef.current.y) > 0.5
     ) {
-      onZoomChange(zoomScale, clamped, false)
+      // R12-2: Animate pan clamp smoothly when Inspector/Filmstrip layout shifts
+      const smooth = layoutTrackRef.current.animUntil > (typeof performance !== 'undefined' ? performance.now() : Date.now())
+      onZoomChange(zoomScale, clamped, smooth)
     }
   }, [
     frame.width,
@@ -389,6 +880,10 @@ export function ViewerStage({
         if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl)
       }
       cache.clear()
+      if (regionBlobRef.current) {
+        URL.revokeObjectURL(regionBlobRef.current)
+        regionBlobRef.current = null
+      }
     }
   }, [])
 
@@ -408,10 +903,13 @@ export function ViewerStage({
     }
   }, [])
 
-  // Progressive full-res loader with 240ms delayed loading pill (zero strobe on fast local photo switching!)
+  // Progressive full-res loader: deferred past entry FLIP (L-18-1) & pending Commit-1 FLIP (NEW-R2-01)
+  // so mid-flight frames stay 4.2ms and originalUrl is fetched strictly ONCE per opened photo.
+  const isEntryFlying = Boolean(entryFlying || entryFlipLock)
+
   useEffect(() => {
     setErrorState(null)
-    setRegionTileSrc(null)
+    replaceRegionTile(null)
     setLoadingPage('')
 
     const cached = targetUrl ? cacheRef.current.get(targetUrl) : undefined
@@ -422,10 +920,13 @@ export function ViewerStage({
         w: cached.w,
         h: cached.h,
       })
+      if (!cached.large && cached.w > 1 && cached.h > 1) {
+        onMediaDimensionsRef.current?.(pageKey, { w: cached.w, h: cached.h })
+      }
       return
     }
 
-    if (!targetUrl || targetUrl === displayThumbSrc || hasMotionPlayback) {
+    if (isEntryFlying || !targetUrl || targetUrl === displayThumbSrc || hasMotionPlayback) {
       return
     }
 
@@ -460,6 +961,7 @@ export function ViewerStage({
         storeCache(targetUrl, {
           src: blobUrl,
           blobUrl,
+          img: probe,
           w: realW,
           h: realH,
           large,
@@ -472,6 +974,9 @@ export function ViewerStage({
           w: realW,
           h: realH,
         })
+        if (!large && realW > 1 && realH > 1) {
+          onMediaDimensionsRef.current?.(pageKey, { w: realW, h: realH })
+        }
       } catch (err) {
         if (blobUrl) URL.revokeObjectURL(blobUrl)
         if (ac.signal.aborted) return
@@ -489,6 +994,7 @@ export function ViewerStage({
     item.key,
     pageKey,
     targetUrl,
+    isEntryFlying,
     largePhoto,
     displayWidth,
     displayHeight,
@@ -496,30 +1002,33 @@ export function ViewerStage({
     hasMotionPlayback,
     retry,
     storeCache,
+    replaceRegionTile,
   ])
 
-  // Fast neighbor preload (pre-decodes adjacent originals so ArrowRight hits cacheRef in 0ms!)
+  // Fast neighbor preload: deferred well past entry FLIP & aura (L-18-1) and sequenced 1-by-1!
   useEffect(() => {
-    if (largePhoto) return
+    if (largePhoto || isEntryFlying) return
     const ac = new AbortController()
     const timer = window.setTimeout(() => {
-      const seen = new Set([targetUrl])
-      for (const n of neighborUrls) {
-        if (n.large || !n.url || seen.has(n.url) || cacheRef.current.has(n.url)) continue
-        seen.add(n.url)
-        void (async () => {
+      void (async () => {
+        const seen = new Set([targetUrl])
+        for (const n of neighborUrls) {
+          if (ac.signal.aborted) return
+          if (n.large || !n.url || seen.has(n.url) || cacheRef.current.has(n.url)) continue
+          seen.add(n.url)
           let url = ''
           try {
             const res = await fetch(n.url, { signal: ac.signal })
-            if (!res.ok) return
+            if (!res.ok) continue
             const blob = await res.blob()
             if (ac.signal.aborted) return
             url = URL.createObjectURL(blob)
             const probe = await decodeImage(url)
-            if (ac.signal.aborted || cacheRef.current.has(n.url)) return
+            if (ac.signal.aborted || cacheRef.current.has(n.url)) continue
             storeCache(n.url, {
               src: url,
               blobUrl: url,
+              img: probe,
               w: probe.naturalWidth,
               h: probe.naturalHeight,
               large: false,
@@ -530,52 +1039,154 @@ export function ViewerStage({
           } finally {
             if (url) URL.revokeObjectURL(url)
           }
-        })()
-      }
-    }, 90)
+          // Yield a frame between neighbor decodes so UI animations stay at 4ms
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+        }
+      })()
+    }, 340)
     return () => {
       window.clearTimeout(timer)
       ac.abort()
     }
-  }, [item.key, pageKey, largePhoto, neighborUrls, targetUrl, storeCache])
+  }, [item.key, pageKey, largePhoto, isEntryFlying, neighborUrls, targetUrl, storeCache])
 
-  // Full-resolution JPEG viewport region refinement when zoomed in on giant JPEGs
+  const regionCameraKey = `${pageKey}|${zoomScale.toFixed(4)}|${pan.x.toFixed(1)}|${pan.y.toFixed(1)}|${liveVw}x${liveVh}|${inspectorOpen ? 1 : 0}|${filmstripOpen ? 1 : 0}`
+
+  // Full-resolution JPEG viewport region refinement when zoomed in on giant JPEGs (L-01)
   useEffect(() => {
-    if (!usesRegionTiles(item) || zoomScale <= 1.25) {
-      setRegionTileSrc(null)
+    // Immediately clear any stale region tile whenever camera moves, zooms, drags, resizes, or switches
+    replaceRegionTile(null)
+    if (!usesRegionTiles(item) || zoomScale <= 1.25 || dragging || chromeLayoutAnim || !contentVisible) {
       return
     }
+    const ac = new AbortController()
+    const delayMs = smoothZoom ? 225 : 165
     const timer = window.setTimeout(() => {
-      const f = frameRef.current
-      const dispW = f.width * zoomScale
-      const dispH = f.height * zoomScale
-      const imgCenterX = f.left + f.width / 2 + pan.x
-      const imgCenterY = f.top + f.height / 2 + pan.y
-      const imgLeft = imgCenterX - dispW / 2
-      const imgTop = imgCenterY - dispH / 2
-      const visLeft = Math.max(0, imgLeft)
-      const visTop = Math.max(0, imgTop)
-      const visRight = Math.min(liveVw, imgLeft + dispW)
-      const visBottom = Math.min(liveVh, imgTop + dispH)
-      if (visRight <= visLeft || visBottom <= visTop) return
+      void (async () => {
+        if (ac.signal.aborted) return
+        const f = frameRef.current
+        const activeSlideCam = stageRef.current?.querySelector<HTMLElement>(
+          `[data-viewer-slide="${CSS.escape(pageKey)}"] [data-viewer-camera]`
+        )
+        const camRect = activeSlideCam?.getBoundingClientRect()
+        const dispW = camRect && camRect.width > 1 ? camRect.width : f.width * zoomScale
+        const dispH = camRect && camRect.height > 1 ? camRect.height : f.height * zoomScale
+        const imgLeft =
+          camRect && camRect.width > 1
+            ? camRect.left
+            : f.left + f.width / 2 + pan.x - dispW / 2
+        const imgTop =
+          camRect && camRect.height > 1
+            ? camRect.top
+            : f.top + f.height / 2 + pan.y - dispH / 2
 
-      const rx = clamp(((visLeft - imgLeft) / dispW) * f.natW, 0, f.natW)
-      const ry = clamp(((visTop - imgTop) / dispH) * f.natH, 0, f.natH)
-      const rw = clamp(((visRight - visLeft) / dispW) * f.natW, 64, f.natW - rx)
-      const rh = clamp(((visBottom - visTop) / dispH) * f.natH, 64, f.natH - ry)
-      const dpr = window.devicePixelRatio || 1
-      const url = regionUrl(item.id, item.localPhoto?.thumbnailVersion, {
-        x: rx,
-        y: ry,
-        w: rw,
-        h: rh,
-        outW: Math.min(2560, Math.round((visRight - visLeft) * dpr)),
-        outH: Math.min(2560, Math.round((visBottom - visTop) * dpr)),
-      })
-      setRegionTileSrc(url)
-    }, 180)
-    return () => window.clearTimeout(timer)
-  }, [item, zoomScale, pan.x, pan.y, liveVw, liveVh])
+        const visLeft = Math.max(0, imgLeft)
+        const visTop = Math.max(0, imgTop)
+        const visRight = Math.min(liveVw, imgLeft + dispW)
+        const visBottom = Math.min(liveVh, imgTop + dispH)
+        if (visRight <= visLeft + 1 || visBottom <= visTop + 1) return
+
+        const natW = Math.max(1, f.natW)
+        const natH = Math.max(1, f.natH)
+        const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
+        const density = (dispW / natW) * dpr
+        const divisors: Array<1 | 2 | 4 | 8> =
+          density <= 0.125
+            ? [8]
+            : density <= 0.25
+              ? [4, 8]
+              : density <= 0.5
+                ? [2, 4, 8]
+                : [1, 2, 4, 8]
+
+        let chosen: {
+          d: 1 | 2 | 4 | 8
+          x: number
+          y: number
+          w: number
+          h: number
+          sw: number
+          sh: number
+        } | null = null
+
+        for (const d of divisors) {
+          const sw = Math.ceil(natW / d)
+          const sh = Math.ceil(natH / d)
+          const x0 = clamp(Math.floor(((visLeft - imgLeft) / dispW) * sw), 0, Math.max(0, sw - 1))
+          const y0 = clamp(Math.floor(((visTop - imgTop) / dispH) * sh), 0, Math.max(0, sh - 1))
+          const x1 = clamp(Math.ceil(((visRight - imgLeft) / dispW) * sw), x0 + 1, sw)
+          const y1 = clamp(Math.ceil(((visBottom - imgTop) / dispH) * sh), y0 + 1, sh)
+          const w = x1 - x0
+          const h = y1 - y0
+          if (w * h <= MAX_REGION_PIXELS_SAFE || d === 8) {
+            chosen = { d, x: x0, y: y0, w, h, sw, sh }
+            break
+          }
+        }
+        if (!chosen) return
+
+        const url = regionUrl(item.id, item.localPhoto?.thumbnailVersion, {
+          x: chosen.x,
+          y: chosen.y,
+          w: chosen.w,
+          h: chosen.h,
+          d: chosen.d,
+        })
+
+        let blobUrl: string | null = null
+        try {
+          const res = await fetch(url, { signal: ac.signal })
+          if (!res.ok || ac.signal.aborted) return
+          const blob = await res.blob()
+          if (ac.signal.aborted) return
+          blobUrl = URL.createObjectURL(blob)
+          const probe = await decodeImage(blobUrl)
+          if (ac.signal.aborted || !probe.naturalWidth || !probe.naturalHeight) {
+            URL.revokeObjectURL(blobUrl)
+            return
+          }
+          // Align tile pixel-for-pixel over `[data-viewer-camera]`'s visible intersection
+          const tileLeft = imgLeft + (chosen.x / chosen.sw) * dispW
+          const tileTop = imgTop + (chosen.y / chosen.sh) * dispH
+          const tileWidth = (chosen.w / chosen.sw) * dispW
+          const tileHeight = (chosen.h / chosen.sh) * dispH
+          replaceRegionTile({
+            cameraKey: regionCameraKey,
+            requestUrl: url,
+            blobUrl,
+            left: tileLeft,
+            top: tileTop,
+            width: tileWidth,
+            height: tileHeight,
+          })
+          blobUrl = null
+        } catch {
+          if (blobUrl) URL.revokeObjectURL(blobUrl)
+        }
+      })()
+    }, delayMs)
+
+    return () => {
+      window.clearTimeout(timer)
+      ac.abort()
+    }
+  }, [
+    item,
+    pageKey,
+    zoomScale,
+    pan.x,
+    pan.y,
+    liveVw,
+    liveVh,
+    inspectorOpen,
+    filmstripOpen,
+    dragging,
+    chromeLayoutAnim,
+    smoothZoom,
+    contentVisible,
+    regionCameraKey,
+    replaceRegionTile,
+  ])
 
   // Native non-passive wheel zoom listener across the entire stage
   const onZoomChangeRef = useRef(onZoomChange)
@@ -614,6 +1225,7 @@ export function ViewerStage({
       }
 
       if (e.deltaY === 0) return
+      layoutTrackRef.current.animUntil = 0
       const stepFactor = e.ctrlKey
         ? Math.exp(-e.deltaY * 0.008)
         : e.deltaY < 0
@@ -680,6 +1292,7 @@ export function ViewerStage({
     const dy = e.clientY - d.startY
     if (!d.moved && Math.hypot(dx, dy) > 4) {
       d.moved = true
+      layoutTrackRef.current.animUntil = 0
       setDragging(true)
     }
     if (d.moved) {
@@ -755,10 +1368,31 @@ export function ViewerStage({
   const sBottom = filmstripOpen ? 96 : compact ? 16 : 24
   const hPad = sLeft + sRight
   const vPad = sTop + sBottom
-  const safeW = Math.max(1, stageItemW)
-  const safeH = Math.max(1, stageItemH)
-  const ratioWH = (safeW / safeH).toFixed(6)
-  const ratioHW = (safeH / safeW).toFixed(6)
+  const handleMotionDimensions = useCallback(
+    (dims: { w: number; h: number }) => {
+      if (dims.w > 1 && dims.h > 1) {
+        setLoadedOriginal((prev) =>
+          prev && prev.pageKey === pageKey && prev.w === dims.w && prev.h === dims.h
+            ? prev
+            : { pageKey, src: desiredSrc, w: dims.w, h: dims.h }
+        )
+        onMediaDimensionsRef.current?.(pageKey, { w: dims.w, h: dims.h })
+      }
+    },
+    [pageKey, desiredSrc]
+  )
+
+  const instantMode = reduced || st.isBurst
+  const stageCenterX = Math.round(frame.stageLeft + frame.stageWidth / 2)
+  const activeRegionTile =
+    regionTile &&
+    regionTile.cameraKey === regionCameraKey &&
+    !dragging &&
+    !chromeLayoutAnim &&
+    zoomScale > 1.25 &&
+    contentVisible
+      ? regionTile
+      : null
 
   return (
     <div
@@ -775,13 +1409,14 @@ export function ViewerStage({
       onDoubleClick={handleDoubleClick}
       className={cn(
         'fixed inset-0 z-20 overflow-hidden select-none',
+        fadeClosing && 'transition-opacity duration-190 ease-out',
         dragging ? 'cursor-grabbing' : 'cursor-grab'
       )}
-      style={{ opacity: contentVisible ? 1 : 0 }}
+      style={{ opacity: contentVisible && !fadeClosing ? 1 : 0 }}
     >
       {/* Pure CSS 100vw/100vh Stage Host:
-          - Blink C++ layout engine resizes & centers the media frame synchronously on Frame 0 of Win32 WM_SIZE / F11 fullscreen!
-          - Each slide owns its own frozen aspect ratio & stage inset so exiting landscape photos never squish into portrait frames. */}
+          - Never remount <AnimatePresence> on reduced-motion switches (NEW-L-R1-01).
+          - Persistent double-buffered StageSlide for both reduced-motion & rapid-burst switches guarantees 0 blank / VIEWER_NO_IMG frames. */}
       <div
         data-viewer-anchor="true"
         data-anchor-left={frame.left}
@@ -790,101 +1425,75 @@ export function ViewerStage({
         data-anchor-height={frame.height}
         className="relative size-full"
       >
-        <AnimatePresence key={reduced ? pageKey : st.burstEpoch} initial={false} custom={slideDirection}>
-          <m.div
-            key={pageKey}
-            data-viewer-slide={pageKey}
-            custom={slideDirection}
-            variants={{
-              enter: (dir: number) =>
-                dir === 0 ? { opacity: 1, x: 0 } : { opacity: 0, x: dir * 26 },
-              center: { opacity: 1, x: 0 },
-              exit: (dir: number) =>
-                dir === 0 ? { opacity: 0, x: 0 } : { opacity: 0, x: -dir * 26 },
-            }}
-            initial={skipSlideAnim ? false : 'enter'}
-            animate="center"
-            exit="exit"
-            transition={{ duration: 0.145, ease: [0.22, 1, 0.36, 1] }}
-            className={cn(
-              'absolute flex items-center justify-center',
-              chromeLayoutAnim &&
-                'transition-[left,right,top,bottom] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]'
-            )}
-            style={{
-              left: sLeft,
-              right: sRight,
-              top: sTop,
-              bottom: sBottom,
-            }}
-          >
-            {/* Inner Camera Layer: Exact CSS min() analytical fit + GPU Zoom + Pan + 8px Rounded Corners */}
-            <div
-              data-viewer-camera="true"
-              data-viewer-media-frame="true"
-              className={cn(
-                'relative shrink-0 overflow-hidden shadow-[0_24px_80px_rgba(0,0,0,0.45)] will-change-transform',
-                showRoundedCorners ? 'rounded-[8px]' : 'rounded-none',
-                chromeLayoutAnim
-                  ? 'transition-[width,height,border-radius] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]'
-                  : smoothZoom
-                    ? 'transition-[transform,border-radius] duration-200 ease-out'
-                    : 'transition-[border-radius] duration-200'
-              )}
-              style={{
-                width: `min(100%, calc((100vh - ${vPad}px) * ${ratioWH}), ${safeW}px)`,
-                height: `min(100%, calc((100vw - ${hPad}px) * ${ratioHW}), ${safeH}px)`,
-                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoomScale})`,
-                transformOrigin: 'center center',
-              }}
-            >
-              <StagePhoto item={item} thumb={displayThumbSrc} src={effectiveSrc} />
-
-              {hasMotionPlayback && (
-                <OnlineMotionLayer
-                  animated={item.animated}
-                  motionKind={item.motionKind}
-                  motionHandle={item.motionKey}
-                  remote={item.remote}
-                  active={contentVisible}
-                  fit="contain"
-                  onDimensions={(dims) => {
-                    if (dims.w > 1 && dims.h > 1) {
-                      setLoadedOriginal((prev) =>
-                        prev && prev.pageKey === pageKey && prev.w === dims.w && prev.h === dims.h
-                          ? prev
-                          : { pageKey, src: effectiveSrc, w: dims.w, h: dims.h }
-                      )
-                    }
-                  }}
-                />
-              )}
-            </div>
-          </m.div>
+        <AnimatePresence key={st.burstEpoch} initial={false} custom={slideDirection}>
+          <StageSlide
+            key={instantMode ? 'instant-slide' : pageKey}
+            item={item}
+            pageKey={pageKey}
+            desiredSrc={desiredSrc}
+            desiredW={desiredW}
+            desiredH={desiredH}
+            thumbSrc={displayThumbSrc}
+            thumbDims={knownThumbDims}
+            fallbackHttpSlot={instantMode ? lastPaintedHttpRef.current : null}
+            cachedImg={cachedHit?.img ?? null}
+            slideDirection={slideDirection}
+            skipSlideAnim={skipSlideAnim}
+            reduced={reduced}
+            chromeLayoutAnim={chromeLayoutAnim}
+            dragging={dragging}
+            smoothZoom={smoothZoom}
+            showRoundedCorners={showRoundedCorners}
+            sLeft={sLeft}
+            sRight={sRight}
+            sTop={sTop}
+            sBottom={sBottom}
+            hPad={hPad}
+            vPad={vPad}
+            pan={pan}
+            zoomScale={zoomScale}
+            hasMotionPlayback={hasMotionPlayback}
+            contentVisible={contentVisible}
+            onImageDecoded={handlePrimaryImageDecoded}
+            onMotionDimensions={handleMotionDimensions}
+          />
         </AnimatePresence>
       </div>
 
-      {/* Giant JPEG High-Res Viewport Region Overlay */}
-      {regionTileSrc && zoomScale > 1.25 && (
+      {/* Giant JPEG High-Res Viewport Region Overlay (L-01: offscreen-decoded, pixel-aligned to camera box, zero ghost) */}
+      {activeRegionTile && (
         <img
-          src={regionTileSrc}
+          data-viewer-region-tile="true"
+          data-region-url={activeRegionTile.requestUrl}
+          src={activeRegionTile.blobUrl}
           alt=""
           draggable={false}
-          className="pointer-events-none fixed inset-0 z-[22] size-full object-contain"
-          style={{ opacity: 0.99 }}
+          onError={() => replaceRegionTile(null)}
+          className="pointer-events-none absolute top-0 left-0 z-[22] max-h-none max-w-none object-fill"
+          style={{
+            width: activeRegionTile.width,
+            height: activeRegionTile.height,
+            transform: `translate3d(${activeRegionTile.left}px, ${activeRegionTile.top}px, 0)`,
+          }}
         />
       )}
 
-      {/* Delayed Subtle Loading Indicator (only shown when slow original fetch >240ms) */}
+      {/* Delayed Subtle Loading Indicator (O-12b: stage-centered, accounts for open Inspector width) */}
       {loadingPage === pageKey && !activeOriginal && (
-        <div className="glass-viewer pointer-events-none fixed top-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-xl px-3 py-1 text-[11px] text-white/85">
+        <div
+          style={{ left: stageCenterX }}
+          className="glass-viewer pointer-events-none fixed top-4 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-xl px-3 py-1 text-[11px] text-white/85 transition-[left] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]"
+        >
           <Loader2 className="size-3 animate-spin" />
           <span>加载原图…</span>
         </div>
       )}
 
       {activeErrorMsg && (
-        <div className="glass-viewer pointer-events-none fixed bottom-20 left-1/2 z-30 -translate-x-1/2 rounded-xl px-4 py-2 text-xs text-rose-200">
+        <div
+          style={{ left: stageCenterX, bottom: filmstripOpen ? 96 : 80 }}
+          className="glass-viewer pointer-events-none fixed z-30 -translate-x-1/2 rounded-xl px-4 py-2 text-xs text-rose-200 transition-[left,bottom] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]"
+        >
           {activeErrorMsg}
           <button
             type="button"

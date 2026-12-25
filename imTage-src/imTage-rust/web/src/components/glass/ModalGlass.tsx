@@ -20,7 +20,7 @@ export const ModalGlassContent = React.forwardRef<
   <DialogPrimitive.Portal>
     <DialogPrimitive.Overlay
       className={cn(
-        'im-radix-overlay fixed inset-0 z-50 bg-slate-950/28 backdrop-blur-[16px] backdrop-saturate-75',
+        'im-radix-overlay fixed inset-0 z-50',
         overlayClassName
       )}
     />
@@ -72,23 +72,39 @@ export function ConfirmDialogGlass({
   onConfirm,
   onCancel,
 }: ConfirmDialogGlassProps) {
+  const snapshotRef = React.useRef({
+    title,
+    description,
+    confirmLabel,
+    cancelLabel,
+    destructive,
+  })
+  if (open) {
+    snapshotRef.current = { title, description, confirmLabel, cancelLabel, destructive }
+  }
+  const shown = open
+    ? { title, description, confirmLabel, cancelLabel, destructive }
+    : snapshotRef.current
+
   return (
     <ModalGlassRoot open={open} onOpenChange={(next) => !next && onCancel()}>
       <ModalGlassContent showCloseButton={false} className="w-[min(420px,calc(100vw-32px))] p-5">
-        <ModalGlassTitle className="text-base font-semibold text-slate-900">{title}</ModalGlassTitle>
+        <ModalGlassTitle className="text-base font-semibold text-slate-900">
+          {shown.title}
+        </ModalGlassTitle>
         <ModalGlassDescription className="mt-2 text-xs leading-relaxed text-slate-600">
-          {description}
+          {shown.description}
         </ModalGlassDescription>
         <div className="mt-5 flex justify-end gap-2">
           <ButtonGlass variant="ghost" size="sm" onClick={onCancel}>
-            {cancelLabel}
+            {shown.cancelLabel}
           </ButtonGlass>
           <ButtonGlass
-            variant={destructive ? 'destructive' : 'default'}
+            variant={shown.destructive ? 'destructive' : 'default'}
             size="sm"
             onClick={onConfirm}
           >
-            {confirmLabel}
+            {shown.confirmLabel}
           </ButtonGlass>
         </div>
       </ModalGlassContent>

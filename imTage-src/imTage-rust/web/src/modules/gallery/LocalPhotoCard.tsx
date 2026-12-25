@@ -131,8 +131,8 @@ export const LocalPhotoCard = memo(function LocalPhotoCard({
           aria-hidden="true"
           data-badge={isLocalGif ? 'motion' : 'pages'}
           className={cn(
-            'glass-badge pointer-events-none absolute top-2 left-2 z-10 inline-flex h-[19px] items-center gap-1 rounded-[5px] px-1.5 text-[10px] font-semibold tabular-nums text-white/95 shadow-[0_1px_4px_rgba(0,0,0,0.22)] transition-all duration-180',
-            isLocalGif && gifReady && 'scale-90 opacity-0'
+            'glass-badge pointer-events-none absolute top-2 left-2 z-10 inline-flex h-[19px] items-center gap-1 rounded-[5px] px-1.5 text-[10px] font-semibold tabular-nums text-white/95 shadow-[0_1px_4px_rgba(0,0,0,0.22)] transition-opacity duration-180',
+            isLocalGif && gifReady && 'opacity-0'
           )}
         >
           {isLocalGif ? (

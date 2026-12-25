@@ -15,6 +15,8 @@ export interface UgoiraBundle {
 interface RefCountedUgoira {
   bundle: UgoiraBundle
   refs: number
+  complete: boolean
+  closed: boolean
 }
 
 interface RefCountedBlob {
@@ -24,23 +26,39 @@ interface RefCountedBlob {
 
 const UGOIRA_CACHE_MAX = 6
 const MOTION_BLOB_CACHE_MAX = 12
+const UGOIRA_INITIAL_FRAMES = 2
 
 const ugoiraCache = new Map<string, RefCountedUgoira>()
 const motionBlobCache = new Map<string, RefCountedBlob>()
+
+function closeBundleBitmaps(bundle: UgoiraBundle) {
+  for (const f of bundle.frames) {
+    try {
+      f.bitmap.close()
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function nextAnimFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => resolve())
+    } else {
+      setTimeout(resolve, 16)
+    }
+  })
+}
 
 function evictUgoiraIfNeeded() {
   if (ugoiraCache.size <= UGOIRA_CACHE_MAX) return
   for (const [key, entry] of ugoiraCache.entries()) {
     if (ugoiraCache.size <= UGOIRA_CACHE_MAX) break
     if (entry.refs <= 0) {
+      entry.closed = true
       ugoiraCache.delete(key)
-      for (const f of entry.bundle.frames) {
-        try {
-          f.bitmap.close()
-        } catch {
-          // ignore
-        }
-      }
+      closeBundleBitmaps(entry.bundle)
     }
   }
 }
@@ -60,24 +78,35 @@ function evictMotionBlobIfNeeded() {
   }
 }
 
+function makeUgoiraRelease(remote: string, entry: RefCountedUgoira): () => void {
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    entry.refs = Math.max(0, entry.refs - 1)
+    if (entry.refs === 0 && !entry.complete) {
+      // Drop incomplete progressive bundles immediately when no consumer remains
+      entry.closed = true
+      if (ugoiraCache.get(remote) === entry) ugoiraCache.delete(remote)
+      closeBundleBitmaps(entry.bundle)
+    } else {
+      evictUgoiraIfNeeded()
+    }
+  }
+}
+
 export async function acquireUgoiraFrames(
   remote: string,
   signal?: AbortSignal
 ): Promise<{ bundle: UgoiraBundle; release: () => void }> {
   const existing = ugoiraCache.get(remote)
-  if (existing) {
+  if (existing && !existing.closed) {
     ugoiraCache.delete(remote)
     ugoiraCache.set(remote, existing)
     existing.refs += 1
-    let released = false
     return {
       bundle: existing.bundle,
-      release: () => {
-        if (released) return
-        released = true
-        existing.refs = Math.max(0, existing.refs - 1)
-        evictUgoiraIfNeeded()
-      },
+      release: makeUgoiraRelease(remote, existing),
     }
   }
 
@@ -102,14 +131,31 @@ export async function acquireUgoiraFrames(
     offset += f.len
   }
 
+  if (blobs.length === 0) {
+    throw new Error('动图帧列表为空')
+  }
+
+  // Time-sliced progressive decode: decode only the initial 2 frames before starting
+  // playback (yielding between frames so a single rAF never spikes >16ms), then
+  // stream the remaining frames at 1 frame per rAF into the live bundle.
+  const initialCount = Math.min(UGOIRA_INITIAL_FRAMES, blobs.length)
   const decoded: UgoiraFrame[] = []
   try {
-    for (const item of blobs) {
+    for (let i = 0; i < initialCount; i++) {
+      if (i > 0) await nextAnimFrame()
       if (signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError')
       }
-      const bitmap = await createImageBitmap(item.blob)
-      decoded.push({ bitmap, delay: item.delay })
+      const bitmap = await createImageBitmap(blobs[i].blob)
+      if (signal?.aborted) {
+        try {
+          bitmap.close()
+        } catch {
+          // ignore
+        }
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      decoded.push({ bitmap, delay: blobs[i].delay })
     }
   } catch (err) {
     for (const d of decoded) {
@@ -122,28 +168,48 @@ export async function acquireUgoiraFrames(
     throw err
   }
 
-  if (decoded.length === 0) {
-    throw new Error('动图帧列表为空')
-  }
-
   const bundle: UgoiraBundle = {
     frames: decoded,
     width: decoded[0].bitmap.width,
     height: decoded[0].bitmap.height,
   }
-  const entry: RefCountedUgoira = { bundle, refs: 1 }
+  const entry: RefCountedUgoira = {
+    bundle,
+    refs: 1,
+    complete: initialCount >= blobs.length,
+    closed: false,
+  }
   ugoiraCache.set(remote, entry)
   evictUgoiraIfNeeded()
 
-  let released = false
+  if (!entry.complete) {
+    void (async () => {
+      for (let i = initialCount; i < blobs.length; i++) {
+        await nextAnimFrame()
+        if (entry.closed || entry.refs <= 0) return
+        let bitmap: ImageBitmap
+        try {
+          bitmap = await createImageBitmap(blobs[i].blob)
+        } catch {
+          continue
+        }
+        if (entry.closed || entry.refs <= 0) {
+          try {
+            bitmap.close()
+          } catch {
+            // ignore
+          }
+          return
+        }
+        bundle.frames.push({ bitmap, delay: blobs[i].delay })
+      }
+      entry.complete = true
+    })()
+  }
+
   return {
     bundle,
-    release: () => {
-      if (released) return
-      released = true
-      entry.refs = Math.max(0, entry.refs - 1)
-      evictUgoiraIfNeeded()
-    },
+    release: makeUgoiraRelease(remote, entry),
   }
 }
 

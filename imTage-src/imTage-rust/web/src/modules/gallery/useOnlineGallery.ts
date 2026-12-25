@@ -10,6 +10,7 @@ import {
 import type { OnlineConfig, OnlineSite, OnlineWork } from '@/lib/api/types'
 import { normTagKey, randomKey } from '@/lib/utils'
 import { useAppStore } from '@/store/appStore'
+import { markLocalDirtyFromOnline } from './useLocalGallery'
 
 const ALL_SITES: OnlineSite[] = ['pixiv', 'danbooru', 'yandere', 'safebooru']
 const ONLINE_FEED_LIMIT = 30
@@ -167,6 +168,7 @@ export function useOnlineGallery(enabled: boolean) {
   const [downloadingKeys, setDownloadingKeys] = useState<Set<string>>(new Set())
   const [settledScopeKey, setSettledScopeKey] = useState<string>('')
   const [itemsScopeKey, setItemsScopeKey] = useState<string>('')
+  const [itemsViewGroupKey, setItemsViewGroupKey] = useState<string>('')
 
   const bucketsRef = useRef<SiteFeedBucket[]>([])
   const seedRef = useRef(randomKey())
@@ -281,6 +283,14 @@ export function useOnlineGallery(enabled: boolean) {
     [cfg.ratings, cfg.rating]
   )
 
+  // Primary view destination key (changes on cross-tab switches, artist drill-down,
+  // or query/tag-filter changes; stays constant across same-tab ratings/AI/site/period/exclude tweaks
+  // so same-tab filter clicks never blank the wall with a white strobe — NEW-R1-01).
+  const viewGroupKey = useMemo(
+    () => [onlineTab, effectiveQuery, onlineArtistId].join('|'),
+    [onlineTab, effectiveQuery, onlineArtistId]
+  )
+
   const feedScopeKey = useMemo(
     () =>
       [
@@ -382,6 +392,7 @@ export function useOnlineGallery(enabled: boolean) {
       // A cancelled navigation may still have a pending loading flag.
       setLoading(false)
       setRefreshing(false)
+      setSettledScopeKey(feedScopeKey)
       setError('')
       return () => ac.abort()
     }
@@ -445,6 +456,7 @@ export function useOnlineGallery(enabled: boolean) {
           committedScope.current = feedScopeKey
           setItems(filterExcluded(rows))
           setItemsScopeKey(feedScopeKey)
+          setItemsViewGroupKey(viewGroupKey)
           setSettledScopeKey(feedScopeKey)
           setHasMore(false)
         })
@@ -454,6 +466,8 @@ export function useOnlineGallery(enabled: boolean) {
             setHasMore(false)
             committedScope.current = ''
             setError((err as Error).message || '读取在线收藏失败')
+            setItemsScopeKey(feedScopeKey)
+            setItemsViewGroupKey(viewGroupKey)
             setSettledScopeKey(feedScopeKey)
           }
         })
@@ -566,6 +580,7 @@ export function useOnlineGallery(enabled: boolean) {
         committedScope.current = feedScopeKey
         setItems(freshBatch)
         setItemsScopeKey(feedScopeKey)
+        setItemsViewGroupKey(viewGroupKey)
         setSettledScopeKey(feedScopeKey)
         setHasMore(freshBuckets.some((b) => !b.done))
         if (freshBatch.length === 0) {
@@ -589,6 +604,7 @@ export function useOnlineGallery(enabled: boolean) {
     onlineArtistId,
     activeSites,
     feedScopeKey,
+    viewGroupKey,
     onlineRefreshTick,
     filterExcluded,
     overlayLocalStatus,
@@ -700,6 +716,7 @@ export function useOnlineGallery(enabled: boolean) {
           redownload: Boolean(work.saved),
           selected: Boolean(pages && pages.length > 0),
         })
+        markLocalDirtyFromOnline()
         showToast(
           `已加入下载队列：${resolved.title || `${ONLINE_SITES[work.site]} #${work.remote}`}`
         )
@@ -727,11 +744,13 @@ export function useOnlineGallery(enabled: boolean) {
         if (nextFav) {
           if (work.saved) {
             await onlineApi.heartDownload(work.site, work.remote, true)
+            markLocalDirtyFromOnline()
           } else if (!work.animated) {
             const resolved = await resolveForDownload(work)
             const total = getWorkPageCount(resolved)
             const allPages = Array.from({ length: total }, (_, i) => i)
             await onlineApi.submitDownload({ work: resolved, pages: allPages, heart: true })
+            markLocalDirtyFromOnline()
           }
           if (work.site === 'pixiv' && cfg.pixiv) {
             void onlineApi.pixivBookmark(work.remote, true).catch(() => {})
@@ -739,6 +758,7 @@ export function useOnlineGallery(enabled: boolean) {
           showToast(`已收藏${work.saved || work.animated ? '' : '并加入保存队列'}`)
         } else {
           await onlineApi.heartDownload(work.site, work.remote, false)
+          markLocalDirtyFromOnline()
           if (work.site === 'pixiv' && cfg.pixiv) {
             void onlineApi.pixivBookmark(work.remote, false).catch(() => {})
           }
@@ -761,8 +781,13 @@ export function useOnlineGallery(enabled: boolean) {
   )
 
   const isPendingSession = !started && !needsConsent && !error
+  const isCrossTabLoading =
+    enabled && started && onlineTab !== 'tags' && itemsViewGroupKey !== viewGroupKey
+  const isScopeTransitioning = isCrossTabLoading
   const effectiveLoading =
-    loading || (enabled && isPendingSession) ||
+    loading ||
+    (enabled && isPendingSession) ||
+    isCrossTabLoading ||
     (enabled && started && onlineTab !== 'tags' && settledScopeKey !== feedScopeKey)
 
   return {
@@ -772,12 +797,14 @@ export function useOnlineGallery(enabled: boolean) {
     started,
     needsConsent,
     confirmConsent,
-    items,
-    itemsScopeKey: `online|${itemsScopeKey || feedScopeKey}`,
+    items: isCrossTabLoading ? [] : items,
+    itemsScopeKey: `online|${isCrossTabLoading ? feedScopeKey : itemsScopeKey || feedScopeKey}`,
+    isCrossTabLoading,
+    isScopeTransitioning,
     loading: effectiveLoading,
     refreshing,
     loadingMore,
-    hasMore,
+    hasMore: isCrossTabLoading ? false : hasMore,
     error,
     downloadingKeys,
     feedScopeKey,

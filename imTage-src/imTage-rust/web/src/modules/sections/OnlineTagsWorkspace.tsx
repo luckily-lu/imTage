@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Ban, Bookmark, Tags } from 'lucide-react'
 import { ButtonGlass } from '@/components/glass'
 import { ONLINE_SITES, onlineApi } from '@/lib/api/online'
@@ -8,6 +8,8 @@ import { cn, fmtTagNum } from '@/lib/utils'
 import type { OnlineTagActions } from '@/modules/search/useOnlineTags'
 import { category_order } from '../../../../../../imTage-assets/imTage-tag-categories.json'
 
+const MOUNT_CHUNK_SIZE = 12
+
 export interface OnlineTagsWorkspaceProps {
   query: string
   siteFilter: string
@@ -15,6 +17,118 @@ export interface OnlineTagsWorkspaceProps {
   onSelectTag: (tag: TagChip) => void
   actions: OnlineTagActions
 }
+
+const OnlineTagCard = memo(function OnlineTagCard({
+  tag,
+  queue,
+  bookmarked,
+  excluded,
+  onSelectTag,
+  onToggleBookmark,
+  onToggleGlobalExclude,
+}: {
+  tag: OnlineTagItem
+  queue: ReturnType<typeof useTagCoverQueue>
+  bookmarked: boolean
+  excluded: boolean
+  onSelectTag: (tag: TagChip) => void
+  onToggleBookmark: (tag: OnlineTagItem) => void
+  onToggleGlobalExclude: (tag: OnlineTagItem) => void
+}) {
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={() => onSelectTag({ id: tag.id, raw: tag.raw, name: tag.name, site: tag.site })}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault()
+          onSelectTag({ id: tag.id, raw: tag.raw, name: tag.name, site: tag.site })
+        }
+      }}
+      style={{
+        contain: 'layout style paint',
+        contentVisibility: 'auto',
+        containIntrinsicSize: 'auto 118px',
+      }}
+      className={cn(
+        'group relative h-[118px] cursor-pointer overflow-hidden rounded-xl border shadow-xs transition-colors',
+        excluded
+          ? 'border-rose-500/60 ring-1 ring-rose-500/25'
+          : 'border-slate-900/[0.09] hover:border-slate-900/[0.26]'
+      )}
+    >
+      {/* Dim only the cover wrapper on excluded tags so the card never puts opacity < 1
+          around action buttons (R08 / O-04). */}
+      <div
+        className={cn(
+          'absolute inset-0 transition-[opacity,filter] duration-200',
+          excluded && 'opacity-50 grayscale-[35%]'
+        )}
+      >
+        <OnlineTagCover tag={tag} queue={queue} excluded={excluded} />
+      </div>
+      <div
+        className={cn(
+          'pointer-events-none absolute inset-0 bg-gradient-to-t',
+          excluded
+            ? 'from-rose-950/82 via-black/48 to-black/28'
+            : 'from-black/84 via-black/30 to-black/10'
+        )}
+      />
+
+      <div className="absolute top-2 right-2 flex items-center gap-1">
+        <button
+          type="button"
+          title={bookmarked ? '取消收藏标签' : '收藏常用标签'}
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleBookmark(tag)
+          }}
+          className={cn(
+            'flex size-6 items-center justify-center rounded-lg border border-white/15 bg-black/58 transition-opacity',
+            bookmarked ? 'text-amber-300 opacity-100' : 'text-white/80 opacity-0 group-hover:opacity-100 hover:bg-black/78'
+          )}
+        >
+          <Bookmark className={cn('size-3', bookmarked && 'fill-current')} />
+        </button>
+        <button
+          type="button"
+          title={excluded ? '取消全局屏蔽' : '全局屏蔽此标签'}
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleGlobalExclude(tag)
+          }}
+          className={cn(
+            'flex size-6 items-center justify-center rounded-lg border border-white/15 bg-black/58 transition-opacity',
+            excluded
+              ? 'border-rose-300/40 bg-rose-950/75 text-rose-300 opacity-100'
+              : 'text-white/80 opacity-0 group-hover:opacity-100 hover:bg-black/78 hover:text-rose-300'
+          )}
+        >
+          <Ban className="size-3" />
+        </button>
+      </div>
+
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 p-2.5">
+        <div
+          className={cn(
+            'truncate text-xs font-medium',
+            excluded ? 'text-white/65 line-through decoration-rose-300/70' : 'text-white/95'
+          )}
+        >
+          {tag.name}
+        </div>
+        <div className="flex items-center gap-1.5 text-[10px] text-white/58">
+          {tag.site && <span>{ONLINE_SITES[tag.site as OnlineSite] || tag.site}</span>}
+          {tag.count !== undefined && tag.count > 0 && (
+            <span className="tabular-nums">{fmtTagNum(tag.count)}</span>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+})
 
 export function OnlineTagsWorkspace({
   query,
@@ -24,13 +138,15 @@ export function OnlineTagsWorkspace({
   actions,
 }: OnlineTagsWorkspaceProps) {
   const [items, setItems] = useState<OnlineTagItem[]>([])
+  const [renderedCount, setRenderedCount] = useState(MOUNT_CHUNK_SIZE)
   const [loading, setLoading] = useState(true)
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState('')
   const queue = useTagCoverQueue(siteFilter, query)
 
-  // App keys this workspace by query, source and content settings.
+  // App keys this workspace by query, source and content settings (excluding excludedTags,
+  // which updates in-place so page 2, covers and scroll position are preserved — O-04).
   useEffect(() => {
     const ac = new AbortController()
     setLoading(true)
@@ -61,7 +177,37 @@ export function OnlineTagsWorkspace({
     return () => ac.abort()
   }, [query, siteFilter, page])
 
-  const { bookmarked, isBookmarked, excludedTerm, toggleBookmark, toggleGlobalExclude } = actions
+  // Progressively mount tag cards in rAF chunks of 24 so initial 60–100 card loads
+  // fill the viewport on Frame 0 without causing 116–120ms main-thread stutters (O-13).
+  useEffect(() => {
+    if (renderedCount >= items.length) return
+    const raf = requestAnimationFrame(() => {
+      setRenderedCount((prev) => Math.min(items.length, prev + MOUNT_CHUNK_SIZE))
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [renderedCount, items.length])
+
+  const visibleItems = useMemo(
+    () => (renderedCount >= items.length ? items : items.slice(0, renderedCount)),
+    [items, renderedCount]
+  )
+
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
+  const onSelectTagRef = useRef(onSelectTag)
+  onSelectTagRef.current = onSelectTag
+
+  const handleSelectTag = useCallback((tag: TagChip) => {
+    onSelectTagRef.current(tag)
+  }, [])
+  const handleToggleBookmark = useCallback((tag: OnlineTagItem) => {
+    void actionsRef.current.toggleBookmark(tag)
+  }, [])
+  const handleToggleGlobalExclude = useCallback((tag: OnlineTagItem) => {
+    void actionsRef.current.toggleGlobalExclude(tag)
+  }, [])
+
+  const { bookmarked, isBookmarked, excludedTerm, toggleBookmark } = actions
   const groups = new Map(category_order.map((name) => [name, [] as typeof bookmarked]))
   for (const tag of bookmarked) {
     const category = tag.category || '其他'
@@ -109,7 +255,7 @@ export function OnlineTagsWorkspace({
       {loading && items.length === 0 ? (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
           {Array.from({ length: 18 }).map((_, i) => (
-            <div key={i} className="h-[116px] animate-pulse rounded-xl bg-slate-900/[0.06]" />
+            <div key={i} className="h-[116px] rounded-xl bg-slate-900/[0.06]" />
           ))}
         </div>
       ) : items.length === 0 ? (
@@ -124,74 +270,18 @@ export function OnlineTagsWorkspace({
       ) : (
         <>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-            {items.map((tag) => {
-              const bm = isBookmarked(tag)
-              const ex = Boolean(excludedTerm(tag))
-              return (
-                <div
-                  key={`${tag.site || 'all'}-${tag.id}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectTag({ id: tag.id, raw: tag.raw, name: tag.name, site: tag.site })}
-                  onKeyDown={(e) => {
-                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                      e.preventDefault()
-                      onSelectTag({ id: tag.id, raw: tag.raw, name: tag.name, site: tag.site })
-                    }
-                  }}
-                  className={cn(
-                    'group relative h-[118px] cursor-pointer overflow-hidden rounded-xl border shadow-xs transition-colors',
-                    ex
-                      ? 'border-rose-500/50 opacity-65'
-                      : 'border-slate-900/[0.09] hover:border-slate-900/[0.26]'
-                  )}
-                >
-                  <OnlineTagCover tag={tag} queue={queue} />
-                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/84 via-black/30 to-black/10" />
-
-                  <div className="absolute top-2 right-2 flex items-center gap-1">
-                    <button
-                      type="button"
-                      title={bm ? '取消收藏标签' : '收藏常用标签'}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void toggleBookmark(tag)
-                      }}
-                      className={cn(
-                        'flex size-6 items-center justify-center rounded-lg border border-white/15 bg-black/45 backdrop-blur-md transition-opacity',
-                        bm ? 'text-amber-300 opacity-100' : 'text-white/75 opacity-0 group-hover:opacity-100'
-                      )}
-                    >
-                      <Bookmark className={cn('size-3', bm && 'fill-current')} />
-                    </button>
-                    <button
-                      type="button"
-                      title={ex ? '取消全局屏蔽' : '全局屏蔽此标签'}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void toggleGlobalExclude(tag)
-                      }}
-                      className={cn(
-                        'flex size-6 items-center justify-center rounded-lg border border-white/15 bg-black/45 backdrop-blur-md transition-opacity',
-                        ex ? 'text-rose-300 opacity-100' : 'text-white/75 opacity-0 group-hover:opacity-100 hover:text-rose-300'
-                      )}
-                    >
-                      <Ban className="size-3" />
-                    </button>
-                  </div>
-
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 p-2.5">
-                    <div className="truncate text-xs font-medium text-white/95">{tag.name}</div>
-                    <div className="flex items-center gap-1.5 text-[10px] text-white/58">
-                      {tag.site && <span>{ONLINE_SITES[tag.site as OnlineSite] || tag.site}</span>}
-                      {tag.count !== undefined && tag.count > 0 && (
-                        <span className="tabular-nums">{fmtTagNum(tag.count)}</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )
-            })}
+            {visibleItems.map((tag) => (
+              <OnlineTagCard
+                key={`${tag.site || 'all'}-${tag.id}`}
+                tag={tag}
+                queue={queue}
+                bookmarked={isBookmarked(tag)}
+                excluded={Boolean(excludedTerm(tag))}
+                onSelectTag={handleSelectTag}
+                onToggleBookmark={handleToggleBookmark}
+                onToggleGlobalExclude={handleToggleGlobalExclude}
+              />
+            ))}
           </div>
           {hasMore && (
             <div className="mt-6 flex justify-center">

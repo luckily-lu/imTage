@@ -159,6 +159,7 @@ interface AppStoreState {
   updateViewerItems: (items: ViewerItem[], totalCount: number) => void
   setViewerIndex: (index: number) => void
   setViewerClosing: (closing: boolean) => void
+  fadeCloseViewer: () => void
   closeViewer: () => void
   showToast: (message: string, opts?: { undoLabel?: string; onUndo?: () => void }) => void
   dismissToast: () => void
@@ -169,6 +170,7 @@ interface AppStoreState {
 let toastSeq = 0
 let toastTimer = 0
 let hudTimer = 0
+let viewerFadeTimer = 0
 
 export const useAppStore = create<AppStoreState>((set, get) => {
   const initialPrefs = loadPreferences()
@@ -441,17 +443,23 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       set({ viewerInspectorOpen: open })
     },
 
-    openViewer: (viewer) => set({ viewer, viewerClosing: false }),
-    updateViewerItems: (items, totalCount) =>
-      set((s) => {
-        const session = s.viewer
-        if (!session || s.viewerClosing) return s
-        if (!items.length) return { viewer: null, viewerClosing: false }
-        const key = session.items[session.index]?.key
-        const current = items.findIndex((it) => it.key === key)
-        const index = current < 0 ? Math.min(session.index, items.length - 1) : current
-        return { viewer: { ...session, items, index, totalCount } }
-      }),
+    openViewer: (viewer) => {
+      window.clearTimeout(viewerFadeTimer)
+      set({ viewer, viewerClosing: false })
+    },
+    updateViewerItems: (items, totalCount) => {
+      const s = get()
+      const session = s.viewer
+      if (!session || s.viewerClosing) return
+      if (!items.length) {
+        s.fadeCloseViewer()
+        return
+      }
+      const key = session.items[session.index]?.key
+      const current = items.findIndex((it) => it.key === key)
+      const index = current < 0 ? Math.min(session.index, items.length - 1) : current
+      set({ viewer: { ...session, items, index, totalCount } })
+    },
     setViewerIndex: (index) =>
       set((s) => {
         if (!s.viewer || s.viewerClosing) return s
@@ -461,7 +469,27 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         return { viewer: { ...s.viewer, index: bounded } }
       }),
     setViewerClosing: (viewerClosing) => set({ viewerClosing }),
-    closeViewer: () => set({ viewer: null, viewerClosing: false }),
+    fadeCloseViewer: () => {
+      const s = get()
+      if (!s.viewer) return
+      window.clearTimeout(viewerFadeTimer)
+      if (s.prefs.reduceMotion) {
+        set({ viewer: null, viewerClosing: false })
+        return
+      }
+      if (!s.viewerClosing) {
+        set({ viewerClosing: true })
+      }
+      viewerFadeTimer = window.setTimeout(() => {
+        if (get().viewerClosing) {
+          set({ viewer: null, viewerClosing: false })
+        }
+      }, 210)
+    },
+    closeViewer: () => {
+      window.clearTimeout(viewerFadeTimer)
+      set({ viewer: null, viewerClosing: false })
+    },
 
     showToast: (message, opts) => {
       window.clearTimeout(toastTimer)

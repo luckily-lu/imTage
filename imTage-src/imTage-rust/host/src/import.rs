@@ -1057,23 +1057,123 @@ fn jpeg_webp(image: DynamicImage, quality: f32, icc: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+const MAX_REGION_PIXELS: u64 = 9_000_000;
+
+fn resolve_region_rect(
+    width: u32,
+    height: u32,
+    query: &crate::browse::Query,
+) -> Result<(u32, u32, u32, u32, u32)> {
+    ensure!(width > 0 && height > 0, "MEDIA_NOT_FOUND");
+    let coord = |name: &str| -> Result<i64> {
+        query
+            .get(name)
+            .and_then(|v| v.parse::<i64>().ok())
+            .context("缺少图块参数")
+    };
+    let (raw_x, raw_y, raw_w, raw_h) = (coord("x")?, coord("y")?, coord("w")?, coord("h")?);
+    ensure!(raw_w > 0 && raw_h > 0, "无效图块范围");
+
+    let x_u = raw_x.max(0).min(u32::MAX as i64) as u32;
+    let y_u = raw_y.max(0).min(u32::MAX as i64) as u32;
+    let w_u = raw_w.min(u32::MAX as i64) as u32;
+    let h_u = raw_h.min(u32::MAX as i64) as u32;
+
+    if let Some(d_raw) = query.get("d") {
+        let mut div: u32 = d_raw.parse().context("缺少图块参数")?;
+        ensure!(matches!(div, 1 | 2 | 4 | 8), "无效缩放倍率");
+        let sw = width.div_ceil(div);
+        let sh = height.div_ceil(div);
+        let mut rx = x_u.min(sw.saturating_sub(1));
+        let mut ry = y_u.min(sh.saturating_sub(1));
+        let mut rw = w_u.min(sw - rx).max(1);
+        let mut rh = h_u.min(sh - ry).max(1);
+        // If an explicit divisor request still exceeds the 9MP cap, step up div
+        // proportionally over the same full-resolution source rectangle.
+        while u64::from(rw) * u64::from(rh) > MAX_REGION_PIXELS && div < 8 {
+            let fx = rx.saturating_mul(div).min(width.saturating_sub(1));
+            let fy = ry.saturating_mul(div).min(height.saturating_sub(1));
+            let fx1 = rx.saturating_add(rw).saturating_mul(div).min(width).max(fx + 1);
+            let fy1 = ry.saturating_add(rh).saturating_mul(div).min(height).max(fy + 1);
+            div *= 2;
+            let nsw = width.div_ceil(div);
+            let nsh = height.div_ceil(div);
+            rx = (fx / div).min(nsw.saturating_sub(1));
+            ry = (fy / div).min(nsh.saturating_sub(1));
+            rw = fx1.div_ceil(div).min(nsw).saturating_sub(rx).max(1);
+            rh = fy1.div_ceil(div).min(nsh).saturating_sub(ry).max(1);
+        }
+        ensure!(u64::from(rw) * u64::from(rh) <= MAX_REGION_PIXELS, "请求区域过大");
+        return Ok((div, rx, ry, rw, rh));
+    }
+
+    // Fallback when `d` is omitted: `(x, y, w, h)` are full-resolution oriented
+    // pixels, and optional `outW` / `outH` choose the finest safe divisor.
+    let fx = x_u.min(width.saturating_sub(1));
+    let fy = y_u.min(height.saturating_sub(1));
+    let fw = w_u.min(width - fx).max(1);
+    let fh = h_u.min(height - fy).max(1);
+    let out_w = query
+        .get("outW")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&v| v > 0);
+    let out_h = query
+        .get("outH")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&v| v > 0);
+    let desired_div = match (out_w, out_h) {
+        (None, None) => 1u32,
+        _ => {
+            let dx = out_w.map_or(0.0, |ow| ow as f64 / fw as f64);
+            let dy = out_h.map_or(0.0, |oh| oh as f64 / fh as f64);
+            let density = dx.max(dy);
+            if density <= 0.125 {
+                8
+            } else if density <= 0.25 {
+                4
+            } else if density <= 0.5 {
+                2
+            } else {
+                1
+            }
+        }
+    };
+    for div in [1u32, 2, 4, 8] {
+        if div < desired_div {
+            continue;
+        }
+        let sw = width.div_ceil(div);
+        let sh = height.div_ceil(div);
+        let rx = (fx / div).min(sw.saturating_sub(1));
+        let ry = (fy / div).min(sh.saturating_sub(1));
+        let rx1 = fx.saturating_add(fw).div_ceil(div).min(sw).max(rx + 1);
+        let ry1 = fy.saturating_add(fh).div_ceil(div).min(sh).max(ry + 1);
+        let rw = rx1 - rx;
+        let rh = ry1 - ry;
+        if u64::from(rw) * u64::from(rh) <= MAX_REGION_PIXELS {
+            return Ok((div, rx, ry, rw, rh));
+        }
+    }
+    bail!("请求区域过大")
+}
+
 // A single overscanned rectangle replaces many small reads for JPEGs
 // where WIC cannot seek directly to an arbitrary compressed scanline.
 #[cfg(windows)]
 pub fn jpeg_region(host: &Host, id: i64, query: &crate::browse::Query) -> Result<Vec<u8>> {
     use crate::large_jpeg::{Decoder, probe};
     static READER: Mutex<()> = Mutex::new(());
-    let param = |name: &str| -> Result<u32> {
-        query.get(name).and_then(|v| v.parse().ok()).context("缺少图块参数")
-    };
-    let (x, y, w, h, div) = (param("x")?, param("y")?, param("w")?, param("h")?, param("d")?);
-    let version = param("v")?;
+    let version: u32 = query
+        .get("v")
+        .and_then(|v| v.parse().ok())
+        .context("缺少图块参数")?;
     let _slot = READER.lock().unwrap_or_else(|e| e.into_inner());
     let (path, size, mtime, width, height): (String, i64, i64, u32, u32) = host.read_db()?
         .prepare_cached("select path,bytes,mtime,width,height from photos where id=? and thumb_version=?
                          and format='jpeg' and archived=0 and missing=0")?
         .query_row(params![id, version], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()?.context("MEDIA_NOT_FOUND")?;
+    let (div, x, y, w, h) = resolve_region_rect(width, height, query)?;
     let path = Path::new(&path);
     ensure!(verified_source(path) && file_stamp(path)? == (size,mtime), "MEDIA_NOT_FOUND");
     let mut file = File::open(path)?;
@@ -1084,7 +1184,7 @@ pub fn jpeg_region(host: &Host, id: i64, query: &crate::browse::Query) -> Result
     ensure!(file_stamp(path)? == (size,mtime), "MEDIA_NOT_FOUND");
     // Do not recompress detail with a lossy codec. Carry the source RGB
     // profile into the PNG so the browser can apply its colour management.
-    let mut info = png::Info::with_size(w,h);
+    let mut info = png::Info::with_size(region.width(), region.height());
     info.color_type = png::ColorType::Rgb;
     if !decoder.header.icc.is_empty() {
         info.icc_profile = Some((&decoder.header.icc[..]).into());
@@ -2532,5 +2632,57 @@ mod tests {
         assert_eq!(calc_waterfall_thumb_dims(5120, 1440), (960, 270));
         assert_eq!(calc_waterfall_thumb_dims(1000, 4000), (360, 1440));
         assert_eq!(calc_waterfall_thumb_dims(300, 400), (300, 400));
+    }
+
+    #[test]
+    fn resolve_region_rect_supports_explicit_divisor_and_auto_out_dims() {
+        let mk = |pairs: &[(&str, &str)]| -> crate::browse::Query {
+            pairs
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        };
+
+        // Explicit divisor mode with edge rounding clamp
+        assert_eq!(
+            resolve_region_rect(7200, 6000, &mk(&[("d", "2"), ("x", "100"), ("y", "200"), ("w", "1200"), ("h", "800")])).unwrap(),
+            (2, 100, 200, 1200, 800)
+        );
+        assert_eq!(
+            resolve_region_rect(7200, 6000, &mk(&[("d", "4"), ("x", "1700"), ("y", "1400"), ("w", "250"), ("h", "250")])).unwrap(),
+            (4, 1700, 1400, 100, 100)
+        );
+        assert!(resolve_region_rect(7200, 6000, &mk(&[("d", "3"), ("x", "0"), ("y", "0"), ("w", "100"), ("h", "100")])).is_err());
+
+        // Auto-divisor fallback matching L-01 audit telemetry (7200x6000, omitted d, outW/outH given)
+        let (d, rx, ry, rw, rh) = resolve_region_rect(
+            7200,
+            6000,
+            &mk(&[("x", "1434"), ("y", "1136"), ("w", "5521"), ("h", "3723"), ("outW", "1264"), ("outH", "852")]),
+        )
+        .unwrap();
+        assert_eq!(d, 4);
+        assert_eq!((rx, ry, rw, rh), (358, 284, 1381, 931));
+        assert!(u64::from(rw) * u64::from(rh) <= MAX_REGION_PIXELS);
+
+        // Full-frame request without d or outW/outH automatically steps up divisor to stay under 9MP
+        let (d_full, _, _, rw_full, rh_full) = resolve_region_rect(
+            7200,
+            6000,
+            &mk(&[("x", "0"), ("y", "0"), ("w", "7200"), ("h", "6000")]),
+        )
+        .unwrap();
+        assert_eq!(d_full, 4);
+        assert_eq!((rw_full, rh_full), (1800, 1500));
+
+        // Explicit d=1 over oversized rect steps up safely instead of failing 400
+        let (d_step, _, _, rw_step, rh_step) = resolve_region_rect(
+            7200,
+            6000,
+            &mk(&[("d", "1"), ("x", "0"), ("y", "0"), ("w", "7200"), ("h", "6000")]),
+        )
+        .unwrap();
+        assert_eq!(d_step, 4);
+        assert!(u64::from(rw_step) * u64::from(rh_step) <= MAX_REGION_PIXELS);
     }
 }

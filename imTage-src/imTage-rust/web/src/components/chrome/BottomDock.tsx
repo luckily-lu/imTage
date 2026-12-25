@@ -1,8 +1,9 @@
 import { Globe, Heart, Images, RotateCcw, Settings, Trash2 } from 'lucide-react'
-import { m } from 'motion/react'
+import { LayoutGroup, m } from 'motion/react'
 import { TooltipGlass } from '@/components/glass'
 import { Spring } from '@/lib/spring'
 import { cn } from '@/lib/utils'
+import { useAppStore } from '@/store/appStore'
 
 export interface DockTab {
   id: string
@@ -43,13 +44,19 @@ export function BottomDock({
   hidden = false,
 }: BottomDockProps) {
   const isOnline = mode === 'online'
+  const reduceMotion = useAppStore((s) => s.prefs.reduceMotion)
 
   return (
     <div
       data-bottom-dock="true"
       className={cn(
-        'pointer-events-none fixed inset-x-0 bottom-4 z-30 flex items-center justify-center gap-2 transition-all duration-220 ease-out',
-        hidden && 'translate-y-4 opacity-0'
+        'pointer-events-none fixed inset-x-0 bottom-4 z-30 flex items-center justify-center gap-2 will-change-transform',
+        reduceMotion
+          ? 'transition-none duration-0'
+          : hidden
+            ? 'transition-transform duration-160 ease-out'
+            : 'transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+        hidden ? 'translate-y-[76px] [&_*]:pointer-events-none!' : 'translate-y-0'
       )}
     >
       {/* Main Slim Pure-Text Optical Frosted Navigation (8/10 Transparent, exact concentric geometry: 40px outer / 30px inner) */}
@@ -122,39 +129,41 @@ export function BottomDock({
             <span aria-hidden="true" className="mx-1 h-4 w-px shrink-0 bg-slate-900/[0.14]" />
 
             {/* 5 Pure-Text Navigation Tabs */}
-            <nav
-              aria-label={isOnline ? '在线导航' : '相册导航'}
-              className="flex items-center gap-0.5"
-            >
-              {tabs.map((tab) => {
-                const selected = tab.id === activeTab
-                return (
-                  <button
-                    key={`${mode}-${tab.id}`}
-                    type="button"
-                    aria-current={selected ? 'page' : undefined}
-                    onClick={() => onSelectTab(tab.id)}
-                    className={cn(
-                      'relative flex h-[30px] items-center rounded-[8px] px-3 text-xs font-medium transition-colors duration-150',
-                      selected
-                        ? 'font-semibold text-slate-950'
-                        : 'text-slate-700 hover:text-slate-950'
-                    )}
-                  >
-                    {selected && (
-                      <m.span
-                        layoutId="im-dock-active-indicator"
-                        transition={Spring.presets.snappy}
-                        className="absolute inset-0 rounded-[8px] border border-white/30 bg-white/25 shadow-[0_1px_3px_rgba(15,23,42,0.09)]"
-                      />
-                    )}
-                    <span className="relative z-10 whitespace-nowrap">
-                      {tab.label}
-                    </span>
-                  </button>
-                )
-              })}
-            </nav>
+            <LayoutGroup id="im-dock">
+              <nav
+                aria-label={isOnline ? '在线导航' : '相册导航'}
+                className="flex items-center gap-0.5"
+              >
+                {tabs.map((tab) => {
+                  const selected = tab.id === activeTab
+                  return (
+                    <button
+                      key={`${mode}-${tab.id}`}
+                      type="button"
+                      aria-current={selected ? 'page' : undefined}
+                      onClick={() => onSelectTab(tab.id)}
+                      className={cn(
+                        'relative flex h-[30px] items-center rounded-[8px] px-3 text-xs font-medium transition-colors duration-150',
+                        selected
+                          ? 'font-semibold text-slate-950'
+                          : 'text-slate-700 hover:text-slate-950'
+                      )}
+                    >
+                      {selected && (
+                        <m.span
+                          layoutId="im-dock-active-indicator"
+                          transition={reduceMotion ? { duration: 0 } : Spring.presets.snappy}
+                          className="absolute inset-0 rounded-[8px] border border-white/30 bg-white/25 shadow-[0_1px_3px_rgba(15,23,42,0.09)]"
+                        />
+                      )}
+                      <span className="relative z-10 whitespace-nowrap">
+                        {tab.label}
+                      </span>
+                    </button>
+                  )
+                })}
+              </nav>
+            </LayoutGroup>
           </>
         )}
       </div>

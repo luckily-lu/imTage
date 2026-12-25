@@ -23,6 +23,7 @@ import { useWindowControlsCapsuleDrag, useWindowDragHandlers } from '@/lib/hooks
 import { useWindowState } from '@/lib/hooks/useWindowState'
 import { Spring } from '@/lib/spring'
 import { cn } from '@/lib/utils'
+import { useAppStore } from '@/store/appStore'
 
 export interface SortOption {
   value: string
@@ -74,6 +75,7 @@ export function TopBar({
   const dragHandlers = useWindowDragHandlers()
   const winControlsDrag = useWindowControlsCapsuleDrag()
   const { maximized, fullscreen } = useWindowState()
+  const reduceMotion = useAppStore((s) => s.prefs.reduceMotion)
   const [handleHovered, setHandleHovered] = React.useState(false)
   const [handlePressed, setHandlePressed] = React.useState(false)
 
@@ -81,8 +83,13 @@ export function TopBar({
     <header
       data-topbar-root="true"
       className={cn(
-        'fixed top-0 right-0 left-0 z-30 transition-opacity duration-220 ease-out',
-        hidden && 'pointer-events-none opacity-0'
+        'fixed top-0 right-0 left-0 z-30 will-change-transform',
+        reduceMotion
+          ? 'transition-none duration-0'
+          : hidden
+            ? 'transition-transform duration-160 ease-out'
+            : 'transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+        hidden ? 'pointer-events-none -translate-y-[72px]' : 'translate-y-0'
       )}
     >
       {/* Balanced Neutral Optical Progressive Blur (keeps top text/controls crisp over any art without milky fog) */}

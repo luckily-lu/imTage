@@ -399,6 +399,35 @@ export interface LocalArtworkStatusEntry {
   saved?: number[]
 }
 
+export interface OnlineDownloadTask extends Omit<DownloadTask, 'done' | 'failed'> {
+  page?: number
+  done?: number
+  failed?: number
+  selected?: boolean
+  unfetchable?: boolean
+  existing?: string | null
+  workId?: number | null
+}
+
+export function isBusyDownloadState(state?: string): boolean {
+  return (
+    state === 'waiting' ||
+    state === 'downloading' ||
+    state === 'verifying' ||
+    state === 'importing' ||
+    state === 'running' ||
+    state === 'queued'
+  )
+}
+
+export type DownloadControlAction =
+  | 'pause'
+  | 'resume'
+  | 'skip'
+  | 'retry'
+  | 'force'
+  | 'redownload'
+
 export const onlineApi = {
   getConfig: () => onlineCall<OnlineConfig>('config', {}),
   saveConfig: async (patch: Record<string, unknown>) => {
@@ -461,7 +490,18 @@ export const onlineApi = {
     onlineCall<{ ok: boolean }>('taste/event', payload),
   pixivBookmark: (remote: string, value: boolean) =>
     onlineCall<{ ok: boolean }>('pixiv/bookmark', { remote, value }),
-  listDownloads: () => onlineCall<{ tasks: DownloadTask[] }>('downloads/list', {}),
+  listDownloads: async (): Promise<{ tasks: OnlineDownloadTask[] }> => {
+    const res = await onlineCall<{ tasks?: OnlineDownloadTask[]; items?: OnlineDownloadTask[] }>(
+      'downloads/list',
+      {}
+    )
+    const tasks = Array.isArray(res?.tasks)
+      ? res.tasks
+      : Array.isArray(res?.items)
+        ? res.items
+        : []
+    return { tasks }
+  },
   submitDownload: (payload: {
     work: OnlineWork
     pages: number[]
@@ -471,10 +511,18 @@ export const onlineApi = {
   }) => onlineCall<{ ok?: boolean; id?: string }>('downloads/submit', payload as Record<string, unknown>),
   heartDownload: (site: OnlineSite, remote: string, value: boolean) =>
     onlineCall<{ ok?: boolean }>('downloads/heart', { site, remote, value }),
-  controlDownload: (action: 'pause' | 'resume' | 'cancel' | 'retry' | 'pause-all' | 'resume-all', id?: string) =>
+  controlDownload: (action: DownloadControlAction, id?: string) =>
     onlineCall<Record<string, unknown>>(`downloads/${action}`, id ? { id } : {}),
-  retryFailedDownloads: () => onlineCall<{ retried?: number }>('downloads/retry-failed', {}),
-  clearDownloadIssues: () => onlineCall<{ cleared?: number }>('downloads/clear-issues', {}),
+  clearCompletedDownloads: () => onlineCall<{ ok?: boolean }>('downloads/clear', {}),
+  retryFailedDownloads: () => onlineCall<{ ok?: boolean; retried?: number }>('downloads/retry-failed', {}),
+  clearDownloadIssues: () =>
+    onlineCall<{
+      ok?: boolean
+      cleared?: number
+      duplicates?: number
+      unfetchable?: number
+      keptRetryable?: number
+    }>('downloads/clear-issues', {}),
   localArtworkStatus: (keys: Array<{ site: string; remote: string }>) =>
     apiPost<Array<LocalArtworkStatusEntry | null>>('/v1/admin/artwork', { op: 'status', keys }),
   localOnlineFavorites: (site?: string, q?: string) =>

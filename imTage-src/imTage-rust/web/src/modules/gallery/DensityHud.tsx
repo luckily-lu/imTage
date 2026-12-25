@@ -1,8 +1,19 @@
+import { useLayoutEffect } from 'react'
 import { AnimatePresence, m } from 'motion/react'
 import { LayoutGrid } from 'lucide-react'
 import { Spring } from '@/lib/spring'
 
 export function DensityHud({ columns }: { columns: number | null }) {
+  useLayoutEffect(() => {
+    document.documentElement.style.setProperty(
+      '--im-density-hud-open',
+      columns !== null ? '1' : '0'
+    )
+    return () => {
+      document.documentElement.style.setProperty('--im-density-hud-open', '0')
+    }
+  }, [columns])
+
   return (
     <AnimatePresence>
       {columns !== null && (

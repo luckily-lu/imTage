@@ -105,6 +105,15 @@ impl TagCoverStore {
         Some((e.url.clone(), e.fallback.clone()))
     }
 
+    fn count_for_scope(&self, site: &str, rating_mode: &str, ai_mode: &str) -> usize {
+        let prefix = format!("{site}|{rating_mode}|{ai_mode}|");
+        let now = unix_now_secs();
+        self.entries
+            .iter()
+            .filter(|(k, v)| k.starts_with(&prefix) && now - v.ts < TAG_COVER_TTL_SECS)
+            .count()
+    }
+
     fn is_miss(&self, site: &str, rating_mode: &str, ai_mode: &str, raw_or_id: &str) -> bool {
         let k = cover_key(site, rating_mode, ai_mode, raw_or_id);
         self.misses
@@ -148,7 +157,7 @@ impl TagCoverStore {
                 score,
                 ts: now,
             });
-            examples.truncate(8);
+            examples.truncate(24);
         }
         if let Some(cur) = self.entries.get(&k)
             && now - cur.ts < TAG_COVER_TTL_SECS
@@ -903,7 +912,7 @@ impl Engine {
             let rating_key = cover_scope(&settings);
             let ai_mode = settings.ai.as_str();
             let mut covers = self.tag_covers.lock().unwrap();
-            for t in tags.iter().take(28) {
+            for t in tags.iter().take(64) {
                 let raw_t = field(t, "raw");
                 let id_t = field(t, "id");
                 if !raw_t.is_empty() {
@@ -1158,6 +1167,10 @@ impl Engine {
             url
         };
         let bytes = self.fetch(s, url, true, 12 << 20, None).await?;
+        if s == "safebooru" && bytes.is_empty() {
+            ensure!(!detail, "作品不存在");
+            return Ok(json!({"items":[],"more":false,"public":public,"nextCursor":Value::Null}));
+        }
         let result: Value = serde_json::from_slice(&bytes).context("图源没有返回 JSON 数据")?;
         if public && detail {
             let rows = result["body"].as_array().context("Pixiv 作品需要登录")?;
@@ -1286,7 +1299,7 @@ impl Engine {
                 "https://yande.re/tag.json?order=count&limit={TAG_PAGE_SIZE}&page={page}"
             ),
             "safebooru" => format!(
-                "https://safebooru.org/index.php?page=dapi&s=tag&q=index&orderby=count&limit={TAG_PAGE_SIZE}&pid={}",
+                "https://safebooru.org/index.php?page=dapi&s=tag&q=index&order=count&direction=desc&limit={TAG_PAGE_SIZE}&pid={}",
                 page - 1
             ),
             _ => return Ok((vec![], false)),
@@ -1471,14 +1484,27 @@ impl Engine {
                 let mut collected: Vec<Value> = Vec::new();
                 // Independent requests, stable merge order even if one site is slow or unavailable.
                 let active = &active_sites;
+                let need_safebooru_warm = page == 1
+                    && active.contains(&"safebooru")
+                    && self
+                        .tag_covers
+                        .lock()
+                        .unwrap()
+                        .count_for_scope("safebooru", rating_mode, ai_mode)
+                        < 16;
                 let fetch = |site: &'static str| async move {
                     if !active.contains(&site) {
                         return Ok((vec![], false));
                     }
                     self.fetch_tag_page(site, page, pixiv_logged_in).await
                 };
-                let (pixiv, dan, yande, safe) = tokio::join!(
-                    fetch("pixiv"), fetch("danbooru"), fetch("yandere"), fetch("safebooru"),
+                let warm_safebooru = async move {
+                    if need_safebooru_warm {
+                        self.warm_safebooru_covers().await;
+                    }
+                };
+                let (pixiv, dan, yande, safe, ()) = tokio::join!(
+                    fetch("pixiv"), fetch("danbooru"), fetch("yandere"), fetch("safebooru"), warm_safebooru,
                 );
                 for (s, res) in all_sites.into_iter().zip([pixiv, dan, yande, safe]) {
                     match res {
@@ -1615,14 +1641,22 @@ impl Engine {
                     }
                     "safebooru" => {
                         let mut url = Url::parse(
-                            "https://safebooru.org/index.php?page=dapi&s=tag&q=index&limit=30",
+                            "https://safebooru.org/index.php?page=dapi&s=tag&q=index&order=count&direction=desc&limit=30",
                         )?;
                         url.query_pairs_mut().append_pair("name_pattern", &format!("%{booru_term}%"));
                         if let Ok(b) = self.fetch(s, url, true, 2 << 20, None).await {
                             for row in parse_safebooru_tags(&b) {
                                 let count = number(&row["count"]);
                                 if count > 0 {
-                                    upsert(field(&row, "raw"), "", "", count, Value::Null, s, 1);
+                                    upsert(
+                                        field(&row, "raw"),
+                                        "",
+                                        field(&row, "category"),
+                                        count,
+                                        Value::Null,
+                                        s,
+                                        1,
+                                    );
                                 }
                             }
                         }
@@ -1910,6 +1944,25 @@ impl Engine {
                         } else {
                             continue;
                         };
+                        // Re-check cover store in case a sibling task just passively harvested this tag.
+                        let fresh_hit = {
+                            let store = eng.tag_covers.lock().unwrap();
+                            store
+                                .get(target_site, &r_mode, &a_mode, query_term)
+                                .or_else(|| store.get(target_site, &r_mode, &a_mode, &raw_term))
+                                .or_else(|| store.get(target_site, &r_mode, &a_mode, &id_term))
+                        };
+                        if let Some((u, fb)) = fresh_hit {
+                            let thumb_h = eng.handle(target_site, &u, false);
+                            if !thumb_h.is_null() {
+                                let fb_h = if fb.is_empty() {
+                                    Value::Null
+                                } else {
+                                    eng.handle(target_site, &fb, false)
+                                };
+                                return (req_key, Some((thumb_h, fb_h)), false);
+                            }
+                        }
                         match eng
                             .fetch_single_tag_cover(target_site, query_term, rating_set)
                             .await
@@ -1964,6 +2017,28 @@ impl Engine {
         }))
     }
 
+    async fn warm_safebooru_covers(&self) {
+        let Ok(url) = Url::parse(
+            "https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&limit=40&tags=sort:score:desc",
+        ) else {
+            return;
+        };
+        let Ok(bytes) = self.fetch("safebooru", url, true, 4 << 20, None).await else {
+            return;
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        let Ok(posts) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
+            return;
+        };
+        for post in &posts {
+            // convert() enforces rating, AI and excluded-tag filters and harvests up to 64 tags/post.
+            let _ = self.convert("safebooru", post);
+        }
+        self.tag_covers.lock().unwrap().flush();
+    }
+
     async fn fetch_single_tag_cover(
         &self,
         site: &str,
@@ -2008,9 +2083,14 @@ impl Engine {
                 let mut url = Url::parse(
                     "https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&limit=8",
                 )?;
-                url.query_pairs_mut().append_pair("tags", &booru_tag);
+                url.query_pairs_mut()
+                    .append_pair("tags", &format!("{booru_tag} sort:score:desc"));
                 let bytes = self.fetch("safebooru", url, true, 4 << 20, None).await?;
-                serde_json::from_slice(&bytes)?
+                if bytes.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_slice(&bytes)?
+                }
             }
             "pixiv" => {
                 let word = if rating_set.only_gore() && !raw_tag.to_lowercase().contains("r-18g") {
@@ -2053,7 +2133,20 @@ impl Engine {
     }
 }
 
+fn safebooru_tag_category(tag_type: i64) -> &'static str {
+    match tag_type {
+        1 => "画师",
+        3 => "作品",
+        4 => "角色",
+        5 => "元数据",
+        _ => "",
+    }
+}
+
 fn parse_safebooru_tags(bytes: &[u8]) -> Vec<Value> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
     if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
         let arr = v
             .as_array()
@@ -2068,10 +2161,11 @@ fn parse_safebooru_tags(bytes: &[u8]) -> Vec<Value> {
                     if name.is_empty() {
                         return None;
                     }
+                    let category = safebooru_tag_category(number(&item["type"]));
                     Some(json!({
                         "raw": name,
                         "translated": "",
-                        "category": "",
+                        "category": category,
                         "count": number(&item["count"]),
                         "thumb": Value::Null,
                         "site": "safebooru",
@@ -2080,7 +2174,7 @@ fn parse_safebooru_tags(bytes: &[u8]) -> Vec<Value> {
                 .collect();
         }
     }
-    // Safebooru tag DAPI frequently responds with XML (<tag ... name="..." count="..." />).
+    // Safebooru tag DAPI frequently responds with XML (<tag type="0" count="..." name="..." />).
     let text = String::from_utf8_lossy(bytes);
     let mut out = Vec::new();
     for chunk in text.split("<tag ").skip(1) {
@@ -2107,10 +2201,13 @@ fn parse_safebooru_tags(bytes: &[u8]) -> Vec<Value> {
             let count = attr("count")
                 .and_then(|c| c.parse::<i64>().ok())
                 .unwrap_or(0);
+            let category = attr("type")
+                .and_then(|t| t.parse::<i64>().ok())
+                .map_or("", safebooru_tag_category);
             out.push(json!({
                 "raw": name,
                 "translated": "",
-                "category": "",
+                "category": category,
                 "count": count,
                 "thumb": Value::Null,
                 "site": "safebooru",
@@ -2204,6 +2301,17 @@ mod tests {
     fn safebooru_reads_a_full_xml_page() {
         let xml = r#"<tag name="blue_sky" count="34"/>"#.repeat(TAG_PAGE_SIZE);
         assert_eq!(parse_safebooru_tags(xml.as_bytes()).len(), TAG_PAGE_SIZE);
+        assert!(parse_safebooru_tags(b"").is_empty());
+
+        let typed = br#"<?xml version="1.0"?><tags type="array"><tag type="5" count="4309892" name="highres"/><tag type="0" count="3902723" name="1girl"/><tag type="1" count="500" name="demo_artist"/><tag type="3" count="800" name="demo_work"/><tag type="4" count="700" name="demo_char"/></tags>"#;
+        let rows = parse_safebooru_tags(typed);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["category"], "元数据");
+        assert_eq!(rows[1]["category"], "");
+        assert_eq!(rows[1]["count"], 3902723);
+        assert_eq!(rows[2]["category"], "画师");
+        assert_eq!(rows[3]["category"], "作品");
+        assert_eq!(rows[4]["category"], "角色");
     }
 
     #[test]

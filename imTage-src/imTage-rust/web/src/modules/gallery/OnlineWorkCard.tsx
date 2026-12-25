@@ -33,6 +33,9 @@ export interface OnlineWorkCardProps {
 const actionButtonClass =
   'flex size-7 items-center justify-center rounded-lg border opacity-0 backdrop-blur-md transition-[opacity,color,background-color,border-color] duration-200 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:opacity-100'
 
+const hoverBadgeBaseClass =
+  'inline-flex h-[19px] items-center rounded-[5px] border px-1.5 text-[10px] font-bold tracking-tight text-white opacity-0 backdrop-blur-md transition-opacity duration-200 group-hover:opacity-100'
+
 function preloadImageUrl(url: string) {
   if (!url) return
   const img = new Image()
@@ -271,8 +274,8 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
             <span
               data-badge="motion"
               className={cn(
-                'glass-badge inline-flex h-[19px] items-center gap-1 rounded-[5px] px-1.5 text-[10px] font-semibold tracking-tight text-white/95 shadow-[0_1px_4px_rgba(0,0,0,0.24)] transition-all duration-180',
-                motionStatus === 'playing' && 'scale-90 opacity-0'
+                'glass-badge inline-flex h-[19px] items-center gap-1 rounded-[5px] px-1.5 text-[10px] font-semibold tracking-tight text-white/95 shadow-[0_1px_4px_rgba(0,0,0,0.24)] transition-opacity duration-180',
+                motionStatus === 'playing' && 'opacity-0'
               )}
             >
               {motionStatus === 'buffering' ? (
@@ -298,17 +301,22 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
         </div>
       )}
 
-      {/* Top-Right (HOVER-ONLY!): R18G / R18 / Tech-Blue AI Badges */}
+      {/* Top-Right (HOVER-ONLY!): R18G / R18 / Tech-Blue AI Badges.
+          Keep parent wrapper at opacity: 1 so each backdrop-blur-md badge fades
+          independently without creating a temporary WebView2 backdrop root (fa4e54d / O-14a). */}
       {hasHoverBadges && (
         <div
           aria-hidden="true"
           data-card-hover-badges="true"
-          className="pointer-events-none absolute top-2 right-2 z-10 flex items-center gap-1 opacity-0 -translate-y-0.5 transition-all duration-180 group-hover:translate-y-0 group-hover:opacity-100"
+          className="pointer-events-none absolute top-2 right-2 z-10 flex items-center gap-1"
         >
           {badges.age === 'R18G' && (
             <span
               data-badge="r18g"
-              className="inline-flex h-[19px] items-center rounded-[5px] border border-rose-300/35 bg-[rgb(159_18_57_/_0.88)] px-1.5 text-[10px] font-bold tracking-tight text-white shadow-[0_1px_5px_rgba(159,18,57,0.35)] backdrop-blur-md"
+              className={cn(
+                hoverBadgeBaseClass,
+                'border-rose-300/35 bg-[rgb(159_18_57_/_0.88)] shadow-[0_1px_5px_rgba(159,18,57,0.35)]'
+              )}
             >
               R18G
             </span>
@@ -317,7 +325,10 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
           {badges.age === 'R18' && (
             <span
               data-badge="r18"
-              className="inline-flex h-[19px] items-center rounded-[5px] border border-rose-200/35 bg-[rgb(225_29_72_/_0.84)] px-1.5 text-[10px] font-bold tracking-tight text-white shadow-[0_1px_5px_rgba(225,29,72,0.32)] backdrop-blur-md"
+              className={cn(
+                hoverBadgeBaseClass,
+                'border-rose-200/35 bg-[rgb(225_29_72_/_0.84)] shadow-[0_1px_5px_rgba(225,29,72,0.32)]'
+              )}
             >
               R18
             </span>
@@ -326,7 +337,10 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
           {badges.ai && (
             <span
               data-badge="ai"
-              className="inline-flex h-[19px] items-center rounded-[5px] border border-sky-200/50 bg-[rgb(14_165_233_/_0.86)] px-1.5 text-[10px] font-bold tracking-tight text-white shadow-[0_1px_6px_rgba(14,165,233,0.38)] backdrop-blur-md"
+              className={cn(
+                hoverBadgeBaseClass,
+                'border-sky-200/50 bg-[rgb(14_165_233_/_0.86)] shadow-[0_1px_6px_rgba(14,165,233,0.38)]'
+              )}
             >
               AI
             </span>
