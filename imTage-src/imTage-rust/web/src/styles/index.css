@@ -366,9 +366,84 @@ html[data-reduce="true"] * {
   animation: im-pop-out 110ms cubic-bezier(0.4, 0, 1, 1) both;
 }
 
+/* WebView2 backdrop-safe upward Dock sort popover (keeps shell opacity: 1 so blur never snaps) */
+.im-dock-popover {
+  --im-glass-alpha: 1;
+  background: linear-gradient(
+    180deg,
+    rgb(252 253 255 / calc(0.68 * var(--im-glass-alpha))) 0%,
+    rgb(245 247 251 / calc(0.60 * var(--im-glass-alpha))) 100%
+  );
+  background-clip: border-box;
+  border: 1px solid rgb(15 23 42 / calc(0.095 * var(--im-glass-alpha)));
+  box-shadow:
+    0 14px 36px rgb(15 23 42 / calc(0.14 * var(--im-glass-alpha))),
+    0 3px 10px rgb(15 23 42 / calc(0.065 * var(--im-glass-alpha)));
+  -webkit-backdrop-filter: blur(40px) saturate(110%);
+  backdrop-filter: blur(40px) saturate(110%);
+  transform-origin: bottom center;
+}
+
+@keyframes im-dock-pop-in {
+  from {
+    --im-glass-alpha: 0.48;
+    transform: translateY(4px) scale(0.972);
+    -webkit-backdrop-filter: blur(18px) saturate(106%);
+    backdrop-filter: blur(18px) saturate(106%);
+  }
+  to {
+    --im-glass-alpha: 1;
+    transform: translateY(0) scale(1);
+    -webkit-backdrop-filter: blur(40px) saturate(110%);
+    backdrop-filter: blur(40px) saturate(110%);
+  }
+}
+
+@keyframes im-dock-pop-out {
+  from {
+    --im-glass-alpha: 1;
+    transform: translateY(0) scale(1);
+    -webkit-backdrop-filter: blur(40px) saturate(110%);
+    backdrop-filter: blur(40px) saturate(110%);
+  }
+  to {
+    --im-glass-alpha: 0;
+    transform: translateY(4px) scale(0.975);
+    -webkit-backdrop-filter: blur(0.01px) saturate(101%);
+    backdrop-filter: blur(0.01px) saturate(101%);
+  }
+}
+
+@keyframes im-dock-content-in {
+  from {
+    opacity: 0.42;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.im-dock-popover[data-state="open"] {
+  animation: im-dock-pop-in 135ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.im-dock-popover[data-state="closed"] {
+  animation: im-dock-pop-out 105ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+.im-dock-popover[data-state="open"] > * {
+  animation: im-dock-content-in 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.im-dock-popover[data-state="closed"] > * {
+  animation: im-modal-content-out 85ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
 html[data-reduce="true"] .im-radix-overlay,
 html[data-reduce="true"] .im-radix-modal,
 html[data-reduce="true"] .im-radix-modal > *,
-html[data-reduce="true"] .im-radix-pop {
+html[data-reduce="true"] .im-radix-pop,
+html[data-reduce="true"] .im-dock-popover,
+html[data-reduce="true"] .im-dock-popover > * {
   animation-duration: 0ms !important;
 }

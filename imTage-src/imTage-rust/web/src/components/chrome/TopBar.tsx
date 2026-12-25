@@ -2,7 +2,6 @@ import * as React from 'react'
 import { m } from 'motion/react'
 import {
   ArrowLeft,
-  ChevronDown,
   Copy,
   Minus,
   MoreHorizontal,
@@ -13,10 +12,10 @@ import {
 import {
   DropdownMenuGlass,
   DropdownMenuGlassContent,
-  DropdownMenuGlassItem,
   DropdownMenuGlassTrigger,
   TooltipGlass,
 } from '@/components/glass'
+import { ImtageMark } from './ImtageMark'
 import { LinearBlur } from './LinearBlur'
 import { desktopWindow } from '@/lib/ipc'
 import { useWindowControlsCapsuleDrag, useWindowDragHandlers } from '@/lib/hooks/useWindowDrag'
@@ -25,21 +24,12 @@ import { Spring } from '@/lib/spring'
 import { cn } from '@/lib/utils'
 import { useAppStore } from '@/store/appStore'
 
-export interface SortOption {
-  value: string
-  label: string
-  shortcut?: string
-}
-
 export interface TopBarProps {
   title: string
   countText?: string
   showBack?: boolean
   onBack?: () => void
-  sortValue?: string
-  sortLabel?: string
-  sortOptions?: SortOption[]
-  onSortChange?: (value: string) => void
+  onScrollTop?: () => void
   searchOpen: boolean
   hasActiveFilter: boolean
   onToggleSearch: () => void
@@ -52,15 +42,24 @@ export interface TopBarProps {
   hidden?: boolean
 }
 
+const ICON_OUT_TRANSITION = {
+  duration: 0.08,
+  delay: 0,
+  ease: [0.4, 0, 1, 1] as const,
+}
+
+const ICON_IN_TRANSITION = {
+  duration: 0.13,
+  delay: 0.055,
+  ease: [0.22, 1, 0.36, 1] as const,
+}
+
 export function TopBar({
   title,
   countText,
   showBack,
   onBack,
-  sortValue,
-  sortLabel,
-  sortOptions,
-  onSortChange,
+  onScrollTop,
   searchOpen,
   hasActiveFilter,
   onToggleSearch,
@@ -78,6 +77,25 @@ export function TopBar({
   const reduceMotion = useAppStore((s) => s.prefs.reduceMotion)
   const [handleHovered, setHandleHovered] = React.useState(false)
   const [handlePressed, setHandlePressed] = React.useState(false)
+
+  // Unified top-left exit stack: batch selection takes priority over folder/artist back,
+  // keeping the ← icon stable with zero flicker when toggling selection inside a folder.
+  const isExitAction = selectMode || Boolean(showBack && onBack)
+  const brandTooltip = selectMode
+    ? '退出批量选择'
+    : showBack && onBack
+      ? '返回上一级'
+      : '回到顶部'
+
+  const handleBrandClick = () => {
+    if (selectMode) {
+      onCancelSelection?.()
+    } else if (showBack && onBack) {
+      onBack()
+    } else {
+      onScrollTop?.()
+    }
+  }
 
   return (
     <header
@@ -109,67 +127,75 @@ export function TopBar({
         className="relative flex h-[50px] items-center justify-between gap-3 px-3.5"
         {...dragHandlers}
       >
-        {/* Left: App Icon + optional Back + Title + Count + Sort (unified 34px optical baseline) */}
-        <div className="flex min-w-0 items-center gap-2">
-          <img
-            src="/assets/app-icon.png"
-            alt="imTage"
-            draggable={false}
-            className="size-[30px] shrink-0 rounded-[9px] object-cover shadow-[0_2px_8px_rgba(15,23,42,0.14)] ring-1 ring-slate-900/[0.08]"
-          />
+        {/* Left: Concentric 34x34 Frosted Brand/Back Tile + Open Title & Count */}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <TooltipGlass content={brandTooltip}>
+            <button
+              type="button"
+              data-topbar-brand-btn="true"
+              data-brand-state={isExitAction ? 'back' : 'brand'}
+              aria-label={brandTooltip}
+              onClick={handleBrandClick}
+              className="glass-topbar relative flex size-[34px] shrink-0 items-center justify-center overflow-hidden rounded-[11px] text-slate-900/90 transition-colors duration-150 hover:bg-white/40 hover:text-slate-950"
+            >
+              <m.span
+                aria-hidden={isExitAction}
+                initial={false}
+                animate={{
+                  opacity: isExitAction ? 0 : 1,
+                  scale: isExitAction ? 0.8 : 1,
+                  x: isExitAction ? -3 : 0,
+                }}
+                transition={
+                  reduceMotion
+                    ? { duration: 0 }
+                    : isExitAction
+                      ? ICON_OUT_TRANSITION
+                      : ICON_IN_TRANSITION
+                }
+                className="pointer-events-none absolute inset-0 flex items-center justify-center"
+              >
+                <ImtageMark className="w-[17px] translate-x-[0.5px]" />
+              </m.span>
 
-          {showBack && onBack && (
-            <TooltipGlass content="返回上一级">
-              <button
-                type="button"
-                aria-label="返回上一级"
-                onClick={onBack}
-                className="glass-topbar flex size-[34px] shrink-0 items-center justify-center rounded-[11px] text-slate-900 transition-colors duration-150 hover:bg-white/40 hover:text-slate-950"
+              <m.span
+                aria-hidden={!isExitAction}
+                initial={false}
+                animate={{
+                  opacity: isExitAction ? 1 : 0,
+                  scale: isExitAction ? 1 : 0.8,
+                  x: isExitAction ? 0 : 3,
+                }}
+                transition={
+                  reduceMotion
+                    ? { duration: 0 }
+                    : isExitAction
+                      ? ICON_IN_TRANSITION
+                      : ICON_OUT_TRANSITION
+                }
+                className="pointer-events-none absolute inset-0 flex items-center justify-center"
               >
                 <ArrowLeft className="size-4" />
-              </button>
-            </TooltipGlass>
-          )}
+              </m.span>
+            </button>
+          </TooltipGlass>
 
           <div className="flex min-w-0 items-baseline gap-2">
-            <h1 className="truncate text-[15px] font-semibold tracking-tight text-slate-950">
+            <h1
+              data-topbar-title="true"
+              className="truncate text-[15px] font-semibold tracking-tight text-slate-950"
+            >
               {selectMode ? `已选择 ${selectedCount} 项` : title}
             </h1>
             {!selectMode && countText && (
-              <span className="shrink-0 text-xs font-semibold tabular-nums text-slate-700">
+              <span
+                data-topbar-count="true"
+                className="shrink-0 text-xs font-semibold tabular-nums text-slate-700"
+              >
                 {countText}
               </span>
             )}
           </div>
-
-          {!selectMode && sortOptions && sortOptions.length > 0 && sortLabel && onSortChange && (
-            <DropdownMenuGlass>
-              <DropdownMenuGlassTrigger asChild>
-                <button
-                  type="button"
-                  className={cn(
-                    'glass-topbar ml-0.5 flex h-[34px] shrink-0 items-center gap-1 rounded-[11px] px-2.5 text-xs font-medium',
-                    'text-slate-900 transition-colors duration-150 hover:bg-white/40 hover:text-slate-950'
-                  )}
-                >
-                  <span>{sortLabel}</span>
-                  <ChevronDown className="size-3.5 text-slate-700" />
-                </button>
-              </DropdownMenuGlassTrigger>
-              <DropdownMenuGlassContent align="start">
-                {sortOptions.map((opt) => (
-                  <DropdownMenuGlassItem
-                    key={opt.value}
-                    checked={opt.value === sortValue}
-                    shortcut={opt.shortcut}
-                    onSelect={() => onSortChange(opt.value)}
-                  >
-                    {opt.label}
-                  </DropdownMenuGlassItem>
-                ))}
-              </DropdownMenuGlassContent>
-            </DropdownMenuGlass>
-          )}
         </div>
 
         {/* Center: Interactive Window Drag Handle (shifted up 8px, +12px each side = 64px idle, spring hover/drag feedback) */}
@@ -213,7 +239,7 @@ export function TopBar({
           </div>
         )}
 
-        {/* Right: Dual Concentric Optical Frosted Glass Segments (9/10 Transparent)
+        {/* Right: Dual Concentric Optical Frosted Glass Segments
             Exact concentric math:
             Outer: h-[34px] + 1px border + p-[3px] -> inner exact height = 26px
             Inner: size-[26px], r_outer (11px) - inset (4px) = r_inner (7px) -> 0.0px overflow! */}

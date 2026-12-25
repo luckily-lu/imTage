@@ -12,10 +12,10 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react'
-import { BottomDock, type DockTab } from '@/components/chrome/BottomDock'
+import { BottomDock, type DockTab, type DockTabMenuOption } from '@/components/chrome/BottomDock'
 import { FloatingScrollbar } from '@/components/chrome/FloatingScrollbar'
 import { ToastBanner } from '@/components/chrome/ToastBanner'
-import { TopBar, type SortOption } from '@/components/chrome/TopBar'
+import { TopBar } from '@/components/chrome/TopBar'
 import { WindowResizeEdges } from '@/components/chrome/WindowResizeEdges'
 import {
   ButtonGlass,
@@ -115,6 +115,12 @@ const PERIOD_LABELS: Record<RankPeriod, string> = {
   day: '日榜',
   week: '周榜',
   month: '月榜',
+}
+
+const LOCAL_SORT_SHORT: Record<LocalSort, string> = {
+  latest: '最新',
+  random: '随机',
+  fit: '匹配',
 }
 
 function localPhotoToViewerItem(p: LocalPhoto): ViewerItem {
@@ -566,48 +572,95 @@ export function App() {
     [updatePref, showDensityHud]
   )
 
-  // Determine TopBar title, count, sort options, and More menu contents
+  const scrollToTop = useCallback(() => {
+    scrollPositionsRef.current.set(viewScrollKey, 0)
+    pendingRestoreRef.current = null
+    scrollerRef.current?.scrollTo({
+      top: 0,
+      behavior: prefs.reduceMotion ? 'auto' : 'smooth',
+    })
+  }, [viewScrollKey, prefs.reduceMotion])
+
+  const handleSelectLocalSort = useCallback(
+    (val: string) => {
+      const next = val as LocalSort
+      const reshuffle = next === 'random'
+      setLocalSort(next, reshuffle)
+      scrollPositionsRef.current.set(viewScrollKey, 0)
+      pendingRestoreRef.current = { key: viewScrollKey, top: 0 }
+      scrollerRef.current?.scrollTo({ top: 0, behavior: 'auto' })
+    },
+    [setLocalSort, viewScrollKey]
+  )
+
+  const handleSelectOnlinePeriod = useCallback(
+    (val: string) => {
+      const next = val as RankPeriod
+      if (next === onlinePeriod) {
+        bumpOnlineRefresh()
+      } else {
+        setOnlinePeriod(next)
+      }
+      scrollPositionsRef.current.set(viewScrollKey, 0)
+      pendingRestoreRef.current = { key: viewScrollKey, top: 0 }
+      scrollerRef.current?.scrollTo({ top: 0, behavior: 'auto' })
+    },
+    [onlinePeriod, bumpOnlineRefresh, setOnlinePeriod, viewScrollKey]
+  )
+
+  // Determine TopBar title, count, Dock upward sort menus, and More menu contents
   const isLocalGrid = mode === 'local' && (localPage === 'photos' || localPage === 'favorites' || localPage === 'trash')
   const isOnlineGrid = mode === 'online' && onlineTab !== 'tags'
   const onlineAwaitingConsent =
     mode === 'online' &&
     (onlineGallery.needsConsent || (!onlineGallery.started && onlineGallery.cfg.consent === false))
   const onlinePreSession = mode === 'online' && !onlineGallery.started && !onlineGallery.error
-  const onlineScopeReady =
-    !onlineAwaitingConsent &&
-    !onlinePreSession &&
-    !onlineGallery.isCrossTabLoading &&
-    !onlineGallery.isScopeTransitioning
 
-  const headerTitle =
-    mode === 'local'
-      ? localScopeFolder
-        ? localFolderTitle || '文件夹'
-        : LOCAL_PAGE_TITLES[localPage]
-      : onlineArtistName
-        ? onlineArtistName
-        : ONLINE_TAB_TITLES[onlineTab]
+  const headerTitle = useMemo(() => {
+    if (mode === 'online') {
+      if (onlineArtistName) return onlineArtistName
+      if (onlineTab === 'rank') return PERIOD_LABELS[onlinePeriod]
+      return ONLINE_TAB_TITLES[onlineTab]
+    }
+    const sortSuffix = localSort !== 'latest' ? `/${LOCAL_SORT_SHORT[localSort]}` : ''
+    if (localScopeFolder) {
+      return `${localFolderTitle || '文件夹'}${sortSuffix}`
+    }
+    if (localPage === 'photos') {
+      return LOCAL_SORT_SHORT[localSort]
+    }
+    if (localPage === 'favorites') {
+      return `已收藏${sortSuffix}`
+    }
+    return LOCAL_PAGE_TITLES[localPage]
+  }, [
+    mode,
+    onlineArtistName,
+    onlineTab,
+    onlinePeriod,
+    localScopeFolder,
+    localFolderTitle,
+    localPage,
+    localSort,
+  ])
 
   const headerCount =
     mode === 'local' && isLocalGrid && localGallery.totalCount !== null
       ? `${fmtNum(localGallery.totalCount)}`
-      : mode === 'online' && isOnlineGrid && onlineScopeReady && onlineGallery.items.length > 0
-        ? `${fmtNum(onlineGallery.items.length)}${onlineGallery.hasMore ? '+' : ''}`
-        : undefined
+      : undefined
 
-  const localSortOptions: SortOption[] = useMemo(() => {
-    if (localPage === 'trash') return []
-    const opts: SortOption[] = [
-      { value: 'latest', label: '最新导入' },
-      { value: 'random', label: '随机排序', shortcut: localSort === 'random' ? 'Ctrl+R' : undefined },
+  const localSortMenuOptions: DockTabMenuOption[] = useMemo(() => {
+    const opts: DockTabMenuOption[] = [
+      { value: 'latest', label: '最新' },
+      { value: 'random', label: '随机' },
     ]
     if (localInclude.length > 0) {
-      opts.unshift({ value: 'fit', label: '匹配度' })
+      opts.unshift({ value: 'fit', label: '匹配' })
     }
     return opts
-  }, [localPage, localSort, localInclude.length])
+  }, [localInclude.length])
 
-  const onlinePeriodOptions: SortOption[] = useMemo(
+  const onlinePeriodMenuOptions: DockTabMenuOption[] = useMemo(
     () => [
       { value: 'day', label: '日榜' },
       { value: 'week', label: '周榜' },
@@ -615,6 +668,47 @@ export function App() {
     ],
     []
   )
+
+  const dockTabs: DockTab[] = useMemo(() => {
+    if (mode === 'local') {
+      return LOCAL_TABS.map((tab) => {
+        if (tab.id === 'photos' || tab.id === 'favorites') {
+          return {
+            ...tab,
+            menu: {
+              value: localSort,
+              tooltip: '点击切换排序',
+              options: localSortMenuOptions,
+              onSelect: handleSelectLocalSort,
+            },
+          }
+        }
+        return tab
+      })
+    }
+    return ONLINE_TABS.map((tab) => {
+      if (tab.id === 'rank') {
+        return {
+          ...tab,
+          menu: {
+            value: onlinePeriod,
+            tooltip: '点击切换榜单',
+            options: onlinePeriodMenuOptions,
+            onSelect: handleSelectOnlinePeriod,
+          },
+        }
+      }
+      return tab
+    })
+  }, [
+    mode,
+    localSort,
+    localSortMenuOptions,
+    handleSelectLocalSort,
+    onlinePeriod,
+    onlinePeriodMenuOptions,
+    handleSelectOnlinePeriod,
+  ])
 
   const hasActiveFilter =
     mode === 'local'
@@ -844,7 +938,7 @@ export function App() {
       {/* Frameless Top Resize Strips */}
       <WindowResizeEdges />
 
-      {/* Top 48px Single-Row Bar with 8-Layer Progressive Blur */}
+      {/* Top 50px Single-Row Bar with 8-Layer Progressive Blur */}
       <TopBar
         title={headerTitle}
         countText={headerCount}
@@ -855,25 +949,7 @@ export function App() {
           if (mode === 'local') clearLocalFolder()
           else clearOnlineArtist()
         }}
-        sortValue={mode === 'local' ? localSort : onlinePeriod}
-        sortLabel={
-          mode === 'local'
-            ? localSortOptions.find((o) => o.value === localSort)?.label
-            : onlineTab === 'rank'
-              ? PERIOD_LABELS[onlinePeriod]
-              : undefined
-        }
-        sortOptions={
-          mode === 'local' && isLocalGrid
-            ? localSortOptions
-            : mode === 'online' && onlineTab === 'rank'
-              ? onlinePeriodOptions
-              : undefined
-        }
-        onSortChange={(val) => {
-          if (mode === 'local') setLocalSort(val as LocalSort, val === 'random')
-          else setOnlinePeriod(val as RankPeriod)
-        }}
+        onScrollTop={scrollToTop}
         searchOpen={searchDrawerOpen}
         hasActiveFilter={hasActiveFilter}
         onToggleSearch={() => setSearchDrawerOpen(!searchDrawerOpen)}
@@ -1153,17 +1229,12 @@ export function App() {
           prepareScrollSwitch(nextKey)
           setMode(nextMode)
         }}
-        tabs={mode === 'local' ? LOCAL_TABS : ONLINE_TABS}
+        tabs={dockTabs}
         activeTab={mode === 'local' ? localPage : onlineTab}
         onSelectTab={(id) => {
           const currentTab = mode === 'local' ? localPage : onlineTab
           if (id === currentTab) {
-            scrollPositionsRef.current.set(viewScrollKey, 0)
-            pendingRestoreRef.current = null
-            scrollerRef.current?.scrollTo({
-              top: 0,
-              behavior: prefs.reduceMotion ? 'auto' : 'smooth',
-            })
+            scrollToTop()
             return
           }
           const nextKey =

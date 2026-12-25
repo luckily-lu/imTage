@@ -11,6 +11,7 @@ export interface TooltipGlassProps {
   align?: 'start' | 'center' | 'end'
   tone?: 'light' | 'dark'
   delayDuration?: number
+  disabled?: boolean
   children: React.ReactElement
 }
 
@@ -21,12 +22,16 @@ export function TooltipGlass({
   align = 'center',
   tone = 'light',
   delayDuration = 380,
+  disabled = false,
   children,
 }: TooltipGlassProps) {
   if (!content) return children
   const isDark = tone === 'dark'
   return (
-    <TooltipPrimitive.Root delayDuration={delayDuration}>
+    <TooltipPrimitive.Root
+      delayDuration={delayDuration}
+      open={disabled ? false : undefined}
+    >
       <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
       <TooltipPrimitive.Portal>
         <TooltipPrimitive.Content
