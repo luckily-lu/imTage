@@ -21,6 +21,20 @@ export function previewUrl(id: string, version?: number): string {
   return `${photoPath(id)}/preview?v=${encodeURIComponent(version || 0)}`
 }
 
+export function hdPreviewUrl(id: string, version?: number): string {
+  return `${photoPath(id)}/preview?v=${encodeURIComponent(version || 0)}&tier=hd`
+}
+
+export function tileUrl(
+  id: string,
+  version: number | undefined,
+  d: 1 | 2 | 4 | 8 | 16,
+  tx: number,
+  ty: number
+): string {
+  return `${photoPath(id)}/tiles/${d}/${tx}_${ty}?v=${encodeURIComponent(version || 0)}`
+}
+
 export function originalUrl(id: string, version?: number): string {
   return `${photoPath(id)}/original?v=${encodeURIComponent(version || 0)}`
 }
@@ -85,6 +99,7 @@ export function normalizeLocalPhoto(raw: Record<string, unknown>, existing?: Loc
     height: Number(raw.height) || existing?.height || 1,
     bytes: Number(raw.bytes) || existing?.bytes || 0,
     format: String(raw.format || existing?.format || ''),
+    animated: Boolean(raw.animated ?? existing?.animated),
     favorite: Boolean(raw.favorite),
     trashed: Boolean(raw.trashed),
     version: ver,
@@ -330,6 +345,7 @@ export async function fetchLocalArtworkPages(workId: number | string): Promise<{
     name: string
     bytes: number
     format: string
+    animated?: boolean
     missing: boolean
   }>
 }> {

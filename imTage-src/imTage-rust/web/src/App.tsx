@@ -141,6 +141,7 @@ function localPhotoToViewerItem(p: LocalPhoto): ViewerItem {
     height: p.height,
     bytes: p.bytes,
     format: p.format,
+    animated: Boolean(p.animated),
     folder: p.folder,
     artist: p.artist,
     site: p.site as OnlineSite | undefined,

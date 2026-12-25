@@ -3,6 +3,7 @@ import { AnimatePresence, m } from 'motion/react'
 import { fetchLocalArtworkPages, originalUrl, previewUrl, thumbUrl } from '@/lib/api/local'
 import {
   getCachedOnlineDetail,
+  getWorkMotionHandle,
   getWorkPageUrls,
   mergeOnlineWorkDetail,
   rememberWorkPage,
@@ -19,14 +20,16 @@ import {
   computeViewerStageFrame,
   findViewerTrigger,
   readCardFlipGeometry,
+  type FlipSourceDrawable,
   type StageFrameResult,
   type ViewerFlipTransition,
 } from './viewer-motion'
+import type { CameraUiSnapshot } from './viewer-camera'
 import { ViewerFilmstrip } from './ViewerFilmstrip'
 import type { OnlineTagActions } from '@/modules/search/useOnlineTags'
 import { ViewerInspector, type WorkPageEntry } from './ViewerInspector'
 import { ViewerSpine, type ZoomPreset } from './ViewerSpine'
-import { ViewerStage, type EntryFlipLock } from './ViewerStage'
+import { ViewerStage, type EntryFlipLock, type ViewerStageHandle } from './ViewerStage'
 
 export interface PhotoViewerProps {
   onlineTags: OnlineTagActions
@@ -163,10 +166,8 @@ function PhotoViewerActive({
   const [playPaused, setPlayPaused] = useState(false)
   const [playProgress, setPlayProgress] = useState(0)
   const [zoomScale, setZoomScale] = useState(1)
-  const [fitScaleState, setFitScaleState] = useState(1)
+  const [zoomPct, setZoomPct] = useState(100)
   const [zoomPreset, setZoomPreset] = useState<ZoomPreset | 'custom'>('fit')
-  const [smoothZoom, setSmoothZoom] = useState(false)
-  const [pan, setPan] = useState({ x: 0, y: 0 })
   const [liveMediaDims, setLiveMediaDims] = useState<{ pageKey: string; w: number; h: number } | null>(null)
   const [palette, setPalette] = useState<{ accent: string; auraDataUrl: string }>({
     accent: '#b4b8c5',
@@ -185,6 +186,7 @@ function PhotoViewerActive({
   )
   const [savingOnline, setSavingOnline] = useState(false)
 
+  const stageRef = useRef<ViewerStageHandle>(null)
   const frameMetricsRef = useRef<StageFrameResult | null>(null)
   const idleTimerRef = useRef<number>(0)
   const hiddenTriggerRef = useRef<HTMLElement | null>(null)
@@ -215,8 +217,7 @@ function PhotoViewerActive({
   const resetZoomPan = useCallback(() => {
     setZoomScale(1)
     setZoomPreset('fit')
-    setSmoothZoom(false)
-    setPan({ x: 0, y: 0 })
+    stageRef.current?.resetZoomPan(true)
   }, [])
 
   // Start entry FLIP transition when a new viewer session opens
@@ -605,31 +606,14 @@ function PhotoViewerActive({
     return () => cancelAnimationFrame(raf)
   }, [session, playing, playPaused, closing, prefs.seconds, session?.index, activePage, goNext])
 
-  const handleZoomChange = useCallback(
-    (nextScale: number, nextPan: { x: number; y: number }, smooth = false) => {
-      setSmoothZoom(smooth)
-      setZoomScale(nextScale)
-      setPan(nextPan)
-      setZoomPreset(Math.abs(nextScale - 1) < 0.02 ? 'fit' : 'custom')
-    },
-    []
-  )
+  const handleCameraUiChange = useCallback((snap: CameraUiSnapshot) => {
+    setZoomScale(snap.zoomScale)
+    setZoomPct(snap.zoomPct)
+    setZoomPreset(snap.zoomPreset)
+  }, [])
 
   const handleSelectZoomPreset = useCallback((preset: ZoomPreset) => {
-    const f = frameMetricsRef.current
-    const fitScale = f?.fitScale || 1
-    let nextScale = 1
-    if (preset === 'fit') nextScale = 1
-    else if (preset === 'width') nextScale = clamp((f?.widthScale || 1) / fitScale, 0.5, 16)
-    else if (preset === 'raw') nextScale = clamp(1 / fitScale, 0.5, 16)
-    else if (preset === '125') nextScale = clamp(1.25 / fitScale, 0.5, 16)
-    else if (preset === '150') nextScale = clamp(1.5 / fitScale, 0.5, 16)
-    else if (preset === '200') nextScale = clamp(2.0 / fitScale, 0.5, 16)
-
-    setSmoothZoom(true)
-    setZoomScale(nextScale)
-    setPan({ x: 0, y: 0 })
-    setZoomPreset(preset)
+    stageRef.current?.selectPreset(preset)
   }, [])
 
   const handleToggleChrome = useCallback(() => {
@@ -658,26 +642,37 @@ function PhotoViewerActive({
       return
     }
 
-    // During a crossfade the outgoing slide is still mounted. Snapshot only
-    // the active page, using its current (possibly animated) camera bounds.
-    const slideKey = CSS.escape(currentItem.key + '-p' + activePage)
-    const liveStageImg = document.querySelector<HTMLImageElement>(
-      '[data-viewer-slide="' + slideKey + '"] [data-viewer-primary-img]'
-    )
-    const flight = flipTransition?.variant === 'entry'
-      ? document.querySelector<HTMLElement>('[data-flip-overlay]')
-      : null
-    const exitStageGeom = computeExitStageFlipGeometry(
-      flight || liveStageImg,
-      flight?.querySelector('canvas, img') ?? liveStageImg
-    )
+    // Snapshot active stage geometry & drawable (supports WebGL2 static/tiled, Motion stage, and in-flight entry FLIP)
+    const flight =
+      flipTransition?.variant === 'entry'
+        ? document.querySelector<HTMLElement>('[data-flip-overlay]')
+        : null
+    const stageSnap = flight ? null : stageRef.current?.captureExitSnapshot() ?? null
+    const exitStageGeom = flight
+      ? computeExitStageFlipGeometry(flight, flight.querySelector('canvas, img'))
+      : stageSnap
+        ? { outer: stageSnap.outer, inner: stageSnap.inner }
+        : null
     if (!exitStageGeom) {
       restoreHiddenTrigger()
       fadeCloseViewer()
       return
     }
+    const flightDrawable = flight?.querySelector<HTMLCanvasElement | HTMLImageElement>('canvas, img') ?? null
+    const stageSource: FlipSourceDrawable | null = flight ? flightDrawable : stageSnap?.source ?? null
 
     closePendingRef.current = true
+
+    const readDrawableSize = (src: FlipSourceDrawable | null): { w: number; h: number } => {
+      if (!src) return { w: 0, h: 0 }
+      if (src instanceof HTMLImageElement) {
+        return src.complete ? { w: src.naturalWidth, h: src.naturalHeight } : { w: 0, h: 0 }
+      }
+      if (src instanceof HTMLVideoElement) {
+        return src.readyState >= 2 ? { w: src.videoWidth, h: src.videoHeight } : { w: 0, h: 0 }
+      }
+      return { w: src.width, h: src.height }
+    }
 
     const launchExitFlip = () => {
       closePendingRef.current = false
@@ -695,34 +690,39 @@ function PhotoViewerActive({
       restoreHiddenTrigger()
       pendingTriggerRef.current = targetEl
 
-      // Avoid rasterizing the entire original for a shrinking flight when
+      // Avoid rasterizing a huge bitmap for a shrinking flight when
       // this exact page's decoded tile already covers both ends at native DPI.
       const tile = cardGeom.imgEl
       const dpr = window.devicePixelRatio || 1
       const canUseTile =
-        tile?.complete && tile.getAttribute('src') === dispThumb &&
+        !currentItem.animated &&
+        tile?.complete &&
+        tile.getAttribute('src') === dispThumb &&
         tile.naturalWidth >= Math.max(exitStageGeom.inner.width, cardGeom.inner.width) * dpr &&
         tile.naturalHeight >= Math.max(exitStageGeom.inner.height, cardGeom.inner.height) * dpr
-      const readyStage = liveStageImg?.complete && liveStageImg.naturalWidth > 0
-      const chosenSource = canUseTile || !readyStage ? tile : liveStageImg
+      const stageSize = readDrawableSize(stageSource)
+      const readyStage = stageSize.w > 0 && stageSize.h > 0
+      const chosenSource: FlipSourceDrawable | null =
+        canUseTile || !readyStage ? tile : stageSource
 
       // Preserve aspect of the chosen exit bitmap when card thumb aspect differs from decoded original (O-06)
       let exitToInner = cardGeom.inner
+      const chosenSize = readDrawableSize(chosenSource)
       if (
         chosenSource &&
-        chosenSource === liveStageImg &&
-        chosenSource.naturalWidth > 1 &&
-        chosenSource.naturalHeight > 1
+        chosenSource === stageSource &&
+        chosenSize.w > 1 &&
+        chosenSize.h > 1
       ) {
-        const srcAspect = chosenSource.naturalWidth / chosenSource.naturalHeight
+        const srcAspect = chosenSize.w / chosenSize.h
         const innerAspect = Math.max(1, cardGeom.inner.width) / Math.max(1, cardGeom.inner.height)
         if (Math.abs(srcAspect / innerAspect - 1) > 0.04) {
           const coverScale = Math.max(
-            cardGeom.outer.width / chosenSource.naturalWidth,
-            cardGeom.outer.height / chosenSource.naturalHeight
+            cardGeom.outer.width / chosenSize.w,
+            cardGeom.outer.height / chosenSize.h
           )
-          const iw = chosenSource.naturalWidth * coverScale
-          const ih = chosenSource.naturalHeight * coverScale
+          const iw = chosenSize.w * coverScale
+          const ih = chosenSize.h * coverScale
           exitToInner = {
             x: (cardGeom.outer.width - iw) / 2,
             y: (cardGeom.outer.height - ih) / 2,
@@ -854,11 +854,10 @@ function PhotoViewerActive({
         void onToggleFavorite(currentItem)
       } else if (e.key === '+' || e.key === '=') {
         e.preventDefault()
-        handleZoomChange(clamp(zoomScale * 1.25, 0.5, 16), pan, true)
+        stageRef.current?.zoomStep(1.25)
       } else if (e.key === '-') {
         e.preventDefault()
-        const next = clamp(zoomScale / 1.25, 0.5, 16)
-        handleZoomChange(next, next <= 1.02 ? { x: 0, y: 0 } : pan, true)
+        stageRef.current?.zoomStep(1 / 1.25)
       } else if (e.key === '0') {
         e.preventDefault()
         handleSelectZoomPreset('fit')
@@ -878,13 +877,10 @@ function PhotoViewerActive({
     currentItem,
     playing,
     inspectorOpen,
-    zoomScale,
-    pan,
     setInspectorOpen,
     requestClose,
     goPrev,
     goNext,
-    handleZoomChange,
     handleSelectZoomPreset,
     handleToggleFullscreen,
     onToggleFavorite,
@@ -907,12 +903,22 @@ function PhotoViewerActive({
     }
     if (session.index + 1 < session.items.length) {
       const n = session.items[session.index + 1]
-      const large = (n.bytes || 0) > 32 * 1024 * 1024 || n.width * n.height > 40_000_000
+      const large =
+        Boolean(n.animated) ||
+        (n.bytes || 0) > 32 * 1024 * 1024 ||
+        n.width * n.height > 16_000_000 ||
+        n.width > 8192 ||
+        n.height > 8192
       if (n.originalSrc) out.push({ url: n.originalSrc, width: n.width, height: n.height, large })
     }
     if (session.index - 1 >= 0) {
       const p = session.items[session.index - 1]
-      const large = (p.bytes || 0) > 32 * 1024 * 1024 || p.width * p.height > 40_000_000
+      const large =
+        Boolean(p.animated) ||
+        (p.bytes || 0) > 32 * 1024 * 1024 ||
+        p.width * p.height > 16_000_000 ||
+        p.width > 8192 ||
+        p.height > 8192
       if (p.originalSrc) out.push({ url: p.originalSrc, width: p.width, height: p.height, large })
     }
     return out
@@ -920,7 +926,6 @@ function PhotoViewerActive({
 
   const handleFrameChange = useCallback((f: StageFrameResult) => {
     frameMetricsRef.current = f
-    setFitScaleState(f.fitScale)
   }, [])
 
   const handleFlipHandoff = useCallback(() => {
@@ -945,15 +950,20 @@ function PhotoViewerActive({
 
   const enrichedItem: ViewerItem | null = useMemo(() => {
     if (!currentItem) return null
-    return currentItem.mode === 'online' && resolvedOnlineDetail
-      ? { ...currentItem, onlineWork: mergeOnlineWorkDetail(currentItem.onlineWork, resolvedOnlineDetail) }
-      : currentItem
+    if (currentItem.mode !== 'online' || !resolvedOnlineDetail) return currentItem
+    const merged = mergeOnlineWorkDetail(currentItem.onlineWork, resolvedOnlineDetail)
+    return {
+      ...currentItem,
+      animated: Boolean(merged.animated || currentItem.animated),
+      motionKind: merged.motionKind || currentItem.motionKind,
+      motionKey: getWorkMotionHandle(merged) || currentItem.motionKey,
+      onlineWork: merged,
+    }
   }, [currentItem, resolvedOnlineDetail])
 
   if (!session || !currentItem || !enrichedItem) return null
 
   const effectiveInspectorOpen = inspectorOpen && !playing
-  const zoomPct = Math.round(fitScaleState * zoomScale * 100)
   const canPrev = activePage > 0 || session.index > 0
   const canNext =
     (workPages.length > 1 && activePage < workPages.length - 1) ||
@@ -1026,8 +1036,9 @@ function PhotoViewerActive({
         </div>
       )}
 
-      {/* Main Photo Stage (0px FLIP Handoff, Zero Blank Exit Frame, Adaptive Fast-Switch, Wheel Zoom) */}
+      {/* Main Photo Stage (WebGL2 Tiled/Mipmap + Dedicated Motion Stage + Imperative Camera) */}
       <ViewerStage
+        ref={stageRef}
         item={enrichedItem}
         pageKey={pageKey}
         isFirstPage={activePage === 0}
@@ -1043,13 +1054,10 @@ function PhotoViewerActive({
         chromeVisible={chromeVisible && !effectiveClosing}
         inspectorOpen={effectiveInspectorOpen}
         filmstripOpen={filmstripOpen && !playing}
-        zoomScale={zoomScale}
-        pan={pan}
-        smoothZoom={smoothZoom}
         entryFlying={entryFlying}
         entryFlipLock={isEntryFlying ? entryFlipLock : null}
         fadeClosing={effectiveClosing && !isExitFlipMounted}
-        onZoomChange={handleZoomChange}
+        onCameraUiChange={handleCameraUiChange}
         onPrev={goPrev}
         onNext={goNext}
         onPrevPage={() => {
@@ -1091,11 +1099,8 @@ function PhotoViewerActive({
         onToggleFavorite={() => void onToggleFavorite(enrichedItem)}
         onToggleInspector={() => setInspectorOpen(!inspectorOpen)}
         onSelectZoomPreset={handleSelectZoomPreset}
-        onZoomIn={() => handleZoomChange(clamp(zoomScale * 1.25, 0.5, 16), pan, true)}
-        onZoomOut={() => {
-          const next = clamp(zoomScale / 1.25, 0.5, 16)
-          handleZoomChange(next, next <= 1.02 ? { x: 0, y: 0 } : pan, true)
-        }}
+        onZoomIn={() => stageRef.current?.zoomStep(1.25)}
+        onZoomOut={() => stageRef.current?.zoomStep(1 / 1.25)}
         onToggleFilmstrip={() => setFilmstripOpen((v) => !v)}
         onStartPlay={() => {
           setPlaying(true)
@@ -1109,7 +1114,7 @@ function PhotoViewerActive({
           setChromeVisible(true)
         }}
         onDownloadOnline={
-          currentItem.mode === 'online' && !currentItem.animated
+          enrichedItem.mode === 'online' && !enrichedItem.animated
             ? async (pages) => {
                 setSavingOnline(true)
                 try {
@@ -1167,7 +1172,11 @@ function PhotoViewerActive({
           restoreHiddenTrigger()
           onOpenArtist(artistId, artistName)
         }}
-        onDownloadOnline={(pages) => void onDownloadOnline(enrichedItem, pages)}
+        onDownloadOnline={
+          enrichedItem.mode === 'online' && !enrichedItem.animated
+            ? (pages) => void onDownloadOnline(enrichedItem, pages)
+            : undefined
+        }
         onToggleFavorite={() => void onToggleFavorite(enrichedItem)}
         onLocalPhotoUpdated={onLocalPhotoUpdated}
         onNotify={(msg) => showToast(msg)}

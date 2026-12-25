@@ -1,6 +1,10 @@
 use crate::{stats, store::*};
 use anyhow::{Context, Result, bail, ensure};
-use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader};
+use fast_image_resize::{
+    FilterType as FirFilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{Image as FirImage, ImageRef as FirImageRef},
+};
+use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, ImageReader, RgbImage, RgbaImage};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,8 +23,10 @@ use std::{
 use walkdir::WalkDir;
 
 const PACK_LIMIT: u64 = 512 * 1024 * 1024;
-const BYTE_LIMIT: u64 = 128 * 1024 * 1024;
-const PIXEL_LIMIT: u64 = 100_000_000;
+pub const STATIC_BYTE_LIMIT: u64 = 256 * 1024 * 1024;
+pub const STATIC_PIXEL_LIMIT: u64 = 300_000_000;
+const ANIMATED_BYTE_LIMIT: u64 = 128 * 1024 * 1024;
+const ANIMATED_PIXEL_LIMIT: u64 = 100_000_000;
 const BATCH_SIZE: usize = 128;
 
 pub const CURRENT_THUMB_SPEC: i64 = 2;
@@ -764,7 +770,9 @@ fn is_supported_image(path: &Path) -> bool {
         .is_some_and(|e| {
             e.eq_ignore_ascii_case("jpg")
                 || e.eq_ignore_ascii_case("jpeg")
-                || e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("webp")
+                || e.eq_ignore_ascii_case("png")
+                || e.eq_ignore_ascii_case("webp")
+                || e.eq_ignore_ascii_case("gif")
         })
 }
 
@@ -837,31 +845,93 @@ pub(crate) fn ensure_folder(
     Ok(*cache.get(folder).unwrap())
 }
 
-fn resize_buf<P: image::Pixel<Subpixel = u8> + 'static>(
-    buf: image::ImageBuffer<P, Vec<u8>>,
-    dst_w: u32,
-    dst_h: u32,
-) -> image::ImageBuffer<P, Vec<u8>> {
+pub(crate) fn resize_rgb_fast(buf: RgbImage, dst_w: u32, dst_h: u32) -> Result<RgbImage> {
     let (src_w, src_h) = buf.dimensions();
     if src_w == dst_w && src_h == dst_h {
-        buf
-    } else if src_w >= dst_w.saturating_mul(3) && src_h >= dst_h.saturating_mul(3) {
-        let pre = image::imageops::thumbnail(
-            &buf,
-            dst_w.saturating_mul(2).min(src_w),
-            dst_h.saturating_mul(2).min(src_h),
-        );
-        image::imageops::resize(&pre, dst_w, dst_h, image::imageops::FilterType::CatmullRom)
-    } else {
-        image::imageops::resize(&buf, dst_w, dst_h, image::imageops::FilterType::CatmullRom)
+        return Ok(buf);
+    }
+    let src = FirImageRef::new(src_w, src_h, buf.as_raw(), PixelType::U8x3)
+        .map_err(|e| anyhow::anyhow!("RGB 缩放输入无效: {e}"))?;
+    let mut dst = FirImage::new(dst_w, dst_h, PixelType::U8x3);
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FirFilterType::CatmullRom));
+    resizer
+        .resize(&src, &mut dst, Some(&opts))
+        .map_err(|e| anyhow::anyhow!("RGB SIMD 缩放失败: {e}"))?;
+    RgbImage::from_raw(dst_w, dst_h, dst.into_vec()).context("RGB 缩放缓冲尺寸异常")
+}
+
+pub(crate) fn resize_rgba_fast(buf: RgbaImage, dst_w: u32, dst_h: u32) -> Result<RgbaImage> {
+    let (src_w, src_h) = buf.dimensions();
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(buf);
+    }
+    let src = FirImageRef::new(src_w, src_h, buf.as_raw(), PixelType::U8x4)
+        .map_err(|e| anyhow::anyhow!("RGBA 缩放输入无效: {e}"))?;
+    let mut dst = FirImage::new(dst_w, dst_h, PixelType::U8x4);
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FirFilterType::CatmullRom))
+        .use_alpha(true);
+    resizer
+        .resize(&src, &mut dst, Some(&opts))
+        .map_err(|e| anyhow::anyhow!("RGBA SIMD 缩放失败: {e}"))?;
+    RgbaImage::from_raw(dst_w, dst_h, dst.into_vec()).context("RGBA 缩放缓冲尺寸异常")
+}
+
+pub(crate) fn valid_rgb_icc(icc: &[u8]) -> bool {
+    !icc.is_empty() && icc.len() <= 512 * 1024 && icc.get(16..20) == Some(b"RGB ")
+}
+
+pub(crate) fn inject_webp_icc(webp: Vec<u8>, w: u32, h: u32, icc: &[u8]) -> Vec<u8> {
+    if !valid_rgb_icc(icc) || webp.len() < 16 || &webp[..4] != b"RIFF" || &webp[8..12] != b"WEBP" {
+        return webp;
+    }
+    let pad = icc.len() & 1;
+    match &webp[12..16] {
+        b"VP8 " | b"VP8L" => {
+            let mut output = Vec::with_capacity(webp.len() + icc.len() + 28);
+            output.extend_from_slice(&webp[..12]);
+            output.extend_from_slice(b"VP8X\x0a\0\0\0\x20\0\0\0");
+            output.extend_from_slice(&(w.saturating_sub(1)).to_le_bytes()[..3]);
+            output.extend_from_slice(&(h.saturating_sub(1)).to_le_bytes()[..3]);
+            output.extend_from_slice(b"ICCP");
+            output.extend_from_slice(&(icc.len() as u32).to_le_bytes());
+            output.extend_from_slice(icc);
+            if pad == 1 {
+                output.push(0);
+            }
+            output.extend_from_slice(&webp[12..]);
+            let size = (output.len() - 8) as u32;
+            output[4..8].copy_from_slice(&size.to_le_bytes());
+            output
+        }
+        b"VP8X" if webp.len() >= 30 => {
+            // Extended WebP (e.g. with ALPH chunk): insert ICCP immediately after VP8X.
+            let mut output = Vec::with_capacity(webp.len() + icc.len() + 10);
+            output.extend_from_slice(&webp[..30]);
+            output[20] |= 0x20; // ICCP flag bit
+            output.extend_from_slice(b"ICCP");
+            output.extend_from_slice(&(icc.len() as u32).to_le_bytes());
+            output.extend_from_slice(icc);
+            if pad == 1 {
+                output.push(0);
+            }
+            output.extend_from_slice(&webp[30..]);
+            let size = (output.len() - 8) as u32;
+            output[4..8].copy_from_slice(&size.to_le_bytes());
+            output
+        }
+        _ => webp,
     }
 }
 
-fn resize_and_encode_webp(
+pub(crate) fn resize_and_encode_webp_with_icc(
     image: DynamicImage,
     dst_w: u32,
     dst_h: u32,
     quality: f32,
+    icc: &[u8],
 ) -> Result<Vec<u8>> {
     let mut config = webp::WebPConfig::new().map_err(|_| anyhow::anyhow!("WebP 配置初始化失败"))?;
     config.lossless = 0;
@@ -869,99 +939,222 @@ fn resize_and_encode_webp(
     config.quality = quality;
     config.method = THUMB_WEBP_METHOD;
 
-    // Keep opaque RGB images in 3-channel RGB8 through resize + encode (avoids 2 full-frame RGBA copies).
+    // Keep opaque RGB images in 3-channel RGB8 through SIMD resize + encode.
     let encoded = if !image.color().has_alpha() {
-        let resized = resize_buf(image.into_rgb8(), dst_w, dst_h);
+        let resized = resize_rgb_fast(image.into_rgb8(), dst_w, dst_h)?;
         webp::Encoder::from_rgb(resized.as_raw(), resized.width(), resized.height())
             .encode_advanced(&config)
             .map_err(|e| anyhow::anyhow!("WebP 编码失败: {e:?}"))?
     } else {
-        let resized = resize_buf(image.into_rgba8(), dst_w, dst_h);
+        let resized = resize_rgba_fast(image.into_rgba8(), dst_w, dst_h)?;
         webp::Encoder::from_rgba(resized.as_raw(), resized.width(), resized.height())
             .encode_advanced(&config)
             .map_err(|e| anyhow::anyhow!("WebP 编码失败: {e:?}"))?
     };
-    Ok(encoded.to_vec())
+    Ok(inject_webp_icc(encoded.to_vec(), dst_w, dst_h, icc))
 }
 
-fn decode_with_limits<D: ImageDecoder>(mut decoder: D, format: &'static str) -> Result<(u32, u32, &'static str, DynamicImage)> {
+fn decode_with_limits<D: ImageDecoder>(
+    mut decoder: D,
+    format: &'static str,
+    pixel_limit: u64,
+) -> Result<DecodedLocalImage> {
     let (raw_w, raw_h) = decoder.dimensions();
     ensure!(
-        raw_w > 0 && raw_h > 0 && u64::from(raw_w) * u64::from(raw_h) <= PIXEL_LIMIT,
-        "图片像素超过 1 亿上限"
+        raw_w > 0 && raw_h > 0 && u64::from(raw_w) * u64::from(raw_h) <= pixel_limit,
+        if pixel_limit >= STATIC_PIXEL_LIMIT {
+            "图片像素超过 3 亿上限"
+        } else {
+            "动图单帧像素超过 1 亿上限"
+        }
     );
     let orientation = decoder.orientation()?;
+    let icc = decoder
+        .icc_profile()
+        .ok()
+        .flatten()
+        .filter(|p| valid_rgb_icc(p))
+        .unwrap_or_default();
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
-    let (w, h) = image.dimensions();
-    Ok((w, h, format, image))
+    let (width, height) = image.dimensions();
+    Ok(DecodedLocalImage {
+        width,
+        height,
+        format,
+        animated: false,
+        icc,
+        image,
+    })
+}
+
+pub(crate) struct DecodedLocalImage {
+    pub width: u32,
+    pub height: u32,
+    pub format: &'static str,
+    pub animated: bool,
+    pub icc: Vec<u8>,
+    pub image: DynamicImage,
 }
 
 // Bound the entire large decode + resize, including the full-resolution intermediate.
-static LARGE_IMAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static LARGE_IMAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn decode_budget(bytes: &[u8]) -> Result<Option<std::sync::MutexGuard<'static, ()>>> {
-    let (w,h) = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.into_dimensions()?;
-    Ok((bytes.len() > 32*1024*1024 || u64::from(w)*u64::from(h)>40_000_000)
+    let (w, h) = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.into_dimensions()?;
+    Ok((bytes.len() > 32 * 1024 * 1024 || u64::from(w) * u64::from(h) > 40_000_000)
         .then(|| LARGE_IMAGE.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
-fn decode_static_image(bytes: &[u8]) -> Result<(u32, u32, &'static str, DynamicImage)> {
+pub(crate) fn decode_local_image(bytes: &[u8]) -> Result<DecodedLocalImage> {
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     match reader.format().context("未知图片格式")? {
+        image::ImageFormat::Gif => {
+            ensure!(bytes.len() as u64 <= ANIMATED_BYTE_LIMIT, "动图体积超过 128 MiB 上限");
+            let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+            let (raw_w, raw_h) = decoder.dimensions();
+            ensure!(
+                raw_w > 0 && raw_h > 0 && u64::from(raw_w) * u64::from(raw_h) <= ANIMATED_PIXEL_LIMIT,
+                "动图单帧像素超过 1 亿上限"
+            );
+            let mut frames = decoder.into_frames();
+            let first = frames.next().transpose()?.context("GIF 缺少有效帧")?;
+            let animated = frames.next().is_some();
+            let image = DynamicImage::ImageRgba8(first.into_buffer());
+            let (width, height) = image.dimensions();
+            Ok(DecodedLocalImage {
+                width,
+                height,
+                format: "gif",
+                animated,
+                icc: Vec::new(),
+                image,
+            })
+        }
         image::ImageFormat::Png => {
-            let d = image::codecs::png::PngDecoder::new(Cursor::new(bytes))?;
-            ensure!(!d.is_apng()?, "跳过动画 PNG");
-            decode_with_limits(d, "png")
+            let mut d = image::codecs::png::PngDecoder::new(Cursor::new(bytes))?;
+            if d.is_apng()? {
+                ensure!(bytes.len() as u64 <= ANIMATED_BYTE_LIMIT, "动图体积超过 128 MiB 上限");
+                let (raw_w, raw_h) = d.dimensions();
+                ensure!(
+                    raw_w > 0 && raw_h > 0 && u64::from(raw_w) * u64::from(raw_h) <= ANIMATED_PIXEL_LIMIT,
+                    "动图单帧像素超过 1 亿上限"
+                );
+                let orientation = d.orientation()?;
+                let icc = d
+                    .icc_profile()
+                    .ok()
+                    .flatten()
+                    .filter(|p| valid_rgb_icc(p))
+                    .unwrap_or_default();
+                let mut frames = d.apng()?.into_frames();
+                let first = frames.next().transpose()?.context("APNG 缺少有效帧")?;
+                let animated = frames.next().is_some();
+                let mut image = DynamicImage::ImageRgba8(first.into_buffer());
+                image.apply_orientation(orientation);
+                let (width, height) = image.dimensions();
+                Ok(DecodedLocalImage {
+                    width,
+                    height,
+                    format: "png",
+                    animated,
+                    icc,
+                    image,
+                })
+            } else {
+                decode_with_limits(d, "png", STATIC_PIXEL_LIMIT)
+            }
         }
         image::ImageFormat::WebP => {
-            let d = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))?;
-            ensure!(!d.has_animation(), "跳过动画 WebP");
-            decode_with_limits(d, "webp")
+            let mut d = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))?;
+            if d.has_animation() {
+                ensure!(bytes.len() as u64 <= ANIMATED_BYTE_LIMIT, "动图体积超过 128 MiB 上限");
+                let (raw_w, raw_h) = d.dimensions();
+                ensure!(
+                    raw_w > 0 && raw_h > 0 && u64::from(raw_w) * u64::from(raw_h) <= ANIMATED_PIXEL_LIMIT,
+                    "动图单帧像素超过 1 亿上限"
+                );
+                let orientation = d.orientation()?;
+                let icc = d
+                    .icc_profile()
+                    .ok()
+                    .flatten()
+                    .filter(|p| valid_rgb_icc(p))
+                    .unwrap_or_default();
+                let mut frames = d.into_frames();
+                let first = frames.next().transpose()?.context("动态 WebP 缺少有效帧")?;
+                let animated = frames.next().is_some();
+                let mut image = DynamicImage::ImageRgba8(first.into_buffer());
+                image.apply_orientation(orientation);
+                let (width, height) = image.dimensions();
+                Ok(DecodedLocalImage {
+                    width,
+                    height,
+                    format: "webp",
+                    animated,
+                    icc,
+                    image,
+                })
+            } else {
+                decode_with_limits(d, "webp", STATIC_PIXEL_LIMIT)
+            }
         }
-        image::ImageFormat::Jpeg => decode_with_limits(reader.into_decoder()?, "jpeg"),
-        _ => bail!("仅支持静态 JPEG/PNG/WebP"),
+        image::ImageFormat::Jpeg => decode_with_limits(reader.into_decoder()?, "jpeg", STATIC_PIXEL_LIMIT),
+        _ => bail!("仅支持 JPEG/PNG/WebP/GIF 图片"),
     }
 }
 
 pub fn decode_and_thumb_from_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static str, Vec<u8>)> {
     let _budget = decode_budget(bytes)?;
-    let (w, h, format, image) = decode_static_image(bytes)?;
-    let (tw, th) = calc_waterfall_thumb_dims(w, h);
-    let data = resize_and_encode_webp(image, tw, th, THUMB_QUALITY)?;
-    Ok((w, h, format, data))
+    let decoded = decode_local_image(bytes)?;
+    ensure!(!decoded.animated, "仅支持静态图片");
+    let (tw, th) = calc_waterfall_thumb_dims(decoded.width, decoded.height);
+    let data = resize_and_encode_webp_with_icc(decoded.image, tw, th, THUMB_QUALITY, &decoded.icc)?;
+    Ok((decoded.width, decoded.height, decoded.format, data))
 }
 
-pub fn decode_and_preview_from_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+fn preview_dims(w: u32, h: u32, hd: bool) -> (u32, u32) {
+    let scale = if hd {
+        1.0f64.min(2560.0 / f64::from(w.max(h)))
+    } else {
+        1.0f64
+            .min(512.0 / f64::from(w.min(h)))
+            .min(1536.0 / f64::from(w.max(h)))
+    };
+    (
+        ((w as f64 * scale).round() as u32).max(1),
+        ((h as f64 * scale).round() as u32).max(1),
+    )
+}
+
+pub fn decode_and_preview_from_bytes(bytes: &[u8], hd: bool) -> Result<Vec<u8>> {
     let _budget = decode_budget(bytes)?;
-    let (w, h, _, image) = decode_static_image(bytes)?;
-    let scale = 1.0f64
-        .min(512.0 / f64::from(w.min(h)))
-        .min(1536.0 / f64::from(w.max(h)));
-    let pw = ((w as f64 * scale).round() as u32).max(1);
-    let ph = ((h as f64 * scale).round() as u32).max(1);
-    resize_and_encode_webp(image, pw, ph, 82.0)
+    let decoded = decode_local_image(bytes)?;
+    let (pw, ph) = preview_dims(decoded.width, decoded.height, hd);
+    let quality = if hd { 88.0 } else { 82.0 };
+    resize_and_encode_webp_with_icc(decoded.image, pw, ph, quality, &decoded.icc)
 }
 
 pub fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
-    read_small(File::open(path)?)
+    read_file_bounded(File::open(path)?)
 }
 
-fn read_small(file: File) -> Result<Vec<u8>> {
+pub(crate) fn read_file_bounded(file: File) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
-    ensure!(meta.len() > 0 && meta.len() <= BYTE_LIMIT, "图片体积超过 128 MiB 上限");
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file
-        .take(BYTE_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
     ensure!(
-        !bytes.is_empty() && bytes.len() as u64 <= BYTE_LIMIT,
-        "图片体积超过 128 MiB 上限"
+        meta.len() > 0 && meta.len() <= STATIC_BYTE_LIMIT,
+        "图片体积超过 256 MiB 上限"
+    );
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(STATIC_BYTE_LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= STATIC_BYTE_LIMIT,
+        "图片体积超过 256 MiB 上限"
     );
     Ok(bytes)
 }
 
 // Small pictures retain the existing one-read hash/decode fast path. A
-// queued large JPEG holds only an open file and bounded header metadata.
+// queued large baseline JPEG holds only an open file and bounded header metadata.
 pub(crate) enum LocalInput {
     Bytes(Vec<u8>),
     #[cfg(windows)]
@@ -972,8 +1165,9 @@ struct LocalThumb {
     width: u32,
     height: u32,
     format: &'static str,
+    animated: bool,
     webp: Vec<u8>,
-    preview: Option<Vec<u8>>,
+    preview_hd: Option<Vec<u8>>,
 }
 
 impl LocalInput {
@@ -984,7 +1178,7 @@ impl LocalInput {
         if let Some(header) = crate::large_jpeg::probe(&mut file)? {
             return Ok(Self::Jpeg(file, header));
         }
-        Ok(Self::Bytes(read_small(file)?))
+        Ok(Self::Bytes(read_file_bounded(file)?))
     }
 
     fn sha(&mut self) -> Result<String> {
@@ -1002,59 +1196,95 @@ impl LocalInput {
     fn thumbnail(self, warm: bool) -> Result<LocalThumb> {
         match self {
             Self::Bytes(bytes) => {
-                let (width, height, format, webp) = decode_and_thumb_from_bytes(&bytes)?;
-                Ok(LocalThumb { width, height, format, webp, preview: None })
+                let _budget = decode_budget(&bytes)?;
+                let decoded = decode_local_image(&bytes)?;
+                let (width, height, format, animated, icc) = (
+                    decoded.width,
+                    decoded.height,
+                    decoded.format,
+                    decoded.animated,
+                    decoded.icc,
+                );
+                let (tw, th) = calc_waterfall_thumb_dims(width, height);
+                let is_large_static = !animated
+                    && (bytes.len() > 32 * 1024 * 1024
+                        || u64::from(width) * u64::from(height) > 16_000_000
+                        || width.max(height) > 8192);
+                let (webp, preview_hd) = if warm && is_large_static {
+                    let (pw, ph) = preview_dims(width, height, true);
+                    let hd_bytes =
+                        resize_and_encode_webp_with_icc(decoded.image.clone(), pw, ph, 88.0, &icc)
+                            .ok();
+                    let thumb_bytes =
+                        resize_and_encode_webp_with_icc(decoded.image, tw, th, THUMB_QUALITY, &icc)?;
+                    (thumb_bytes, hd_bytes)
+                } else {
+                    let thumb_bytes =
+                        resize_and_encode_webp_with_icc(decoded.image, tw, th, THUMB_QUALITY, &icc)?;
+                    (thumb_bytes, None)
+                };
+                Ok(LocalThumb {
+                    width,
+                    height,
+                    format,
+                    animated,
+                    webp,
+                    preview_hd,
+                })
             }
             #[cfg(windows)]
             Self::Jpeg(file, header) => {
                 let _budget = LARGE_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
                 let (width, height) = header.dimensions();
                 let decoder = crate::large_jpeg::Decoder::new(file, header)?;
-                let image = decoder.reduced()?;
+                let image = if warm {
+                    decoder.reduced_for_max_side(2560)?
+                } else {
+                    decoder.reduced()?
+                };
                 let (tw, th) = calc_waterfall_thumb_dims(width, height);
-                let thumb = image.thumbnail_exact(tw, th);
-                let webp = jpeg_webp(thumb, THUMB_QUALITY, &decoder.header.icc)?;
-                let preview = if warm { jpeg_webp(image, 90.0, &decoder.header.icc).ok() } else { None };
-                Ok(LocalThumb { width, height, format: "jpeg", webp, preview })
+                let (rw, rh) = image.dimensions();
+                let preview_hd = if warm {
+                    let (pw, ph) = preview_dims(rw, rh, true);
+                    resize_and_encode_webp_with_icc(image.clone(), pw, ph, 90.0, &decoder.header.icc).ok()
+                } else {
+                    None
+                };
+                let webp = resize_and_encode_webp_with_icc(image, tw, th, THUMB_QUALITY, &decoder.header.icc)?;
+                Ok(LocalThumb {
+                    width,
+                    height,
+                    format: "jpeg",
+                    animated: false,
+                    webp,
+                    preview_hd,
+                })
             }
         }
     }
 
-    pub fn preview(self) -> Result<Vec<u8>> {
+    pub fn preview(self, hd: bool) -> Result<Vec<u8>> {
         match self {
-            Self::Bytes(bytes) => decode_and_preview_from_bytes(&bytes),
+            Self::Bytes(bytes) => decode_and_preview_from_bytes(&bytes, hd),
             #[cfg(windows)]
             Self::Jpeg(file, header) => {
                 let _budget = LARGE_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
                 let decoder = crate::large_jpeg::Decoder::new(file, header)?;
-                jpeg_webp(decoder.reduced()?, 90.0, &decoder.header.icc)
+                let reduced = if hd {
+                    decoder.reduced_for_max_side(2560)?
+                } else {
+                    decoder.reduced()?
+                };
+                let (rw, rh) = reduced.dimensions();
+                let (pw, ph) = if hd {
+                    preview_dims(rw, rh, true)
+                } else {
+                    (rw, rh)
+                };
+                resize_and_encode_webp_with_icc(reduced, pw, ph, if hd { 90.0 } else { 88.0 }, &decoder.header.icc)
             }
         }
     }
-}
-
-#[cfg(windows)]
-fn jpeg_webp(image: DynamicImage, quality: f32, icc: &[u8]) -> Result<Vec<u8>> {
-    let (w, h) = image.dimensions();
-    let webp = resize_and_encode_webp(image, w, h, quality)?;
-    if icc.is_empty() || webp.get(12..16) != Some(b"VP8 ") {
-        return Ok(webp);
-    }
-    // libwebp emits simple opaque VP8 here. Upgrade the container to VP8X
-    // so thumbnail, overview and PNG detail share the same colour space.
-    let mut output = Vec::with_capacity(webp.len() + icc.len() + 27);
-    output.extend_from_slice(&webp[..12]);
-    output.extend_from_slice(b"VP8X\x0a\0\0\0\x20\0\0\0");
-    output.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
-    output.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
-    output.extend_from_slice(b"ICCP");
-    output.extend_from_slice(&(icc.len() as u32).to_le_bytes());
-    output.extend_from_slice(icc);
-    if icc.len() % 2 == 1 { output.push(0); }
-    output.extend_from_slice(&webp[12..]);
-    let size = (output.len() - 8) as u32;
-    output[4..8].copy_from_slice(&size.to_le_bytes());
-    Ok(output)
 }
 
 const MAX_REGION_PIXELS: u64 = 9_000_000;
@@ -1639,11 +1869,12 @@ enum CommitItem {
         height: u32,
         bytes: i64,
         format: &'static str,
+        animated: bool,
         mtime: i64,
         archived: i64,
         sha: String,
         webp: Vec<u8>,
-        preview: Option<Vec<u8>>,
+        preview_hd: Option<Vec<u8>>,
     },
     Tier2 {
         cand_id: i64,
@@ -1665,10 +1896,11 @@ enum CommitItem {
         height: u32,
         bytes: i64,
         format: &'static str,
+        animated: bool,
         mtime: i64,
         sha: String,
         webp: Vec<u8>,
-        preview: Option<Vec<u8>>,
+        preview_hd: Option<Vec<u8>>,
     },
     Error {
         path: Option<PathBuf>,
@@ -1710,7 +1942,7 @@ fn run_decode_worker(
                 let mut input = LocalInput::open(File::open(&djob.path)?)?;
                 let unchanged = old.bytes == djob.bytes && old.mtime == djob.mtime;
                 let sha = (!unchanged || old.sha.is_empty()).then(|| input.sha()).transpose()?;
-                let LocalThumb { width, height, format, webp, preview } = input.thumbnail(!unchanged)?;
+                let LocalThumb { width, height, format, animated, webp, preview_hd } = input.thumbnail(!unchanged)?;
                 ensure!(
                     file_stamp(&djob.path)? == (djob.bytes, djob.mtime),
                     "生成缩略图期间原图已更改"
@@ -1734,10 +1966,11 @@ fn run_decode_worker(
                     height,
                     bytes: djob.bytes,
                     format,
+                    animated,
                     mtime: djob.mtime,
                     archived: old.archived,
                     sha: sha.context("缺少原图校验值")?,
-                    preview,
+                    preview_hd,
                     webp,
                 });
             }
@@ -1785,7 +2018,7 @@ fn run_decode_worker(
                 }
             }
 
-            let LocalThumb { width, height, format, webp, preview } = input.thumbnail(true)?;
+            let LocalThumb { width, height, format, animated, webp, preview_hd } = input.thumbnail(true)?;
             ensure!(
                 file_stamp(&djob.path)? == (djob.bytes, djob.mtime),
                 "生成缩略图期间原图已更改"
@@ -1798,10 +2031,11 @@ fn run_decode_worker(
                 height,
                 bytes: djob.bytes,
                 format,
+                animated,
                 mtime: djob.mtime,
                 sha,
                 webp,
-                preview,
+                preview_hd,
             })
         })();
         match res {
@@ -2176,10 +2410,11 @@ fn scan(
                         height,
                         bytes,
                         format,
+                        animated,
                         mtime,
                         archived,
                         sha,
-                        preview,
+                        preview_hd,
                         ..
                     } => {
                         let (pack, offset, len) = next_thumb()?;
@@ -2191,8 +2426,8 @@ fn scan(
                         };
                         let folder_id = ensure_folder(&tx, folder_cache, source, &folder_rel)?;
                         tx.execute(
-                            "update photos set folder=?, name=?, width=?, height=?, bytes=?, format=?, mtime=?, archived=0, missing=0, scan_epoch=?, version=version+1, cl_done=0, cl_error='', vector=null, sha256=?, pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1 where id=?",
-                            params![folder_id, file_name, width, height, bytes, format, mtime, job, sha, pack, offset, len, CURRENT_THUMB_SPEC, id],
+                            "update photos set folder=?, name=?, width=?, height=?, bytes=?, format=?, animated=?, mtime=?, archived=0, missing=0, scan_epoch=?, version=version+1, cl_done=0, cl_error='', vector=null, sha256=?, pack=?, off=?, len=?, thumb_spec=?, thumb_version=thumb_version+1 where id=?",
+                            params![folder_id, file_name, width, height, bytes, format, i64::from(animated), mtime, job, sha, pack, offset, len, CURRENT_THUMB_SPEC, id],
                         )?;
                         tx.execute(
                             "update assignments set score_q=null, weight_q=case when manual=1 then 10001 else null end where photo=?",
@@ -2201,7 +2436,7 @@ fn scan(
                         if let (Some(old_s), Some(new_s)) =
                             (old_state, stats::load_photo_state(&tx, id)?)
                         {
-                            if let Some(data) = preview {
+                            if let Some(data) = preview_hd {
                                 previews.push((id, new_s.thumb_version, bytes, mtime, data));
                             }
                             deferred.edit_folder(Some(&old_s), Some(&new_s));
@@ -2241,9 +2476,9 @@ fn scan(
                         } else {
                             let (pack, off, len) = next_thumb()?;
                             let copied = tx.prepare_cached(
-                                "insert into photos(folder,path,name,width,height,bytes,format,mtime,imported,favorite,scan_epoch,
+                                "insert into photos(folder,path,name,width,height,bytes,format,animated,mtime,imported,favorite,scan_epoch,
                                  pack,off,len,thumb_spec,thumb_version,cl_done,cl_error,sha256)
-                                 select ?,?,?,width,height,?,format,?,?,favorite,?,?,?,?,coalesce(?,thumb_spec),1,cl_done,cl_error,?
+                                 select ?,?,?,width,height,?,format,animated,?,?,favorite,?,?,?,?,coalesce(?,thumb_spec),1,cl_done,cl_error,?
                                  from photos where id=?",
                             )?.execute(params![folder_id, path_text, file_name, bytes, mtime, batch_ts, job,
                                 pack, off, len, rebuilt.then_some(CURRENT_THUMB_SPEC), sha, cand_id])?;
@@ -2278,16 +2513,17 @@ fn scan(
                         height,
                         bytes,
                         format,
+                        animated,
                         mtime,
                         sha,
-                        preview,
+                        preview_hd,
                         ..
                     } => {
                         let (pack, offset, len) = next_thumb()?;
                         let folder_id = ensure_folder(&tx, folder_cache, source, &folder_rel)?;
                         tx.prepare_cached(
-                            "insert into photos(folder,path,name,width,height,bytes,format,mtime,imported,archived,scan_epoch,sha256,pack,off,len,thumb_spec,thumb_version)
-                             values(?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,1)",
+                            "insert into photos(folder,path,name,width,height,bytes,format,animated,mtime,imported,archived,scan_epoch,sha256,pack,off,len,thumb_spec,thumb_version)
+                             values(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,1)",
                         )?
                         .execute(params![
                             folder_id,
@@ -2297,6 +2533,7 @@ fn scan(
                             height,
                             bytes,
                             format,
+                            i64::from(animated),
                             mtime,
                             batch_ts,
                             job,
@@ -2306,7 +2543,7 @@ fn scan(
                             len,
                             CURRENT_THUMB_SPEC,
                         ])?;
-                        if let Some(data) = preview {
+                        if let Some(data) = preview_hd {
                             previews.push((tx.last_insert_rowid(), 1, bytes, mtime, data));
                         }
                         deferred.add_fresh(folder_id);
@@ -2364,7 +2601,7 @@ fn scan(
             tx.commit()?;
             drop(db);
             for (id, version, bytes, mtime, data) in previews {
-                host.preview_cache.seed(id, version, bytes as u64, mtime, data);
+                host.preview_cache.seed_hd(id, version, bytes as u64, mtime, data);
             }
             if let Some(r) = new_rev {
                 host.note_change(r, true, true);
@@ -2684,5 +2921,66 @@ mod tests {
         .unwrap();
         assert_eq!(d_step, 4);
         assert!(u64::from(rw_step) * u64::from(rh_step) <= MAX_REGION_PIXELS);
+    }
+
+    #[test]
+    fn decode_local_image_supports_animated_gif_and_apng_first_frame() -> Result<()> {
+        use image::{Delay, Frame, codecs::gif::GifEncoder};
+        // 1. Two-frame animated GIF
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            let f1 = Frame::from_parts(
+                RgbaImage::from_pixel(24, 16, image::Rgba([220, 40, 40, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(80, 1),
+            );
+            let f2 = Frame::from_parts(
+                RgbaImage::from_pixel(24, 16, image::Rgba([40, 220, 40, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(80, 1),
+            );
+            enc.encode_frames([f1, f2])?;
+        }
+        let dec = decode_local_image(&gif_bytes)?;
+        assert_eq!((dec.width, dec.height, dec.format, dec.animated), (24, 16, "gif", true));
+
+        // 2. Single-frame static GIF
+        let mut static_gif = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut static_gif);
+            enc.encode_frame(Frame::from_parts(
+                RgbaImage::from_pixel(12, 10, image::Rgba([20, 40, 220, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            ))?;
+        }
+        let dec_static = decode_local_image(&static_gif)?;
+        assert_eq!(
+            (dec_static.width, dec_static.height, dec_static.format, dec_static.animated),
+            (12, 10, "gif", false)
+        );
+
+        // 3. Two-frame APNG via `png` crate
+        let mut apng_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut apng_bytes, 16, 12);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_animated(2, 0)?;
+            enc.set_frame_delay(1, 10)?;
+            let mut writer = enc.write_header()?;
+            writer.write_image_data(&vec![255u8; 16 * 12 * 4])?;
+            writer.write_image_data(&vec![128u8; 16 * 12 * 4])?;
+        }
+        let dec_apng = decode_local_image(&apng_bytes)?;
+        assert_eq!(
+            (dec_apng.width, dec_apng.height, dec_apng.format, dec_apng.animated),
+            (16, 12, "png", true)
+        );
+        Ok(())
     }
 }

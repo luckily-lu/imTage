@@ -8,6 +8,7 @@ export interface LocalPhoto {
   height: number
   bytes: number
   format: string
+  animated?: boolean
   favorite: boolean
   pageFavorite?: boolean
   partialFavorite?: boolean

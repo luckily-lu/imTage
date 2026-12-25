@@ -57,36 +57,54 @@ export function SharedElementOverlay({
     innerH.set(transition.fromInner.height)
     opacity.set(1)
 
-    const srcImg = transition.sourceImage
+    const srcDrawable = transition.sourceImage
     const canvas = canvasRef.current
-    if (srcImg && srcImg.complete && srcImg.naturalWidth > 0 && canvas) {
-      try {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2)
-        const maxDispW = Math.max(transition.fromInner.width, transition.toInner.width, 64)
-        const maxDispH = Math.max(transition.fromInner.height, transition.toInner.height, 64)
-        const neededScale = Math.max(
-          (maxDispW * dpr) / srcImg.naturalWidth,
-          (maxDispH * dpr) / srcImg.naturalHeight
-        )
-        const scale = Math.min(
-          1,
-          neededScale,
-          1920 / Math.max(srcImg.naturalWidth, srcImg.naturalHeight)
-        )
-        const cw = Math.max(1, Math.round(srcImg.naturalWidth * scale))
-        const ch = Math.max(1, Math.round(srcImg.naturalHeight * scale))
-        canvas.width = cw
-        canvas.height = ch
-        const ctx = canvas.getContext('2d')
-        if (ctx) {
-          ctx.clearRect(0, 0, cw, ch)
-          ctx.drawImage(srcImg, 0, 0, cw, ch)
-          setHasCanvasBitmap(true)
-          onPaintReadyRef.current?.()
-          return
+    if (srcDrawable && canvas) {
+      let srcW = 0
+      let srcH = 0
+      if (srcDrawable instanceof HTMLImageElement) {
+        if (srcDrawable.complete && srcDrawable.naturalWidth > 0) {
+          srcW = srcDrawable.naturalWidth
+          srcH = srcDrawable.naturalHeight
         }
-      } catch {
-        // Fallback to <img> below
+      } else if (srcDrawable instanceof HTMLVideoElement) {
+        if (srcDrawable.readyState >= 2 && srcDrawable.videoWidth > 0) {
+          srcW = srcDrawable.videoWidth
+          srcH = srcDrawable.videoHeight
+        }
+      } else {
+        srcW = srcDrawable.width
+        srcH = srcDrawable.height
+      }
+      if (srcW > 0 && srcH > 0) {
+        try {
+          const dpr = Math.min(window.devicePixelRatio || 1, 2)
+          const maxDispW = Math.max(transition.fromInner.width, transition.toInner.width, 64)
+          const maxDispH = Math.max(transition.fromInner.height, transition.toInner.height, 64)
+          const neededScale = Math.max(
+            (maxDispW * dpr) / srcW,
+            (maxDispH * dpr) / srcH
+          )
+          const scale = Math.min(
+            1,
+            neededScale,
+            1920 / Math.max(srcW, srcH)
+          )
+          const cw = Math.max(1, Math.round(srcW * scale))
+          const ch = Math.max(1, Math.round(srcH * scale))
+          canvas.width = cw
+          canvas.height = ch
+          const ctx = canvas.getContext('2d')
+          if (ctx) {
+            ctx.clearRect(0, 0, cw, ch)
+            ctx.drawImage(srcDrawable, 0, 0, cw, ch)
+            setHasCanvasBitmap(true)
+            onPaintReadyRef.current?.()
+            return
+          }
+        } catch {
+          // Fallback to <img> below
+        }
       }
     }
     setHasCanvasBitmap(false)

@@ -26,6 +26,7 @@ create table if not exists photos(
  height integer not null,
  bytes integer not null,
  format text not null,
+ animated integer not null default 0,
  mtime integer not null,
  imported integer not null,
  version integer not null default 1,

@@ -16,6 +16,7 @@ mod short_search;
 mod stats;
 mod store;
 mod tagging;
+mod tiles;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -339,17 +340,22 @@ fn media(host: &Host, id: i64, kind: &str, query: &browse::Query) -> Result<Repl
             .optional()?
             .context("MEDIA_NOT_FOUND")?;
         let detail = query.get("detail").is_some_and(|v| v == "1");
+        let hd = detail || query.get("tier").is_some_and(|v| v == "hd");
         if detail {
             let path = std::path::Path::new(&path);
-            ensure!(import::verified_source(path) && import::file_stamp(path)? == (expected_bytes as i64, mtime),
-                    "MEDIA_NOT_FOUND");
+            ensure!(
+                import::verified_source(path)
+                    && import::file_stamp(path)? == (expected_bytes as i64, mtime),
+                "MEDIA_NOT_FOUND"
+            );
         }
-        let preview = host.preview_cache.get_or_build(
+        let preview = host.preview_cache.get_or_build_tier(
             id,
             thumb_version,
             std::path::Path::new(&path),
             expected_bytes,
             mtime,
+            hd,
         );
         match preview {
             Ok(bytes) => return image_response(bytes, "image/webp", cacheable),
@@ -383,7 +389,12 @@ fn media(host: &Host, id: i64, kind: &str, query: &browse::Query) -> Result<Repl
                 == mtime,
         "MEDIA_NOT_FOUND"
     );
-    let mime = if format == "webp" { "image/webp" } else if format == "png" { "image/png" } else { "image/jpeg" };
+    let mime = match format.as_str() {
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "png" => "image/png",
+        _ => "image/jpeg",
+    };
     let len = meta.len();
     let stream = ReaderStream::new(tokio::fs::File::from_std(file).take(len)).map_ok(Frame::data);
     let cache_ctrl = if cacheable {
@@ -548,6 +559,7 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
             ("POST", "/v1/admin/tasks/clear") => import::clear_finished_tasks(host)?,
             ("POST", "/v1/admin/thumbs/clear") => {
                 ensure!(data["confirmed"] == true, "LOCAL_CONFIRMATION_REQUIRED");
+                tiles::clear_decoded_slot();
                 import::clear_thumbs(host)?
             }
             ("POST", "/v1/admin/thumbs/clear-missing") => {
@@ -631,14 +643,21 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
                     .next()
                     .and_then(|v| v.parse::<i64>().ok())
                     .context("NOT_FOUND")?;
-                match (parts.next(), parts.next()) {
-                    (None, None) if query.get("scope").is_some_and(|s|s=="page") => browse::detail_scope(host,id,true)?,
-                    (None, None) => browse::detail(host, id)?,
+                match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (None, None, None, None) if query.get("scope").is_some_and(|s| s == "page") => {
+                        browse::detail_scope(host, id, true)?
+                    }
+                    (None, None, None, None) => browse::detail(host, id)?,
+                    (Some("tiles"), Some(div_str), Some(xy_str), None) if local => {
+                        let (div, tx, ty) = tiles::parse_tile_coords(div_str, xy_str)?;
+                        let (bytes, mime, cacheable) = tiles::get_tile(host, id, div, tx, ty, &query)?;
+                        return image_response(bytes, mime, cacheable);
+                    }
                     #[cfg(windows)]
-                    (Some("region"), None) if local => {
+                    (Some("region"), None, None, None) if local => {
                         return image_response(import::jpeg_region(host, id, &query)?.into(), "image/png", false);
                     }
-                    (Some(kind @ ("thumb" | "preview" | "original")), None) => {
+                    (Some(kind @ ("thumb" | "preview" | "original")), None, None, None) => {
                         return media(host, id, kind, &query);
                     }
                     _ => bail!("NOT_FOUND"),

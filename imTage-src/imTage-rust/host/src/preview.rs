@@ -10,10 +10,10 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const DEFAULT_MAX_BYTES: u64 = 300 * 1024 * 1024;
-const DEFAULT_MAX_ENTRIES: usize = 12_000;
-const HOT_MEM_MAX_BYTES: usize = 16 * 1024 * 1024;
-const HOT_MEM_MAX_ENTRIES: usize = 96;
+const DEFAULT_MAX_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB unified preview + tile disk LRU
+const DEFAULT_MAX_ENTRIES: usize = 60_000;
+const HOT_MEM_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB hot memory LRU
+const HOT_MEM_MAX_ENTRIES: usize = 512;
 const MAX_CONCURRENT_DECODES: usize = 4;
 const MAX_SOURCE_READ_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -25,29 +25,93 @@ pub fn valid_webp_bytes(buf: &[u8]) -> bool {
     riff_size + 8 == buf.len() || riff_size + 8 + (riff_size & 1) == buf.len()
 }
 
+pub fn valid_png_bytes(buf: &[u8]) -> bool {
+    buf.len() >= 24
+        && buf.starts_with(b"\x89PNG\r\n\x1a\n")
+        && buf.ends_with(b"IEND\xaeB\x60\x82")
+}
+
+fn valid_cached_bytes(key: &str, buf: &[u8]) -> bool {
+    if key.ends_with(".png") {
+        valid_png_bytes(buf)
+    } else if key.ends_with(".webp") {
+        valid_webp_bytes(buf)
+    } else {
+        false
+    }
+}
+
 fn parse_photo_id(name: &str) -> Option<i64> {
-    name.strip_suffix(".webp")?
-        .strip_prefix('p')?
+    let stem = name
+        .strip_suffix(".webp")
+        .or_else(|| name.strip_suffix(".png"))?;
+    stem.strip_prefix('p')?
         .split_once("-tv")?
         .0
         .parse::<i64>()
         .ok()
 }
 
-fn modified_ns(meta: &fs::Metadata) -> u128 {
-    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
+fn extract_tv_and_stamp(name: &str) -> Option<(&str, &str)> {
+    let stem = name
+        .strip_suffix(".webp")
+        .or_else(|| name.strip_suffix(".png"))?;
+    let (_, after_tv) = stem.split_once("-tv")?;
+    let (tv_part, rest) = after_tv.split_once('-')?;
+    let stamp = rest.rsplit('-').next()?;
+    Some((tv_part, stamp))
 }
 
-fn cache_key(photo_id: i64, thumb_version: i64, expected_bytes: u64, expected_mtime: i64) -> String {
+fn modified_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn file_stamp_hex(expected_bytes: u64, expected_mtime: i64, salt: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    if expected_bytes > 32 * 1024 * 1024 {
-        hasher.update(b"large-overview-v1");
+    if !salt.is_empty() {
+        hasher.update(salt);
     }
     hasher.update(expected_mtime.to_le_bytes());
     hasher.update(expected_bytes.to_le_bytes());
     let digest = hasher.finalize();
-    let stamp_hex = hex::encode(&digest[..8]);
-    format!("p{photo_id}-tv{thumb_version}-{stamp_hex}.webp")
+    hex::encode(&digest[..8])
+}
+
+fn cache_key(
+    photo_id: i64,
+    thumb_version: i64,
+    expected_bytes: u64,
+    expected_mtime: i64,
+    hd: bool,
+) -> String {
+    let salt: &[u8] = if expected_bytes > 32 * 1024 * 1024 {
+        b"large-overview-v2"
+    } else {
+        b""
+    };
+    let stamp_hex = file_stamp_hex(expected_bytes, expected_mtime, salt);
+    if hd {
+        format!("p{photo_id}-tv{thumb_version}-hd-{stamp_hex}.webp")
+    } else {
+        format!("p{photo_id}-tv{thumb_version}-{stamp_hex}.webp")
+    }
+}
+
+pub fn tile_cache_key(
+    photo_id: i64,
+    thumb_version: i64,
+    expected_bytes: u64,
+    expected_mtime: i64,
+    div: u32,
+    tx: u32,
+    ty: u32,
+) -> String {
+    let stamp_hex = file_stamp_hex(expected_bytes, expected_mtime, b"tile-v1");
+    let ext = if div == 1 { "png" } else { "webp" };
+    format!("p{photo_id}-tv{thumb_version}-t{div}-{tx}x{ty}-{stamp_hex}.{ext}")
 }
 
 #[derive(Default)]
@@ -59,7 +123,9 @@ struct CacheIndex {
 
 impl CacheIndex {
     fn remove_entry(&mut self, key: &str) -> bool {
-        let Some(bytes) = self.entries.remove(key) else { return false };
+        let Some(bytes) = self.entries.remove(key) else {
+            return false;
+        };
         self.total_bytes = self.total_bytes.saturating_sub(bytes);
         if let Some(pid) = parse_photo_id(key)
             && let Some(list) = self.by_photo.get_mut(&pid)
@@ -110,7 +176,7 @@ impl HotCache {
     }
 
     fn put(&mut self, key: String, mtime: u128, data: Bytes) {
-        if data.len() > HOT_MEM_MAX_BYTES / 2 {
+        if data.len() > HOT_MEM_MAX_BYTES / 4 {
             return;
         }
         self.total_bytes += data.len();
@@ -118,7 +184,9 @@ impl HotCache {
             self.total_bytes -= old.len();
         }
         while self.total_bytes > HOT_MEM_MAX_BYTES || self.entries.len() > HOT_MEM_MAX_ENTRIES {
-            let Some((_, (_, evicted))) = self.entries.pop_front() else { break };
+            let Some((_, (_, evicted))) = self.entries.pop_front() else {
+                break;
+            };
             self.total_bytes -= evicted.len();
         }
     }
@@ -149,7 +217,10 @@ impl Drop for DecodePermit<'_> {
 
 impl DecodeSemaphore {
     fn new(max: usize) -> Self {
-        Self { permits: Mutex::new(max), cv: Condvar::new() }
+        Self {
+            permits: Mutex::new(max),
+            cv: Condvar::new(),
+        }
     }
 
     fn acquire(&self) -> DecodePermit<'_> {
@@ -283,7 +354,7 @@ impl PreviewCache {
                 let _ = fs::remove_file(entry.path());
                 continue;
             }
-            if !name.ends_with(".webp") {
+            if !name.ends_with(".webp") && !name.ends_with(".png") {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -311,12 +382,16 @@ impl PreviewCache {
         let meta = fs::metadata(&path).ok()?;
         let disk_len = meta.len();
         let disk_mtime = modified_ns(&meta);
-        let cached = self.hot.lock().unwrap_or_else(|e| e.into_inner()).get(key, disk_len, disk_mtime);
+        let cached = self
+            .hot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key, disk_len, disk_mtime);
         let data = match cached {
             Some(hit) => hit,
             None => {
                 let bytes = fs::read(&path).ok()?;
-                if !valid_webp_bytes(&bytes) {
+                if !valid_cached_bytes(key, &bytes) {
                     let _ = fs::remove_file(&path);
                     if let Ok(mut guard) = self.index.lock() {
                         self.ensure_index(&mut guard).remove_entry(key);
@@ -324,7 +399,10 @@ impl PreviewCache {
                     return None;
                 }
                 let data = Bytes::from(bytes);
-                self.hot.lock().unwrap_or_else(|e| e.into_inner()).put(key.to_owned(), disk_mtime, data.clone());
+                self.hot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put(key.to_owned(), disk_mtime, data.clone());
                 data
             }
         };
@@ -334,30 +412,38 @@ impl PreviewCache {
         Some(data)
     }
 
-    fn store_cached(&self, photo_id: i64, key: &str, webp: &Bytes) {
+    fn store_cached(&self, photo_id: i64, key: &str, data: &Bytes) {
         if fs::create_dir_all(&self.dir).is_err() {
             return;
         }
         let rand_hex = hex::encode(rand::random::<[u8; 6]>());
         let tmp_path = self.dir.join(format!(".{key}.{rand_hex}.tmp"));
         let final_path = self.dir.join(key);
-        // Ephemeral reconstructible cache: atomic temp + rename without blocking SSD fsync.
         // Finish the initial directory scan before any builder creates temporary files.
         if let Ok(mut guard) = self.index.lock() {
             self.ensure_index(&mut guard);
         }
-        if fs::write(&tmp_path, webp).and_then(|_| fs::rename(&tmp_path, &final_path)).is_err() {
+        if fs::write(&tmp_path, data)
+            .and_then(|_| fs::rename(&tmp_path, &final_path))
+            .is_err()
+        {
             let _ = fs::remove_file(&tmp_path);
             return;
         }
         let mtime = fs::metadata(&final_path).map_or(0, |m| modified_ns(&m));
+        let new_tv = extract_tv_and_stamp(key).map(|(tv, _)| tv);
         let mut evicted = Vec::new();
         if let Ok(mut guard) = self.index.lock() {
             let idx = self.ensure_index(&mut guard);
-            if let Some(existing) = idx.by_photo.get(&photo_id) {
+            // Only evict entries of this photo that belong to a DIFFERENT thumb_version
+            // so previews (std + hd) and all tiles of the current version coexist peacefully.
+            if let (Some(tv), Some(existing)) = (new_tv, idx.by_photo.get(&photo_id)) {
                 let stale: Vec<String> = existing
                     .iter()
-                    .filter(|k| k.as_str() != key)
+                    .filter(|k| {
+                        k.as_str() != key
+                            && extract_tv_and_stamp(k).is_some_and(|(old_tv, _)| old_tv != tv)
+                    })
                     .cloned()
                     .collect();
                 for k in stale {
@@ -365,7 +451,7 @@ impl PreviewCache {
                     evicted.push(k);
                 }
             }
-            idx.upsert(key.to_owned(), webp.len() as u64);
+            idx.upsert(key.to_owned(), data.len() as u64);
 
             if (idx.total_bytes > self.max_bytes || idx.entries.len() > self.max_entries)
                 && self.max_bytes > 0
@@ -393,19 +479,37 @@ impl PreviewCache {
             for k in &evicted {
                 hot.remove(k);
             }
-            hot.put(key.to_owned(), mtime, webp.clone());
+            hot.put(key.to_owned(), mtime, data.clone());
         }
 
-        for key in evicted {
-            let _ = fs::remove_file(self.dir.join(key));
+        for k in evicted {
+            let _ = fs::remove_file(self.dir.join(k));
         }
     }
 
-    pub fn seed(&self, id: i64, version: i64, bytes: u64, mtime: i64, data: Vec<u8>) {
+    pub fn get_cached(&self, key: &str) -> Option<Bytes> {
+        let _maintenance = self.maintenance.read().unwrap_or_else(|e| e.into_inner());
+        self.try_read_cached(key)
+    }
+
+    pub fn put_tile(&self, photo_id: i64, key: &str, data: &Bytes) {
+        if !valid_cached_bytes(key, data) {
+            return;
+        }
+        let _maintenance = self.maintenance.read().unwrap_or_else(|e| e.into_inner());
+        self.store_cached(photo_id, key, data);
+    }
+
+    pub fn seed_hd(&self, id: i64, version: i64, bytes: u64, mtime: i64, data: Vec<u8>) {
         let _guard = self.maintenance.read().unwrap_or_else(|e| e.into_inner());
-        self.store_cached(id, &cache_key(id, version, bytes, mtime), &Bytes::from(data));
+        self.store_cached(
+            id,
+            &cache_key(id, version, bytes, mtime, true),
+            &Bytes::from(data),
+        );
     }
 
+    #[cfg(test)]
     pub fn get_or_build(
         &self,
         photo_id: i64,
@@ -414,15 +518,31 @@ impl PreviewCache {
         expected_bytes: u64,
         expected_mtime: i64,
     ) -> Result<Bytes> {
+        self.get_or_build_tier(photo_id, thumb_version, source_path, expected_bytes, expected_mtime, false)
+    }
+
+    pub fn get_or_build_tier(
+        &self,
+        photo_id: i64,
+        thumb_version: i64,
+        source_path: &Path,
+        expected_bytes: u64,
+        expected_mtime: i64,
+        hd: bool,
+    ) -> Result<Bytes> {
         let _maintenance = self.maintenance.read().unwrap_or_else(|e| e.into_inner());
-        let key = cache_key(photo_id, thumb_version, expected_bytes, expected_mtime);
+        let key = cache_key(photo_id, thumb_version, expected_bytes, expected_mtime, hd);
         if let Some(cached) = self.try_read_cached(&key) {
             return Ok(cached);
         }
 
-        // Only concurrent requests share an outcome. A future request may retry a failed decode.
-        let slot = self.inflight.lock().map_err(|_| anyhow!("preview inflight lock poisoned"))?
-            .entry(key.clone()).or_default().clone();
+        let slot = self
+            .inflight
+            .lock()
+            .map_err(|_| anyhow!("preview inflight lock poisoned"))?
+            .entry(key.clone())
+            .or_default()
+            .clone();
         let build = || -> Result<Bytes> {
             let _permit = self.decode_sem.acquire();
             if let Some(cached) = self.try_read_cached(&key) {
@@ -439,7 +559,7 @@ impl PreviewCache {
                         == expected_mtime,
                 "MEDIA_NOT_FOUND"
             );
-            let webp = Bytes::from(crate::import::LocalInput::open(file)?.preview()?);
+            let webp = Bytes::from(crate::import::LocalInput::open(file)?.preview(hd)?);
             ensure!(valid_webp_bytes(&webp), "PREVIEW_INVALID_WEBP");
             self.store_cached(photo_id, &key, &webp);
             Ok(webp)
@@ -507,10 +627,14 @@ mod tests {
         assert!(cache.get_or_build(1, 1, &tmp.0.join("missing.png"), bytes, stamp).is_err());
         let barrier = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
-            let readers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
-                barrier.wait();
-                cache.get_or_build(1, 1, &path, bytes, stamp).unwrap()
-            })).collect();
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        cache.get_or_build(1, 1, &path, bytes, stamp).unwrap()
+                    })
+                })
+                .collect();
             let results: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
             assert!(results.iter().all(|data| data.as_ptr() == results[0].as_ptr()));
             assert_eq!(cache.total_bytes(), results[0].len() as u64);
@@ -541,8 +665,18 @@ mod tests {
         let cache_no_limit = PreviewCache::with_limits(tmp.0.join("cache2"), 1024 * 1024, 100);
         let built3 = cache_no_limit.get_or_build(3, 1, &p3, b3, m3).unwrap();
         assert_eq!(decode_webp_dims(&built3), (1000, 500));
-        let cached_name = cache_key(3, 1, b3, m3);
+        let cached_name = cache_key(3, 1, b3, m3, false);
         let cached_file = tmp.0.join("cache2").join(&cached_name);
+        assert!(cached_file.is_file());
+
+        // HD preview and tiles for the same thumb_version coexist without evicting each other.
+        let built3_hd = cache_no_limit.get_or_build_tier(3, 1, &p3, b3, m3, true).unwrap();
+        assert_eq!(decode_webp_dims(&built3_hd), (1000, 500));
+        assert!(cached_file.is_file());
+
+        let tkey = tile_cache_key(3, 1, b3, m3, 2, 0, 0);
+        cache_no_limit.put_tile(3, &tkey, &built3);
+        assert!(cache_no_limit.get_cached(&tkey).is_some());
         assert!(cached_file.is_file());
 
         fs::remove_file(&p3).unwrap();
@@ -550,12 +684,14 @@ mod tests {
         assert_eq!(hit3, built3);
         assert!(cache_no_limit.get_or_build(4, 1, &p3, b3, m3).is_err());
 
+        // Bumping thumb_version removes stale tv=1 previews AND tiles for photo 3.
         let (p3_new, b3_new, m3_new) = write_test_png(&src_dir.join("p3.png"), 900, 600, 44);
         let out3_new = cache_no_limit.get_or_build(3, 2, &p3_new, b3_new, m3_new).unwrap();
         assert_eq!(decode_webp_dims(&out3_new), (768, 512));
         assert!(!cached_file.is_file());
+        assert!(cache_no_limit.get_cached(&tkey).is_none());
 
-        let new_cached_name = cache_key(3, 2, b3_new, m3_new);
+        let new_cached_name = cache_key(3, 2, b3_new, m3_new, false);
         let new_cached_file = tmp.0.join("cache2").join(&new_cached_name);
         fs::write(&new_cached_file, b"corrupt-webp").unwrap();
         let rebuilt = cache_no_limit.get_or_build(3, 2, &p3_new, b3_new, m3_new).unwrap();
@@ -569,8 +705,8 @@ mod tests {
         cache_lru.get_or_build(11, 1, &lp2, lb2, lm2).unwrap();
         cache_lru.get_or_build(10, 1, &lp1, lb1, lm1).unwrap();
         cache_lru.get_or_build(12, 1, &lp3, lb3, lm3).unwrap();
-        assert!(tmp.0.join("cache-lru").join(cache_key(12, 1, lb3, lm3)).is_file());
-        assert!(!tmp.0.join("cache-lru").join(cache_key(11, 1, lb2, lm2)).is_file());
+        assert!(tmp.0.join("cache-lru").join(cache_key(12, 1, lb3, lm3, false)).is_file());
+        assert!(!tmp.0.join("cache-lru").join(cache_key(11, 1, lb2, lm2, false)).is_file());
     }
 
     #[test]

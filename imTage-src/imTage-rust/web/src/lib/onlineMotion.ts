@@ -1,64 +1,44 @@
 import { onlineMotionUrl, onlineUgoiraUrl } from '@/lib/api/online'
 import type { OnlineWork } from '@/lib/api/types'
 
-export interface UgoiraFrame {
-  bitmap: ImageBitmap
+export interface UgoiraCompressedFrame {
+  blob: Blob
   delay: number
 }
 
-export interface UgoiraBundle {
-  frames: UgoiraFrame[]
-  width: number
-  height: number
+export interface UgoiraCompressedBundle {
+  frames: UgoiraCompressedFrame[]
+  mime: string
 }
 
 interface RefCountedUgoira {
-  bundle: UgoiraBundle
+  bundle: UgoiraCompressedBundle
+  bytes: number
   refs: number
-  complete: boolean
-  closed: boolean
 }
 
 interface RefCountedBlob {
   url: string
+  blob: Blob
+  mime: string
   refs: number
 }
 
 const UGOIRA_CACHE_MAX = 6
+const UGOIRA_CACHE_MAX_BYTES = 48 * 1024 * 1024
 const MOTION_BLOB_CACHE_MAX = 12
-const UGOIRA_INITIAL_FRAMES = 2
 
 const ugoiraCache = new Map<string, RefCountedUgoira>()
+let ugoiraCacheBytes = 0
 const motionBlobCache = new Map<string, RefCountedBlob>()
 
-function closeBundleBitmaps(bundle: UgoiraBundle) {
-  for (const f of bundle.frames) {
-    try {
-      f.bitmap.close()
-    } catch {
-      // ignore
-    }
-  }
-}
-
-function nextAnimFrame(): Promise<void> {
-  return new Promise((resolve) => {
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => resolve())
-    } else {
-      setTimeout(resolve, 16)
-    }
-  })
-}
-
 function evictUgoiraIfNeeded() {
-  if (ugoiraCache.size <= UGOIRA_CACHE_MAX) return
+  if (ugoiraCache.size <= UGOIRA_CACHE_MAX && ugoiraCacheBytes <= UGOIRA_CACHE_MAX_BYTES) return
   for (const [key, entry] of ugoiraCache.entries()) {
-    if (ugoiraCache.size <= UGOIRA_CACHE_MAX) break
+    if (ugoiraCache.size <= UGOIRA_CACHE_MAX && ugoiraCacheBytes <= UGOIRA_CACHE_MAX_BYTES) break
     if (entry.refs <= 0) {
-      entry.closed = true
       ugoiraCache.delete(key)
-      closeBundleBitmaps(entry.bundle)
+      ugoiraCacheBytes = Math.max(0, ugoiraCacheBytes - entry.bytes)
     }
   }
 }
@@ -78,145 +58,94 @@ function evictMotionBlobIfNeeded() {
   }
 }
 
-function makeUgoiraRelease(remote: string, entry: RefCountedUgoira): () => void {
+function makeUgoiraRelease(entry: RefCountedUgoira): () => void {
   let released = false
   return () => {
     if (released) return
     released = true
     entry.refs = Math.max(0, entry.refs - 1)
-    if (entry.refs === 0 && !entry.complete) {
-      // Drop incomplete progressive bundles immediately when no consumer remains
-      entry.closed = true
-      if (ugoiraCache.get(remote) === entry) ugoiraCache.delete(remote)
-      closeBundleBitmaps(entry.bundle)
-    } else {
-      evictUgoiraIfNeeded()
-    }
+    evictUgoiraIfNeeded()
   }
 }
 
-export async function acquireUgoiraFrames(
+async function readResponseError(res: Response, fallback: string): Promise<string> {
+  try {
+    const data = (await res.json()) as { error?: string }
+    if (data?.error && typeof data.error === 'string') return data.error
+  } catch {
+    // ignore non-json body
+  }
+  return fallback
+}
+
+/**
+ * Fetches and caches ONLY the compressed Ugoira frame blobs (a few MiB).
+ * Decoded GPU ImageBitmaps are managed on-demand in a 4-frame sliding window
+ * by `playUgoiraSlidingWindow` in `motionDecoder.ts`, keeping memory bounded.
+ */
+export async function acquireUgoiraCompressed(
   remote: string,
   signal?: AbortSignal
-): Promise<{ bundle: UgoiraBundle; release: () => void }> {
+): Promise<{ bundle: UgoiraCompressedBundle; release: () => void }> {
   const existing = ugoiraCache.get(remote)
-  if (existing && !existing.closed) {
+  if (existing) {
     ugoiraCache.delete(remote)
     ugoiraCache.set(remote, existing)
     existing.refs += 1
     return {
       bundle: existing.bundle,
-      release: makeUgoiraRelease(remote, existing),
+      release: makeUgoiraRelease(existing),
     }
   }
 
   const res = await fetch(onlineUgoiraUrl(remote), { signal })
-  if (!res.ok) throw new Error('无法加载动图')
+  if (!res.ok) {
+    throw new Error(await readResponseError(res, '无法加载动图'))
+  }
   const buf = await res.arrayBuffer()
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
 
   const view = new DataView(buf)
+  if (buf.byteLength < 8) throw new Error('动图数据损坏')
   const headerLen = view.getUint32(0, true)
+  if (4 + headerLen > buf.byteLength) throw new Error('动图头数据越界')
   const meta = JSON.parse(
     new TextDecoder().decode(new Uint8Array(buf, 4, headerLen))
   ) as { mime: string; frames: Array<{ len: number; delay?: number }> }
 
+  const mime = meta.mime || 'image/jpeg'
   let offset = 4 + headerLen
-  const blobs: Array<{ blob: Blob; delay: number }> = []
+  const frames: UgoiraCompressedFrame[] = []
   for (const f of meta.frames) {
-    blobs.push({
-      blob: new Blob([new Uint8Array(buf, offset, f.len)], { type: meta.mime || 'image/jpeg' }),
+    const len = Number(f.len) || 0
+    if (len <= 0 || offset + len > buf.byteLength) break
+    frames.push({
+      blob: new Blob([new Uint8Array(buf, offset, len)], { type: mime }),
       delay: Math.max(16, Number(f.delay) || 60),
     })
-    offset += f.len
+    offset += len
   }
 
-  if (blobs.length === 0) {
+  if (frames.length === 0) {
     throw new Error('动图帧列表为空')
   }
 
-  // Time-sliced progressive decode: decode only the initial 2 frames before starting
-  // playback (yielding between frames so a single rAF never spikes >16ms), then
-  // stream the remaining frames at 1 frame per rAF into the live bundle.
-  const initialCount = Math.min(UGOIRA_INITIAL_FRAMES, blobs.length)
-  const decoded: UgoiraFrame[] = []
-  try {
-    for (let i = 0; i < initialCount; i++) {
-      if (i > 0) await nextAnimFrame()
-      if (signal?.aborted) {
-        throw new DOMException('Aborted', 'AbortError')
-      }
-      const bitmap = await createImageBitmap(blobs[i].blob)
-      if (signal?.aborted) {
-        try {
-          bitmap.close()
-        } catch {
-          // ignore
-        }
-        throw new DOMException('Aborted', 'AbortError')
-      }
-      decoded.push({ bitmap, delay: blobs[i].delay })
-    }
-  } catch (err) {
-    for (const d of decoded) {
-      try {
-        d.bitmap.close()
-      } catch {
-        // ignore
-      }
-    }
-    throw err
-  }
-
-  const bundle: UgoiraBundle = {
-    frames: decoded,
-    width: decoded[0].bitmap.width,
-    height: decoded[0].bitmap.height,
-  }
-  const entry: RefCountedUgoira = {
-    bundle,
-    refs: 1,
-    complete: initialCount >= blobs.length,
-    closed: false,
-  }
+  const bundle: UgoiraCompressedBundle = { frames, mime }
+  const entry: RefCountedUgoira = { bundle, bytes: buf.byteLength, refs: 1 }
   ugoiraCache.set(remote, entry)
+  ugoiraCacheBytes += buf.byteLength
   evictUgoiraIfNeeded()
-
-  if (!entry.complete) {
-    void (async () => {
-      for (let i = initialCount; i < blobs.length; i++) {
-        await nextAnimFrame()
-        if (entry.closed || entry.refs <= 0) return
-        let bitmap: ImageBitmap
-        try {
-          bitmap = await createImageBitmap(blobs[i].blob)
-        } catch {
-          continue
-        }
-        if (entry.closed || entry.refs <= 0) {
-          try {
-            bitmap.close()
-          } catch {
-            // ignore
-          }
-          return
-        }
-        bundle.frames.push({ bitmap, delay: blobs[i].delay })
-      }
-      entry.complete = true
-    })()
-  }
 
   return {
     bundle,
-    release: makeUgoiraRelease(remote, entry),
+    release: makeUgoiraRelease(entry),
   }
 }
 
 export async function acquireMotionBlobUrl(
   motionHandle: string,
   signal?: AbortSignal
-): Promise<{ url: string; release: () => void }> {
+): Promise<{ url: string; blob: Blob; mime: string; release: () => void }> {
   const existing = motionBlobCache.get(motionHandle)
   if (existing) {
     motionBlobCache.delete(motionHandle)
@@ -225,6 +154,8 @@ export async function acquireMotionBlobUrl(
     let released = false
     return {
       url: existing.url,
+      blob: existing.blob,
+      mime: existing.mime,
       release: () => {
         if (released) return
         released = true
@@ -235,18 +166,23 @@ export async function acquireMotionBlobUrl(
   }
 
   const res = await fetch(onlineMotionUrl(motionHandle), { signal })
-  if (!res.ok) throw new Error('无法加载动图媒体')
+  if (!res.ok) {
+    throw new Error(await readResponseError(res, '无法加载动图媒体'))
+  }
+  const mime = (res.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase()
   const blob = await res.blob()
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
 
   const url = URL.createObjectURL(blob)
-  const entry: RefCountedBlob = { url, refs: 1 }
+  const entry: RefCountedBlob = { url, blob, mime: mime || blob.type || '', refs: 1 }
   motionBlobCache.set(motionHandle, entry)
   evictMotionBlobIfNeeded()
 
   let released = false
   return {
     url,
+    blob,
+    mime: entry.mime,
     release: () => {
       if (released) return
       released = true
@@ -262,7 +198,7 @@ export function normalizeMotionKind(
   const k = String(motionKind || '').toLowerCase()
   if (k === 'ugoira') return 'ugoira'
   if (k === 'video' || k === 'mp4' || k === 'webm') return 'video'
-  if (k === 'image' || k === 'gif' || k === 'webp' || k === 'png') return 'image'
+  if (k === 'image' || k === 'gif' || k === 'webp' || k === 'png' || k === 'apng') return 'image'
   return ''
 }
 
@@ -366,7 +302,6 @@ export function resolveOnlineBadges(work?: OnlineWork | null): OnlineCardBadges 
     rating = 'explicit'
   }
 
-  // Always scan tags for R18G / explicit R18 / AI so explicit tags override lower or unknown ratings
   if (
     !gore ||
     (rating !== 'explicit' &&

@@ -675,19 +675,39 @@ fn get(client: &LocalHost, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
             return error(StatusCode::NOT_FOUND, "无效照片");
         }
         if !kind.is_empty() {
-            let limit = match kind {
-                "thumb" => 1024 * 1024,
-                "preview" => 12 * 1024 * 1024,
-                "region" => 32 * 1024 * 1024,
-                "original" => 256 * 1024 * 1024,
-                _ => return error(StatusCode::NOT_FOUND, "未知照片资源"),
+            let is_tile = kind
+                .strip_prefix("tiles/")
+                .and_then(|t| t.split_once('/'))
+                .is_some_and(|(d, xy)| {
+                    matches!(d, "1" | "2" | "4" | "8" | "16")
+                        && xy.split_once('_').is_some_and(|(x, y)| {
+                            !x.is_empty()
+                                && !y.is_empty()
+                                && x.bytes().all(|c| c.is_ascii_digit())
+                                && y.bytes().all(|c| c.is_ascii_digit())
+                        })
+                });
+            let limit = if is_tile {
+                8 * 1024 * 1024
+            } else {
+                match kind {
+                    "thumb" => 1024 * 1024,
+                    "preview" => 12 * 1024 * 1024,
+                    "region" => 32 * 1024 * 1024,
+                    "original" => 256 * 1024 * 1024,
+                    _ => return error(StatusCode::NOT_FOUND, "未知照片资源"),
+                }
             };
             return match client.request_raw("GET", target, None, None, limit, DEFAULT_TIMEOUT) {
                 Ok((200, bytes)) => {
-                    let mime = if matches!(kind, "thumb" | "preview") || bytes.get(8..12) == Some(b"WEBP") {
+                    let mime = if matches!(kind, "thumb" | "preview")
+                        || bytes.get(8..12) == Some(b"WEBP")
+                    {
                         "image/webp"
                     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                         "image/png"
+                    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+                        "image/gif"
                     } else {
                         "image/jpeg"
                     };

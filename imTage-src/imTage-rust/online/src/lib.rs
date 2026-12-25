@@ -975,7 +975,15 @@ impl Engine {
         }
         let buf = Arc::new(
             self.fetch(&spec.site, spec.url, false, 32 << 20, None)
-                .await?,
+                .await
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("超过 32 MiB") {
+                        anyhow!("动图超过 32 MiB 预览上限")
+                    } else {
+                        e
+                    }
+                })?,
         );
         let mime = motion_mime(&buf)?;
         if buf.len() <= 24 << 20 {

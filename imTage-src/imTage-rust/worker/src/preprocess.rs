@@ -1,7 +1,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 use anyhow::{Context, Result, bail, ensure};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use std::{
     cell::RefCell,
     fs::File,
@@ -11,8 +11,10 @@ use std::{
 
 pub const SIDE: usize = 384;
 pub const ELEMENTS: usize = 3 * SIDE * SIDE;
-const BYTE_LIMIT: u64 = 128 * 1024 * 1024;
-const PIXEL_LIMIT: u64 = 100_000_000;
+const STATIC_BYTE_LIMIT: u64 = 256 * 1024 * 1024;
+const STATIC_PIXEL_LIMIT: u64 = 300_000_000;
+const ANIMATED_BYTE_LIMIT: u64 = 128 * 1024 * 1024;
+const ANIMATED_PIXEL_LIMIT: u64 = 100_000_000;
 const PRECISION: i32 = 1 << 22;
 
 const NORM_LUT: [f32; 256] = {
@@ -52,39 +54,114 @@ pub fn tensor_into(path: &Path, tensor: &mut [f32]) -> Result<()> {
             return Ok(());
         }
         if let Ok(meta) = file.metadata() {
-            let cap = meta.len().min(BYTE_LIMIT + 1) as usize;
+            let cap = meta.len().min(STATIC_BYTE_LIMIT + 1) as usize;
             if bytes.capacity() < cap {
                 bytes.reserve(cap - bytes.len());
             }
         }
-        file.take(BYTE_LIMIT + 1).read_to_end(bytes)?;
+        file.take(STATIC_BYTE_LIMIT + 1).read_to_end(bytes)?;
         ensure!(
-            !bytes.is_empty() && bytes.len() as u64 <= BYTE_LIMIT,
+            !bytes.is_empty() && bytes.len() as u64 <= STATIC_BYTE_LIMIT,
             "image_bytes_limit"
         );
         let format = image::guess_format(bytes)?;
-        match format {
+        let image = match format {
+            ImageFormat::Gif => {
+                ensure!(bytes.len() as u64 <= ANIMATED_BYTE_LIMIT, "image_bytes_limit");
+                let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes.as_slice()))?;
+                let (w, h) = decoder.dimensions();
+                ensure!(
+                    w > 0 && h > 0 && u64::from(w) * u64::from(h) <= ANIMATED_PIXEL_LIMIT,
+                    "image_pixels_limit"
+                );
+                let _budget = (u64::from(w) * u64::from(h) > 40_000_000 || bytes.len() > 32 * 1024 * 1024)
+                    .then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
+                let first = decoder
+                    .into_frames()
+                    .next()
+                    .transpose()?
+                    .context("image_decode_failed")?;
+                DynamicImage::ImageRgba8(first.into_buffer())
+            }
             ImageFormat::Png => {
                 check_png(bytes)?;
-                ensure!(!image::codecs::png::PngDecoder::new(Cursor::new(bytes.as_slice()))?.is_apng()?, "animated_png");
+                let mut d = image::codecs::png::PngDecoder::new(Cursor::new(bytes.as_slice()))?;
+                let (w, h) = d.dimensions();
+                let is_apng = d.is_apng()?;
+                let pixel_limit = if is_apng { ANIMATED_PIXEL_LIMIT } else { STATIC_PIXEL_LIMIT };
+                if is_apng {
+                    ensure!(bytes.len() as u64 <= ANIMATED_BYTE_LIMIT, "image_bytes_limit");
+                }
+                ensure!(
+                    w > 0 && h > 0 && u64::from(w) * u64::from(h) <= pixel_limit,
+                    "image_pixels_limit"
+                );
+                let _budget = (u64::from(w) * u64::from(h) > 40_000_000 || bytes.len() > 32 * 1024 * 1024)
+                    .then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
+                let orientation = d.orientation()?;
+                let mut img = if is_apng {
+                    let first = d
+                        .apng()?
+                        .into_frames()
+                        .next()
+                        .transpose()?
+                        .context("image_decode_failed")?;
+                    DynamicImage::ImageRgba8(first.into_buffer())
+                } else {
+                    DynamicImage::from_decoder(d)?
+                };
+                img.apply_orientation(orientation);
+                img
             }
-            ImageFormat::WebP => ensure!(!image::codecs::webp::WebPDecoder::new(Cursor::new(bytes.as_slice()))?.has_animation(), "animated_webp"),
-            ImageFormat::Jpeg => check_jpeg(bytes)?,
+            ImageFormat::WebP => {
+                let mut d = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes.as_slice()))?;
+                let (w, h) = d.dimensions();
+                let is_anim = d.has_animation();
+                let pixel_limit = if is_anim { ANIMATED_PIXEL_LIMIT } else { STATIC_PIXEL_LIMIT };
+                if is_anim {
+                    ensure!(bytes.len() as u64 <= ANIMATED_BYTE_LIMIT, "image_bytes_limit");
+                }
+                ensure!(
+                    w > 0 && h > 0 && u64::from(w) * u64::from(h) <= pixel_limit,
+                    "image_pixels_limit"
+                );
+                let _budget = (u64::from(w) * u64::from(h) > 40_000_000 || bytes.len() > 32 * 1024 * 1024)
+                    .then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
+                let orientation = d.orientation()?;
+                let mut img = if is_anim {
+                    let first = d
+                        .into_frames()
+                        .next()
+                        .transpose()?
+                        .context("image_decode_failed")?;
+                    DynamicImage::ImageRgba8(first.into_buffer())
+                } else {
+                    DynamicImage::from_decoder(d)?
+                };
+                img.apply_orientation(orientation);
+                img
+            }
+            ImageFormat::Jpeg => {
+                check_jpeg(bytes)?;
+                let mut decoder = ImageReader::with_format(Cursor::new(bytes.as_slice()), format).into_decoder()?;
+                let (w, h) = decoder.dimensions();
+                ensure!(
+                    w > 0 && h > 0 && u64::from(w) * u64::from(h) <= STATIC_PIXEL_LIMIT,
+                    "image_pixels_limit"
+                );
+                let _budget = (u64::from(w) * u64::from(h) > 40_000_000 || bytes.len() > 32 * 1024 * 1024)
+                    .then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
+                let orientation = decoder.orientation()?;
+                let mut img = DynamicImage::from_decoder(decoder)?;
+                img.apply_orientation(orientation);
+                img
+            }
             _ => bail!("image_format"),
-        }
-        let mut decoder = ImageReader::with_format(Cursor::new(bytes.as_slice()), format).into_decoder()?;
-        let (w, h) = decoder.dimensions();
-        ensure!(
-            w > 0 && h > 0 && u64::from(w) * u64::from(h) <= PIXEL_LIMIT,
-            "image_pixels_limit"
-        );
-        let _budget = (u64::from(w)*u64::from(h)>40_000_000 || bytes.len()>32*1024*1024)
-            .then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
-        let orientation = decoder.orientation()?;
-        let mut image = DynamicImage::from_decoder(decoder)?;
-        image.apply_orientation(orientation);
+        };
         bicubic_chw(&white_background(image), tensor, rows);
-        if bytes.capacity()>32*1024*1024 { *bytes=Vec::new(); }
+        if bytes.capacity() > 32 * 1024 * 1024 {
+            *bytes = Vec::new();
+        }
         Ok(())
     })
 }
@@ -95,10 +172,9 @@ fn check_png(bytes: &[u8]) -> Result<()> {
         let length = u32::from_be_bytes(rest[..4].try_into()?) as usize;
         ensure!(length <= rest.len() - 12, "image_decode_failed");
         let kind = &rest[4..8];
-        ensure!(kind != b"acTL", "image_multiframe");
         // The `png` decoder validates every IDAT chunk CRC32 during inflate; skip hashing
         // the multi-megabyte compressed pixel stream twice while still validating header/ancillary chunks.
-        if kind != b"IDAT" {
+        if kind != b"IDAT" && kind != b"fdAT" {
             let crc = u32::from_be_bytes(rest[8 + length..12 + length].try_into()?);
             ensure!(
                 crc32fast::hash(&rest[4..8 + length]) == crc,
@@ -287,5 +363,39 @@ fn bicubic_chw(image: &RgbImage, tensor: &mut [f32], rows: &mut Vec<u8>) {
                 tensor[2 * plane + row_off + x] = NORM_LUT[(rgb[2] >> 22).clamp(0, 255) as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Delay, Frame, RgbaImage, codecs::gif::GifEncoder};
+
+    #[test]
+    fn preprocess_supports_animated_gif_first_frame() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("imtage-worker-gif-{}.gif", std::process::id()));
+        {
+            let file = File::create(&path)?;
+            let mut enc = GifEncoder::new(file);
+            let f1 = Frame::from_parts(
+                RgbaImage::from_pixel(32, 24, image::Rgba([255, 0, 0, 128])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(60, 1),
+            );
+            let f2 = Frame::from_parts(
+                RgbaImage::from_pixel(32, 24, image::Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(60, 1),
+            );
+            enc.encode_frames([f1, f2])?;
+        }
+        let out = tensor(&path);
+        let _ = std::fs::remove_file(&path);
+        let vec = out?;
+        assert_eq!(vec.len(), ELEMENTS);
+        assert!(vec.iter().all(|v| v.is_finite() && *v >= -1.01 && *v <= 1.01));
+        Ok(())
     }
 }

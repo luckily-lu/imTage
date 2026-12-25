@@ -34,7 +34,7 @@ export const LocalPhotoCard = memo(function LocalPhotoCard({
   const [gifReady, setGifReady] = useState(false)
 
   const pageCount = Number(photo.pageCount) || 1
-  const isLocalGif = photo.format?.toLowerCase() === 'gif'
+  const isLocalAnimated = Boolean(photo.animated || photo.format?.toLowerCase() === 'gif')
 
   useEffect(() => {
     if (!playingGif) return
@@ -54,7 +54,7 @@ export const LocalPhotoCard = memo(function LocalPhotoCard({
   }, [])
 
   const handlePointerEnter = () => {
-    if (!hoverMotionEnabled || !isLocalGif || selectMode) return
+    if (!hoverMotionEnabled || !isLocalAnimated || selectMode) return
     window.clearTimeout(hoverTimerRef.current)
     hoverTimerRef.current = window.setTimeout(() => {
       setPlayingGif(true)
@@ -106,8 +106,8 @@ export const LocalPhotoCard = memo(function LocalPhotoCard({
         className="size-full object-cover transition-transform duration-300 ease-out will-change-transform group-hover:scale-[1.045]"
       />
 
-      {/* Local Animated GIF Hover Playback Overlay */}
-      {isLocalGif && playingGif && (
+      {/* Local Animated Image Hover Playback Overlay (GIF / APNG / Animated WebP) */}
+      {isLocalAnimated && playingGif && (
         <img
           ref={gifImgRef}
           src={photo.originalSrc}
@@ -125,17 +125,17 @@ export const LocalPhotoCard = memo(function LocalPhotoCard({
         />
       )}
 
-      {/* Quiet Top-Left Indicator for Multi-Page or Animated GIF */}
-      {!selectMode && (isLocalGif || pageCount > 1) && (
+      {/* Quiet Top-Left Indicator for Multi-Page or Animated Image */}
+      {!selectMode && (isLocalAnimated || pageCount > 1) && (
         <span
           aria-hidden="true"
-          data-badge={isLocalGif ? 'motion' : 'pages'}
+          data-badge={isLocalAnimated ? 'motion' : 'pages'}
           className={cn(
             'glass-badge pointer-events-none absolute top-2 left-2 z-10 inline-flex h-[19px] items-center gap-1 rounded-[5px] px-1.5 text-[10px] font-semibold tabular-nums text-white/95 shadow-[0_1px_4px_rgba(0,0,0,0.22)] transition-opacity duration-180',
-            isLocalGif && gifReady && 'opacity-0'
+            isLocalAnimated && gifReady && 'opacity-0'
           )}
         >
-          {isLocalGif ? (
+          {isLocalAnimated ? (
             <>
               {playingGif && !gifReady ? (
                 <Loader2 className="size-2.5 animate-spin" />

@@ -485,7 +485,7 @@ impl Desktop {
         let data = desktop_transport::resolve_data_dir()?;
         let mut context = WebContext::new(Some(data.join("webview")));
         let api_lane = spawn_lane("api", &self.gate, &window, 4)?;
-        let media_lane = spawn_lane("media", &self.gate, &window, 8)?;
+        let media_lane = spawn_lane("media", &self.gate, &window, 12)?;
         let cancel_lane = spawn_lane("cancel", &self.gate, &window, 1)?;
         let slow_gate = self.gate.clone();
         let slow_window = Arc::downgrade(&window);

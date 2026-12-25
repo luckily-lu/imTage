@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
+import { startUgoiraPlayback } from '@/lib/motionDecoder'
 import {
   acquireMotionBlobUrl,
-  acquireUgoiraFrames,
+  acquireUgoiraCompressed,
   normalizeMotionKind,
 } from '@/lib/onlineMotion'
 import { cn } from '@/lib/utils'
@@ -21,8 +22,9 @@ export interface OnlineMotionLayerProps {
 }
 
 /**
- * Unified online motion playback layer shared by OnlineWorkCard (hover) & ViewerStage (full view).
- * Supports Pixiv Ugoira binary ZIP frame bundles (Canvas rAF), Booru MP4/WebM (<video>), and GIF/APNG/WebP (<img>).
+ * Online card hover motion playback layer (used by OnlineWorkCard).
+ * Uses sliding-window Ugoira decoding for bounded memory, silent looping <video> for Booru MP4/WebM,
+ * and native <img> for GIF/APNG/WebP.
  */
 export function OnlineMotionLayer({
   animated,
@@ -83,7 +85,7 @@ export function OnlineMotionLayer({
     }
 
     const ac = new AbortController()
-    let raf = 0
+    let stopPlayer: (() => void) | null = null
     let releaseResource: (() => void) | null = null
     let cancelled = false
 
@@ -92,7 +94,7 @@ export function OnlineMotionLayer({
     ;(async () => {
       try {
         if (kind === 'ugoira' && remote) {
-          const { bundle, release } = await acquireUgoiraFrames(remote, ac.signal)
+          const { bundle, release } = await acquireUgoiraCompressed(remote, ac.signal)
           if (cancelled || ac.signal.aborted) {
             release()
             return
@@ -103,31 +105,18 @@ export function OnlineMotionLayer({
             release()
             return
           }
-          canvas.width = bundle.width
-          canvas.height = bundle.height
-          onDimsRef.current?.({ w: bundle.width, h: bundle.height })
-          const ctx = canvas.getContext('2d')
-          if (!ctx) return
-
-          const frames = bundle.frames
-          let idx = 0
-          let nextAt = performance.now() + frames[0].delay
-          ctx.clearRect(0, 0, canvas.width, canvas.height)
-          ctx.drawImage(frames[0].bitmap, 0, 0)
-          setReady(true)
-          onStatusRef.current?.('playing')
-
-          const tick = (now: number) => {
-            if (cancelled || !canvas.isConnected) return
-            if (now >= nextAt) {
-              idx = (idx + 1) % frames.length
-              ctx.clearRect(0, 0, canvas.width, canvas.height)
-              ctx.drawImage(frames[idx].bitmap, 0, 0)
-              nextAt = now + frames[idx].delay
-            }
-            raf = requestAnimationFrame(tick)
-          }
-          raf = requestAnimationFrame(tick)
+          stopPlayer = startUgoiraPlayback(bundle, canvas, ac.signal, {
+            onDimensions: (d) => onDimsRef.current?.(d),
+            onPlaying: () => {
+              if (!cancelled) {
+                setReady(true)
+                onStatusRef.current?.('playing')
+              }
+            },
+            onError: () => {
+              if (!cancelled) onStatusRef.current?.('error')
+            },
+          })
         } else if ((kind === 'video' || kind === 'image') && motionHandle) {
           const { url, release } = await acquireMotionBlobUrl(motionHandle, ac.signal)
           if (cancelled || ac.signal.aborted) {
@@ -147,7 +136,7 @@ export function OnlineMotionLayer({
     return () => {
       cancelled = true
       ac.abort()
-      if (raf) cancelAnimationFrame(raf)
+      stopPlayer?.()
       releaseResource?.()
     }
   }, [canPlay, kind, motionHandle, remote])

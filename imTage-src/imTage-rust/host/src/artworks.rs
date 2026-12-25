@@ -24,13 +24,14 @@ pub fn membership(db: &Connection, id: i64) -> Result<Option<i64>> {
         .optional()?)
 }
 fn pages(db: &Connection, work: i64) -> Result<Vec<Value>> {
-    Ok(db.prepare_cached("select a.photo,a.page,p.version,p.recycled,a.fav,p.width,p.height,p.thumb_version,p.name,p.bytes,p.format,p.missing,a.sha,p.archived
+    Ok(db.prepare_cached("select a.photo,a.page,p.version,p.recycled,a.fav,p.width,p.height,p.thumb_version,p.name,p.bytes,p.format,p.missing,a.sha,p.archived,p.animated
       from art_pages a join photos p on p.id=a.photo where a.work=? order by a.page")?
       .query_map([work],|r|Ok(json!({"id":r.get::<_,i64>(0)?.to_string(),"page":r.get::<_,i64>(1)?,
         "version":r.get::<_,i64>(2)?,"recycled":r.get::<_,i64>(3)?,"favorite":r.get::<_,bool>(4)?,
         "width":r.get::<_,i64>(5)?,"height":r.get::<_,i64>(6)?,"thumbnailVersion":r.get::<_,i64>(7)?,
         "name":r.get::<_,String>(8)?,"bytes":r.get::<_,i64>(9)?,"format":r.get::<_,String>(10)?,
-        "missing":r.get::<_,bool>(11)?||r.get::<_,bool>(13)?,"sha":r.get::<_,String>(12)?})))?.collect::<rusqlite::Result<_>>()?)
+        "missing":r.get::<_,bool>(11)?||r.get::<_,bool>(13)?,"sha":r.get::<_,String>(12)?,
+        "animated":r.get::<_,bool>(14)?})))?.collect::<rusqlite::Result<_>>()?)
 }
 fn pid(p: &Value) -> i64 {
     p["id"].as_str().unwrap().parse().unwrap()
@@ -147,6 +148,7 @@ pub fn decorate(db: &Connection, result: &mut Value) -> Result<()> {
                 "thumbnailVersion",
                 "bytes",
                 "format",
+                "animated",
                 "page",
             ] {
                 item[k] = cover[k].clone();

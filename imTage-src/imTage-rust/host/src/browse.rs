@@ -16,7 +16,7 @@ fn field<'a>(q: &'a Query, k: &str) -> &'a str {
     q.get(k).map(String::as_str).unwrap_or_default()
 }
 
-const PHOTO_COLS: &str = "p.id,p.name,f.rel,s.label,p.folder,p.width,p.height,p.bytes,p.format,p.favorite,p.recycled,p.version,p.imported,p.thumb_version";
+const PHOTO_COLS: &str = "p.id,p.name,f.rel,s.label,p.folder,p.width,p.height,p.bytes,p.format,p.favorite,p.recycled,p.version,p.imported,p.thumb_version,p.animated";
 const FOLDER_JOINS: &str = "join folders f on f.id=p.folder join sources s on s.id=f.source";
 
 fn photo_row(r: &Row<'_>, score: Option<f64>) -> rusqlite::Result<Value> {
@@ -36,12 +36,13 @@ fn photo_row(r: &Row<'_>, score: Option<f64>) -> rusqlite::Result<Value> {
         "version": r.get::<_, i64>(11)?,
         "importedAt": r.get::<_, i64>(12)?,
         "thumbnailVersion": r.get::<_, i64>(13)?,
+        "animated": r.get::<_, bool>(14)?,
         "score": score,
     }))
 }
 
 fn photo(r: &Row<'_>) -> rusqlite::Result<Value> {
-    let score: Option<f64> = r.get(14)?;
+    let score: Option<f64> = r.get(15)?;
     photo_row(r, score)
 }
 
@@ -509,13 +510,13 @@ fn ordered_rows(
     let mut selected = Vec::with_capacity(limit + 1);
     let mut last = Value::Null;
     while let Some(row) = rows.next()? {
-        let weight: Option<i64> = row.get(14)?;
+        let weight: Option<i64> = row.get(15)?;
         selected.push(photo_row(row, weight.map(q_to_score))?);
         if selected.len() == limit {
-            last = json!({"scope": sig, "revision": rev, "time": row.get::<_, i64>(15)?,
+            last = json!({"scope": sig, "revision": rev, "time": row.get::<_, i64>(16)?,
                 "id": row.get::<_, i64>(0)?, "fit": 0.0});
             if weighted_cursor {
-                let weight = row.get::<_, i64>(14)?;
+                let weight = row.get::<_, i64>(15)?;
                 last["wq"] = json!(weight);
                 last["fit"] = json!(q_to_score(weight));
             }
@@ -770,7 +771,7 @@ fn fetch_photos_by_ids(
     let mut map = HashMap::with_capacity(ids.len());
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
-        let wq: Option<i64> = r.get(14)?;
+        let wq: Option<i64> = r.get(15)?;
         map.insert(id, photo_row(r, wq.map(q_to_score))?);
     }
     Ok(map)

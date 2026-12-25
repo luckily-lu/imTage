@@ -89,12 +89,11 @@ fn parse(reader: &mut (impl Read + Seek), size: u64) -> Result<Option<Header>> {
                     pixels > 0 && pixels <= MAX_PIXELS,
                     "JPEG 图片像素超过 3 亿上限"
                 );
-                // Progressive JPEG needs a full coefficient buffer. Do not
-                // expand its previous budget along with baseline JPEG.
-                ensure!(
-                    marker == 0xc0 || (pixels <= 100_000_000 && size <= 128 * 1024 * 1024),
-                    "非基线 JPEG 上限为 1 亿像素、128 MiB"
-                );
+                // Progressive / non-baseline JPEG needs a full coefficient buffer;
+                // let the caller's unified budget-guarded decoder handle it up to 256 MiB / 300MP.
+                if marker != 0xc0 {
+                    return Ok(None);
+                }
                 raw = Some((w, h));
             }
             0xe1 if segment.starts_with(b"Exif\0\0") => {
@@ -189,6 +188,26 @@ impl Decoder {
     pub fn reduced(&self) -> Result<DynamicImage> {
         let (w, h) = self.header.dimensions();
         self.region(8, 0, 0, w.div_ceil(8), h.div_ceil(8))
+    }
+
+    /// Decode at the coarsest WIC JPEG native divisor (8/4/2/1) that still satisfies
+    /// `target_max_side` without exceeding `MAX_REGION_PIXELS`.
+    #[allow(dead_code)]
+    pub fn reduced_for_max_side(&self, target_max_side: u32) -> Result<DynamicImage> {
+        let (w, h) = self.header.dimensions();
+        let mut chosen = 8u32;
+        for div in [8u32, 4, 2, 1] {
+            let sw = w.div_ceil(div);
+            let sh = h.div_ceil(div);
+            if u64::from(sw) * u64::from(sh) > MAX_REGION_PIXELS {
+                break;
+            }
+            chosen = div;
+            if sw.max(sh) >= target_max_side {
+                break;
+            }
+        }
+        self.region(chosen, 0, 0, w.div_ceil(chosen), h.div_ceil(chosen))
     }
 
     // Input rectangle is in oriented, reduced image pixels. Crop before
@@ -300,7 +319,7 @@ mod tests {
         let big = read(fixture(20000, 15000, 0xc0)).unwrap().unwrap();
         assert_eq!(big.dimensions(), (20000, 15000));
         assert!(read(fixture(20000, 15001, 0xc0)).is_err());
-        assert!(read(fixture(20000, 15000, 0xc2)).is_err());
+        assert!(read(fixture(20000, 15000, 0xc2)).unwrap().is_none());
         let mut truncated = fixture(14000, 8000, 0xc0);
         truncated.pop();
         assert!(read(truncated).is_err());

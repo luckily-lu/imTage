@@ -29,11 +29,17 @@ export interface StageFrameResult extends FrameRect {
   natH: number
 }
 
+export type FlipSourceDrawable =
+  | HTMLImageElement
+  | ImageBitmap
+  | HTMLCanvasElement
+  | HTMLVideoElement
+
 export interface ViewerFlipTransition {
   variant: 'entry' | 'exit'
   itemKey: string
   imageSrc: string
-  sourceImage?: HTMLImageElement | null
+  sourceImage?: FlipSourceDrawable | null
   targetElement?: HTMLElement | null
   from: FrameRect
   to: FrameRect
