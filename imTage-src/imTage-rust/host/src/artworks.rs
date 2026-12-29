@@ -25,7 +25,7 @@ pub fn membership(db: &Connection, id: i64) -> Result<Option<i64>> {
 }
 fn pages(db: &Connection, work: i64) -> Result<Vec<Value>> {
     Ok(db.prepare_cached("select a.photo,a.page,p.version,p.recycled,a.fav,p.width,p.height,p.thumb_version,p.name,p.bytes,p.format,p.missing,a.sha,p.archived,p.animated
-      from art_pages a join photos p on p.id=a.photo where a.work=? order by a.page")?
+      from art_pages a cross join photos p on p.id=a.photo where a.work=? order by a.page")?
       .query_map([work],|r|Ok(json!({"id":r.get::<_,i64>(0)?.to_string(),"page":r.get::<_,i64>(1)?,
         "version":r.get::<_,i64>(2)?,"recycled":r.get::<_,i64>(3)?,"favorite":r.get::<_,bool>(4)?,
         "width":r.get::<_,i64>(5)?,"height":r.get::<_,i64>(6)?,"thumbnailVersion":r.get::<_,i64>(7)?,
@@ -36,65 +36,69 @@ fn pages(db: &Connection, work: i64) -> Result<Vec<Value>> {
 fn pid(p: &Value) -> i64 {
     p["id"].as_str().unwrap().parse().unwrap()
 }
-fn active(p: &Value) -> bool {
-    p["recycled"] == 0 && p["missing"] == false
-}
 
 pub fn project(host: &Host, db: &Connection, work: i64) -> Result<()> {
-    let all = pages(db, work)?;
+    // Drive the joins from this work. Starting at the active photo index scans
+    // the whole library on each import, edit or inference batch.
+    let all = db.prepare_cached(
+        "select m.photo,p.recycled<>0,m.fav from art_pages m cross join photos p on p.id=m.photo
+         where m.work=? and p.archived=0 and p.missing=0 order by m.page",
+    )?.query_map([work], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut batch = stats::StatsBatch::default();
     // Keep per-page manual overrides and inference scores intact. A synthetic
     // assignment on the representative only carries weight, never a score.
     let mut old = vec![];
-    for p in all.iter().filter(|p| active(p)) {
-        let id = pid(p);
-        old.push((id, stats::load_effective_photo_tags(db, id)?));
+    for &(id, _, _) in all.iter().filter(|p| !p.1) {
+        let tags = stats::load_effective_photo_tags(db, id)?;
+        // Only the first live page can gain weight. All others can only lose it.
+        if old.is_empty() || !tags.is_empty() {
+            old.push((id, tags));
+        }
     }
-    db.execute("update assignments set weight_q=null where photo in(select photo from art_pages where work=?)",[work])?;
+    db.prepare_cached("update assignments set weight_q=null where photo in(select photo from art_pages where work=?) and weight_q is not null")?
+        .execute([work])?;
     db.execute("update art_pages set hidden=1 where work=?", [work])?;
     db.execute(
         "update photos set favorite=0 where id in(select photo from art_pages where work=?)",
         [work],
     )?;
     for trash in [false, true] {
-        let mut scope = all
-            .iter()
-            .filter(|p| p["missing"] == false && (p["recycled"] != 0) == trash);
-        let Some(first) = scope.clone().next() else {
+        let mut scope = all.iter().filter(|p| p.1 == trash);
+        let Some(&(rep, _, _)) = scope.clone().next() else {
             continue;
         };
-        let rep = pid(first);
         db.execute("update art_pages set hidden=0 where photo=?", [rep])?;
         db.execute(
             "update photos set favorite=? where id=?",
-            params![scope.any(|p| p["favorite"] == true), rep],
+            params![scope.any(|p| p.2), rep],
         )?;
-        db.execute("insert into assignments(photo,tid,weight_q)
+        db.prepare_cached("insert into assignments(photo,tid,weight_q)
           select ?1,a.tid,max(case a.manual when 1 then 10001 when 0 then a.score_q end)
-          from art_pages m join photos p on p.id=m.photo join assignments a on a.photo=m.photo
+          from art_pages m cross join photos p on p.id=m.photo cross join assignments a on a.photo=m.photo
           where m.work=?2 and (p.recycled>0)=?3 and p.archived=0 and p.missing=0
           group by a.tid having max(case a.manual when 1 then 10001 when 0 then a.score_q end) is not null
-          on conflict(photo,tid) do update set weight_q=excluded.weight_q",params![rep,work,trash])?;
+          on conflict(photo,tid) do update set weight_q=excluded.weight_q")?
+            .execute(params![rep, work, trash])?;
     }
     for (id, before) in old {
-        let state = stats::load_photo_state(db, id)?.context("照片已移除")?;
-        batch.edit_photo(
-            host,
-            db,
-            &state,
-            &before,
-            &stats::load_effective_photo_tags(db, id)?,
-        )?;
+        let after = stats::load_effective_photo_tags(db, id)?;
+        if before != after {
+            let state = stats::load_photo_state(db, id)?.context("照片已移除")?;
+            batch.edit_photo(host, db, &state, &before, &after)?;
+        }
     }
     batch.flush(db)?;
     Ok(())
 }
 pub fn hidden_count(db: &Connection, folders: Option<&[i64]>, trash: bool) -> Result<i64> {
+    let folders = folders.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
     let mut n = 0;
     let mut stmt=db.prepare_cached("select p.folder,count(*) from art_pages a indexed by art_hidden cross join photos p on p.id=a.photo where a.hidden=1 and p.archived=0 and p.missing=0 and (p.recycled>0)=? group by p.folder")?;
     let mut rows = stmt.query([trash])?;
     while let Some(r) = rows.next()? {
-        if folders.is_none_or(|ids| ids.contains(&r.get::<_, i64>(0).unwrap())) {
+        let folder: i64 = r.get(0)?;
+        if folders.as_ref().is_none_or(|ids| ids.contains(&folder)) {
             n += r.get::<_, i64>(1)?;
         }
     }
@@ -115,76 +119,60 @@ pub fn decorate(db: &Connection, result: &mut Value) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
-    let ids = items
-        .iter()
-        .map(|i| pid(i).to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut stmt = db.prepare(&format!(
-        "select photo,work from art_pages where photo in ({ids})"
-    ))?;
-    let mut hits = stmt.query([])?;
+    // Keep the wall order, and return only the nearest cover in each partition.
+    // The local API must not expose site tags, ratings or other online fields.
+    let keys: Vec<_> = items.iter().map(|i| (pid(i), i["trashed"] == true)).collect();
+    let mut stmt = db.prepare_cached(
+        "with covers as (
+           select i.key as pos, m.work, a.photo, a.page,
+                  row_number() over pages as rank, count(*) over pages as total,
+                  sum(a.fav) over pages as favorites
+           from json_each(?1) i
+           cross join art_pages m on m.photo=i.value->>0
+           join artworks w on w.id=m.work
+           cross join art_pages a on a.work=m.work
+           cross join photos p on p.id=a.photo
+           where p.archived=0 and p.missing=0 and (p.recycled<>0)=(i.value->>1)
+           window pages as (partition by i.key order by abs(a.page-w.last), a.page
+                            rows between unbounded preceding and unbounded following)
+         )
+         select c.pos,c.total,c.favorites,c.page,c.photo,p.width,p.height,p.thumb_version,
+                p.bytes,p.format,p.animated,w.id,w.site,w.remote,w.total,w.title,w.author
+         from covers c join photos p on p.id=c.photo join artworks w on w.id=c.work
+         where c.rank=1",
+    )?;
+    let mut hits = stmt.query([serde_json::to_string(&keys)?])?;
     while let Some(row) = hits.next()? {
-        let (id, work): (i64, i64) = (row.get(0)?, row.get(1)?);
-        let Some(item) = items.iter_mut().find(|i| pid(i) == id) else {
-            continue;
-        };
-        let meta = info(db, work)?;
-        let mut all = pages(db, work)?;
-        all.retain(|p| p["missing"] == false && (p["recycled"] != 0) == (item["trashed"] == true));
-        let count = all.iter().filter(|p| p["favorite"] == true).count();
-        item["partialFavorite"] = json!(count > 0 && count < all.len());
-        item["savedCount"] = json!(all.len());
-        if let Some(cover) = all.iter().min_by_key(|p| {
-            p["page"]
-                .as_i64()
-                .unwrap()
-                .abs_diff(meta["last"].as_i64().unwrap())
-        }) {
-            item["coverId"] = cover["id"].clone();
-            for k in [
-                "width",
-                "height",
-                "thumbnailVersion",
-                "bytes",
-                "format",
-                "animated",
-                "page",
-            ] {
-                item[k] = cover[k].clone();
-            }
-        }
-        for k in ["workId", "site", "remote", "total", "title", "author"] {
-            item[k] = meta[k].clone();
-        }
+        let item = &mut items[row.get::<_, usize>(0)?];
+        let count: i64 = row.get(1)?;
+        let favorites: i64 = row.get(2)?;
+        item["partialFavorite"] = json!(favorites > 0 && favorites < count);
+        item["savedCount"] = json!(count);
+        item["page"] = json!(row.get::<_, i64>(3)?);
+        item["coverId"] = json!(row.get::<_, i64>(4)?.to_string());
+        item["width"] = json!(row.get::<_, i64>(5)?);
+        item["height"] = json!(row.get::<_, i64>(6)?);
+        item["thumbnailVersion"] = json!(row.get::<_, i64>(7)?);
+        item["bytes"] = json!(row.get::<_, i64>(8)?);
+        item["format"] = json!(row.get::<_, String>(9)?);
+        item["animated"] = json!(row.get::<_, bool>(10)?);
+        item["workId"] = json!(row.get::<_, i64>(11)?);
+        item["site"] = json!(row.get::<_, String>(12)?);
+        item["remote"] = json!(row.get::<_, String>(13)?);
+        item["total"] = json!(row.get::<_, i64>(14)?);
+        item["title"] = json!(row.get::<_, String>(15)?);
+        item["author"] = json!(row.get::<_, String>(16)?);
     }
     Ok(())
-}
-fn overrides(db: &Connection, work: i64, photo: Option<i64>) -> Result<Value> {
-    let (sql, key) = match photo {
-        Some(id) => (
-            "select t.id,a.manual from assignments a join tags t using(tid) where a.photo=? and a.manual!=0",
-            id,
-        ),
-        None => (
-            "select t.id,a.manual from art_rules a join tags t using(tid) where a.work=?",
-            work,
-        ),
-    };
-    Ok(Value::Object(
-        db.prepare_cached(sql)?
-            .query_map([key], |r| {
-                Ok((r.get::<_, String>(0)?, json!(r.get::<_, i64>(1)?)))
-            })?
-            .collect::<rusqlite::Result<_>>()?,
-    ))
 }
 fn apply_rule(db: &Connection, work: i64, photo: Option<i64>, tid: i64, value: i64) -> Result<()> {
     ensure!((-1..=1).contains(&value), "无效标签");
     if let Some(id) = photo {
-        db.execute("insert into assignments(photo,tid,manual) values(?,?,?) on conflict(photo,tid) do update set manual=excluded.manual",params![id,tid,value])?;
+        db.prepare_cached("insert into assignments(photo,tid,manual) values(?,?,?) on conflict(photo,tid) do update set manual=excluded.manual")?
+            .execute(params![id, tid, value])?;
     } else {
-        db.execute("insert into art_rules values(?,?,?) on conflict(work,tid) do update set manual=excluded.manual",params![work,tid,value])?;
+        db.prepare_cached("insert into art_rules values(?,?,?) on conflict(work,tid) do update set manual=excluded.manual")?
+            .execute(params![work, tid, value])?;
     }
     Ok(())
 }
@@ -267,12 +255,9 @@ pub fn change(
         } else if !single && tid.is_none() && (p["recycled"] != 0) != (target["recycled"] != 0) {
             continue;
         }
-        let state = stats::load_photo_state(db, photo)?.context("照片不存在")?;
         if op == "favorite" {
             before["pages"][&k] = p["favorite"].clone();
-            db.execute(
-                "update art_pages set fav=? where photo=?",
-                params![
+            db.prepare_cached("update art_pages set fav=? where photo=?")?.execute(params![
                     pre.as_bool()
                         .or(body["value"].as_bool())
                         .context("缺少收藏状态")?,
@@ -281,26 +266,22 @@ pub fn change(
             )?;
         } else if let Some(t) = tid {
             let old: i64 = db
-                .query_row(
-                    "select manual from assignments where photo=? and tid=?",
-                    params![photo, t],
-                    |r| r.get(0),
-                )
+                .prepare_cached("select manual from assignments where photo=? and tid=?")?
+                .query_row(params![photo, t], |r| r.get(0))
                 .optional()?
                 .unwrap_or(0);
             before["pages"][&k] = json!(old);
             apply_rule(db, work, Some(photo), t, pre.as_i64().unwrap_or(manual))?;
         } else {
             ensure!(matches!(op, "trash" | "restore"), "无效操作");
+            let state = stats::load_photo_state(db, photo)?.context("照片不存在")?;
             before["pages"][&k] = p["recycled"].clone();
             let time = pre
                 .as_i64()
                 .unwrap_or_else(|| if op == "trash" { now() } else { 0 });
             ensure!(time >= 0, "无效时间");
-            db.execute(
-                "update photos set recycled=? where id=?",
-                params![time, photo],
-            )?;
+            db.prepare_cached("update photos set recycled=? where id=?")?
+                .execute(params![time, photo])?;
             let new = stats::load_photo_state(db, photo)?.unwrap();
             if state.is_visible() != new.is_visible() {
                 let eff = stats::load_effective_photo_tags(db, photo)?;
@@ -358,15 +339,36 @@ pub fn export(db: &Connection, work: i64) -> Result<()> {
     let (site, id) = site_id(&data)?;
     let root=PathBuf::from(db.query_row("select s.path from artworks a join sources s on s.id=a.source where a.id=? and s.removed=0",[work],|r|r.get::<_,String>(0))?);
     let path = checked(&root, ".imtage")?.join(format!("{site}_{id}.json"));
-    let mut list = pages(db, work)?;
-    for p in &mut list {
-        let manual = overrides(db, work, Some(pid(p)))?;
-        *p = json!({"page":p["page"],"file":format!("{site}/{}",p["name"].as_str().unwrap()),"sha":p["sha"],"favorite":p["favorite"],"recycled":p["recycled"],"manual":manual});
+    // One ordered scan replaces a full page object and a tag query per file.
+    let mut stmt = db.prepare_cached(
+        "select m.page,p.name,m.sha,m.fav,p.recycled,t.id,a.manual
+         from art_pages m cross join photos p on p.id=m.photo
+         left join assignments a on a.photo=m.photo and a.manual<>0
+         left join tags t on t.tid=a.tid
+         where m.work=? order by m.page",
+    )?;
+    let mut rows = stmt.query([work])?;
+    let mut list: Vec<Value> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let page = r.get::<_, i64>(0)?;
+        if list.last().is_none_or(|entry| entry["page"] != page) {
+            list.push(json!({
+                "page":page, "file":format!("{site}/{}", r.get::<_, String>(1)?),
+                "sha":r.get::<_, String>(2)?, "favorite":r.get::<_, bool>(3)?,
+                "recycled":r.get::<_, i64>(4)?, "manual":{}
+            }));
+        }
+        if let Some(tag) = r.get::<_, Option<String>>(5)? {
+            list.last_mut().unwrap()["manual"][tag] = json!(r.get::<_, i64>(6)?);
+        }
     }
     data.as_object_mut().unwrap().remove("workId");
     data["schema"] = json!(1);
-    data["rules"] = overrides(db, work, None)?;
-    data["pages"] = json!(list);
+    data["rules"] = Value::Object(db.prepare_cached(
+        "select t.id,a.manual from art_rules a join tags t using(tid) where a.work=?"
+    )?.query_map([work], |r| Ok((r.get(0)?, json!(r.get::<_, i64>(1)?))))?
+        .collect::<rusqlite::Result<_>>()?);
+    data["pages"] = Value::Array(list);
     let tmp = path.with_extension(format!("{}.tmp", &secret()[..16]));
     let mut file = fs::OpenOptions::new()
         .create_new(true)
@@ -458,20 +460,48 @@ fn status(db: &Connection, key: &Value) -> Result<Value> {
     let (site, remote) = site_id(key)?;
     let wid=db.prepare_cached("select a.id from artworks a join sources s on s.id=a.source where site=? and remote=? and s.removed=0 order by a.id desc limit 1")?
       .query_row(params![site,remote],|r|r.get::<_,i64>(0)).optional()?;
-    let Some(w) = wid else { return Ok(Value::Null) };
-    let all = pages(db, w)?;
-    let live: Vec<_> = all.iter().filter(|p| active(p)).collect();
-    let count = live.iter().filter(|p| p["favorite"] == true).count();
-    Ok(
-        json!({"id":live.first().map(|p|&p["id"]),"version":live.first().map(|p|&p["version"]),
-        "workId":w,"favorite":count>0,"partialFavorite":count>0&&count<live.len(),
-        "saved":live.iter().map(|p|&p["page"]).collect::<Vec<_>>(),
-        "trash":all.iter().filter(|p|p["missing"]==false && p["recycled"]!=0).map(|p|json!({"id":p["id"],"page":p["page"],"version":p["version"]})).collect::<Vec<_>>() }),
-    )
+    match wid {
+        Some(work) => saved(db, work),
+        None => Ok(Value::Null),
+    }
 }
+
+fn saved(db: &Connection, work: i64) -> Result<Value> {
+    let mut stmt = db.prepare_cached(
+        "select a.page,a.photo,p.version,a.fav,p.recycled
+         from art_pages a cross join photos p on p.id=a.photo
+         where a.work=? and p.missing=0 and p.archived=0 order by a.page",
+    )?;
+    let mut rows = stmt.query([work])?;
+    let mut pages = Vec::new();
+    let mut trash = Vec::new();
+    let mut first = None;
+    let mut favorites = 0;
+    while let Some(r) = rows.next()? {
+        let page: i64 = r.get(0)?;
+        if r.get::<_, bool>(4)? {
+            trash.push(json!({"id":r.get::<_,i64>(1)?.to_string(),"page":page,"version":r.get::<_,i64>(2)?}));
+        } else {
+            if first.is_none() {
+                first = Some((r.get::<_, i64>(1)?.to_string(), r.get::<_, i64>(2)?));
+            }
+            favorites += usize::from(r.get::<_, bool>(3)?);
+            pages.push(page);
+        }
+    }
+    let mut out = json!({
+        "id":first.as_ref().map(|p| &p.0), "version":first.map(|p| p.1),
+        "workId":work, "favorite":favorites>0, "partialFavorite":favorites>0 && favorites<pages.len(),
+        "saved":pages
+    });
+    out["trash"] = Value::Array(trash);
+    Ok(out)
+}
+
 pub fn api(host: &Host, data: &Value) -> Result<Value> {
     if data["op"] == "status" {
-        let db = host.read_db()?;
+        let reader = host.read_db()?;
+        let db = reader.unchecked_transaction()?;
         let keys = data["keys"].as_array().context("缺少作品")?;
         ensure!(keys.len() <= 500, "批量过大");
         return Ok(Value::Array(
@@ -479,7 +509,9 @@ pub fn api(host: &Host, data: &Value) -> Result<Value> {
         ));
     }
     if data["op"] == "favorites" {
-        let db = host.read_db()?;
+        // A concurrent recycle must not remove a cover halfway through a page.
+        let reader = host.read_db()?;
+        let db = reader.unchecked_transaction()?;
         let site_filter = data["site"].as_str().unwrap_or("");
         let query = data["q"].as_str().unwrap_or("").trim().to_lowercase();
         let mut stmt = db.prepare_cached(
@@ -487,7 +519,7 @@ pub fn api(host: &Host, data: &Value) -> Result<Value> {
              from artworks a
              join sources s on s.id=a.source
              join art_pages ap on ap.work=a.id
-             join photos p on p.id=ap.photo
+             cross join photos p on p.id=ap.photo
              where s.removed=0 and p.archived=0 and p.missing=0 and p.recycled=0 and ap.fav=1
              group by a.id
              order by ts desc, a.id desc
@@ -539,11 +571,9 @@ pub fn api(host: &Host, data: &Value) -> Result<Value> {
                         || remote.contains(needle)
                         || site_tags_norm
                             .iter()
-                            .any(|t| t == &needle_space || t.contains(&needle_space))
+                            .any(|t| t.contains(&needle_space))
                         || local_tags.iter().any(|(tid, tname, tali)| {
-                            tid == &needle_space
-                                || tname == needle
-                                || tid.contains(&needle_space)
+                            tid.contains(&needle_space)
                                 || tname.contains(needle)
                                 || tali.contains(needle)
                         });
@@ -553,94 +583,55 @@ pub fn api(host: &Host, data: &Value) -> Result<Value> {
                     continue;
                 }
             }
-            let all = pages(&db, w)?;
-            let live: Vec<&Value> = all.iter().filter(|p| active(p)).collect();
-            if live.is_empty() {
+            let saved = saved(&db, w)?;
+            if saved["favorite"] != true {
                 continue;
             }
-            let fav_count = live.iter().filter(|p| p["favorite"] == true).count();
-            if fav_count == 0 {
-                continue;
-            }
-            let last = meta["last"].as_i64().unwrap_or(0);
-            let cover = live
-                .iter()
-                .min_by_key(|p| p["page"].as_i64().unwrap_or(0).abs_diff(last))
-                .copied()
-                .unwrap_or(live[0]);
-            let saved_pages: Vec<&Value> = live.iter().map(|p| &p["page"]).collect();
-            let trash_pages: Vec<Value> = all
-                .iter()
-                .filter(|p| p["missing"] == false && p["recycled"] != 0)
-                .map(|p| json!({"id":p["id"],"page":p["page"],"version":p["version"]}))
-                .collect();
-            items.push(json!({
-                "workId": w,
-                "site": meta["site"],
-                "remote": meta["remote"],
-                "total": meta["total"],
-                "title": meta["title"],
-                "author": meta["author"],
-                "rating": meta["rating"],
-                "gore": meta["gore"],
-                "ai": meta["ai"],
-                "siteTags": meta["siteTags"],
-                "last": last,
-                "time": ts,
-                "coverId": cover["id"],
-                "thumbnailVersion": cover["thumbnailVersion"],
-                "width": cover["width"],
-                "height": cover["height"],
-                "page": cover["page"],
-                "savedCount": live.len(),
-                "saved": {
-                    "id": live[0]["id"],
-                    "version": live[0]["version"],
-                    "workId": w,
-                    "favorite": true,
-                    "partialFavorite": fav_count < live.len(),
-                    "saved": saved_pages,
-                    "trash": trash_pages
-                }
-            }));
+            let mut item = meta;
+            item.as_object_mut().unwrap().remove("heart");
+            item["time"] = json!(ts);
+            item["savedCount"] = json!(saved["saved"].as_array().unwrap().len());
+            item["saved"] = saved;
+            db.prepare_cached(
+                "select a.photo,p.thumb_version,p.width,p.height,a.page
+                 from art_pages a cross join photos p on p.id=a.photo
+                 where a.work=? and p.archived=0 and p.missing=0 and p.recycled=0
+                 order by abs(a.page-?),a.page limit 1",
+            )?.query_row(params![w, item["last"].as_i64()], |r| {
+                item["coverId"] = json!(r.get::<_, i64>(0)?.to_string());
+                item["thumbnailVersion"] = json!(r.get::<_, i64>(1)?);
+                item["width"] = json!(r.get::<_, i64>(2)?);
+                item["height"] = json!(r.get::<_, i64>(3)?);
+                item["page"] = json!(r.get::<_, i64>(4)?);
+                Ok(())
+            })?;
+            items.push(item);
         }
         return Ok(json!({"items": items}));
     }
     if data["op"] == "pixiv_sync_state" {
         let db = host.read_db()?;
         let mut stmt = db.prepare_cached(
-            "select a.id, a.remote, a.total
-             from artworks a
-             join sources s on s.id=a.source
-             where a.site='pixiv' and s.removed=0
-             order by a.id desc",
+            "with latest as (
+               select max(a.id) as work from artworks a join sources s on s.id=a.source
+               where a.site='pixiv' and s.removed=0 group by a.remote
+             )
+             select w.remote,w.id,w.total,coalesce(max(a.fav) filter(where p.recycled=0),0),
+                    count(p.id)>0 and count(*) filter(where p.recycled=0)=0,
+                    json_group_array(a.page order by a.page) filter(where p.recycled=0)
+             from latest l join artworks w on w.id=l.work
+             left join art_pages a on a.work=w.id
+             left join photos p on p.id=a.photo and p.archived=0 and p.missing=0
+             group by w.id order by w.id desc",
         )?;
-        let rows: Vec<(i64, String, i64)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut seen = HashSet::new();
-        let mut items = Vec::with_capacity(rows.len());
-        for (work_id, remote, total) in rows {
-            if !seen.insert(remote.clone()) {
-                continue;
-            }
-            let all = pages(&db, work_id)?;
-            let present: Vec<&Value> = all.iter().filter(|p| p["missing"] == false).collect();
-            let live: Vec<&Value> = present
-                .iter()
-                .copied()
-                .filter(|p| p["recycled"] == 0)
-                .collect();
-            let saved_pages: Vec<i64> = live.iter().filter_map(|p| p["page"].as_i64()).collect();
-            let favorite = live.iter().any(|p| p["favorite"] == true);
-            let all_trashed = !present.is_empty() && live.is_empty();
+        let mut rows = stmt.query([])?;
+        let mut items = Vec::new();
+        while let Some(r) = rows.next()? {
+            let pages: Value = serde_json::from_str(&r.get::<_, String>(5)?)?;
             items.push(json!({
-                "remote": remote,
-                "workId": work_id,
-                "favorite": favorite,
-                "savedPages": saved_pages,
-                "total": total.max(1),
-                "allTrashed": all_trashed,
+                "remote":r.get::<_, String>(0)?, "workId":r.get::<_, i64>(1)?,
+                "total":r.get::<_, i64>(2)?.max(1), "favorite":r.get::<_, bool>(3)?,
+                "allTrashed":r.get::<_, bool>(4)?, "savedPages":pages
             }));
         }
         return Ok(json!({"items": items}));
@@ -650,45 +641,27 @@ pub fn api(host: &Host, data: &Value) -> Result<Value> {
         let value = data["value"].as_bool().context("缺少收藏状态")?;
         let mut db = host.db()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let work_ids: Vec<i64> = tx
-            .prepare_cached(
-                "select a.id from artworks a
-                 join sources s on s.id=a.source
-                 where a.site=? and a.remote=? and s.removed=0
-                 order by a.id desc",
-            )?
-            .query_map(params![site, remote], |r| r.get(0))?
+        let updated: Vec<i64> = tx.prepare_cached(
+            "select a.id from artworks a join sources s on s.id=a.source
+             cross join art_pages m on m.work=a.id cross join photos p on p.id=m.photo
+             where a.site=?1 and a.remote=?2 and s.removed=0
+               and p.missing=0 and p.archived=0 and p.recycled=0
+               and (a.heart<>?3 or m.fav<>?3)
+             group by a.id order by a.id desc",
+        )?.query_map(params![site, remote, value], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut updated = Vec::new();
-        for work in work_ids {
-            let all = pages(&tx, work)?;
-            let live: Vec<&Value> = all.iter().filter(|p| active(p)).collect();
-            if live.is_empty() {
-                continue;
-            }
-            let cur_heart = info(&tx, work)?["heart"] == true;
-            let all_match = live.iter().all(|p| (p["favorite"] == true) == value);
-            if cur_heart == value && all_match {
-                continue;
-            }
+        for &work in &updated {
+            tx.execute("update artworks set heart=?,dirty=1 where id=?", params![value, work])?;
             tx.execute(
-                "update artworks set heart=? where id=?",
+                "update art_pages set fav=? where work=? and exists
+                 (select 1 from photos p where p.id=art_pages.photo and p.archived=0 and p.missing=0 and p.recycled=0)",
                 params![value, work],
             )?;
-            for p in &live {
-                let photo = pid(p);
-                tx.execute(
-                    "update art_pages set fav=? where photo=?",
-                    params![value, photo],
-                )?;
-            }
             tx.execute(
                 "update photos set version=version+1 where id in(select photo from art_pages where work=?)",
                 [work],
             )?;
             project(host, &tx, work)?;
-            dirty(&tx, work)?;
-            updated.push(work);
         }
         let changed = !updated.is_empty();
         let rev = if changed {
@@ -709,15 +682,16 @@ pub fn api(host: &Host, data: &Value) -> Result<Value> {
     }
     let work = data["workId"].as_i64().context("无效作品")?;
     let db = host.db()?;
-    let mut meta = info(&db, work)?;
-    let list = pages(&db, work)?;
     if data["op"] == "read" {
         let n = data["page"].as_i64().context("无效页码")?;
-        ensure!(
-            list.iter().any(|p| p["page"] == n && active(p)),
-            "页面已移除"
-        );
-        if meta["last"] != n {
+        let (last, present): (i64, bool) = db.prepare_cached(
+            "select last, exists(
+                 select 1 from art_pages a cross join photos p on p.id=a.photo
+                 where a.work=?1 and a.page=?2 and p.missing=0 and p.archived=0 and p.recycled=0
+             ) from artworks where id=?1",
+        )?.query_row(params![work, n], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        ensure!(present, "页面已移除");
+        if last != n {
             let tx = db.unchecked_transaction()?;
             tx.execute(
                 "update artworks set last=?,dirty=1 where id=?",
@@ -730,7 +704,8 @@ pub fn api(host: &Host, data: &Value) -> Result<Value> {
         }
         return Ok(json!({"ok":true}));
     }
-    meta["pages"] = json!(list);
+    let mut meta = info(&db, work)?;
+    meta["pages"] = Value::Array(pages(&db, work)?);
     Ok(meta)
 }
 

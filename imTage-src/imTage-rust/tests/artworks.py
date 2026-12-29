@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -18,7 +19,9 @@ base.mkdir(exist_ok=False)
 root = base / "imTageOL"
 for name in ("pixiv", "danbooru", "yandere", "safebooru", ".imtage"):
     (root / name).mkdir(parents=True)
-port = 49825
+with socket.socket() as probe:
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
 host = None
 token = ""
 def api(path, data=None, expected=200, **query):
@@ -39,7 +42,7 @@ def api(path, data=None, expected=200, **query):
 def start(name):
     global host,token,db
     data=base/name
-    host=subprocess.Popen([exe,"--data",data,"--port",str(port),"--lan-port",str(port+1),"--discovery-port",str(port+2)],
+    host=subprocess.Popen([exe,"--data",data,"--port",str(port),"--lan-port","0","--discovery-port","0"],
                           creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     for _ in range(150):
         assert host.poll() is None
@@ -77,7 +80,7 @@ def change(n,action,single=False,**kw):
 
 try:
     start("original")
-    assert db.execute("pragma user_version").fetchone()[0]==7
+    assert db.execute("pragma user_version").fetchone()[0]==9
     assert save(6)["state"]=="done"
     assert wall()[0]["page"]==6
     save(1)
@@ -90,6 +93,8 @@ try:
     change(0,"tag_add",tag="custom")
     change(1,"tag_add",True,tag="aaa")
     change(6,"tag_add",True,tag="bbb")
+    unusual = 'quote"\0tail'
+    change(6,"tag_add",True,tag=unusual)
     assert count(include="aaa,bbb")==1 and count(include="aaa",exclude="bbb")==0
     assert count(include="test art")==0
     save(11)
@@ -98,12 +103,21 @@ try:
     assert len(wall(sort="random",seed="work"))==1
     assert count(include="test art")==0 and count(include="custom")==1
     assert count(include="long hair")==1
-    assert json.loads((root/".imtage"/"pixiv_111.json").read_text(encoding="utf-8"))["siteTags"][0]=="长发"
+    manifest=json.loads((root/".imtage"/"pixiv_111.json").read_text(encoding="utf-8"))
+    assert manifest["siteTags"][0]=="长发" and manifest["pages"][6]["manual"][unusual]==1
     assert db.execute("select count(*) from photos").fetchone()[0]==12
     assert db.execute("select count(*) from sources where auto_tag=0").fetchone()[0]==1
     print("12 pages, partial save, retry, SHA, cross-page filters, WebP OK",flush=True)
+    def favorite_tags(**query):
+        return api("tags",favorites="true",**query)["items"]
+    assert not favorite_tags()
     change(6,"favorite",True,value=True)
     assert wall()[0]["partialFavorite"] and count(favorites="true")==1
+    tags=favorite_tags()
+    assert any(t["id"]=="bbb" for t in tags)
+    assert favorite_tags(offset=1,limit=1)[0]["id"]==tags[1]["id"]
+    favorites=api("admin/artwork",dict(op="favorites"))["items"]
+    assert len(favorites)==1 and favorites[0]["saved"]["partialFavorite"]
     undo=change(0,"favorite",value=True)
     assert not wall()[0]["partialFavorite"]
     change(0,"favorite",value=False,undoPages=undo)
@@ -186,20 +200,25 @@ try:
         assert save(5,"yandere",image=out.getvalue())["state"]=="done"
         out=io.BytesIO()
         Image.new("L",(10001,10000),5).save(out,"PNG")
-        result=save(2,"yandere",image=out.getvalue(),expected="error")
-        assert "1 亿" in str(result),result
+        # This exercises host ingestion directly, bypassing the network download limit.
+        assert save(2,"yandere",image=out.getvalue())["state"]=="done"
+        out=io.BytesIO()
+        Image.new("1",(20001,15000)).save(out,"PNG")
+        result=save(3,"yandere",image=out.getvalue(),expected="error")
+        assert "3 亿" in str(result),result
+        (root/".imtage"/"yandere_111_p3.ready").unlink()
         blob=root/".imtage"/"yandere_111_p3.ready"
-        with blob.open("xb") as f:f.truncate(128*1024*1024+1)
+        with blob.open("xb") as f:f.truncate(256*1024*1024+1)
         result=save(3,"yandere",image=b"",expected="error")
-        assert "128 MiB" in str(result),result
+        assert "256 MiB" in str(result),result
         blob.unlink()
         for ext in ["WEBP","PNG"]:
             out=io.BytesIO()
             Image.new("RGB",(128,128),"red").save(out,ext,save_all=True,append_images=[Image.new("RGB",(128,128),"blue")])
             resp=save(4,"yandere",image=out.getvalue(),expected="error")
-            assert "动画" in str(resp),resp
+            assert "仅支持静态图片" in str(resp),resp
             (root/".imtage"/"yandere_111_p4.ready").unlink()
-        print("100MP, 37MiB PNG accepted, excessive dimensions, 128MiB+1 and animations rejected")
+        print("100MP+, 37MiB PNG accepted, >300MP, 256MiB+1 and animations rejected")
     stop()
 finally:
     if host and host.poll() is None:host.terminate();host.wait()

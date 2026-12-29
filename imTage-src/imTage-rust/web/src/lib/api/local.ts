@@ -39,40 +39,6 @@ export function originalUrl(id: string, version?: number): string {
   return `${photoPath(id)}/original?v=${encodeURIComponent(version || 0)}`
 }
 
-export interface RegionRect {
-  x: number
-  y: number
-  w: number
-  h: number
-  d?: number
-  outW?: number
-  outH?: number
-}
-
-export function regionUrl(
-  id: string,
-  version: number | undefined,
-  rect: RegionRect
-): string {
-  const params: Record<string, string | number | undefined> = {
-    v: version || 0,
-    x: Math.round(rect.x),
-    y: Math.round(rect.y),
-    w: Math.round(rect.w),
-    h: Math.round(rect.h),
-  }
-  if (rect.d !== undefined) {
-    params.d = Math.round(rect.d)
-  }
-  if (rect.outW !== undefined) {
-    params.outW = Math.round(rect.outW)
-  }
-  if (rect.outH !== undefined) {
-    params.outH = Math.round(rect.outH)
-  }
-  return buildEndpoint(`${photoPath(id)}/region`, params)
-}
-
 export function normalizeLocalPhoto(raw: Record<string, unknown>, existing?: LocalPhoto): LocalPhoto {
   const ver = Number(raw.version) || 0
   if (existing && existing.version > ver) return existing

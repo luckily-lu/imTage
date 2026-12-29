@@ -11,23 +11,18 @@ import {
 } from 'react'
 import type { DensityPreset } from '@/lib/api/types'
 import { clamp } from '@/lib/utils'
+import {
+  anchoredScrollTop,
+  layoutMasonry,
+  masonryTransition,
+  visibleMasonryBoxes,
+  type MasonryAnchor,
+  type MasonryBox,
+  type MasonryMeasurable,
+  type WallSnapshot,
+} from './masonryLayout'
 
-export interface MasonryMeasurable {
-  key: string
-  width: number
-  height: number
-}
-
-export interface MasonryBox<T extends MasonryMeasurable> {
-  item: T
-  index: number
-  x: number
-  y: number
-  w: number
-  h: number
-  col: number
-  row: number
-}
+export type { MasonryBox, MasonryMeasurable } from './masonryLayout'
 
 export interface ScrollToKeyOptions {
   onlyIfOffscreen?: boolean
@@ -59,32 +54,6 @@ export interface VirtualMasonryProps<T extends MasonryMeasurable> {
   revealOnMount?: boolean
   animateScopeSwap?: boolean
   keepFirstScreen?: boolean
-}
-
-interface RectSnapshot {
-  left: number
-  top: number
-  width: number
-  height: number
-}
-
-interface PendingAnchor {
-  key: string
-  relYInBox: number
-  viewportY: number
-}
-
-interface CommitSnapshot<T extends MasonryMeasurable> {
-  byKey: Map<string, MasonryBox<T>>
-  orderedKeys: string[]
-  colCount: number
-  containerWidth: number
-  insetRight: number
-  scrollTop: number
-  topOffset: number
-  firstKey: string | null
-  keySet: Set<string>
-  scopeKey: string
 }
 
 const TARGET_WIDTH: Record<DensityPreset, number> = {
@@ -131,6 +100,42 @@ function isReducedMotion(): boolean {
   )
 }
 
+// Scrolling usually changes only the leading and trailing rows. Reuse mounted
+// tiles, including their event handlers and DOM refs, while the box is unchanged.
+function MasonryTileInner<T extends MasonryMeasurable>({
+  box, inert, nodes, renderItem,
+}: {
+  box: MasonryBox<T>
+  inert: boolean
+  nodes: React.RefObject<Map<string, HTMLDivElement>>
+  renderItem: VirtualMasonryProps<T>['renderItem']
+}) {
+  const key = box.item.key
+  return (
+    <div
+      data-masonry-key={key}
+      inert={inert || undefined}
+      ref={(node) => {
+        if (node) nodes.current.set(key, node)
+        else nodes.current.delete(key)
+      }}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: box.w,
+        height: box.h,
+        transformOrigin: '0 0',
+        transform: `translate3d(${box.x}px, ${box.y}px, 0)`,
+      }}
+    >
+      {renderItem(box)}
+    </div>
+  )
+}
+
+const MasonryTile = React.memo(MasonryTileInner) as typeof MasonryTileInner
+
 function VirtualMasonryInner<T extends MasonryMeasurable>(
   {
     items,
@@ -172,188 +177,90 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
   const wheelAccRef = useRef(0)
   const wheelResetRef = useRef(0)
 
-  // Live tile DOM nodes & FLIP animation registries
-  const tileNodesRef = useRef<Map<string, HTMLDivElement>>(new Map())
-  const activeAnimsRef = useRef<Map<string, Animation>>(new Map())
-  const wallAnimRef = useRef<Animation | null>(null)
-  const pendingAnchorRef = useRef<PendingAnchor | null>(null)
-  const lastCommitRef = useRef<CommitSnapshot<T> | null>(null)
+  const tileNodesRef = useRef(new Map<string, HTMLDivElement>())
+  // The wall itself uses null, distinct from all tile keys.
+  const activeAnimsRef = useRef(new Map<string | null, Animation>())
+  const pendingAnchorRef = useRef<MasonryAnchor | null>(null)
+  const lastCommitRef = useRef<WallSnapshot | null>(null)
   const lastEndReachedHeightRef = useRef(-1)
-  const mountedAtRef = useRef<number>(performance.now())
-  const dimsRef = useRef({
-    width: containerWidth,
-    height: viewport.height,
-    offsetTop: domOffsetTop,
-  })
-  dimsRef.current = {
-    width: containerWidth,
-    height: viewport.height,
-    offsetTop: domOffsetTop,
-  }
+  const mountedAtRef = useRef(0)
+  const dimsRef = useRef({ width: containerWidth, height: viewport.height, offsetTop: domOffsetTop })
+  dimsRef.current = { width: containerWidth, height: viewport.height, offsetTop: domOffsetTop }
 
   const cancelAllAnims = useCallback(() => {
-    if (wallAnimRef.current) {
-      try {
-        wallAnimRef.current.cancel()
-      } catch {
-        // ignore
-      }
-      wallAnimRef.current = null
-    }
-    for (const anim of activeAnimsRef.current.values()) {
-      try {
-        anim.cancel()
-      } catch {
-        // ignore
-      }
-    }
+    for (const anim of activeAnimsRef.current.values()) anim.cancel()
     activeAnimsRef.current.clear()
   }, [])
 
-  const trackAnim = useCallback((key: string, anim: Animation) => {
-    const prev = activeAnimsRef.current.get(key)
-    if (prev) {
-      try {
-        prev.cancel()
-      } catch {
-        // ignore
-      }
+  const trackAnim = useCallback((key: string | null, anim: Animation) => {
+    const active = activeAnimsRef.current
+    active.get(key)?.cancel()
+    active.set(key, anim)
+    anim.onfinish = anim.oncancel = () => {
+      if (active.get(key) === anim) active.delete(key)
     }
-    activeAnimsRef.current.set(key, anim)
-    const cleanup = () => {
-      if (activeAnimsRef.current.get(key) === anim) {
-        activeAnimsRef.current.delete(key)
-      }
-    }
-    anim.onfinish = cleanup
-    anim.oncancel = cleanup
   }, [])
 
-  const captureLiveTileRects = useCallback((): Map<string, RectSnapshot> => {
-    const map = new Map<string, RectSnapshot>()
-    for (const [key, el] of tileNodesRef.current.entries()) {
-      if (!el.isConnected) continue
-      const r = el.getBoundingClientRect()
-      if (r.width > 0 && r.height > 0) {
-        map.set(key, { left: r.left, top: r.top, width: r.width, height: r.height })
-      }
-    }
-    return map
-  }, [])
+  useEffect(() => cancelAllAnims, [cancelAllAnims])
 
-  useEffect(() => () => cancelAllAnims(), [cancelAllAnims])
-
-  // Track container width, viewport height & vertical offset synchronously via flushSync
-  // on window.resize & ResizeObserver so masonry recomputes columns in the exact same
-  // paint frame as Win32 WM_SIZE (eliminating L-06 maximize white void & restore clipping).
-  useLayoutEffect(() => {
+  // Measure the wall before paint. The parent scroller ref is attached later,
+  // so subscribe to it in a passive effect and remeasure on that first mount.
+  const syncGeometry = useCallback((resize: boolean) => {
     const el = containerRef.current
-    if (!el) return
-
-    const syncGeometry = (synchronous: boolean) => {
-      const scroller = scrollerRef.current
-      const nextW = el.clientWidth || scroller?.clientWidth || window.innerWidth
-      const nextOff = el.offsetTop || 0
-      const nextH = scroller?.clientHeight || window.innerHeight || 800
-      const nextTop = scroller?.scrollTop ?? 0
-      const prev = dimsRef.current
-      if (
-        nextW === prev.width &&
-        nextOff === prev.offsetTop &&
-        nextH === prev.height &&
-        synchronous
-      ) {
-        return
-      }
-      const commit = () => {
-        if (nextW > 0) setContainerWidth((w) => (w === nextW ? w : nextW))
-        setDomOffsetTop((off) => (off === nextOff ? off : nextOff))
-        setViewport((vp) =>
-          vp.scrollTop === nextTop && vp.height === nextH
-            ? vp
-            : { scrollTop: nextTop, height: nextH }
-        )
-      }
-      if (synchronous) {
-        flushSync(commit)
-      } else {
-        commit()
-      }
+    const scroller = scrollerRef.current
+    const width = el?.clientWidth || scroller?.clientWidth || window.innerWidth
+    const offsetTop = el?.offsetTop || 0
+    const height = scroller?.clientHeight || window.innerHeight || 800
+    const scrollTop = scroller?.scrollTop ?? 0
+    const prev = dimsRef.current
+    if (resize && prev.width === width && prev.height === height && prev.offsetTop === offsetTop) return
+    const commit = () => {
+      if (width > 0) setContainerWidth(width)
+      setDomOffsetTop(offsetTop)
+      setViewport((vp) => vp.scrollTop === scrollTop && vp.height === height ? vp : { scrollTop, height })
     }
+    // Keep resize in sync with Win32 WM_SIZE to avoid an empty frame on maximize.
+    if (resize) flushSync(commit)
+    else commit()
+  }, [scrollerRef])
 
+  useLayoutEffect(() => {
     syncGeometry(false)
-    const onExternalResize = () => syncGeometry(true)
-    const ro = new ResizeObserver(onExternalResize)
-    ro.observe(el)
-    window.addEventListener('resize', onExternalResize)
-    return () => {
-      ro.disconnect()
-      window.removeEventListener('resize', onExternalResize)
-    }
-  }, [scrollerRef, paddingTop, extraTopOffset])
+  }, [syncGeometry, paddingTop, extraTopOffset])
 
-  // The parent <main> ref is attached after its children's layout effects.
-  // Subscribe after all refs are committed, including on a cold first mount.
   useEffect(() => {
     const scroller = scrollerRef.current
     if (!scroller) return
     let raf = 0
     let syncedTop = scroller.scrollTop
     const syncImmediate = () => {
-      if (raf) {
-        cancelAnimationFrame(raf)
-        raf = 0
-      }
-      const nextTop = scroller.scrollTop
-      syncedTop = nextTop
-      const nextH = scroller.clientHeight || window.innerHeight || 800
-      setViewport((prev) =>
-        prev.scrollTop === nextTop && prev.height === nextH
-          ? prev
-          : { scrollTop: nextTop, height: nextH }
-      )
-      const el = containerRef.current
-      if (el) {
-        const nextW = el.clientWidth || scroller.clientWidth || window.innerWidth
-        if (nextW > 0) setContainerWidth((prev) => (prev === nextW ? prev : nextW))
-        const off = el.offsetTop || 0
-        setDomOffsetTop((prev) => (prev === off ? prev : off))
-      }
+      if (raf) cancelAnimationFrame(raf)
+      raf = 0
+      syncedTop = scroller.scrollTop
+      syncGeometry(false)
     }
-    const onResizeFlush = () => {
-      const el = containerRef.current
-      const nextW = el?.clientWidth || scroller.clientWidth || window.innerWidth
-      const nextH = scroller.clientHeight || window.innerHeight || 800
-      const nextOff = el?.offsetTop || 0
-      const prev = dimsRef.current
-      if (nextW === prev.width && nextH === prev.height && nextOff === prev.offsetTop) return
-      flushSync(syncImmediate)
-    }
+    const onResize = () => syncGeometry(true)
     const onScroll = (e: Event) => {
-      // A scrollbar jump or fast drag can cross the overscan in one event.
-      // Commit it before paint. Only invoke flushSync on trusted browser events;
-      // synthetic scroll events dispatched from a parent useLayoutEffect already
-      // flush synchronously before paint via plain setState (no React warning).
-      if (Math.abs(scroller.scrollTop - syncedTop) > scroller.clientHeight * 0.55) {
-        if (e.isTrusted) flushSync(syncImmediate)
-        else syncImmediate()
-      } else if (!raf) {
-        if (e.isTrusted) raf = requestAnimationFrame(syncImmediate)
-        else syncImmediate()
-      }
+      // Parent layout effects can dispatch synthetic scrolls. They are already
+      // synchronous. Only a trusted jump beyond overscan needs flushSync.
+      if (!e.isTrusted) syncImmediate()
+      else if (Math.abs(scroller.scrollTop - syncedTop) > scroller.clientHeight * 0.55) {
+        flushSync(syncImmediate)
+      } else if (!raf) raf = requestAnimationFrame(syncImmediate)
     }
-    const ro = new ResizeObserver(onResizeFlush)
+    const ro = new ResizeObserver(onResize)
     ro.observe(scroller)
-    window.addEventListener('resize', onResizeFlush)
+    if (containerRef.current) ro.observe(containerRef.current)
+    window.addEventListener('resize', onResize)
     scroller.addEventListener('scroll', onScroll, { passive: true })
     syncImmediate()
     return () => {
       if (raf) cancelAnimationFrame(raf)
       ro.disconnect()
-      window.removeEventListener('resize', onResizeFlush)
+      window.removeEventListener('resize', onResize)
       scroller.removeEventListener('scroll', onScroll)
     }
-  }, [scrollerRef])
+  }, [scrollerRef, syncGeometry])
 
   const effectiveInsetRight = insetRight ?? insetX
   const innerWidth = Math.max(200, containerWidth - insetX - effectiveInsetRight)
@@ -392,11 +299,13 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       }
 
       // Pick the card directly under the mouse cursor (or nearest card center if cursor is over a gutter)
-      const liveRects = captureLiveTileRects()
       let bestKey = ''
-      let bestRect: RectSnapshot | null = null
+      let bestRect: DOMRect | null = null
       let bestDist = Infinity
-      for (const [key, rect] of liveRects.entries()) {
+      for (const [key, el] of tileNodesRef.current) {
+        if (!el.isConnected) continue
+        const rect = el.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) continue
         const inside =
           e.clientX >= rect.left &&
           e.clientX <= rect.left + rect.width &&
@@ -432,658 +341,134 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       window.clearTimeout(wheelResetRef.current)
       scroller.removeEventListener('wheel', onWheel)
     }
-  }, [scrollerRef, colCount, onColumnsChange, captureLiveTileRects])
+  }, [scrollerRef, colCount, onColumnsChange])
 
-  // Deterministic shortest-column masonry layout (zero reflow on image load)
-  const layout = useMemo(() => {
-    const colWidth = (innerWidth - gutter * (colCount - 1)) / colCount
-    const colHeights = new Array<number>(colCount).fill(0)
-    const colRows = new Array<number>(colCount).fill(0)
-    const boxes: MasonryBox<T>[] = new Array(items.length)
-    const byKey = new Map<string, MasonryBox<T>>()
+  const layout = useMemo(
+    () => layoutMasonry(items, innerWidth, colCount, gutter, insetX),
+    [items, innerWidth, colCount, gutter, insetX]
+  )
+  const transitionFor = useCallback((scrollTop: number, height: number) => masonryTransition(
+    lastCommitRef.current, layout, scopeKey, containerWidth, colCount, insetX, effectiveInsetRight,
+    scrollTop, height, pendingAnchorRef.current
+  ), [layout, scopeKey, containerWidth, colCount, insetX, effectiveInsetRight])
 
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i]
-      let shortest = 0
-      for (let c = 1; c < colCount; c++) {
-        if (colHeights[c] < colHeights[shortest]) shortest = c
-      }
-      const rawRatio = item.width > 0 && item.height > 0 ? item.height / item.width : 1
-      // Guard ultra-extreme aspect ratios so one 20:1 strip never breaks layout
-      const ratio = clamp(rawRatio, 0.28, 3.2)
-      const h = Math.max(48, Math.round(colWidth * ratio))
-      const x = insetX + shortest * (colWidth + gutter)
-      const y = colHeights[shortest]
-      const row = colRows[shortest]
-      const box: MasonryBox<T> = { item, index: i, x, y, w: colWidth, h, col: shortest, row }
-      boxes[i] = box
-      byKey.set(item.key, box)
-      colHeights[shortest] = y + h + gutter
-      colRows[shortest] = row + 1
-    }
+  // Mount the destination before paint. Commit uses the same anchor rules with
+  // fresh DOM measurements in case the scroll area changed during the render.
+  const topPadding = paddingTop + extraTopOffset
+  const predictedScrollTop = anchoredScrollTop(
+    transitionFor(viewport.scrollTop, viewport.height), layout, viewport.scrollTop,
+    viewport.height, domOffsetTop + topPadding, paddingBottom
+  )
 
-    const totalHeight = Math.max(0, ...colHeights)
-    return { boxes, byKey, totalHeight }
-  }, [items, innerWidth, colCount, gutter, insetX])
-
-  // Predict compensated scrollTop during render so virtualized visibleBoxes ALREADY mount
-  // the exact target viewport window on the first frame (even at very deep scroll depths!)
-  const predictedScrollTop = useMemo(() => {
-    const prev = lastCommitRef.current
-    const scroller = scrollerRef.current
-    if (!prev || !scroller) return viewport.scrollTop
-    if (prev.scopeKey !== scopeKey) return 0
-    const curScrollTop = scroller.scrollTop
-    const viewH = scroller.clientHeight || viewport.height || 800
-    const topOffset = domOffsetTop + paddingTop + extraTopOffset
-
-    const isSidePanelToggle = prev.insetRight !== effectiveInsetRight
-    if (prev.colCount !== colCount || isSidePanelToggle) {
-      let anchor = pendingAnchorRef.current
-      if (!anchor && curScrollTop <= 12) {
-        return 0
-      }
-      if (!anchor) {
-        const prevInnerW = Math.max(200, prev.containerWidth - insetX - prev.insetRight)
-        const targetX = insetX + prevInnerW * 0.5
-        const targetY = curScrollTop + viewH * 0.36
-        let bestBox: MasonryBox<T> | null = null
-        let bestDist = Infinity
-        for (const box of prev.byKey.values()) {
-          if (!layout.byKey.has(box.item.key)) continue
-          const d = Math.hypot(
-            box.x + box.w * 0.5 - targetX,
-            prev.topOffset + box.y + box.h * 0.5 - targetY
-          )
-          if (d < bestDist) {
-            bestDist = d
-            bestBox = box
-          }
-        }
-        if (bestBox) {
-          anchor = {
-            key: bestBox.item.key,
-            relYInBox: 0.5,
-            viewportY: prev.topOffset + bestBox.y + bestBox.h * 0.5 - curScrollTop,
-          }
-        }
-      }
-      if (anchor) {
-        const nextBox = layout.byKey.get(anchor.key)
-        if (nextBox) {
-          const maxScroll = Math.max(
-            0,
-            layout.totalHeight + topOffset + paddingBottom - viewH
-          )
-          return clamp(
-            Math.round(topOffset + nextBox.y + nextBox.h * anchor.relYInBox - anchor.viewportY),
-            0,
-            maxScroll
-          )
-        }
-      }
-    }
-
-    const firstKey = items[0]?.key ?? null
-    if (
-      prev.colCount === colCount &&
-      prev.firstKey !== null &&
-      firstKey !== null &&
-      firstKey !== prev.firstKey &&
-      layout.byKey.has(prev.firstKey) &&
-      curScrollTop > 80
-    ) {
-      let anchorOld: MasonryBox<T> | null = null
-      for (const box of prev.byKey.values()) {
-        if (!layout.byKey.has(box.item.key)) continue
-        if (prev.topOffset + box.y + box.h >= curScrollTop + 60) {
-          if (!anchorOld || box.y < anchorOld.y) anchorOld = box
-        }
-      }
-      if (anchorOld) {
-        const anchorNew = layout.byKey.get(anchorOld.item.key)
-        if (anchorNew) {
-          const deltaY = topOffset + anchorNew.y - (prev.topOffset + anchorOld.y)
-          const maxScroll = Math.max(
-            0,
-            layout.totalHeight + topOffset + paddingBottom - viewH
-          )
-          return clamp(Math.round(curScrollTop + deltaY), 0, maxScroll)
-        }
-      }
-    }
-
-    return viewport.scrollTop
-  }, [
-    layout,
-    colCount,
-    scopeKey,
-    items,
-    containerWidth,
-    insetX,
-    effectiveInsetRight,
-    domOffsetTop,
-    paddingTop,
-    paddingBottom,
-    extraTopOffset,
-    scrollerRef,
-    viewport.scrollTop,
-    viewport.height,
-  ])
-
-  // Synchronized scroll anchoring + GPU FLIP layout transitions (column change, top prepend, tail append, scope switch)
   useLayoutEffect(() => {
     const prev = lastCommitRef.current
-    const measuredOffset = containerRef.current?.offsetTop ?? domOffsetTop
-    const topOffset = measuredOffset + paddingTop + extraTopOffset
     const scroller = scrollerRef.current
+    const topOffset = (containerRef.current?.offsetTop ?? domOffsetTop) + topPadding
+    const oldTop = scroller?.scrollTop ?? 0
+    const viewH = scroller?.clientHeight || 800
+    const transition = transitionFor(oldTop, viewH)
+    const { kind } = transition
+    const top = anchoredScrollTop(transition, layout, oldTop, viewH, topOffset, paddingBottom)
+    if (kind === 'scope' || kind === 'panel' || kind === 'columns') pendingAnchorRef.current = null
+    if (scroller && (kind === 'scope' || Math.abs(top - oldTop) >= 1)) {
+      scroller.scrollTop = top
+      setViewport((v) => v.scrollTop === top && v.height === viewH ? v : { scrollTop: top, height: viewH })
+    }
+    lastCommitRef.current = {
+      layout, colCount, containerWidth, insetRight: effectiveInsetRight,
+      scrollTop: scroller?.scrollTop ?? 0, topOffset, scopeKey,
+    }
+
+    if (kind === 'none') return
+    if (kind === 'mount') mountedAtRef.current = performance.now()
     const reduced = isReducedMotion()
-    const firstKey = items[0]?.key ?? null
-    const orderedKeys = items.map((it) => it.key)
-    const nextKeySet = new Set(orderedKeys)
-
-    const saveCommit = () => {
-      lastCommitRef.current = {
-        byKey: layout.byKey,
-        orderedKeys,
-        colCount,
-        containerWidth,
-        insetRight: effectiveInsetRight,
-        scrollTop: scroller?.scrollTop ?? 0,
-        topOffset,
-        firstKey,
-        keySet: nextKeySet,
-        scopeKey,
-      }
+    if (kind === 'prepend' || kind === 'delete') {
+      if (reduced || performance.now() - mountedAtRef.current < COLD_MOUNT_SUPPRESS_MS) return
     }
+    if (kind !== 'append' && kind !== 'mount') cancelAllAnims()
+    if (reduced || kind === 'resize' || (kind === 'mount' && !revealOnMount) ||
+        (kind === 'scope' && !animateScopeSwap)) return
 
-    if (!prev) {
-      mountedAtRef.current = performance.now()
-      if (revealOnMount && !reduced && items.length > 0) {
-        const curScrollTop = scroller?.scrollTop ?? 0
-        const viewH = scroller?.clientHeight || 800
-        const visMinY = curScrollTop - topOffset - 60
-        const visMaxY = curScrollTop - topOffset + viewH + 80
-        for (const [key, el] of tileNodesRef.current.entries()) {
-          if (!el.isConnected) continue
-          const box = layout.byKey.get(key)
-          if (!box || box.y + box.h < visMinY || box.y > visMaxY) continue
-          const delay = Math.min((box.col + box.row) * 24, 145)
-          const anim = el.animate(
-            [
-              {
-                opacity: 0.22,
-                transform: `translate3d(${box.x}px, ${box.y + 8}px, 0) scale(0.988)`,
-              },
-              {
-                opacity: 1,
-                transform: `translate3d(${box.x}px, ${box.y}px, 0) scale(1)`,
-              },
-            ],
-            { duration: 260, delay, easing: LAYOUT_EASE, fill: 'backwards' }
-          )
-          trackAnim(key, anim)
-        }
-      }
-      saveCommit()
-      return
-    }
-
-    // 1. Scope switched (tab / search / filter / sort changed): reset cleanly without blinding white opacity drop
-    if (prev.scopeKey !== scopeKey) {
-      cancelAllAnims()
-      pendingAnchorRef.current = null
-      // The new result starts at the filter chips, even after a deep scroll.
-      if (scroller) {
-        scroller.scrollTop = 0
-        setViewport((v) => v.scrollTop ? { ...v, scrollTop: 0 } : v)
-      }
-      // Never restart a wall-wide fade when the search scope changes under the drawer.
-      // For explicit online period/filter swaps outside the drawer, the alabaster yield veil
-      // already lifts smoothly (0.18 -> 0) to handle the brightness reveal; keep tiles at
-      // opacity: 1 and run a pure GPU transform settle so brightness never double-dips.
-      if (animateScopeSwap && !reduced && items.length > 0) {
-        const viewH = scroller?.clientHeight || 800
-        const visMaxY = viewH + 80
-        for (const [key, el] of tileNodesRef.current.entries()) {
-          if (!el.isConnected) continue
-          const box = layout.byKey.get(key)
-          if (!box || box.y > visMaxY) continue
-          const delay = Math.min((box.col + box.row) * 16, 90)
-          const anim = el.animate(
-            [
-              {
-                transform: `translate3d(${box.x}px, ${box.y + 5}px, 0) scale(0.995)`,
-              },
-              {
-                transform: `translate3d(${box.x}px, ${box.y}px, 0) scale(1)`,
-              },
-            ],
-            { duration: 220, delay, easing: LAYOUT_EASE, fill: 'backwards' }
-          )
-          trackAnim(key, anim)
-        }
-      }
-      saveCommit()
-      return
-    }
-
-    const isContainerResize = prev.containerWidth !== containerWidth
-    const isSidePanelToggle = prev.insetRight !== effectiveInsetRight && !isContainerResize
-
-    // 2a. Right-side Tag Panel expanded or collapsed:
-    // Anchor the focal photo vertically (whether column count changed OR stayed equal!)
-    // and run synchronized GPU FLIP + graceful spatial settle matching the Tag Panel's curve.
-    if (isSidePanelToggle) {
-      pendingAnchorRef.current = null
-      const oldScrollTop = scroller?.scrollTop ?? 0
-      const viewH = scroller?.clientHeight || 800
-      const isOpening = effectiveInsetRight > prev.insetRight
-
-      let targetScrollTop = oldScrollTop
-      if (scroller && oldScrollTop > 12) {
-        const prevInnerW = Math.max(200, prev.containerWidth - insetX - prev.insetRight)
-        const targetX = insetX + prevInnerW * 0.5
-        const targetY = oldScrollTop + viewH * 0.36
-        let bestBox: MasonryBox<T> | null = null
-        let bestDist = Infinity
-        for (const box of prev.byKey.values()) {
-          if (!layout.byKey.has(box.item.key)) continue
-          const cx = box.x + box.w * 0.5
-          const cy = prev.topOffset + box.y + box.h * 0.5
-          const d = Math.hypot(cx - targetX, cy - targetY)
-          if (d < bestDist) {
-            bestDist = d
-            bestBox = box
-          }
-        }
-        if (bestBox) {
-          const nextAnchorBox = layout.byKey.get(bestBox.item.key)
-          if (nextAnchorBox) {
-            const oldViewportY = prev.topOffset + bestBox.y + bestBox.h * 0.5 - oldScrollTop
-            const maxScroll = Math.max(
-              0,
-              layout.totalHeight + topOffset + paddingBottom - viewH
-            )
-            targetScrollTop = clamp(
-              Math.round(topOffset + nextAnchorBox.y + nextAnchorBox.h * 0.5 - oldViewportY),
-              0,
-              maxScroll
-            )
-          }
-        }
-      }
-
-      if (scroller && Math.abs(targetScrollTop - oldScrollTop) >= 1) {
-        scroller.scrollTop = targetScrollTop
-        setViewport({ scrollTop: targetScrollTop, height: viewH })
-      }
-
-      cancelAllAnims()
-      if (!reduced && items.length > 0) {
-        const duration = isOpening ? PANEL_OPEN_FLIP_MS : PANEL_CLOSE_FLIP_MS
-        if (prev.colCount !== colCount) {
-          // When column count changes (e.g. 5 -> 4 or 4 -> 5), per-tile cross-column FLIP
-          // vacates empty white pockets and piles wrapped cards onto sliding neighbors.
-          // Use a calm wall-level horizontal glide/scale settle synced with the Tag Panel curve!
-          const wall = wallRef.current
-          if (wall) {
-            const originY = Math.max(0, Math.round(targetScrollTop - topOffset + viewH * 0.45))
-            wall.style.transformOrigin = `50% ${originY}px`
-            const shiftX = isOpening ? 14 : -14
-            const anim = wall.animate(
-              [
-                { transform: `translate3d(${shiftX}px, 0, 0) scale(0.994)` },
-                { transform: 'translate3d(0, 0, 0) scale(1)' },
-              ],
-              { duration: Math.min(240, duration), easing: LAYOUT_EASE }
-            )
-            wallAnimRef.current = anim
-            const clear = () => {
-              if (wallAnimRef.current === anim) wallAnimRef.current = null
-            }
-            anim.onfinish = clear
-            anim.oncancel = clear
-          }
-        } else {
-          // Same column count: every tile stays in its exact column -> pure accordion GPU FLIP (0 holes, 0 overlaps!).
-          const visMinY = targetScrollTop - topOffset - 120
-          const visMaxY = targetScrollTop - topOffset + viewH + 140
-          for (const [key, el] of tileNodesRef.current.entries()) {
-            if (!el.isConnected) continue
-            const newBox = layout.byKey.get(key)
-            if (!newBox || newBox.y + newBox.h < visMinY || newBox.y > visMaxY) continue
-            const oldBox = prev.byKey.get(key)
-            if (oldBox) {
-              const dx = oldBox.x - newBox.x
-              const dy =
-                prev.topOffset + oldBox.y - oldScrollTop - (topOffset + newBox.y - targetScrollTop)
-              const sx = oldBox.w / Math.max(1, newBox.w)
-              const sy = oldBox.h / Math.max(1, newBox.h)
-              if (
-                Math.abs(dx) > 0.5 ||
-                Math.abs(dy) > 0.5 ||
-                Math.abs(sx - 1) > 0.008 ||
-                Math.abs(sy - 1) > 0.008
-              ) {
-                const anim = el.animate(
-                  [
-                    {
-                      transform: `translate3d(${newBox.x + dx}px, ${newBox.y + dy}px, 0) scale(${sx}, ${sy})`,
-                    },
-                    {
-                      transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0) scale(1, 1)`,
-                    },
-                  ],
-                  { duration, easing: LAYOUT_EASE }
-                )
-                trackAnim(key, anim)
-              }
-            }
-          }
-        }
-      }
-
-      saveCommit()
-      return
-    }
-
-    // 2b. Column count changed (Ctrl+Wheel / Density preset / Window Maximize & Restore)
-    if (prev.colCount !== colCount) {
-      let anchor = pendingAnchorRef.current
-      pendingAnchorRef.current = null
-
-      const oldScrollTop = scroller?.scrollTop ?? 0
-      const viewH = scroller?.clientHeight || 800
-
-      if (!anchor && scroller && oldScrollTop > 8) {
-        // Fallback viewport-center anchor for TopBar / Settings density preset & window resize
-        const targetX = prev.containerWidth * 0.5
-        const targetY = oldScrollTop + viewH * 0.4
-        let bestBox: MasonryBox<T> | null = null
-        let bestDist = Infinity
-        for (const box of prev.byKey.values()) {
-          if (!layout.byKey.has(box.item.key)) continue
-          const cx = box.x + box.w * 0.5
-          const cy = prev.topOffset + box.y + box.h * 0.5
-          const d = Math.hypot(cx - targetX, cy - targetY)
-          if (d < bestDist) {
-            bestDist = d
-            bestBox = box
-          }
-        }
-        if (bestBox) {
-          anchor = {
-            key: bestBox.item.key,
-            relYInBox: 0.5,
-            viewportY: prev.topOffset + bestBox.y + bestBox.h * 0.5 - oldScrollTop,
-          }
-        }
-      }
-
-      let targetScrollTop = oldScrollTop
-      if (scroller && anchor) {
-        const nextAnchorBox = layout.byKey.get(anchor.key)
-        if (nextAnchorBox) {
-          const maxScroll = Math.max(
-            0,
-            layout.totalHeight + topOffset + paddingBottom - viewH
-          )
-          targetScrollTop = clamp(
-            Math.round(
-              topOffset + nextAnchorBox.y + nextAnchorBox.h * anchor.relYInBox - anchor.viewportY
-            ),
-            0,
-            maxScroll
-          )
-        }
-      }
-
-      const scrollDelta = targetScrollTop - oldScrollTop
-      if (scroller && Math.abs(scrollDelta) >= 1) {
-        scroller.scrollTop = targetScrollTop
-        setViewport({ scrollTop: targetScrollTop, height: viewH })
-      }
-
-      // On window resize/maximize/restore, commit immediately (L-06).
-      // On user Ctrl+Wheel / density change, disable per-tile cross-column FLIP
-      // completely (which vacated #f5f6f9 holes and piled cards diagonally in L-16)
-      // and run a single calm wall-level unified settle centered on the viewport.
-      cancelAllAnims()
+    const opening = prev && effectiveInsetRight > prev.insetRight
+    const panelDuration = opening ? PANEL_OPEN_FLIP_MS : PANEL_CLOSE_FLIP_MS
+    // Across columns, animate the wall as one unit. Individual cards would
+    // collide on the way to their new slots. Window resizes snap immediately.
+    if (prev && (kind === 'columns' || (kind === 'panel' && prev.colCount !== colCount))) {
       const wall = wallRef.current
-      if (!reduced && !isContainerResize && wall) {
-        const originY = Math.max(0, Math.round(targetScrollTop - topOffset + viewH * 0.5))
-        wall.style.transformOrigin = `50% ${originY}px`
-        const startScale = colCount > prev.colCount ? 1.012 : 0.992
-        const anim = wall.animate(
-          [
-            { opacity: 0.94, transform: `scale(${startScale})` },
-            { opacity: 1, transform: 'scale(1)' },
-          ],
-          { duration: WALL_SETTLE_MS, easing: LAYOUT_EASE }
-        )
-        wallAnimRef.current = anim
-        const clear = () => {
-          if (wallAnimRef.current === anim) wallAnimRef.current = null
-        }
-        anim.onfinish = clear
-        anim.oncancel = clear
-      }
-
-      saveCommit()
+      const panel = kind === 'panel'
+      if (!wall || prev.containerWidth !== containerWidth || (panel && !items.length)) return
+      const originY = Math.max(0, Math.round(top - topOffset + viewH * (panel ? 0.45 : 0.5)))
+      wall.style.transformOrigin = `50% ${originY}px`
+      const frames = panel ? [
+        { transform: `translate3d(${opening ? 14 : -14}px, 0, 0) scale(0.994)` },
+        { transform: 'translate3d(0, 0, 0) scale(1)' },
+      ] : [
+        { opacity: 0.94, transform: `scale(${colCount > prev.colCount ? 1.012 : 0.992})` },
+        { opacity: 1, transform: 'scale(1)' },
+      ]
+      trackAnim(null, wall.animate(frames, {
+        duration: panel ? Math.min(240, panelDuration) : WALL_SETTLE_MS,
+        easing: LAYOUT_EASE,
+      }))
       return
     }
 
-    // Same colCount during window width change (custom columns): drop any stale FLIP transform cleanly.
-    if (isContainerResize) {
-      cancelAllAnims()
-      saveCommit()
-      return
-    }
-
-    const isColdMountWindow = performance.now() - mountedAtRef.current < COLD_MOUNT_SUPPRESS_MS
-
-    // 3. Same columns & scope: detect genuine top prepend (relative order of existing head items preserved!)
-    const prevFirstIdx = prev.firstKey ? orderedKeys.indexOf(prev.firstKey) : -1
-    const isGenuineOrderPreserved =
-      prevFirstIdx > 0 &&
-      prevFirstIdx <= 64 &&
-      prev.orderedKeys
-        .slice(1, Math.min(4, prev.orderedKeys.length))
-        .every((k, offset) => orderedKeys[prevFirstIdx + 1 + offset] === k)
-    const isTopPrepend =
-      prev.firstKey !== null &&
-      firstKey !== null &&
-      firstKey !== prev.firstKey &&
-      isGenuineOrderPreserved
-
-    if (isTopPrepend) {
-      const oldScrollTop = scroller?.scrollTop ?? 0
-      const viewH = scroller?.clientHeight || 800
-      let targetScrollTop = oldScrollTop
-
-      if (scroller && oldScrollTop > 80) {
-        // Keep the top-most visible previously rendered item pinned at its viewport Y (zero jump)
-        let anchorOld: MasonryBox<T> | null = null
-        for (const box of prev.byKey.values()) {
-          if (!layout.byKey.has(box.item.key)) continue
-          const boxBottom = prev.topOffset + box.y + box.h
-          if (boxBottom >= oldScrollTop + 60) {
-            if (!anchorOld || box.y < anchorOld.y) {
-              anchorOld = box
-            }
-          }
-        }
-        if (anchorOld) {
-          const anchorNew = layout.byKey.get(anchorOld.item.key)
-          if (anchorNew) {
-            const deltaY = topOffset + anchorNew.y - (prev.topOffset + anchorOld.y)
-            const maxScroll = Math.max(
-              0,
-              layout.totalHeight + topOffset + paddingBottom - viewH
-            )
-            targetScrollTop = clamp(Math.round(oldScrollTop + deltaY), 0, maxScroll)
-          }
-        }
+    let freshIndex = 0
+    const minY = top - topOffset - (kind === 'panel' ? 120 : kind === 'mount' ? 60 : 80)
+    const maxY = top - topOffset + viewH + (kind === 'panel' ? 140 : 80)
+    for (const [key, el] of tileNodesRef.current) {
+      if (!el.isConnected) continue
+      const box = layout.byKey.get(key)
+      if (!box) continue
+      const { x, y, h, col, row } = box
+      const old = prev?.layout.byKey.get(key)
+      const position = `translate3d(${x}px, ${y}px, 0)`
+      const enter = (dy: number, duration: number, opacity: number, scale = 1, delay = 0) => {
+        trackAnim(key, el.animate([
+          { opacity, transform: `translate3d(${x}px, ${y + dy}px, 0) scale(${scale})` },
+          { opacity: 1, transform: `${position} scale(1)` },
+        ], { duration, delay, easing: LAYOUT_EASE, fill: delay ? 'backwards' : 'none' }))
       }
 
-      const scrollDelta = targetScrollTop - oldScrollTop
-      if (scroller && Math.abs(scrollDelta) >= 1) {
-        scroller.scrollTop = targetScrollTop
-        setViewport({ scrollTop: targetScrollTop, height: viewH })
-      }
-
-      // Suppress prepend FLIP during cold mount / mode-switch remount so returning Online -> Local
-      // never animates chaotic cross-column card collisions (O-08).
-      if (!reduced && !isColdMountWindow) {
-        cancelAllAnims()
-        const visMinY = targetScrollTop - topOffset - 80
-        const visMaxY = targetScrollTop - topOffset + viewH + 80
-        let freshIdx = 0
-        for (const [key, el] of tileNodesRef.current.entries()) {
-          if (!el.isConnected) continue
-          const newBox = layout.byKey.get(key)
-          if (!newBox) continue
-          if (newBox.y + newBox.h < visMinY || newBox.y > visMaxY) continue
-          const oldBox = prev.byKey.get(key)
-          if (oldBox) {
-            const rawDx = oldBox.x - newBox.x
-            const rawDy =
-              prev.topOffset + oldBox.y - oldScrollTop - (topOffset + newBox.y - targetScrollTop)
-            // Only glide pure vertical same-column shifts; cross-column wraps settle immediately
-            // in their final slot so prepends never collide diagonally or open white column voids.
-            if (Math.abs(rawDx) < 2 && Math.abs(rawDy) > 0.5) {
-              const anim = el.animate(
-                [
-                  { transform: `translate3d(${newBox.x}px, ${newBox.y + rawDy}px, 0)` },
-                  { transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0)` },
-                ],
-                { duration: PREPEND_ANIM_MS, easing: LAYOUT_EASE }
-              )
-              trackAnim(key, anim)
-            }
-          } else if (!prev.keySet.has(key)) {
-            const delay = Math.min(freshIdx * 16, 80)
-            freshIdx += 1
-            const anim = el.animate(
-              [
-                {
-                  opacity: 0,
-                  transform: `translate3d(${newBox.x}px, ${newBox.y - 10}px, 0) scale(0.97)`,
-                },
-                {
-                  opacity: 1,
-                  transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0) scale(1)`,
-                },
-              ],
-              { duration: 240, delay, easing: LAYOUT_EASE, fill: 'backwards' }
-            )
-            trackAnim(key, anim)
+      if (kind === 'append') {
+        if (!old) enter(6, 130, 0.88)
+      } else if (kind === 'scope') {
+        if (y <= viewH + 80) enter(5, 220, 1, 0.995, Math.min((col + row) * 16, 90))
+      } else if (y + h >= minY && y <= maxY) {
+        if (kind === 'mount') {
+          enter(8, 260, 0.22, 0.988, Math.min((col + row) * 24, 145))
+        } else if (old && prev) {
+          const dx = old.x - x
+          const fromTop = kind === 'delete' ? prev.scrollTop : oldTop
+          const dy = prev.topOffset + old.y - fromTop - (topOffset + y - top)
+          if (kind === 'panel') {
+            const sx = old.w / Math.max(1, box.w)
+            const sy = old.h / Math.max(1, h)
+            if (Math.abs(dx) <= 0.5 && Math.abs(dy) <= 0.5 &&
+                Math.abs(sx - 1) <= 0.008 && Math.abs(sy - 1) <= 0.008) continue
+            trackAnim(key, el.animate([
+              { transform: `translate3d(${old.x}px, ${y + dy}px, 0) scale(${sx}, ${sy})` },
+              { transform: `${position} scale(1, 1)` },
+            ], { duration: panelDuration, easing: LAYOUT_EASE }))
+          } else if (Math.abs(dx) < 2 && Math.abs(dy) > 0.5) {
+            // A prepend or deletion can wrap cards into another column. Glide
+            // only the ones staying in the same column.
+            trackAnim(key, el.animate([
+              { transform: `translate3d(${x}px, ${y + dy}px, 0)` },
+              { transform: position },
+            ], { duration: kind === 'prepend' ? PREPEND_ANIM_MS : DELETE_ANIM_MS, easing: LAYOUT_EASE }))
           }
+        } else if (kind === 'prepend') {
+          enter(-10, 240, 0, 0.97, Math.min(freshIndex++ * 16, 80))
+        } else if (kind === 'delete') {
+          enter(8, 150, 0.9)
         }
       }
-
-      saveCommit()
-      return
     }
-
-    // 4. Item deletion / removal reflow within the same scope & column count (L-18-3):
-    // ONLY animate pure vertical same-column slides (|dx| < 2); tiles switching columns stay
-    // immediately in their final non-overlapping slot at opacity: 1 so deletions never leave
-    // an empty white column void or semi-transparent cross-column overlap (A28 f0012).
-    if (
-      !reduced &&
-      !isColdMountWindow &&
-      items.length > 0 &&
-      items.length < prev.keySet.size
-    ) {
-      cancelAllAnims()
-      const curScrollTop = scroller?.scrollTop ?? 0
-      const viewH = scroller?.clientHeight || 800
-      const visMinY = curScrollTop - topOffset - 80
-      const visMaxY = curScrollTop - topOffset + viewH + 80
-      for (const [key, el] of tileNodesRef.current.entries()) {
-        if (!el.isConnected) continue
-        const newBox = layout.byKey.get(key)
-        if (!newBox) continue
-        if (newBox.y + newBox.h < visMinY || newBox.y > visMaxY) continue
-        const oldBox = prev.byKey.get(key)
-        if (oldBox) {
-          const rawDx = oldBox.x - newBox.x
-          const rawDy =
-            prev.topOffset + oldBox.y - prev.scrollTop - (topOffset + newBox.y - curScrollTop)
-          if (Math.abs(rawDx) < 2 && Math.abs(rawDy) > 0.5) {
-            const anim = el.animate(
-              [
-                { transform: `translate3d(${newBox.x}px, ${newBox.y + rawDy}px, 0)` },
-                { transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0)` },
-              ],
-              { duration: DELETE_ANIM_MS, easing: LAYOUT_EASE }
-            )
-            trackAnim(key, anim)
-          }
-        } else {
-          const anim = el.animate(
-            [
-              {
-                opacity: 0.9,
-                transform: `translate3d(${newBox.x}px, ${newBox.y + 8}px, 0)`,
-              },
-              {
-                opacity: 1,
-                transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0)`,
-              },
-            ],
-            { duration: 150, easing: LAYOUT_EASE }
-          )
-          trackAnim(key, anim)
-        }
-      }
-      saveCommit()
-      return
-    }
-
-    // 5. Tail append (infinite scroll loadMore): existing tiles stay 100% still; new tiles settle crisply without blank gap
-    if (!reduced && prev.keySet.size > 0 && items.length > prev.keySet.size) {
-      for (const [key, el] of tileNodesRef.current.entries()) {
-        if (!el.isConnected || prev.keySet.has(key)) continue
-        const newBox = layout.byKey.get(key)
-        if (!newBox) continue
-        const anim = el.animate(
-          [
-            {
-              opacity: 0.88,
-              transform: `translate3d(${newBox.x}px, ${newBox.y + 6}px, 0)`,
-            },
-            {
-              opacity: 1,
-              transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0)`,
-            },
-          ],
-          { duration: 130, easing: LAYOUT_EASE }
-        )
-        trackAnim(key, anim)
-      }
-    }
-
-    saveCommit()
   }, [
-    layout,
-    colCount,
-    scopeKey,
-    items,
-    containerWidth,
-    insetX,
-    effectiveInsetRight,
-    domOffsetTop,
-    paddingTop,
-    paddingBottom,
-    extraTopOffset,
-    scrollerRef,
-    cancelAllAnims,
-    trackAnim,
-    revealOnMount,
-    animateScopeSwap,
+    transitionFor, layout, containerWidth, effectiveInsetRight, colCount, scopeKey, items.length,
+    domOffsetTop, topPadding, paddingBottom, scrollerRef, cancelAllAnims, trackAnim,
+    revealOnMount, animateScopeSwap,
   ])
 
   // Infinite load-more when approaching bottom (with polite backoff when height did not grow)
@@ -1162,25 +547,15 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     [scrollToKey, colCount]
   )
 
-  // Virtual window filter (uses predictedScrollTop & domOffsetTop so deep-scroll & filterbar mount tiles immediately!)
   const overscan = Math.max(960, viewport.height * 1.6)
   const localScrollTop = Math.max(0, predictedScrollTop - domOffsetTop - paddingTop - extraTopOffset)
   const minY = localScrollTop - overscan
   const maxY = localScrollTop + viewport.height + overscan
 
-  const visibleBoxes = useMemo(() => {
-    const out: MasonryBox<T>[] = []
-    for (let i = 0; i < layout.boxes.length; i++) {
-      const b = layout.boxes[i]
-      // During a long return-to-top animation, keep the destination thumbnails
-      // mounted instead of queuing them behind all the intermediate screens.
-      const retained = keepFirstScreen && i < 24 && b.y < viewport.height
-      if (retained || (b.y + b.h >= minY && b.y <= maxY)) {
-        out.push(b)
-      }
-    }
-    return out
-  }, [layout.boxes, minY, maxY, keepFirstScreen, viewport.height])
+  const visibleBoxes = useMemo(
+    () => visibleMasonryBoxes(layout, minY, maxY, keepFirstScreen, viewport.height),
+    [layout, minY, maxY, keepFirstScreen, viewport.height]
+  )
 
   return (
     <div
@@ -1198,26 +573,13 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         style={{ height: layout.totalHeight }}
       >
         {visibleBoxes.map((box) => (
-          <div
+          <MasonryTile
             key={box.item.key}
-            data-masonry-key={box.item.key}
-            inert={box.y + box.h < minY || undefined}
-            ref={(node) => {
-              if (node) tileNodesRef.current.set(box.item.key, node)
-              else tileNodesRef.current.delete(box.item.key)
-            }}
-            style={{
-              position: 'absolute',
-              top: 0,
-              left: 0,
-              width: box.w,
-              height: box.h,
-              transformOrigin: '0 0',
-              transform: `translate3d(${box.x}px, ${box.y}px, 0)`,
-            }}
-          >
-            {renderItem(box)}
-          </div>
+            box={box}
+            inert={box.y + box.h < minY}
+            nodes={tileNodesRef}
+            renderItem={renderItem}
+          />
         ))}
       </div>
     </div>

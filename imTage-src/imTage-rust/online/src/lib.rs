@@ -156,7 +156,7 @@ struct Cache {
     data: VecDeque<(String, Arc<Vec<u8>>)>,
     used: usize,
     locks: HashMap<String, Arc<AsyncMutex<()>>>,
-    tags_cache: HashMap<String, Value>,
+    tags_cache: HashMap<String, (Arc<[Value]>, bool)>,
     danbooru_tag_counts: HashMap<String, i64>,
     danbooru_aliases: HashMap<String, String>,
     danbooru_related: HashMap<String, Vec<Value>>,
@@ -294,7 +294,6 @@ impl Engine {
             let _ = fs::remove_dir_all(cdir);
             let _ = fs::create_dir_all(cdir);
         }
-        let tag_covers = sources::TagCoverStore::fresh(&dir);
         let sync = Arc::new(pixiv_sync::SyncCoordinator::open(&dir));
         let mut network = clients(&s)?;
         network.warm(&s);
@@ -312,7 +311,7 @@ impl Engine {
             sink,
             host,
             taste: Mutex::new(taste),
-            tag_covers: Mutex::new(tag_covers),
+            tag_covers: Default::default(),
             sync,
             sync_loop_started: AtomicBool::new(false),
             danbooru_tag_cap: AtomicU8::new(0),
@@ -884,7 +883,7 @@ impl Engine {
     }
     pub(crate) fn clear_session_tag_cache(&self) {
         self.cache.lock().unwrap().tags_cache.clear();
-        self.tag_covers.lock().unwrap().clear_session();
+        *self.tag_covers.lock().unwrap() = Default::default();
         if !self.dir.as_os_str().is_empty() {
             let cdir = self.dir.join("session-tag-covers");
             let _ = fs::remove_dir_all(&cdir);

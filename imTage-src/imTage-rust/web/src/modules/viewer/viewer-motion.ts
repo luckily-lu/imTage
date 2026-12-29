@@ -58,19 +58,6 @@ export function findViewerTrigger(itemKey: string, fallback?: HTMLElement | null
   return null
 }
 
-export function readElementFrame(el: HTMLElement): FrameRect | null {
-  const rect = el.getBoundingClientRect()
-  if (rect.width <= 0 || rect.height <= 0) return null
-  const radius = parseFloat(getComputedStyle(el).borderRadius) || 6
-  return {
-    left: rect.left,
-    top: rect.top,
-    width: rect.width,
-    height: rect.height,
-    borderRadius: radius,
-  }
-}
-
 /**
  * Computes exact outer card clipping box + inner `object-cover` media box
  * (accounting for active hover scale on entry vs resting 1.0x scale on exit).

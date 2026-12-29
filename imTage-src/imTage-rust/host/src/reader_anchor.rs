@@ -35,13 +35,7 @@ pub(super) fn page(
     let weight = (current["score"].as_f64().unwrap_or(0.0) * 10000.0).round() as i64;
     let cursor = json!({"time": time, "id": id, "wq": weight, "revision": rev, "scope": sig});
 
-    let pure_tag = fit
-        && spec.include.len() == 1
-        && !spec.trash
-        && spec.search.is_empty()
-        && !spec.favorites
-        && spec.folder_ids.is_none()
-        && spec.exclude_tids.is_empty();
+    let pure_tag = fit && spec.tags_only() && spec.include.len() == 1;
     let mut args = Vec::new();
     let mut where_sql = Vec::new();
     let from = if let Some(&(tid, _)) = spec.include.first() {
@@ -57,7 +51,7 @@ pub(super) fn page(
         "photos p"
     };
     let mut score_args = Vec::new();
-    let score = spec.fit_expr("a0", &mut score_args);
+    let score = spec.fit_expr(&mut score_args);
     spec.append_photo_predicates(&mut where_sql, &mut args);
     let (keys, placeholders, values) = if pure_tag {
         ("score_q,id", "?,?", vec![weight, id])

@@ -167,8 +167,10 @@ def main():
     finally:
         user.CloseDesktop(desk)
     summary = {}
-    for stage in trials[0]:
-        values = sorted(row[stage] for row in trials)
+    # Cached thumbnails may finish before the load listener observes them.
+    # The first-screen marker is mandatory above. Other stages report their own n.
+    for stage in sorted(set().union(*trials)):
+        values = sorted(row[stage] for row in trials if stage in row)
         summary[stage] = dict(n=len(values), median_ms=statistics.median(values),
                               p95_ms=values[math.ceil(len(values)*.95)-1], max_ms=values[-1])
     print(summary)

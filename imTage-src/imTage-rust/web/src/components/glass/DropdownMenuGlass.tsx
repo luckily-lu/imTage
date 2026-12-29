@@ -5,9 +5,7 @@ import { cn } from '@/lib/utils'
 
 export const DropdownMenuGlass = DropdownMenuPrimitive.Root
 export const DropdownMenuGlassTrigger = DropdownMenuPrimitive.Trigger
-export const DropdownMenuGlassGroup = DropdownMenuPrimitive.Group
 export const DropdownMenuGlassSub = DropdownMenuPrimitive.Sub
-export const DropdownMenuGlassRadioGroup = DropdownMenuPrimitive.RadioGroup
 
 export type DropdownMenuTone = 'light' | 'dark'
 const DropdownToneContext = React.createContext<DropdownMenuTone>('light')

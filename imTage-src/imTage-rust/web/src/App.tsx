@@ -449,49 +449,44 @@ export function App() {
     return () => scroller.removeEventListener('wheel', onWallWheel)
   }, [tagPanelActive, viewerHidesChrome, totalTagCanvasWidth])
 
-  // Keep viewer items synchronized while safely holding the open work if the user adds/excludes tags inside Viewer
-  const viewing = !!viewer
-  const current = viewer?.items[viewer.index]
-  const heldKey = current?.key
-  const viewerSourceScope = useRef<string | null>(null)
   const gallery = mode === 'local' ? localGallery : onlineGallery
   const count = mode === 'local' ? localGallery.totalCount : null
+  const viewing = !!viewer
+  const heldKey = viewer?.items[viewer.index]?.key
+  const viewerSourceScope = useRef<string | null>(null)
+  // Gallery updates replace their arrays. Reuse the projection while navigating
+  // a session, and release it as soon as the viewer closes.
+  const projection = useRef<{ source: typeof gallery.items; items: ViewerItem[] } | null>(null)
+  const viewerItems = useCallback(() => {
+    if (projection.current?.source === gallery.items) return projection.current.items
+    const items = mode === 'local'
+      ? localGallery.items.map(localPhotoToViewerItem)
+      : onlineGallery.items.map(onlineWorkToViewerItem)
+    projection.current = { source: gallery.items, items }
+    return items
+  }, [mode, gallery.items, localGallery.items, onlineGallery.items])
+
   useLayoutEffect(() => {
     if (!viewing) {
       viewerSourceScope.current = null
+      projection.current = null
       return
     }
-    if (viewerClosing || (gallery.items.length === 0 && gallery.loading)) return
-    const items =
-      mode === 'local'
-        ? localGallery.items.map(localPhotoToViewerItem)
-        : onlineGallery.items.map(onlineWorkToViewerItem)
-    // If a live tag filter / global exclusion toggled from the viewer removes the open work
-    // from the background wall, keep the currently inspected work in place until navigation or close.
-    // A removal within the same scope (trash, restore, unfavorite) must
-    // advance to a neighbor or close the last item, never resurrect it.
-    if (heldKey && items.some((item) => item.key === heldKey)) {
+    const session = useAppStore.getState().viewer
+    if (!session || viewerClosing || (!gallery.items.length && gallery.loading)) return
+    let items = viewerItems()
+    if (heldKey && (session.items === items || items.some((item) => item.key === heldKey))) {
       viewerSourceScope.current = gallery.itemsScopeKey
-    } else if (heldKey && viewerSourceScope.current !== gallery.itemsScopeKey) {
-      const session = useAppStore.getState().viewer
-      if (session && session.items[session.index]?.key === heldKey) {
-        const clampedIdx = Math.min(session.index, items.length)
-        items.splice(clampedIdx, 0, session.items[session.index])
-      }
+    } else if (heldKey && viewerSourceScope.current !== gallery.itemsScopeKey &&
+               session.items[session.index]?.key === heldKey) {
+      // Only a filter change pins a hidden work. Keep it out of the cached
+      // list so that navigation drops it. Same-scope deletion advances normally.
+      items = items.slice()
+      items.splice(session.index, 0, session.items[session.index])
     }
     updateViewerItems(items, Math.max(count ?? 0, items.length))
-  }, [
-    viewing,
-    viewerClosing,
-    heldKey,
-    mode,
-    localGallery.items,
-    onlineGallery.items,
-    count,
-    gallery.loading,
-    gallery.itemsScopeKey,
-    updateViewerItems,
-  ])
+  }, [viewing, viewerClosing, heldKey, viewerItems, count, gallery.items.length,
+    gallery.loading, gallery.itemsScopeKey, updateViewerItems])
 
   const nearEnd = !!viewer && viewer.index >= viewer.items.length - 5
   useEffect(() => {
@@ -502,14 +497,14 @@ export function App() {
 
   // Sync root document background color while darkroom viewer is active
   useEffect(() => {
-    const activeDark = Boolean(viewer) && !viewerClosing
-    document.documentElement.style.backgroundColor = activeDark ? '#1a1c22' : ''
-    document.body.style.backgroundColor = activeDark ? '#1a1c22' : ''
+    const color = viewerHidesChrome ? '#1a1c22' : ''
+    document.documentElement.style.backgroundColor = color
+    document.body.style.backgroundColor = color
     return () => {
       document.documentElement.style.backgroundColor = ''
       document.body.style.backgroundColor = ''
     }
-  }, [viewer, viewerClosing])
+  }, [viewerHidesChrome])
 
   // Listen to native Windows folder drop events
   useEffect(() => {
@@ -544,7 +539,7 @@ export function App() {
   // Local selection helpers
   const selectedIdSet = useMemo(() => new Set(localSelectedIds), [localSelectedIds])
   const selectedPhotos = useMemo(
-    () => localGallery.items.filter((p) => selectedIdSet.has(p.id)),
+    () => selectedIdSet.size ? localGallery.items.filter((p) => selectedIdSet.has(p.id)) : [],
     [localGallery.items, selectedIdSet]
   )
   const allSelectedFav =
@@ -570,47 +565,41 @@ export function App() {
     [localGallery.items, localSelectedIds, setLocalSelectedIds, setLocalSelectMode, toggleLocalSelected]
   )
 
-  const openLocalPhotoInViewer = useCallback(
-    (photo: LocalPhoto, triggerEl: HTMLElement | null, autoplay = false) => {
-      const idx = localGallery.items.findIndex((p) => p.id === photo.id)
-      if (idx < 0) return
+  const openGalleryItem = useCallback(
+    (key: string, triggerElement: HTMLElement | null, autoplay: boolean, initialPage?: number) => {
+      const items = viewerItems()
+      const index = items.findIndex((it) => it.key === key)
+      if (index < 0) return
       openViewer({
-        items: localGallery.items.map(localPhotoToViewerItem),
-        index: idx,
-        triggerElement: triggerEl,
-        autoplay,
-        totalCount: localGallery.totalCount,
-        onIndexSync: (it) => {
-          masonryRef.current?.scrollToKey(it.key)
-        },
+        items, index, initialPage, triggerElement, autoplay,
+        totalCount: Math.max(count ?? 0, items.length),
+        onIndexSync: (item) => { masonryRef.current?.scrollToKey(item.key) },
       })
     },
-    [localGallery, openViewer]
+    [viewerItems, count, openViewer]
+  )
+
+  const openLocalPhotoInViewer = useCallback(
+    (photo: LocalPhoto, triggerEl: HTMLElement | null, autoplay = false) =>
+      openGalleryItem(photo.id, triggerEl, autoplay),
+    [openGalleryItem]
   )
 
   const openOnlineWorkInViewer = useCallback(
     (work: OnlineWork, triggerEl: HTMLElement | null, initialPage?: number) => {
       const key = `${work.site}-${work.remote}`
-      const idx = onlineGallery.items.findIndex((w) => `${w.site}-${w.remote}` === key)
-      if (idx < 0) return
-      const startPage =
-        typeof initialPage === 'number' && initialPage >= 0
-          ? initialPage
-          : getRememberedWorkPage(key)
-      openViewer({
-        items: onlineGallery.items.map(onlineWorkToViewerItem),
-        index: idx,
-        initialPage: startPage,
-        triggerElement: triggerEl,
-        autoplay: false,
-        totalCount: onlineGallery.items.length,
-        onIndexSync: (it) => {
-          masonryRef.current?.scrollToKey(it.key)
-        },
-      })
+      const page = typeof initialPage === 'number' && initialPage >= 0
+        ? initialPage : getRememberedWorkPage(key)
+      openGalleryItem(key, triggerEl, false, page)
     },
-    [onlineGallery, openViewer]
+    [openGalleryItem]
   )
+
+  const openLocalContextMenu = useCallback((e: React.MouseEvent, photo: LocalPhoto) => {
+    e.preventDefault()
+    const photos = selectedIdSet.has(photo.id) ? selectedPhotos : [photo]
+    setContextMenu({ x: e.clientX, y: e.clientY, photos })
+  }, [selectedIdSet, selectedPhotos])
 
   const startSlideshow = useCallback(() => {
     if (mode !== 'local' || localPage === 'trash' || localGallery.items.length === 0) return
@@ -1433,13 +1422,9 @@ export function App() {
                     selectMode={localSelectMode}
                     selected={selectedIdSet.has(box.item.photo.id)}
                     hoverMotionEnabled={!prefs.reduceMotion}
-                    onOpen={(photo, el) => openLocalPhotoInViewer(photo, el, false)}
+                    onOpen={openLocalPhotoInViewer}
                     onToggleSelect={handleToggleSelectLocal}
-                    onContextMenu={(e, photo) => {
-                      e.preventDefault()
-                      const targets = selectedIdSet.has(photo.id) ? selectedPhotos : [photo]
-                      setContextMenu({ x: e.clientX, y: e.clientY, photos: targets })
-                    }}
+                    onContextMenu={openLocalContextMenu}
                   />
                 )}
               />
@@ -1562,21 +1547,17 @@ export function App() {
                 gutter={6}
                 insetX={12}
                 insetRight={wallInsetRight}
-                renderItem={(box) => {
-                  const w = box.item.work
-                  const key = `${w.site}-${w.remote}`
-                  return (
-                    <OnlineWorkCard
-                      work={w}
-                      hoverMotionEnabled={onlineGallery.cfg.hoverMotion !== false && !prefs.reduceMotion}
-                      downloading={onlineGallery.downloadingKeys.has(key)}
-                      onRecoverMedia={onlineTab === 'history' ? onlineGallery.recoverHistoryMedia : undefined}
-                      onOpen={openOnlineWorkInViewer}
-                      onSave={(work) => void onlineGallery.saveWork(work)}
-                      onToggleFavorite={(work) => void onlineGallery.toggleFavoriteWork(work)}
-                    />
-                  )
-                }}
+                renderItem={({ item }) => (
+                  <OnlineWorkCard
+                    work={item.work}
+                    hoverMotionEnabled={onlineGallery.cfg.hoverMotion !== false && !prefs.reduceMotion}
+                    downloading={onlineGallery.downloadingKeys.has(item.key)}
+                    onRecoverMedia={onlineTab === 'history' ? onlineGallery.recoverHistoryMedia : undefined}
+                    onOpen={openOnlineWorkInViewer}
+                    onSave={onlineGallery.saveWork}
+                    onToggleFavorite={onlineGallery.toggleFavoriteWork}
+                  />
+                )}
               />
             </m.div>
           )

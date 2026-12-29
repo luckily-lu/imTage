@@ -840,6 +840,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         s.fadeCloseViewer()
         return
       }
+      if (items === session.items) {
+        if (totalCount !== session.totalCount) set({ viewer: { ...session, totalCount } })
+        return
+      }
       const key = session.items[session.index]?.key
       const current = items.findIndex((it) => it.key === key)
       const index = current < 0 ? Math.min(session.index, items.length - 1) : current

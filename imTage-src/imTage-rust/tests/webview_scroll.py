@@ -111,8 +111,11 @@ def main():
             print({k:v for k,v in report.items() if k!="samples"},flush=True)
             return
         evaluate(r"""(async () => {
-          while (!document.querySelector('#wall .tile img')?.naturalWidth)
+          const deadline = performance.now() + 20000;
+          while (!document.querySelector('#wall [data-photo-tile] img')?.naturalWidth) {
+            if (performance.now() > deadline) throw Error('first thumbnail timed out');
             await new Promise(r => setTimeout(r, 50));
+          }
           window.benchIDs = new Set();
           window.benchFetch = window.fetch;
           window.fetch = async (...args) => {

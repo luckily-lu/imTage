@@ -22,22 +22,3 @@ export function AlertGlass({ variant = 'default', className, ...props }: AlertGl
     />
   )
 }
-
-export function SeparatorGlass({
-  orientation = 'horizontal',
-  className,
-}: {
-  orientation?: 'horizontal' | 'vertical'
-  className?: string
-}) {
-  return (
-    <div
-      aria-hidden="true"
-      className={cn(
-        'shrink-0 bg-slate-900/[0.10]',
-        orientation === 'horizontal' ? 'h-px w-full' : 'h-4 w-px',
-        className
-      )}
-    />
-  )
-}

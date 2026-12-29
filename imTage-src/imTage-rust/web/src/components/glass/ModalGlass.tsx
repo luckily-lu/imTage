@@ -5,8 +5,6 @@ import { cn } from '@/lib/utils'
 import { ButtonGlass } from './ButtonGlass'
 
 export const ModalGlassRoot = DialogPrimitive.Root
-export const ModalGlassTrigger = DialogPrimitive.Trigger
-export const ModalGlassClose = DialogPrimitive.Close
 export const ModalGlassTitle = DialogPrimitive.Title
 export const ModalGlassDescription = DialogPrimitive.Description
 

@@ -1,8 +1,7 @@
 use super::*;
-use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-const TAG_COVER_TTL_SECS: i64 = 7 * 86_400;
+const TAG_COVER_TTL: Duration = Duration::from_secs(7 * 86_400);
 const TAG_COVER_MAX_ENTRIES: usize = 2_400;
 const TAG_COVER_MISS_TTL: Duration = Duration::from_secs(600);
 const TAG_CATALOG_PAGES: i64 = 250;
@@ -20,40 +19,36 @@ fn cover_scope(settings: &Settings) -> String {
     format!("v2:{rating}:{}", hex::encode(&digest[..16]))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TagCoverEntry {
-    site: String,
-    url: String,
-    #[serde(default)]
-    fallback: String,
-    score: i64,
-    ts: i64,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct TagCoverDisk {
-    schema: u32,
-    entries: HashMap<String, TagCoverEntry>,
-}
-
+#[derive(Default)]
 pub(crate) struct TagCoverStore {
-    dir: PathBuf,
     entries: HashMap<String, TagCoverEntry>,
-    // Keep a few other verified examples in memory for tags that would all
-    // otherwise show the very same popular image.
-    examples: HashMap<String, VecDeque<TagCoverEntry>>,
     misses: HashMap<String, Instant>,
-    dirty: usize,
-    last_save: Instant,
 }
 
-fn unix_now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+struct TagCoverEntry {
+    primary: Arc<TagCover>,
+    examples: VecDeque<Arc<TagCover>>,
+}
+
+// One verified post can supply the cover for dozens of tags and aliases.
+struct TagCover {
+    url: String,
+    fallback: String,
+    created: Instant,
+}
+
+impl TagCover {
+    fn new(url: &str, fallback: &str) -> Arc<Self> {
+        Arc::new(Self {
+            url: url.to_owned(),
+            fallback: fallback.to_owned(),
+            created: Instant::now(),
+        })
+    }
+
+    fn fresh(&self) -> bool {
+        self.created.elapsed() < TAG_COVER_TTL
+    }
 }
 
 fn cover_key(site: &str, rating_mode: &str, ai_mode: &str, raw_or_id: &str) -> String {
@@ -62,75 +57,23 @@ fn cover_key(site: &str, rating_mode: &str, ai_mode: &str, raw_or_id: &str) -> S
 }
 
 impl TagCoverStore {
-    pub(crate) fn fresh(dir: &Path) -> Self {
-        Self {
-            dir: dir.to_path_buf(),
-            entries: HashMap::new(),
-            examples: HashMap::new(),
-            misses: HashMap::new(),
-            dirty: 0,
-            last_save: Instant::now(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn load(dir: &Path) -> Self {
-        let now = unix_now_secs();
-        let mut entries = HashMap::new();
-        if !dir.as_os_str().is_empty() {
-            let p = dir.join("online_tag_covers.json");
-            if let Ok(bytes) = fs::read(&p)
-                && let Ok(disk) = serde_json::from_slice::<TagCoverDisk>(&bytes)
-            {
-                for (k, v) in disk.entries {
-                    if !v.url.is_empty() && now - v.ts < TAG_COVER_TTL_SECS {
-                        entries.insert(k, v);
-                    }
-                }
-            }
-        }
-        Self {
-            dir: dir.to_path_buf(),
-            entries,
-            examples: HashMap::new(),
-            misses: HashMap::new(),
-            dirty: 0,
-            last_save: Instant::now(),
-        }
-    }
-
-    pub(crate) fn clear_session(&mut self) {
-        self.entries.clear();
-        self.examples.clear();
-        self.misses.clear();
-        self.dirty = 0;
-        self.last_save = Instant::now();
-    }
-
     fn get(
         &self,
         site: &str,
         rating_mode: &str,
         ai_mode: &str,
         raw_or_id: &str,
-    ) -> Option<(String, String)> {
-        if raw_or_id.trim().is_empty() {
-            return None;
-        }
-        let k = cover_key(site, rating_mode, ai_mode, raw_or_id);
-        let e = self.entries.get(&k)?;
-        if unix_now_secs() - e.ts >= TAG_COVER_TTL_SECS {
-            return None;
-        }
-        Some((e.url.clone(), e.fallback.clone()))
+    ) -> Option<&TagCoverEntry> {
+        self.entries
+            .get(&cover_key(site, rating_mode, ai_mode, raw_or_id))
+            .filter(|entry| entry.primary.fresh())
     }
 
     fn count_for_scope(&self, site: &str, rating_mode: &str, ai_mode: &str) -> usize {
         let prefix = format!("{site}|{rating_mode}|{ai_mode}|");
-        let now = unix_now_secs();
         self.entries
             .iter()
-            .filter(|(k, v)| k.starts_with(&prefix) && now - v.ts < TAG_COVER_TTL_SECS)
+            .filter(|(k, v)| k.starts_with(&prefix) && v.primary.fresh())
             .count()
     }
 
@@ -151,83 +94,44 @@ impl TagCoverStore {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         site: &str,
         rating_mode: &str,
         ai_mode: &str,
         raw_or_id: &str,
-        url: &str,
-        fallback: &str,
-        score: i64,
+        cover: &Arc<TagCover>,
     ) {
-        if site.is_empty() || url.is_empty() || raw_or_id.trim().is_empty() {
+        if site.is_empty() || cover.url.is_empty() || raw_or_id.trim().is_empty() {
             return;
         }
-        let now = unix_now_secs();
-        let k = cover_key(site, rating_mode, ai_mode, raw_or_id);
-        self.misses.remove(&k);
-        let examples = self.examples.entry(k.clone()).or_default();
-        if !examples.iter().any(|item| item.url == url) {
-            examples.push_front(TagCoverEntry {
-                site: site.to_owned(),
-                url: url.to_owned(),
-                fallback: fallback.to_owned(),
-                score,
-                ts: now,
-            });
-            examples.truncate(24);
+        let key = cover_key(site, rating_mode, ai_mode, raw_or_id);
+        self.misses.remove(&key);
+        let entry = self.entries.entry(key).or_insert_with(|| TagCoverEntry {
+            primary: cover.clone(),
+            examples: VecDeque::new(),
+        });
+        // Keep the first verified cover stable until expiry or explicit refresh.
+        if !entry.primary.fresh() {
+            entry.primary = cover.clone();
         }
-        // Lock the primary cover for the entire TTL/session once resolved so
-        // passive feed browsing never swaps a tag's displayed cover mid-session.
-        // Only explicit refresh (`clear_session`) or TTL expiry replaces it.
-        if let Some(cur) = self.entries.get(&k)
-            && now - cur.ts < TAG_COVER_TTL_SECS
-            && !cur.url.is_empty()
-        {
-            return;
+        if !entry.examples.iter().any(|item| item.url == cover.url) {
+            entry.examples.push_front(cover.clone());
+            entry.examples.truncate(24);
         }
-        self.entries.insert(
-            k,
-            TagCoverEntry {
-                site: site.to_owned(),
-                url: url.to_owned(),
-                fallback: fallback.to_owned(),
-                score,
-                ts: now,
-            },
-        );
-        self.dirty += 1;
         if self.entries.len() > TAG_COVER_MAX_ENTRIES {
-            let mut by_ts: Vec<(String, i64)> =
-                self.entries.iter().map(|(k, v)| (k.clone(), v.ts)).collect();
-            by_ts.sort_by_key(|(_, ts)| *ts);
-            let drop_n = self.entries.len().saturating_sub(TAG_COVER_MAX_ENTRIES - 200);
-            for (old_k, _) in by_ts.into_iter().take(drop_n) {
-                self.entries.remove(&old_k);
-                self.examples.remove(&old_k);
+            let mut ages: Vec<_> = self.entries.iter()
+                .map(|(k, v)| (k, v.primary.created))
+                .collect();
+            let drop_n = ages.len() - (TAG_COVER_MAX_ENTRIES - 200);
+            ages.select_nth_unstable_by_key(drop_n, |(_, created)| *created);
+            let oldest: Vec<_> = ages.into_iter().take(drop_n)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in oldest {
+                self.entries.remove(&key);
             }
         }
-        if self.dirty >= 16 || (self.dirty > 0 && self.last_save.elapsed() >= Duration::from_secs(4))
-        {
-            self.flush();
-        }
-    }
-
-    fn flush(&mut self) {
-        if self.dirty == 0 || self.dir.as_os_str().is_empty() {
-            return;
-        }
-        let disk = TagCoverDisk {
-            schema: 1,
-            entries: self.entries.clone(),
-        };
-        if let Ok(bytes) = serde_json::to_vec(&disk) {
-            let _ = config::atomic(&self.dir.join("online_tag_covers.json"), &bytes);
-        }
-        self.dirty = 0;
-        self.last_save = Instant::now();
     }
 }
 
@@ -278,6 +182,42 @@ pub(crate) fn is_maintenance_meta_tag(cat: &str, raw: &str) -> bool {
 struct Lexicon {
     entries: Vec<(String, String, String)>,
     by: HashMap<String, usize>,
+    suggestions: OnceLock<SuggestionIndex>,
+}
+
+// Each row occurs once per byte pair, in dictionary order. The rarest
+// pair narrows the search, then full strings decide the actual matches.
+struct SuggestionIndex {
+    lowercase: Vec<Option<Box<str>>>,
+    pairs: Vec<Box<[u32]>>,
+}
+
+impl SuggestionIndex {
+    fn keys(text: &str) -> impl Iterator<Item = usize> {
+        text.as_bytes().array_windows::<2>().enumerate()
+            .filter(|(i, _)| text.is_char_boundary(*i))
+            .map(|(_, pair)| u16::from_be_bytes(*pair) as usize)
+    }
+
+    fn new(entries: &[(String, String, String)]) -> Self {
+        let mut lowercase = Vec::with_capacity(entries.len());
+        let mut pairs = vec![Vec::new(); 1 << 16];
+        for (row, (id, zh, _)) in entries.iter().enumerate() {
+            let name = zh.to_lowercase();
+            let row = row as u32;
+            for key in [id.as_str(), &name] {
+                for pair in Self::keys(key) {
+                    let rows = &mut pairs[pair];
+                    if rows.last() != Some(&row) {
+                        rows.push(row);
+                    }
+                }
+            }
+            lowercase.push((name != *zh).then(|| name.into_boxed_str()));
+        }
+        let pairs = pairs.into_iter().map(Vec::into_boxed_slice).collect();
+        Self { lowercase, pairs }
+    }
 }
 fn lexicon() -> &'static Lexicon {
     static LEX: OnceLock<Lexicon> = OnceLock::new();
@@ -319,7 +259,7 @@ fn lexicon() -> &'static Lexicon {
             by.entry(norm(&zh)).or_insert(idx);
             entries.push((k, zh, if cat.is_empty() { "其他".into() } else { cat }));
         }
-        Lexicon { entries, by }
+        Lexicon { entries, by, suggestions: OnceLock::new() }
     })
 }
 pub(crate) fn normalize_flat_category(cat: &str) -> &'static str {
@@ -614,34 +554,45 @@ impl ExcludedMatcher {
 }
 pub(crate) fn suggest_many(q: &str, limit: usize) -> Vec<Value> {
     let k = norm(q);
-    if k.is_empty() {
+    if k.is_empty() || limit == 0 {
         return vec![];
     }
-    let mut v = vec![];
-    for mode in 0..3 {
-        for (id, zh, cat) in &lexicon().entries {
-            let zh_l = zh.to_lowercase();
-            let rank = if id == &k || zh_l == k {
-                0
-            } else if id.starts_with(&k) || zh_l.starts_with(&k) {
-                1
-            } else if id.contains(&k) || zh_l.contains(&k) {
-                2
-            } else {
-                3
-            };
-            if rank == mode {
-                v.push(json!({"id":id.replace(' ',"_"),"raw":id.replace(' ',"_"),"name":zh,"category":cat}));
-            }
-            if v.len() >= limit {
-                return v;
-            }
+    let lex = lexicon();
+    let index = lex.suggestions.get_or_init(|| SuggestionIndex::new(&lex.entries));
+    let candidates = SuggestionIndex::keys(&k)
+        .map(|pair| &index.pairs[pair])
+        .min_by_key(|rows| rows.len());
+    let mut ranked = [vec![], vec![], vec![]];
+    let mut collect = |row: usize| {
+        let (id, zh, _) = &lex.entries[row];
+        let name = index.lowercase[row].as_deref().unwrap_or(zh);
+        let rank = if id == &k || name == k {
+            0
+        } else if id.starts_with(&k) || name.starts_with(&k) {
+            1
+        } else if ranked[2].len() < limit && (id.contains(&k) || name.contains(&k)) {
+            2
+        } else {
+            return;
+        };
+        if ranked[rank].len() < limit {
+            ranked[rank].push(row);
         }
+    };
+    if let Some(rows) = candidates {
+        rows.iter().for_each(|&row| collect(row as usize));
+    } else {
+        // A single ASCII character has no pair.
+        (0..lex.entries.len()).for_each(collect);
     }
-    v
+    ranked.into_iter().flatten().take(limit).map(|row| {
+        let (id, zh, cat) = &lex.entries[row];
+        let raw = id.replace(' ', "_");
+        json!({"id":raw,"raw":raw,"name":zh,"category":cat})
+    }).collect()
 }
 pub fn suggest(q: &str) -> Value {
-    json!(suggest_many(q, 12))
+    Value::Array(suggest_many(q, 12))
 }
 fn timestamp(v: &Value) -> i64 {
     v.as_str()
@@ -1041,15 +992,16 @@ impl Engine {
         if apply_filters && !animated && !thumb.is_empty() && !thumb_handle.is_null() {
             let rating_key = cover_scope(&settings);
             let ai_mode = settings.ai.as_str();
+            let cover = TagCover::new(thumb, thumb_fallback);
             let mut covers = self.tag_covers.lock().unwrap();
             for t in tags.iter().take(64) {
                 let raw_t = field(t, "raw");
                 let id_t = field(t, "id");
                 if !raw_t.is_empty() {
-                    covers.record(s, &rating_key, ai_mode, raw_t, thumb, thumb_fallback, popularity);
+                    covers.record(s, &rating_key, ai_mode, raw_t, &cover);
                 }
                 if !id_t.is_empty() && norm(id_t) != norm(raw_t) {
-                    covers.record(s, &rating_key, ai_mode, id_t, thumb, thumb_fallback, popularity);
+                    covers.record(s, &rating_key, ai_mode, id_t, &cover);
                 }
             }
         }
@@ -2400,9 +2352,9 @@ impl Engine {
             // until next restart, config change, or explicit user refresh.
             let cache_key = format!("pop:{}:{}:{}:{}", active_sites.join(","), page, rating_mode, ai_mode);
             let cached = self.cache.lock().unwrap().tags_cache.get(&cache_key).cloned();
-            let raw_rows: Vec<Value> = if let Some(val) = cached {
-                more = val["more"] == true;
-                val["rows"].as_array().cloned().unwrap_or_default()
+            let raw_rows = if let Some((rows, has_next)) = cached {
+                more = has_next;
+                rows
             } else {
                 let mut collected: Vec<Value> = Vec::new();
                 // Independent requests, stable merge order even if one site is slow or unavailable.
@@ -2438,26 +2390,27 @@ impl Engine {
                         Err(err) => errors.push(json!({"site": s, "error": format!("{err:#}")})),
                     }
                 }
+                let collected: Arc<[Value]> = collected.into();
                 if !collected.is_empty() && errors.is_empty() {
                     let mut c = self.cache.lock().unwrap();
                     if c.tags_cache.len() > 128 {
                         c.tags_cache.clear();
                     }
-                    c.tags_cache
-                        .insert(cache_key, json!({"rows": collected, "more": more}));
+                    c.tags_cache.insert(cache_key, (collected.clone(), more));
                 }
                 collected
             };
             let base_rank = if !context_tags.is_empty() && page == 1 { 1 } else { 0 };
-            for row in raw_rows {
+            for row in raw_rows.iter() {
+                let site = field(row, "site");
                 upsert(
-                    field(&row, "raw"),
-                    field(&row, "translated"),
-                    field(&row, "category"),
+                    field(row, "raw"),
+                    field(row, "translated"),
+                    field(row, "category"),
                     number(&row["count"]),
                     row["thumb"].clone(),
-                    field(&row, "site"),
-                    if field(&row, "site") == "pixiv" { base_rank } else { base_rank + 1 },
+                    site,
+                    if site == "pixiv" { base_rank } else { base_rank + 1 },
                 );
             }
             // Include bookmarked online tags in catalog so they can always be pinned first.
@@ -2756,7 +2709,7 @@ impl Engine {
             list.truncate(limit as usize);
         }
 
-        // Hydrate cached covers (7-day persistent cache + passive browsing harvest) with zero latency.
+        // Reuse verified covers from this session, avoiding repeated images when possible.
         let mut used = HashSet::new();
         for entry in &mut list {
             if matcher.matches_tag_fields(&entry.id, &entry.raw, &entry.name) {
@@ -2774,34 +2727,28 @@ impl Engine {
             } else {
                 entry.sites.iter().map(String::as_str).collect()
             };
-            if let Some((hit_site, url, fb)) = {
+            let hit = {
                 let covers = self.tag_covers.lock().unwrap();
                 let mut repeated = None;
                 candidates.into_iter().find_map(|s| {
                     for term in [&entry.raw, &entry.id] {
-                        let Some((url, fallback)) = covers.get(s, rating_mode, ai_mode, term) else {
+                        let Some(hit) = covers.get(s, rating_mode, ai_mode, term) else {
                             continue;
                         };
-                        if !used.contains(&url) {
-                            return Some((s.to_owned(), url, fallback));
+                        if !used.contains(&hit.primary.url) {
+                            return Some((s.to_owned(), hit.primary.clone()));
                         }
-                        repeated.get_or_insert((s.to_owned(), url, fallback));
-                        let key = cover_key(s, rating_mode, ai_mode, term);
-                        if let Some(example) = covers.examples.get(&key).and_then(|examples| {
-                            examples.iter().find(|e| !used.contains(&e.url)
-                                && unix_now_secs() - e.ts < TAG_COVER_TTL_SECS)
-                        }) {
-                            return Some((s.to_owned(), example.url.clone(), example.fallback.clone()));
+                        repeated.get_or_insert_with(|| (s.to_owned(), hit.primary.clone()));
+                        if let Some(example) = hit.examples.iter().find(|e| !used.contains(&e.url) && e.fresh()) {
+                            return Some((s.to_owned(), example.clone()));
                         }
                     }
                     None
                 }).or(repeated)
-            } {
-                entry.thumb = self.handle_cover(&hit_site, &url);
-                used.insert(url);
-                if !fb.is_empty() {
-                    entry.thumb_fallback = self.handle_cover(&hit_site, &fb);
-                }
+            };
+            if let Some((site, cover)) = hit {
+                (entry.thumb, entry.thumb_fallback) = self.cover_handles(&site, &cover);
+                used.insert(cover.url.clone());
             }
         }
 
@@ -2836,8 +2783,18 @@ impl Engine {
         }))
     }
 
+    fn cover_handles(&self, site: &str, cover: &TagCover) -> (Value, Value) {
+        let thumb = self.handle_cover(site, &cover.url);
+        let fallback = if cover.fallback.is_empty() {
+            Value::Null
+        } else {
+            self.handle_cover(site, &cover.fallback)
+        };
+        (thumb, fallback)
+    }
+
     pub(crate) async fn resolve_tag_covers(self: &Arc<Self>, data: &Value) -> Result<Value> {
-        let req_items = data["items"].as_array().cloned().unwrap_or_default();
+        let req_items = data["items"].as_array().map(Vec::as_slice).unwrap_or_default();
         if req_items.is_empty() {
             return Ok(json!({"covers": {}}));
         }
@@ -2926,27 +2883,15 @@ impl Engine {
             let cached = {
                 let store = self.tag_covers.lock().unwrap();
                 candidates.iter().find_map(|s| {
-                    store
-                        .get(s, rating_mode, ai_mode, &primary_term)
-                        .or_else(|| store.get(s, rating_mode, ai_mode, &id))
-                        .or_else(|| {
-                            if booru_term.is_empty() {
-                                None
-                            } else {
-                                store.get(s, rating_mode, ai_mode, &booru_term)
-                            }
-                        })
-                        .map(|(u, fb)| (s.clone(), u, fb))
+                    [&primary_term, &id, &booru_term]
+                        .into_iter()
+                        .find_map(|term| store.get(s, rating_mode, ai_mode, term))
+                        .map(|hit| (s, hit.primary.clone()))
                 })
             };
-            if let Some((hit_site, url, fb)) = cached {
-                let thumb = self.handle_cover(&hit_site, &url);
+            if let Some((hit_site, cover)) = cached {
+                let (thumb, fallback) = self.cover_handles(hit_site, &cover);
                 if !thumb.is_null() {
-                    let fallback = if fb.is_empty() {
-                        Value::Null
-                    } else {
-                        self.handle_cover(&hit_site, &fb)
-                    };
                     covers_out.insert(req_key, json!({"thumb": thumb, "fallback": fallback}));
                     continue;
                 }
@@ -2997,46 +2942,29 @@ impl Engine {
                         // Re-check cover store in case a sibling task just passively harvested this tag.
                         let fresh_hit = {
                             let store = eng.tag_covers.lock().unwrap();
-                            store
-                                .get(target_site, &r_mode, &a_mode, query_term)
-                                .or_else(|| store.get(target_site, &r_mode, &a_mode, &raw_term))
-                                .or_else(|| store.get(target_site, &r_mode, &a_mode, &id_term))
+                            [query_term, &raw_term, &id_term]
+                                .into_iter()
+                                .find_map(|term| store.get(target_site, &r_mode, &a_mode, term))
+                                .map(|entry| entry.primary.clone())
                         };
-                        if let Some((u, fb)) = fresh_hit {
-                            let thumb_h = eng.handle_cover(target_site, &u);
-                            if !thumb_h.is_null() {
-                                let fb_h = if fb.is_empty() {
-                                    Value::Null
-                                } else {
-                                    eng.handle_cover(target_site, &fb)
-                                };
-                                return (req_key, Some((thumb_h, fb_h)), false);
+                        if let Some(hit) = fresh_hit {
+                            let handles = eng.cover_handles(target_site, &hit);
+                            if !handles.0.is_null() {
+                                return (req_key, Some(handles), false);
                             }
                         }
-                        match eng
-                            .fetch_single_tag_cover(target_site, query_term, rating_set)
-                            .await
-                        {
-                            Ok(Some((thumb_h, fb_h, pop))) => {
-                                let thumb_str = thumb_h.as_str().unwrap_or("");
-                                let fb_str = fb_h.as_str().unwrap_or("");
-                                if let Some(u) = eng.resolve_handle_url(thumb_str) {
-                                    let fb_u = eng.resolve_handle_url(fb_str).unwrap_or_default();
-                                    let thumb_cover = eng.handle_cover(target_site, &u);
-                                    let fb_cover = if fb_u.is_empty() {
-                                        Value::Null
-                                    } else {
-                                        eng.handle_cover(target_site, &fb_u)
-                                    };
+                        match eng.fetch_single_tag_cover(target_site, query_term, rating_set).await {
+                            Ok(Some((thumb_h, fb_h))) => {
+                                if let Some(url) = eng.resolve_handle_url(thumb_h.as_str().unwrap_or("")) {
+                                    let fallback = eng.resolve_handle_url(fb_h.as_str().unwrap_or(""))
+                                        .unwrap_or_default();
+                                    let cover = TagCover::new(&url, &fallback);
+                                    let handles = eng.cover_handles(target_site, &cover);
                                     let mut store = eng.tag_covers.lock().unwrap();
-                                    store.record(target_site, &r_mode, &a_mode, query_term, &u, &fb_u, pop);
-                                    if norm(&raw_term) != norm(query_term) {
-                                        store.record(target_site, &r_mode, &a_mode, &raw_term, &u, &fb_u, pop);
+                                    for term in [query_term, &raw_term, &id_term] {
+                                        store.record(target_site, &r_mode, &a_mode, term, &cover);
                                     }
-                                    if !id_term.is_empty() && norm(&id_term) != norm(query_term) {
-                                        store.record(target_site, &r_mode, &a_mode, &id_term, &u, &fb_u, pop);
-                                    }
-                                    return (req_key, Some((thumb_cover, fb_cover)), false);
+                                    return (req_key, Some(handles), false);
                                 }
                                 return (req_key, Some((thumb_h, fb_h)), false);
                             }
@@ -3065,7 +2993,6 @@ impl Engine {
                     }
                 }
             }
-            self.tag_covers.lock().unwrap().flush();
         }
 
         Ok(json!({
@@ -3093,7 +3020,6 @@ impl Engine {
             // convert() enforces rating, AI and excluded-tag filters and harvests up to 64 tags/post.
             let _ = self.convert("safebooru", post);
         }
-        self.tag_covers.lock().unwrap().flush();
     }
 
     async fn fetch_single_tag_cover(
@@ -3101,7 +3027,7 @@ impl Engine {
         site: &str,
         raw_tag: &str,
         rating_set: config::RatingSet,
-    ) -> Result<Option<(Value, Value, i64)>> {
+    ) -> Result<Option<(Value, Value)>> {
         let booru_tag = raw_tag.trim().replace(' ', "_");
         let raw_posts: Vec<Value> = match site {
             "danbooru" => {
@@ -3168,25 +3094,15 @@ impl Engine {
             _ => return Ok(None),
         };
 
-        let mut best_static: Option<(Value, Value, i64)> = None;
-        let mut best_any: Option<(Value, Value, i64)> = None;
-        for post in &raw_posts {
-            let Some(work) = self.convert(site, post) else {
-                continue;
-            };
-            if work["thumb"].is_null() {
-                continue;
-            }
-            let pop = number(&work["popularity"]);
-            let cand = (work["thumb"].clone(), work["thumbFallback"].clone(), pop);
-            if work["animated"] != true && best_static.as_ref().is_none_or(|b| pop > b.2) {
-                best_static = Some(cand.clone());
-            }
-            if best_any.as_ref().is_none_or(|b| pop > b.2) {
-                best_any = Some(cand);
+        // Prefer static posts, then higher popularity, with the first post winning ties.
+        let mut best: Option<Value> = None;
+        let rank = |work: &Value| (work["animated"] != true, number(&work["popularity"]));
+        for work in raw_posts.iter().filter_map(|post| self.convert(site, post)) {
+            if !work["thumb"].is_null() && best.as_ref().is_none_or(|old| rank(&work) > rank(old)) {
+                best = Some(work);
             }
         }
-        Ok(best_static.or(best_any))
+        Ok(best.map(|mut work| (work["thumb"].take(), work["thumbFallback"].take())))
     }
 }
 
@@ -3541,18 +3457,19 @@ mod tests {
             }).collect();
             engine.cache.lock().unwrap().tags_cache.insert(
                 format!("pop:pixiv,danbooru,yandere,safebooru:{page}:{scope}:"),
-                json!({"rows": rows, "more":true}),
+                (rows.into(), true),
             );
         };
         cache(1);
         cache(TAG_CATALOG_PAGES);
         {
             let mut covers = engine.tag_covers.lock().unwrap();
+            let cover = TagCover::new("https://cdn.donmai.us/a.jpg", "https://cdn.donmai.us/s.jpg");
             for tag in ["demo_0", "demo_1"] {
-                covers.record("danbooru", &scope, "", tag, "https://cdn.donmai.us/a.jpg", "https://cdn.donmai.us/s.jpg", 80);
+                covers.record("danbooru", &scope, "", tag, &cover);
             }
-            covers.record("danbooru", &scope, "", "demo_1", "https://cdn.donmai.us/b.jpg", "", 10);
-            covers.record("yandere", &scope, "", "demo_0", "https://yande.re/y.jpg", "", 10);
+            covers.record("danbooru", &scope, "", "demo_1", &TagCover::new("https://cdn.donmai.us/b.jpg", ""));
+            covers.record("yandere", &scope, "", "demo_0", &TagCover::new("https://yande.re/y.jpg", ""));
         }
         let page = engine.tags_catalog(&json!({})).await?;
         assert_eq!(page["items"].as_array().unwrap().len(), 150);
@@ -3611,6 +3528,31 @@ mod tests {
         assert_eq!(rows[2]["category"], "画师");
         assert_eq!(rows[3]["category"], "作品");
         assert_eq!(rows[4]["category"], "角色");
+    }
+
+    #[test]
+    fn suggestions_match_full_dictionary_in_stable_rank_order() {
+        assert!(suggest_many("  ", 12).is_empty());
+        assert!(suggest_many("sky", 0).is_empty());
+        for q in ["g", " 星 ", "LONG_HAIR", "女の子", "aa", "imtage-no-such-tag"] {
+            let key = norm(q);
+            let mut hits = Vec::new();
+            for (id, zh, category) in &lexicon().entries {
+                let name = zh.to_lowercase();
+                let rank = [id, &name].into_iter().filter(|s| s.contains(&key))
+                    .map(|s| (s != &key, !s.starts_with(&key))).min();
+                if let Some(rank) = rank {
+                    hits.push((rank, id, zh, category));
+                }
+            }
+            hits.sort_by_key(|hit| hit.0);
+            let expected: Vec<_> = hits.into_iter().take(60).map(|(_, id, zh, category)| {
+                let raw = id.replace(' ', "_");
+                json!({"id":raw,"raw":raw,"name":zh,"category":category})
+            }).collect();
+            assert_eq!(suggest_many(q, 60), expected, "{q}");
+            assert_eq!(suggest_many(q, 12), expected[..expected.len().min(12)], "{q}");
+        }
     }
 
     #[test]
@@ -3902,29 +3844,17 @@ mod tests {
         assert!(!is_maintenance_meta_tag("", "ribbon"));
         assert!(!is_maintenance_meta_tag("角色", "hatsune_miku"));
 
-        let dir = std::env::temp_dir().join(format!(
-            "imtage-tag-covers-{:x}",
-            rand::random::<u128>()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let mut store = TagCoverStore::load(&dir);
-        store.record("danbooru", "adult", "", "ribbon", "https://cdn.donmai.us/a.jpg", "", 500);
-        store.record("danbooru", "strict", "", "ribbon", "https://cdn.donmai.us/s.jpg", "", 100);
-        // Lower score must not downgrade an existing cover in the same bucket.
-        store.record("danbooru", "adult", "", "ribbon", "https://cdn.donmai.us/worse.jpg", "", 50);
-        store.flush();
-
-        let reloaded = TagCoverStore::load(&dir);
-        assert_eq!(
-            reloaded.get("danbooru", "adult", "", "ribbon").map(|x| x.0),
-            Some("https://cdn.donmai.us/a.jpg".into())
-        );
-        assert_eq!(
-            reloaded.get("danbooru", "strict", "", "ribbon").map(|x| x.0),
-            Some("https://cdn.donmai.us/s.jpg".into())
-        );
-        assert!(reloaded.get("danbooru", "general", "", "ribbon").is_none());
-        let _ = fs::remove_dir_all(&dir);
+        let mut store = TagCoverStore::default();
+        let cover = TagCover::new("https://cdn.donmai.us/a.jpg", "");
+        let other = TagCover::new("https://cdn.donmai.us/s.jpg", "");
+        store.record("danbooru", "adult", "", "ribbon", &cover);
+        store.record("danbooru", "strict", "", "ribbon", &other);
+        store.record("danbooru", "adult", "", "ribbon", &other);
+        let ribbon = |rating| store.get("danbooru", rating, "", "ribbon");
+        assert_eq!(ribbon("adult").unwrap().primary.url, cover.url);
+        assert_eq!(ribbon("strict").unwrap().primary.url, other.url);
+        assert!(ribbon("general").is_none());
+        assert_eq!(ribbon("adult").unwrap().examples.len(), 2);
     }
 
     #[test]
@@ -4057,10 +3987,20 @@ mod tests {
         let h = engine.handle_cover("danbooru", "https://cdn.donmai.us/cover.jpg");
         let key = h.as_str().unwrap().to_owned();
         fs::write(dir.join("session-tag-covers").join(format!("{key}.bin")), b"fake")?;
-        engine.cache.lock().unwrap().tags_cache.insert("k".into(), json!({"rows": []}));
+        engine.cache.lock().unwrap().tags_cache.insert("k".into(), (Arc::from([]), false));
+        let cover = TagCover::new("https://cdn.donmai.us/cover.jpg", "");
+        {
+            let mut store = engine.tag_covers.lock().unwrap();
+            for index in 0..32 {
+                store.record("danbooru", "general", "", &format!("tag_{index}"), &cover);
+            }
+            assert_eq!(store.count_for_scope("danbooru", "general", ""), 32);
+        }
 
         engine.clear_session_tag_cache();
         assert!(engine.cache.lock().unwrap().tags_cache.is_empty());
+        assert!(engine.tag_covers.lock().unwrap().entries.is_empty());
+        assert!(!dir.join("online_tag_covers.json").exists());
         assert!(!dir.join("session-tag-covers").join(format!("{key}.bin")).exists());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
