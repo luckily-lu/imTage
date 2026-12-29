@@ -2308,8 +2308,10 @@ impl Engine {
             if count > entry.count {
                 entry.count = count;
                 entry.raw = raw_t.to_owned();
-                entry.sites.retain(|s| s != src);
-                entry.sites.insert(0, src.to_owned());
+                if !src.is_empty() {
+                    entry.sites.retain(|s| s != src);
+                    entry.sites.insert(0, src.to_owned());
+                }
             }
             if rank < entry.rank {
                 entry.rank = rank;
@@ -2748,9 +2750,21 @@ impl Engine {
             };
             if let Some((site, cover)) = hit {
                 (entry.thumb, entry.thumb_fallback) = self.cover_handles(&site, &cover);
+                if entry.sites.is_empty() && !site.is_empty() {
+                    entry.sites.push(site);
+                }
                 used.insert(cover.url.clone());
             }
         }
+
+        let usable_booru_order: Vec<&str> = ["danbooru", "yandere", "safebooru", "pixiv"]
+            .into_iter()
+            .filter(|s| active_sites.contains(s) && !(*s == "pixiv" && !pixiv_logged_in))
+            .collect();
+        let usable_cjk_order: Vec<&str> = ["pixiv", "danbooru", "yandere", "safebooru"]
+            .into_iter()
+            .filter(|s| active_sites.contains(s) && !(*s == "pixiv" && !pixiv_logged_in))
+            .collect();
 
         let items: Vec<Value> = list
             .into_iter()
@@ -2758,7 +2772,23 @@ impl Engine {
                 let excluded = matcher.matches_tag_fields(&e.id, &e.raw, &e.name);
                 let bookmarked =
                     bookmarked_keys.contains(&norm(&e.id)) || bookmarked_keys.contains(&norm(&e.raw));
-                let primary_site = e.sites.first().cloned().unwrap_or_default();
+                let primary_site = if let Some(first) = e.sites.first().filter(|s| !s.is_empty()) {
+                    first.clone()
+                } else if !req_site.is_empty() {
+                    req_site.to_owned()
+                } else {
+                    let order = if e.raw.is_ascii() && e.id.is_ascii() {
+                        &usable_booru_order
+                    } else {
+                        &usable_cjk_order
+                    };
+                    order
+                        .first()
+                        .or_else(|| active_sites.first())
+                        .copied()
+                        .unwrap_or("danbooru")
+                        .to_owned()
+                };
                 json!({
                     "id": e.id,
                     "raw": e.raw,
@@ -2892,7 +2922,10 @@ impl Engine {
             if let Some((hit_site, cover)) = cached {
                 let (thumb, fallback) = self.cover_handles(hit_site, &cover);
                 if !thumb.is_null() {
-                    covers_out.insert(req_key, json!({"thumb": thumb, "fallback": fallback}));
+                    covers_out.insert(
+                        req_key,
+                        json!({"thumb": thumb, "fallback": fallback, "site": hit_site}),
+                    );
                     continue;
                 }
             }
@@ -2950,7 +2983,7 @@ impl Engine {
                         if let Some(hit) = fresh_hit {
                             let handles = eng.cover_handles(target_site, &hit);
                             if !handles.0.is_null() {
-                                return (req_key, Some(handles), false);
+                                return (req_key, Some((target_site.clone(), handles)), false);
                             }
                         }
                         match eng.fetch_single_tag_cover(target_site, query_term, rating_set).await {
@@ -2964,9 +2997,9 @@ impl Engine {
                                     for term in [query_term, &raw_term, &id_term] {
                                         store.record(target_site, &r_mode, &a_mode, term, &cover);
                                     }
-                                    return (req_key, Some(handles), false);
+                                    return (req_key, Some((target_site.clone(), handles)), false);
                                 }
-                                return (req_key, Some((thumb_h, fb_h)), false);
+                                return (req_key, Some((target_site.clone(), (thumb_h, fb_h))), false);
                             }
                             Ok(None) => {
                                 eng.tag_covers.lock().unwrap().mark_miss(
@@ -2986,8 +3019,11 @@ impl Engine {
             }
             while let Some(res) = join_set.join_next().await {
                 if let Ok((req_key, outcome, had_err)) = res {
-                    if let Some((thumb_h, fb_h)) = outcome {
-                        covers_out.insert(req_key, json!({"thumb": thumb_h, "fallback": fb_h}));
+                    if let Some((cover_site, (thumb_h, fb_h))) = outcome {
+                        covers_out.insert(
+                            req_key,
+                            json!({"thumb": thumb_h, "fallback": fb_h, "site": cover_site}),
+                        );
                     } else if !had_err {
                         misses_out.push(Value::String(req_key));
                     }

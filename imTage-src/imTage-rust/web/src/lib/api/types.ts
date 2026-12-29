@@ -235,6 +235,7 @@ export interface OnlineTagItem {
 export interface TagCover {
   thumb: string
   fallback?: string | null
+  site?: string
 }
 
 export interface DownloadTask {
@@ -267,6 +268,7 @@ export interface AdminSource {
   taggedCount: number
   pendingTagCount: number
   failedTagCount: number
+  ignoredTagCount?: number
   trashCount: number
   missingReclaimableCount?: number
 }
@@ -333,32 +335,44 @@ export interface TaggingStatus {
   clDetails?: {
     model?: boolean
     consent?: boolean
+    runtime?: boolean
+    worker?: boolean
     backend?: string
   }
+  scope?: string
   scopeLabel?: string
   lastError?: string
-  current?: { folder?: string; name: string } | null
+  current?: { id?: string; folder?: string; name: string; sourceId?: string } | null
   totals: {
     total: number
     tagged: number
     pending: number
     autoPending?: number
+    scopePending?: number
     failed: number
+    ignored?: number
   }
   session: {
+    done?: number
+    failed?: number
+    startedAt?: number | null
+    elapsedSeconds?: number
     ratePerSec?: number
     etaSeconds?: number | null
   }
   sources: Array<{
     id: string
     label: string
+    path?: string
     autoTag: boolean
     total: number
     tagged: number
     pending: number
     failed: number
+    ignored?: number
   }>
-  recentErrors: Array<{ name?: string; path?: string; message?: string; error?: string }>
+  recentErrors: Array<{ id?: string; name?: string; path?: string; message?: string; error?: string; at?: number }>
+  ignoredItems?: Array<{ id?: string; name?: string; path?: string; message?: string; error?: string }>
 }
 
 export interface UpdateCheckResult {

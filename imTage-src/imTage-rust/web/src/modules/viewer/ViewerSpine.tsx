@@ -204,23 +204,27 @@ export function ViewerSpine({
         className="w-[164px] p-1.5"
       >
         <div className="mb-1 flex items-center justify-between gap-1 border-b border-white/[0.1] px-1.5 pb-1.5">
-          <button
-            type="button"
-            aria-label="缩小"
-            onClick={onZoomOut}
-            className="flex size-6 items-center justify-center rounded-md text-white/75 hover:bg-white/[0.12] hover:text-white"
-          >
-            <Minus className="size-3.5" />
-          </button>
+          <TooltipGlass tone="dark" side="top" content="缩小" shortcut="-">
+            <button
+              type="button"
+              aria-label="缩小"
+              onClick={onZoomOut}
+              className="flex size-6 items-center justify-center rounded-md text-white/75 hover:bg-white/[0.12] hover:text-white"
+            >
+              <Minus className="size-3.5" />
+            </button>
+          </TooltipGlass>
           <span className="text-[11px] font-medium tabular-nums text-white/85">{zoomPct}%</span>
-          <button
-            type="button"
-            aria-label="放大"
-            onClick={onZoomIn}
-            className="flex size-6 items-center justify-center rounded-md text-white/75 hover:bg-white/[0.12] hover:text-white"
-          >
-            <Plus className="size-3.5" />
-          </button>
+          <TooltipGlass tone="dark" side="top" content="放大" shortcut="+">
+            <button
+              type="button"
+              aria-label="放大"
+              onClick={onZoomIn}
+              className="flex size-6 items-center justify-center rounded-md text-white/75 hover:bg-white/[0.12] hover:text-white"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          </TooltipGlass>
         </div>
         <div className="flex flex-col gap-0.5">
           {ZOOM_PRESETS.map(([preset, label]) => (
@@ -259,15 +263,16 @@ export function ViewerSpine({
       {playing ? (
         <>
           {/* Legacy Slideshow Play Mode Spine */}
-          <span
-            title={playPaused ? '已暂停' : '播放中'}
-            className={cn(
-              'my-1 size-[7px] rounded-full transition-colors',
-              playPaused
-                ? 'bg-white/35'
-                : 'bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.7)]'
-            )}
-          />
+          <TooltipGlass tone="dark" side="right" content={visible ? (playPaused ? '幻灯片已暂停' : '幻灯片播放中') : ''}>
+            <span
+              className={cn(
+                'my-1 size-[7px] rounded-full transition-colors',
+                playPaused
+                  ? 'bg-white/35'
+                  : 'bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.7)]'
+              )}
+            />
+          </TooltipGlass>
           <SpineButton
             label={playPaused ? '继续' : '暂停'}
             shortcut="Space"

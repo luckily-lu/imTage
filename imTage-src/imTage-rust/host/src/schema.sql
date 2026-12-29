@@ -52,6 +52,7 @@ create index if not exists by_active_folder_import on photos(folder,imported des
 create index if not exists by_active_folder_cover on photos(folder,imported desc,id desc) where archived=0 and recycled=0 and missing=0 and thumb_version>0;
 create index if not exists by_cl_queue on photos(id) where archived=0 and missing=0 and recycled=0 and cl_done=0;
 create index if not exists by_cl_failed on photos(id desc) where archived=0 and missing=0 and recycled=0 and cl_done=-1;
+create index if not exists by_cl_ignored on photos(id desc) where archived=0 and missing=0 and recycled=0 and cl_done=-2;
 create index if not exists by_pack_off on photos(pack,off,len) where pack is not null;
 create index if not exists by_missing_folder on photos(folder) where archived=0 and missing=1;
 create index if not exists by_missing_cached on photos(folder,len) where archived=0 and missing=1 and (pack is not null or thumb_version<>0 or off is not null or len is not null);
@@ -99,6 +100,7 @@ create table if not exists assignments(
  primary key(photo,tid)
 ) without rowid;
 create index if not exists assignments_active_fit on assignments(tid,weight_q desc,photo desc) where weight_q is not null;
+create index if not exists assignments_manual_only on assignments(photo,tid) where weight_q = 10001;
 
 create table if not exists folder_stats(
  folder integer primary key references folders(id) on delete cascade,
@@ -111,6 +113,7 @@ create table if not exists folder_stats(
  tagged_count integer not null default 0,
  pending_count integer not null default 0,
  failed_count integer not null default 0,
+ ignored_count integer not null default 0,
  cover_photo integer,
  cover_imported integer not null default 0,
  cover_thumb integer not null default 0

@@ -54,8 +54,8 @@ const NAV_GROUPS: Array<{
   {
     section: '本地图库',
     items: [
-      { id: 'library', title: '文件夹与导入', sub: '管理本地图库文件夹与扫描任务', icon: Folder },
-      { id: 'tagging', title: 'AI 标签标注', sub: '管理 CL Tagger v2 后台推理与进度', icon: Tags },
+      { id: 'library', title: '文件夹与导入', sub: '管理本地图库目录、扫描进度与归档缓存', icon: Folder },
+      { id: 'tagging', title: '标签标注', sub: '管理本地标签标注进度、异常排查与目录策略', icon: Tags },
       { id: 'storage', title: '存储与共享', sub: '缓存清理、托盘驻留与局域网配对', icon: HardDrive },
     ],
   },
@@ -64,7 +64,7 @@ const NAV_GROUPS: Array<{
     items: [
       { id: 'online', title: '图源与筛选', sub: '选择图源站点、分级与全局排除标签', icon: Globe },
       { id: 'network', title: '账号与网络', sub: 'Pixiv 登录、代理与免 SNI 路由', icon: KeyRound },
-      { id: 'downloads', title: '下载管理', sub: '查看进度，处理暂停或失败的下载', icon: Download },
+      { id: 'downloads', title: '下载管理', sub: '管理在线原图保存目录与下载队列', icon: Download },
     ],
   },
   {
@@ -178,8 +178,8 @@ export function SettingsModal({
     <ModalGlassRoot open={settings.open} onOpenChange={(open) => !open && closeSettings()}>
       <ModalGlassContent className="flex h-[min(680px,calc(100vh-48px))] w-[min(920px,calc(100vw-40px))] overflow-hidden p-0">
         {/* Left Sidebar Navigation */}
-        <aside className="im-scroll flex w-[212px] shrink-0 flex-col border-r border-slate-900/[0.08] bg-white/26 p-3.5 overflow-y-auto">
-          <ModalGlassTitle className="px-2 pb-3 text-base font-semibold tracking-tight text-slate-900">
+        <aside className="im-scroll flex w-[212px] shrink-0 flex-col border-r border-slate-900/[0.08] bg-white/36 p-3.5 overflow-y-auto">
+          <ModalGlassTitle className="px-2 pb-3 text-base font-semibold tracking-tight text-slate-950">
             设置
           </ModalGlassTitle>
 
@@ -187,7 +187,7 @@ export function SettingsModal({
             <div className="space-y-4">
               {NAV_GROUPS.map((group) => (
                 <div key={group.section} className="space-y-0.5">
-                  <div className="px-2.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-700/80 uppercase [text-shadow:0_1px_4px_rgba(255,255,255,0.5)]">
+                  <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-wider text-slate-600 uppercase">
                     {group.section}
                   </div>
                   {group.items.map((item) => {
@@ -237,7 +237,7 @@ export function SettingsModal({
         {/* Right Pane: Header + Scrollable Content */}
         <div className="relative flex min-w-0 flex-1 flex-col">
           <header
-            className="shrink-0 border-b border-slate-900/[0.08] px-6 py-4 pr-14"
+            className="shrink-0 border-b border-slate-900/[0.08] bg-white/16 px-6 py-4 pr-14"
             {...dragHandlers}
           >
             <m.div
@@ -250,10 +250,10 @@ export function SettingsModal({
                   : { duration: 0.16, ease: [0.22, 1, 0.36, 1] }
               }
             >
-              <h3 className="text-base font-semibold text-slate-950 [text-shadow:0_1px_6px_rgba(255,255,255,0.55)]">
+              <h3 className="text-base font-semibold text-slate-950">
                 {currentMeta.title}
               </h3>
-              <p className="mt-0.5 text-xs text-slate-700/90 [text-shadow:0_1px_4px_rgba(255,255,255,0.45)]">
+              <p className="mt-0.5 text-xs text-slate-600">
                 {currentMeta.sub}
               </p>
             </m.div>
@@ -301,7 +301,13 @@ export function SettingsModal({
                 />
               )}
               {activeTab === 'downloads' && (
-                <DownloadsTab tasks={downloads} onReload={reloadAll} onSay={say} />
+                <DownloadsTab
+                  tasks={downloads}
+                  onlineCfg={onlineCfg}
+                  onOnlineCfgChange={onOnlineCfgChange}
+                  onReload={reloadAll}
+                  onSay={say}
+                />
               )}
               {activeTab === 'about' && <AboutTab onSay={say} />}
             </m.div>

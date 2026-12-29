@@ -588,6 +588,18 @@ async fn route(service: Arc<Service>, local: bool, request: Request<Incoming>) -
                 let source_id = data["sourceId"].as_str().and_then(|s| s.parse::<i64>().ok());
                 host.tagger.retry_failed(host.clone(), source_id)?
             }
+            ("POST", "/v1/admin/tagging/ignore-failed") => {
+                let photo_id = data["photoId"].as_str().and_then(|s| s.parse::<i64>().ok());
+                let source_id = data["sourceId"].as_str().and_then(|s| s.parse::<i64>().ok());
+                host.tagger.ignore_failed(host, photo_id, source_id)?
+            }
+            ("POST", "/v1/admin/tagging/restore-ignored") => {
+                let photo_id = data["photoId"].as_str().and_then(|s| s.parse::<i64>().ok());
+                let source_id = data["sourceId"].as_str().and_then(|s| s.parse::<i64>().ok());
+                let retry = data["retry"].as_bool().unwrap_or(false);
+                host.tagger
+                    .restore_ignored(host.clone(), photo_id, source_id, retry)?
+            }
             ("POST", "/v1/admin/tagging/retag") => {
                 ensure!(data["confirmed"] == true, "LOCAL_CONFIRMATION_REQUIRED");
                 let source_id = data["sourceId"].as_str().and_then(|s| s.parse::<i64>().ok());

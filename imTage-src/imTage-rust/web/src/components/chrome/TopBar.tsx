@@ -3,45 +3,42 @@ import { AnimatePresence, m } from 'motion/react'
 import {
   ArrowLeft,
   ArrowUpDown,
+  Ban,
+  Bookmark,
   ChevronDown,
   ChevronUp,
-  Copy,
   Minus,
   MoreHorizontal,
   Search,
-  Sparkles,
-  Square,
   X,
 } from 'lucide-react'
 import {
   DropdownMenuGlass,
   DropdownMenuGlassContent,
+  DropdownMenuGlassItem,
   DropdownMenuGlassTrigger,
   TooltipGlass,
 } from '@/components/glass'
 import { ImtageMark } from './ImtageMark'
 import { LinearBlur } from './LinearBlur'
+import {
+  WinCloseIcon,
+  WinMaxIcon,
+  WinMinIcon,
+  WinRestoreIcon,
+} from './WindowControlIcons'
+import { resolveLocalTagMeta } from '@/lib/api/local'
 import type { TagChip } from '@/lib/api/types'
 import { desktopWindow } from '@/lib/ipc'
 import { useWindowControlsCapsuleDrag, useWindowDragHandlers } from '@/lib/hooks/useWindowDrag'
 import { useWindowState } from '@/lib/hooks/useWindowState'
 import { Spring } from '@/lib/spring'
-import { cn, fmtTagNum } from '@/lib/utils'
+import { cn } from '@/lib/utils'
 import { useAppStore } from '@/store/appStore'
 
 export interface TopBarSortOption {
   value: string
   label: string
-}
-
-export interface TopBarTagSuggestion {
-  id: string
-  name: string
-  raw?: string
-  site?: string
-  count?: number
-  isInc?: boolean
-  isExc?: boolean
 }
 
 export interface TopBarProps {
@@ -56,6 +53,10 @@ export interface TopBarProps {
   activeExcludeTags?: TagChip[]
   onRemoveActiveTag?: (id: string) => void
   onFlipActiveTag?: (tag: TagChip, currentlyExcluded: boolean) => void
+  onBookmarkActiveTag?: (tag: TagChip, resolvedMeta?: { id: string; version: number; bookmarked: boolean } | null) => Promise<void> | void
+  isActiveTagBookmarked?: (tag: TagChip) => boolean
+  onGlobalExcludeActiveTag?: (tag: TagChip) => void
+  isActiveTagGloballyExcluded?: (tag: TagChip) => boolean
   onClearActiveTags?: () => void
   sortOptions?: TopBarSortOption[]
   currentSort?: string
@@ -69,9 +70,7 @@ export interface TopBarProps {
   tagSearchTargetWidth?: number
   tagSearchQuery?: string
   onTagSearchQueryChange?: (q: string) => void
-  tagSuggestions?: TopBarTagSuggestion[]
-  onPickTagSuggestion?: (sug: TopBarTagSuggestion, filterMode: 'include' | 'exclude') => void
-  onCommitTagSearch?: (picked?: TopBarTagSuggestion) => void
+  onCommitTagSearch?: () => void
   onBackspaceEmptyTagSearch?: () => void
   focusSearchNonce?: number
   moreMenuContent: React.ReactNode
@@ -116,6 +115,10 @@ export function TopBar({
   activeExcludeTags = [],
   onRemoveActiveTag,
   onFlipActiveTag,
+  onBookmarkActiveTag,
+  isActiveTagBookmarked,
+  onGlobalExcludeActiveTag,
+  isActiveTagGloballyExcluded,
   onClearActiveTags,
   sortOptions,
   currentSort,
@@ -128,8 +131,6 @@ export function TopBar({
   tagSearchTargetWidth,
   tagSearchQuery = '',
   onTagSearchQueryChange,
-  tagSuggestions = [],
-  onPickTagSuggestion,
   onCommitTagSearch,
   onBackspaceEmptyTagSearch,
   focusSearchNonce = 0,
@@ -147,6 +148,8 @@ export function TopBar({
   const winControlsDrag = useWindowControlsCapsuleDrag()
   const { maximized, fullscreen } = useWindowState()
   const reduceMotion = useAppStore((s) => s.prefs.reduceMotion)
+  const settingsOpen = useAppStore((s) => s.settings.open)
+  const tipsDisabled = settingsOpen || hidden
   const [handleHovered, setHandleHovered] = React.useState(false)
   const [handlePressed, setHandlePressed] = React.useState(false)
   const [beamPhase, setBeamPhase] = React.useState<'idle' | 'active' | 'finishing'>(
@@ -154,9 +157,19 @@ export function TopBar({
   )
   const [draft, setDraft] = React.useState(searchQuery)
   const [composing, setComposing] = React.useState(false)
-  const [inputFocused, setInputFocused] = React.useState(false)
-  const [activeSugIdx, setActiveSugIdx] = React.useState(-1)
   const [filterPopoverOpen, setFilterPopoverOpen] = React.useState(false)
+  const [chipMenu, setChipMenu] = React.useState<{
+    tag: TagChip
+    excluded: boolean
+    x: number
+    y: number
+  } | null>(null)
+  const [chipMenuMeta, setChipMenuMeta] = React.useState<{
+    tagId: string
+    id: string
+    version: number
+    bookmarked: boolean
+  } | null>(null)
   const [viewportWidth, setViewportWidth] = React.useState(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280
   )
@@ -215,6 +228,52 @@ export function TopBar({
   }, [showActiveFilters, overflowActiveCount, hidden])
 
   React.useEffect(() => {
+    if (hidden || settingsOpen || selectMode) {
+      setChipMenu(null)
+    }
+  }, [hidden, settingsOpen, selectMode, mode])
+
+  // Resolve fresh local tag bookmark/version metadata whenever the TopBar filter chip menu opens
+  React.useEffect(() => {
+    if (!chipMenu || mode !== 'local') {
+      setChipMenuMeta(null)
+      return
+    }
+    const ac = new AbortController()
+    const tagId = chipMenu.tag.id
+    resolveLocalTagMeta(tagId, ac.signal)
+      .then((meta) => {
+        if (!ac.signal.aborted && meta) {
+          setChipMenuMeta({ tagId, ...meta })
+        }
+      })
+      .catch(() => {})
+    return () => ac.abort()
+  }, [chipMenu, mode])
+
+  const openChipMenu = React.useCallback(
+    (e: React.MouseEvent, tag: TagChip, excluded: boolean) => {
+      e.preventDefault()
+      e.stopPropagation()
+      setChipMenu({ tag, excluded, x: e.clientX, y: e.clientY })
+    },
+    []
+  )
+
+  const chipMenuBookmarked = React.useMemo(() => {
+    if (!chipMenu) return false
+    if (mode === 'local') {
+      return chipMenuMeta?.tagId === chipMenu.tag.id ? chipMenuMeta.bookmarked : false
+    }
+    return isActiveTagBookmarked ? isActiveTagBookmarked(chipMenu.tag) : false
+  }, [chipMenu, mode, chipMenuMeta, isActiveTagBookmarked])
+
+  const chipMenuGloballyExcluded = React.useMemo(() => {
+    if (!chipMenu || !isActiveTagGloballyExcluded) return false
+    return isActiveTagGloballyExcluded(chipMenu.tag)
+  }, [chipMenu, isActiveTagGloballyExcluded])
+
+  React.useEffect(() => {
     if (!filterPopoverOpen) return
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null
@@ -252,10 +311,6 @@ export function TopBar({
     setDraft(searchQuery)
   }, [searchQuery])
 
-  React.useEffect(() => {
-    setActiveSugIdx(-1)
-  }, [tagSearchQuery, tagSearchMode, mode])
-
   const hasActiveFileSearch = Boolean(searchQuery.trim())
   const searchExpanded = (tagSearchMode || searchOpen) && !selectMode
 
@@ -263,7 +318,6 @@ export function TopBar({
   React.useEffect(() => {
     if (!searchExpanded) {
       if (searchWrapRef.current) searchWrapRef.current.scrollLeft = 0
-      setInputFocused(false)
       return
     }
     if (!searchOpen || tagSearchMode || selectMode || hidden) return
@@ -297,18 +351,6 @@ export function TopBar({
     window.addEventListener('pointerdown', onPointerDown, true)
     return () => window.removeEventListener('pointerdown', onPointerDown, true)
   }, [searchOpen, tagSearchMode, draft, searchQuery, onSearchOpenChange])
-
-  // Dismiss tag autocomplete popover on outside click
-  React.useEffect(() => {
-    if (!tagSearchMode || !inputFocused) return
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null
-      if (searchClusterRef.current?.contains(target)) return
-      setInputFocused(false)
-    }
-    window.addEventListener('pointerdown', onPointerDown, true)
-    return () => window.removeEventListener('pointerdown', onPointerDown, true)
-  }, [tagSearchMode, inputFocused])
 
   React.useEffect(() => () => window.clearTimeout(debounceTimerRef.current), [])
 
@@ -355,17 +397,6 @@ export function TopBar({
       }, 170)
     }
   }
-
-  const rawTagDraft = tagSearchQuery.trim()
-  const isNegTagDraft = rawTagDraft.startsWith('-') && rawTagDraft.length > 1
-  const tagNeedle = isNegTagDraft ? rawTagDraft.slice(1).trim() : rawTagDraft
-  const showTagAutocomplete =
-    tagSearchMode &&
-    !hidden &&
-    !selectMode &&
-    inputFocused &&
-    Boolean(tagNeedle) &&
-    tagSuggestions.length > 0
 
   const showInlineLoading = loading && !selectMode && !hidden
   const inputValue = tagSearchMode ? tagSearchQuery : draft
@@ -445,14 +476,14 @@ export function TopBar({
             !fullscreen && 'max-w-[calc(50%-68px)]'
           )}
         >
-          <TooltipGlass content={brandTooltip}>
+          <TooltipGlass disabled={tipsDisabled} content={brandTooltip}>
             <button
               type="button"
               data-topbar-brand-btn="true"
               data-brand-state={isExitAction ? 'back' : 'brand'}
               aria-label={brandTooltip}
               onClick={handleBrandClick}
-              className="glass-topbar relative flex size-[34px] shrink-0 items-center justify-center overflow-hidden rounded-[11px] text-slate-900/90 transition-colors duration-150 hover:bg-white/40 hover:text-slate-950"
+              className="im-topbar-capsule relative flex size-[34px] shrink-0 items-center justify-center overflow-hidden rounded-[11px] text-slate-900/90 transition-[background-color,color,transform,box-shadow] duration-150 hover:bg-white/40 hover:text-slate-950 active:scale-[0.94]"
             >
               <m.span
                 aria-hidden={isExitAction}
@@ -500,16 +531,22 @@ export function TopBar({
             ref={activeFiltersWrapRef}
             className="relative flex min-w-0 items-center gap-1.5"
           >
-            <h1
-              data-topbar-title="true"
-              title={selectMode ? `已选择 ${selectedCount} 项` : title}
-              className={cn(
-                'truncate text-[15px] font-semibold tracking-tight text-slate-950',
-                showActiveFilters && 'shrink-0 max-w-[128px]'
-              )}
+            <TooltipGlass
+              disabled={tipsDisabled}
+              onlyWhenTruncated
+              align="start"
+              content={selectMode ? `已选择 ${selectedCount} 项` : title}
             >
-              {selectMode ? `已选择 ${selectedCount} 项` : title}
-            </h1>
+              <h1
+                data-topbar-title="true"
+                className={cn(
+                  'truncate text-[15px] font-semibold tracking-tight text-slate-950',
+                  showActiveFilters && 'shrink-0 max-w-[128px]'
+                )}
+              >
+                {selectMode ? `已选择 ${selectedCount} 项` : title}
+              </h1>
+            </TooltipGlass>
 
             {/* Scheme D: Top-Left Integrated Interactive Active Filter Bar */}
             {showActiveFilters && (
@@ -524,62 +561,68 @@ export function TopBar({
                 <div className="flex min-w-0 items-center gap-1">
                   <AnimatePresence initial={false} mode="popLayout">
                     {inlineActiveTags.map(({ tag, excluded }) => (
-                      <m.button
+                      <TooltipGlass
                         key={`tb-chip-${excluded ? 'exc' : 'inc'}-${tag.id}`}
-                        layout={!reduceMotion}
-                        initial={reduceMotion ? false : { opacity: 0, scale: 0.86 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        exit={reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.84 }}
-                        transition={
-                          reduceMotion
-                            ? { duration: 0 }
-                            : { type: 'spring', stiffness: 500, damping: 32, mass: 0.7 }
-                        }
-                        type="button"
-                        data-topbar-active-chip={tag.id}
-                        data-topbar-chip-mode={excluded ? 'exclude' : 'include'}
-                        title={excluded ? `「${tag.name}」排除中 · 点击移除 · 右键切换为包含` : `「${tag.name}」筛选中 · 点击移除 · 右键切换为排除`}
-                        onClick={() => onRemoveActiveTag?.(tag.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          onFlipActiveTag?.(tag, excluded)
-                        }}
-                        className={cn(
-                          'inline-flex h-[22px] max-w-[104px] shrink-0 items-center gap-1 rounded-full text-[11px] font-medium transition-colors active:scale-95',
-                          excluded
-                            ? 'border border-rose-500/30 bg-rose-500/14 pr-1.5 pl-1.5 text-rose-700 hover:bg-rose-500/22'
-                            : 'bg-slate-900/[0.13] pr-1.5 pl-2 text-slate-900 ring-1 ring-inset ring-slate-900/[0.06] hover:bg-slate-900/[0.19] hover:text-slate-950'
-                        )}
+                        disabled={tipsDisabled || Boolean(chipMenu)}
+                        side="bottom"
+                        content={excluded ? `「${tag.name}」排除中` : `「${tag.name}」筛选中`}
+                        hint="左键移出筛选 · 右键更多"
                       >
-                        {excluded && <Minus className="size-2.5 shrink-0" />}
-                        <span className="truncate">{tag.name}</span>
-                        <X className="size-2.5 shrink-0 opacity-60" />
-                      </m.button>
+                        <m.button
+                          layout={!reduceMotion}
+                          initial={reduceMotion ? false : { opacity: 0, scale: 0.86 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          exit={reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.84 }}
+                          transition={
+                            reduceMotion
+                              ? { duration: 0 }
+                              : { type: 'spring', stiffness: 500, damping: 32, mass: 0.7 }
+                          }
+                          type="button"
+                          data-topbar-active-chip={tag.id}
+                          data-topbar-chip-mode={excluded ? 'exclude' : 'include'}
+                          onClick={() => onRemoveActiveTag?.(tag.id)}
+                          onContextMenu={(e) => openChipMenu(e, tag, excluded)}
+                          className={cn(
+                            'inline-flex h-[23px] max-w-[108px] shrink-0 items-center gap-1 rounded-full text-[11px] font-medium transition-[background-color,color,box-shadow,transform] duration-150 active:scale-95',
+                            excluded
+                              ? 'border border-rose-500/30 bg-rose-500/14 pr-1.5 pl-1.5 text-rose-700 hover:bg-rose-500/22'
+                              : 'bg-slate-900/[0.11] pr-1.5 pl-2 text-slate-900 ring-1 ring-inset ring-slate-900/[0.07] hover:bg-slate-900/[0.17] hover:text-slate-950'
+                          )}
+                        >
+                          {excluded && <Minus className="size-2.5 shrink-0" />}
+                          <span className="truncate">{tag.name}</span>
+                          <X className="size-2.5 shrink-0 opacity-60" />
+                        </m.button>
+                      </TooltipGlass>
                     ))}
                   </AnimatePresence>
 
                   {overflowActiveCount > 0 && (
-                    <button
-                      type="button"
-                      data-topbar-active-overflow="true"
-                      aria-expanded={filterPopoverOpen}
-                      title="展开查看全部已选标签"
-                      onClick={() => setFilterPopoverOpen((v) => !v)}
-                      className={cn(
-                        'inline-flex h-[22px] shrink-0 items-center gap-0.5 rounded-full px-2 text-[11px] font-semibold tabular-nums transition-colors',
-                        filterPopoverOpen
-                          ? 'bg-slate-900/16 text-slate-950'
-                          : 'bg-slate-900/[0.08] text-slate-700 hover:bg-slate-900/[0.15] hover:text-slate-950'
-                      )}
+                    <TooltipGlass
+                      disabled={tipsDisabled || filterPopoverOpen}
+                      content="展开查看全部已选标签"
                     >
-                      <span>+{overflowActiveCount}</span>
-                      {filterPopoverOpen ? (
-                        <ChevronUp className="size-3 opacity-75" />
-                      ) : (
-                        <ChevronDown className="size-3 opacity-75" />
-                      )}
-                    </button>
+                      <button
+                        type="button"
+                        data-topbar-active-overflow="true"
+                        aria-expanded={filterPopoverOpen}
+                        onClick={() => setFilterPopoverOpen((v) => !v)}
+                        className={cn(
+                          'inline-flex h-[23px] shrink-0 items-center gap-0.5 rounded-full px-2 text-[11px] font-semibold tabular-nums transition-colors',
+                          filterPopoverOpen
+                            ? 'bg-slate-900/16 text-slate-950'
+                            : 'bg-slate-900/[0.08] text-slate-700 hover:bg-slate-900/[0.15] hover:text-slate-950'
+                        )}
+                      >
+                        <span>+{overflowActiveCount}</span>
+                        {filterPopoverOpen ? (
+                          <ChevronUp className="size-3 opacity-75" />
+                        ) : (
+                          <ChevronDown className="size-3 opacity-75" />
+                        )}
+                      </button>
+                    </TooltipGlass>
                   )}
                 </div>
 
@@ -590,14 +633,16 @@ export function TopBar({
                       className="mx-0.5 h-3.5 w-px shrink-0 bg-slate-900/[0.12]"
                     />
                     <TooltipGlass
-                      content={`当前排序：${currentSortOpt.label} · 点击切换为「${nextSortOpt.label}」`}
+                      disabled={tipsDisabled}
+                      content={`当前排序：${currentSortOpt.label}`}
+                      hint={`点击切换为「${nextSortOpt.label}」`}
                     >
                       <button
                         type="button"
                         data-topbar-sort-cycle="true"
                         aria-label={`当前排序 ${currentSortOpt.label}，点击切换为 ${nextSortOpt.label}`}
                         onClick={() => onSelectSort(nextSortOpt.value)}
-                        className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full bg-slate-900/[0.07] px-2 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-900/[0.13] hover:text-slate-950"
+                        className="inline-flex h-[23px] shrink-0 items-center gap-1 rounded-full bg-slate-900/[0.07] px-2 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-900/[0.13] hover:text-slate-950"
                       >
                         <ArrowUpDown className="size-2.5 shrink-0 opacity-65" />
                         <span>{currentSortOpt.label}</span>
@@ -607,18 +652,19 @@ export function TopBar({
                 )}
 
                 {onClearActiveTags && (
-                  <button
-                    type="button"
-                    data-topbar-active-clear="true"
-                    title="清空全部标签筛选"
-                    onClick={() => {
-                      setFilterPopoverOpen(false)
-                      onClearActiveTags()
-                    }}
-                    className="inline-flex h-[22px] shrink-0 items-center rounded-full px-1.5 text-[11px] font-medium text-slate-500 transition-colors hover:bg-rose-500/10 hover:text-rose-600"
-                  >
-                    清空
-                  </button>
+                  <TooltipGlass disabled={tipsDisabled} content="清空全部标签筛选">
+                    <button
+                      type="button"
+                      data-topbar-active-clear="true"
+                      onClick={() => {
+                        setFilterPopoverOpen(false)
+                        onClearActiveTags()
+                      }}
+                      className="inline-flex h-[23px] shrink-0 items-center rounded-full px-1.5 text-[11px] font-medium text-slate-500 transition-colors hover:bg-rose-500/10 hover:text-rose-600"
+                    >
+                      清空
+                    </button>
+                  </TooltipGlass>
                 )}
               </div>
             )}
@@ -725,27 +771,29 @@ export function TopBar({
                   </div>
                   <div className="im-scroll flex max-h-[168px] flex-wrap gap-1.5 overflow-y-auto overscroll-contain">
                     {combinedActiveTags.map(({ tag, excluded }) => (
-                      <button
+                      <TooltipGlass
                         key={`pop-chip-${excluded ? 'exc' : 'inc'}-${tag.id}`}
-                        type="button"
-                        title={excluded ? '点击移除 · 右键切换为包含' : '点击移除 · 右键切换为排除'}
-                        onClick={() => onRemoveActiveTag?.(tag.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          onFlipActiveTag?.(tag, excluded)
-                        }}
-                        className={cn(
-                          'inline-flex h-[23px] max-w-full items-center gap-1 rounded-full text-[11.5px] font-medium transition-colors',
-                          excluded
-                            ? 'border border-rose-500/30 bg-rose-500/14 pr-2 pl-2 text-rose-700 hover:bg-rose-500/22'
-                            : 'bg-slate-900/[0.13] pr-2 pl-2.5 text-slate-900 ring-1 ring-inset ring-slate-900/[0.06] hover:bg-slate-900/[0.19] hover:text-slate-950'
-                        )}
+                        disabled={tipsDisabled || Boolean(chipMenu)}
+                        side="bottom"
+                        content={excluded ? `「${tag.name}」排除中` : `「${tag.name}」筛选中`}
+                        hint="左键移出筛选 · 右键更多"
                       >
-                        {excluded && <Minus className="size-2.5 shrink-0" />}
-                        <span className="truncate">{tag.name}</span>
-                        <X className="size-2.5 shrink-0 opacity-60" />
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveActiveTag?.(tag.id)}
+                          onContextMenu={(e) => openChipMenu(e, tag, excluded)}
+                          className={cn(
+                            'inline-flex h-[23px] max-w-full items-center gap-1 rounded-full text-[11.5px] font-medium transition-colors',
+                            excluded
+                              ? 'border border-rose-500/30 bg-rose-500/14 pr-2 pl-2 text-rose-700 hover:bg-rose-500/22'
+                              : 'bg-slate-900/[0.11] pr-2 pl-2.5 text-slate-900 ring-1 ring-inset ring-slate-900/[0.07] hover:bg-slate-900/[0.17] hover:text-slate-950'
+                          )}
+                        >
+                          {excluded && <Minus className="size-2.5 shrink-0" />}
+                          <span className="truncate">{tag.name}</span>
+                          <X className="size-2.5 shrink-0 opacity-60" />
+                        </button>
+                      </TooltipGlass>
                     ))}
                   </div>
                 </m.div>
@@ -795,30 +843,34 @@ export function TopBar({
           </div>
         )}
 
-        {/* Right: Dual Concentric Optical Frosted Glass Segments */}
+        {/* Right: Dual Concentric Optical Frosted Glass Segments (Original 11px / 7px Geometry) */}
         <div className="flex shrink-0 items-center gap-2">
           {/* Segment 1: Unified Morphing Search (Filename in Normal Mode / Tag Search in Tag Browse) + More Menu */}
           <div ref={searchClusterRef} className="relative">
             <div
               data-topbar-segment="actions"
-              className="glass-topbar flex h-[34px] items-center gap-[2px] rounded-[11px] p-[3px]"
+              className="im-topbar-capsule flex h-[34px] items-center gap-[2px] rounded-[11px] p-[3px]"
             >
               {selectMode ? (
                 <>
-                  <button
-                    type="button"
-                    onClick={onSelectAll}
-                    className="flex h-[26px] items-center rounded-[7px] px-2.5 text-xs font-medium text-slate-900 transition-colors hover:bg-slate-900/[0.10] hover:text-slate-950"
-                  >
-                    全选
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onCancelSelection}
-                    className="flex h-[26px] items-center rounded-[7px] bg-slate-900/90 px-2.5 text-xs font-medium text-white transition-colors hover:bg-slate-900"
-                  >
-                    完成
-                  </button>
+                  <TooltipGlass disabled={tipsDisabled} content="全选当前已加载照片" shortcut="Ctrl+A">
+                    <button
+                      type="button"
+                      onClick={onSelectAll}
+                      className="flex h-[26px] items-center rounded-[7px] px-2.5 text-xs font-medium text-slate-800 transition-[background-color,color,transform] duration-150 hover:bg-white/38 hover:text-slate-950 active:scale-[0.95]"
+                    >
+                      全选
+                    </button>
+                  </TooltipGlass>
+                  <TooltipGlass disabled={tipsDisabled} content="退出批量选择" shortcut="Esc">
+                    <button
+                      type="button"
+                      onClick={onCancelSelection}
+                      className="flex h-[26px] items-center rounded-[7px] bg-slate-900/90 px-2.5 text-xs font-medium text-white shadow-[0_1px_4px_rgba(15,23,42,0.22)] transition-[background-color,transform] duration-150 hover:bg-slate-900 active:scale-[0.95]"
+                    >
+                      完成
+                    </button>
+                  </TooltipGlass>
                 </>
               ) : (
                 <>
@@ -845,9 +897,10 @@ export function TopBar({
                     )}
                   >
                     <TooltipGlass
+                      disabled={tipsDisabled}
                       content={
                         tagSearchMode
-                          ? '搜索标签（输入后自动筛选下方标签，- 开头排除）'
+                          ? '搜索标签'
                           : searchExpanded
                             ? '收起搜索框'
                             : hasActiveFileSearch
@@ -856,6 +909,7 @@ export function TopBar({
                                 ? '搜索图片名'
                                 : '搜索作品'
                       }
+                      hint={tagSearchMode ? '输入后筛选下方标签，- 开头排除' : undefined}
                       shortcut={!searchExpanded ? 'Ctrl+F' : undefined}
                     >
                       <button
@@ -884,19 +938,19 @@ export function TopBar({
                           }
                         }}
                         className={cn(
-                          'relative flex size-[26px] shrink-0 items-center justify-center rounded-[7px] transition-colors duration-150',
+                          'relative flex size-[26px] shrink-0 items-center justify-center rounded-[7px] transition-[background-color,color,box-shadow,transform] duration-150 active:scale-[0.94]',
                           searchExpanded
                             ? tagSearchMode
                               ? 'text-slate-700 hover:text-slate-950'
                               : 'text-slate-600 hover:text-slate-950'
-                            : 'text-slate-900 hover:bg-slate-900/[0.10] hover:text-slate-950'
+                            : 'text-slate-800 hover:bg-white/36 hover:text-slate-950 hover:shadow-[inset_0_0.5px_0_rgba(255,255,255,0.68),0_1px_4px_rgba(15,23,42,0.08)] hover:ring-1 hover:ring-inset hover:ring-white/35 active:bg-white/22'
                         )}
                       >
-                        <Search className="size-[14px]" />
+                        <Search className="size-[13.5px] stroke-[2]" />
                         {!tagSearchMode && hasActiveFileSearch && !searchExpanded && (
                           <span
                             aria-hidden="true"
-                            className="absolute top-[3px] right-[3px] size-1.5 rounded-full bg-sky-600 ring-1 ring-white/80"
+                            className="absolute top-[3px] right-[3px] size-1.5 rounded-full bg-sky-600 ring-1 ring-white/90"
                           />
                         )}
                       </button>
@@ -921,7 +975,6 @@ export function TopBar({
                             ? '搜索图片名…'
                             : '搜索标题 / ID / 画师…'
                       }
-                      onFocus={() => setInputFocused(true)}
                       onChange={(e) => {
                         if (tagSearchMode) {
                           onTagSearchQueryChange?.(e.target.value)
@@ -942,21 +995,9 @@ export function TopBar({
                       onKeyDown={(e) => {
                         if (composing) return
                         if (tagSearchMode) {
-                          if (e.key === 'ArrowDown' && tagSuggestions.length > 0) {
-                            e.preventDefault()
-                            setActiveSugIdx((i) => (i + 1) % tagSuggestions.length)
-                            return
-                          }
-                          if (e.key === 'ArrowUp' && tagSuggestions.length > 0) {
-                            e.preventDefault()
-                            setActiveSugIdx((i) => (i <= 0 ? tagSuggestions.length - 1 : i - 1))
-                            return
-                          }
                           if (e.key === 'Enter') {
                             e.preventDefault()
-                            const picked = activeSugIdx >= 0 ? tagSuggestions[activeSugIdx] : undefined
-                            onCommitTagSearch?.(picked)
-                            setActiveSugIdx(-1)
+                            onCommitTagSearch?.()
                             return
                           }
                           if (e.key === 'Backspace' && !tagSearchQuery) {
@@ -970,7 +1011,6 @@ export function TopBar({
                             if (tagSearchQuery) {
                               onTagSearchQueryChange?.('')
                             } else {
-                              setInputFocused(false)
                               searchInputRef.current?.blur()
                             }
                             return
@@ -1002,39 +1042,50 @@ export function TopBar({
                       )}
                     />
 
-                    <button
-                      type="button"
-                      tabIndex={showClearBtn ? 0 : -1}
-                      aria-label={
+                    <TooltipGlass
+                      disabled={tipsDisabled || !showClearBtn}
+                      content={
                         tagSearchMode
                           ? '清空标签搜索'
                           : draft || searchQuery
                             ? '清空搜索'
                             : '收起搜索框'
                       }
-                      onClick={(e) => {
-                        if (tagSearchMode) {
-                          onTagSearchQueryChange?.('')
-                          searchInputRef.current?.focus()
-                          return
-                        }
-                        window.clearTimeout(debounceTimerRef.current)
-                        if (draft || searchQuery) {
-                          setDraft('')
-                          onSearchQueryChange('')
-                          searchInputRef.current?.focus()
-                        } else {
-                          e.currentTarget.blur()
-                          onSearchOpenChange(false)
-                        }
-                      }}
-                      className={cn(
-                        'absolute top-[3px] right-[3px] flex size-[20px] items-center justify-center rounded-[5px] text-slate-500 transition-all duration-150 hover:bg-slate-900/[0.10] hover:text-slate-950',
-                        showClearBtn ? 'scale-100 opacity-100' : 'pointer-events-none scale-75 opacity-0'
-                      )}
                     >
-                      <X className="size-3" />
-                    </button>
+                      <button
+                        type="button"
+                        tabIndex={showClearBtn ? 0 : -1}
+                        aria-label={
+                          tagSearchMode
+                            ? '清空标签搜索'
+                            : draft || searchQuery
+                              ? '清空搜索'
+                              : '收起搜索框'
+                        }
+                        onClick={(e) => {
+                          if (tagSearchMode) {
+                            onTagSearchQueryChange?.('')
+                            searchInputRef.current?.focus()
+                            return
+                          }
+                          window.clearTimeout(debounceTimerRef.current)
+                          if (draft || searchQuery) {
+                            setDraft('')
+                            onSearchQueryChange('')
+                            searchInputRef.current?.focus()
+                          } else {
+                            e.currentTarget.blur()
+                            onSearchOpenChange(false)
+                          }
+                        }}
+                        className={cn(
+                          'absolute top-[3px] right-[3px] flex size-[20px] items-center justify-center rounded-[5px] text-slate-500 transition-all duration-150 hover:bg-white/42 hover:text-slate-950',
+                          showClearBtn ? 'scale-100 opacity-100' : 'pointer-events-none scale-75 opacity-0'
+                        )}
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </TooltipGlass>
                   </div>
 
                   {searchExpanded && (
@@ -1045,12 +1096,12 @@ export function TopBar({
                   )}
 
                   <DropdownMenuGlass>
-                    <TooltipGlass content="更多浏览选项">
+                    <TooltipGlass disabled={tipsDisabled} content="更多浏览选项">
                       <DropdownMenuGlassTrigger asChild>
                         <button
                           type="button"
                           aria-label="更多浏览选项"
-                          className="relative flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-900 transition-colors duration-150 hover:bg-slate-900/[0.10] hover:text-slate-950 data-[state=open]:bg-slate-900/[0.14] data-[state=open]:text-slate-950"
+                          className="relative flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-800 transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-white/36 hover:text-slate-950 hover:shadow-[inset_0_0.5px_0_rgba(255,255,255,0.68),0_1px_4px_rgba(15,23,42,0.08)] hover:ring-1 hover:ring-inset hover:ring-white/35 active:scale-[0.94] active:bg-white/22 data-[state=open]:bg-white/44 data-[state=open]:text-slate-950 data-[state=open]:ring-1 data-[state=open]:ring-inset data-[state=open]:ring-white/40"
                         >
                           <MoreHorizontal className="size-[15px]" />
                           {moreBadgeTone !== 'none' && (
@@ -1072,120 +1123,119 @@ export function TopBar({
                 </>
               )}
             </div>
-
-            {/* Floating Live Tag Autocomplete Popover (aligned pixel-flush to the search capsule) */}
-            <AnimatePresence>
-              {showTagAutocomplete && (
-                <m.div
-                  key="topbar-tag-autocomplete"
-                  data-topbar-tag-suggestions="true"
-                  initial={reduceMotion ? { opacity: 1 } : { opacity: 0, y: -4, scale: 0.985 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.985 }}
-                  transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
-                  className="glass-chrome absolute top-[calc(100%+6px)] right-0 left-0 z-40 rounded-[11px] p-2"
-                >
-                  <div className="mb-1.5 flex items-center gap-1 px-0.5 text-[10.5px] font-medium text-slate-600">
-                    <Sparkles className="size-3" />
-                    <span>{isNegTagDraft ? '回车或点选排除标签' : '标签联想（左键包含 · 右键排除）'}</span>
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    {tagSuggestions.map((sug, idx) => {
-                      const isActive = idx === activeSugIdx
-                      return (
-                        <button
-                          key={`tb-sug-${sug.id}`}
-                          type="button"
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => {
-                            onPickTagSuggestion?.(sug, isNegTagDraft ? 'exclude' : 'include')
-                            setActiveSugIdx(-1)
-                          }}
-                          onContextMenu={(e) => {
-                            e.preventDefault()
-                            onPickTagSuggestion?.(sug, 'exclude')
-                            setActiveSugIdx(-1)
-                          }}
-                          className={cn(
-                            'inline-flex items-center gap-1 rounded-[5px] border px-1.5 py-0.5 text-[11px] font-medium transition-colors',
-                            sug.isInc
-                              ? 'border-slate-900/30 bg-slate-900 text-white'
-                              : sug.isExc
-                                ? 'border-rose-500/35 bg-rose-500/14 text-rose-700'
-                                : isActive
-                                  ? 'border-slate-900/45 bg-white text-slate-950 ring-1 ring-slate-900/20'
-                                  : 'border-slate-900/[0.10] bg-white/68 text-slate-800 hover:bg-white hover:text-slate-950'
-                          )}
-                        >
-                          <span>{sug.name}</span>
-                          {sug.count !== undefined && sug.count > 0 && (
-                            <span
-                              className={cn(
-                                'text-[10px] tabular-nums',
-                                sug.isInc ? 'text-white/70' : 'text-slate-400'
-                              )}
-                            >
-                              {fmtTagNum(sug.count)}
-                            </span>
-                          )}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </m.div>
-              )}
-            </AnimatePresence>
           </div>
 
-          {/* Segment 2: Window Controls */}
+          {/* Segment 2: Optical Glass Window Controls (Original 11px / 7px Geometry, exact 90px width) */}
           {!fullscreen && (
             <div
               role="group"
               data-topbar-segment="window"
               aria-label="窗口控制（可按住拖动窗口）"
-              className="glass-topbar flex h-[34px] items-center gap-[2px] rounded-[11px] p-[3px]"
+              className="im-topbar-capsule flex h-[34px] items-center gap-[2px] rounded-[11px] p-[3px]"
               {...winControlsDrag}
             >
-              <TooltipGlass content="最小化">
+              <TooltipGlass disabled={tipsDisabled} content="最小化">
                 <button
                   type="button"
                   aria-label="最小化"
                   onClick={() => desktopWindow.minimize()}
-                  className="flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-900 transition-colors duration-150 hover:bg-slate-900/[0.10] hover:text-slate-950"
+                  className="flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-800 transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-white/36 hover:text-slate-950 hover:shadow-[inset_0_0.5px_0_rgba(255,255,255,0.68),0_1px_4px_rgba(15,23,42,0.08)] hover:ring-1 hover:ring-inset hover:ring-white/35 active:scale-[0.94] active:bg-white/22"
                 >
-                  <Minus className="size-[13px]" />
+                  <WinMinIcon />
                 </button>
               </TooltipGlass>
 
-              <TooltipGlass content={maximized ? '还原' : '最大化'}>
+              <TooltipGlass disabled={tipsDisabled} content={maximized ? '还原窗口' : '最大化'}>
                 <button
                   type="button"
                   aria-label={maximized ? '还原' : '最大化'}
                   onClick={() => desktopWindow.toggleMaximize()}
-                  className="flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-900 transition-colors duration-150 hover:bg-slate-900/[0.10] hover:text-slate-950"
+                  className="flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-800 transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-white/36 hover:text-slate-950 hover:shadow-[inset_0_0.5px_0_rgba(255,255,255,0.68),0_1px_4px_rgba(15,23,42,0.08)] hover:ring-1 hover:ring-inset hover:ring-white/35 active:scale-[0.94] active:bg-white/22"
                 >
-                  {maximized ? (
-                    <Copy className="size-[12px]" />
-                  ) : (
-                    <Square className="size-[11.5px]" />
-                  )}
+                  {maximized ? <WinRestoreIcon /> : <WinMaxIcon />}
                 </button>
               </TooltipGlass>
 
-              <TooltipGlass content="关闭">
+              <TooltipGlass disabled={tipsDisabled} align="end" content="关闭窗口">
                 <button
                   type="button"
                   aria-label="关闭"
                   onClick={() => desktopWindow.close()}
-                  className="group/close flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-900 transition-colors duration-150 hover:bg-rose-500/85 hover:text-white"
+                  className="group/close flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-slate-800 transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-rose-500/72 hover:text-white hover:shadow-[inset_0_0.5px_0_rgba(255,255,255,0.38),0_2px_8px_rgba(225,29,72,0.24)] hover:ring-1 hover:ring-inset hover:ring-rose-300/45 active:scale-[0.94]"
                 >
-                  <X className="size-[13.5px]" />
+                  <WinCloseIcon />
                 </button>
               </TooltipGlass>
             </div>
           )}
         </div>
       </div>
+
+      {/* Right-Click Context Menu for TopBar Active Filter Chips: 收藏标签 · 排除标签 · 全局排除标签 */}
+      {chipMenu && (
+        <DropdownMenuGlass
+          open
+          modal={false}
+          onOpenChange={(isOpen) => {
+            if (!isOpen) setChipMenu(null)
+          }}
+        >
+          <DropdownMenuGlassTrigger asChild>
+            <span
+              className="pointer-events-none fixed size-px"
+              style={{ left: chipMenu.x, top: chipMenu.y }}
+            />
+          </DropdownMenuGlassTrigger>
+          <DropdownMenuGlassContent
+            align="start"
+            aria-label="筛选标签操作"
+            onEscapeKeyDown={(event) => event.stopPropagation()}
+            onCloseAutoFocus={(event) => event.preventDefault()}
+          >
+            <DropdownMenuGlassItem
+              onSelect={() => {
+                const resolved =
+                  mode === 'local' && chipMenuMeta?.tagId === chipMenu.tag.id
+                    ? {
+                        id: chipMenuMeta.id,
+                        version: chipMenuMeta.version,
+                        bookmarked: chipMenuMeta.bookmarked,
+                      }
+                    : null
+                void onBookmarkActiveTag?.(chipMenu.tag, resolved)
+              }}
+            >
+              <Bookmark
+                className={cn(
+                  'size-3.5',
+                  chipMenuBookmarked && 'fill-amber-400 text-amber-500'
+                )}
+              />
+              <span>{chipMenuBookmarked ? '取消收藏标签' : '收藏标签'}</span>
+            </DropdownMenuGlassItem>
+
+            <DropdownMenuGlassItem
+              onSelect={() => {
+                if (chipMenu.excluded) {
+                  onRemoveActiveTag?.(chipMenu.tag.id)
+                } else {
+                  onFlipActiveTag?.(chipMenu.tag, false)
+                }
+              }}
+            >
+              <Minus className={cn('size-3.5', chipMenu.excluded && 'text-rose-600')} />
+              <span>{chipMenu.excluded ? '取消排除标签' : '排除标签'}</span>
+            </DropdownMenuGlassItem>
+
+            <DropdownMenuGlassItem
+              onSelect={() => onGlobalExcludeActiveTag?.(chipMenu.tag)}
+            >
+              <Ban className={cn('size-3.5', chipMenuGloballyExcluded && 'text-rose-600')} />
+              <span>{chipMenuGloballyExcluded ? '取消全局排除' : '全局排除标签'}</span>
+            </DropdownMenuGlassItem>
+          </DropdownMenuGlassContent>
+        </DropdownMenuGlass>
+      )}
     </header>
   )
 }

@@ -19,7 +19,7 @@ use std::{
 };
 
 pub type Shared = Arc<Host>;
-pub const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 const DISPLAY_VERSION: &str = if cfg!(feature = "rtx4070s") {
     concat!(env!("CARGO_PKG_VERSION"), "-RTX")
@@ -632,8 +632,8 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
                             case when a.score is null then null else cast(round(min(1.0, max(0.0, a.score)) * 10000.0) as integer) end,
                             a.manual,
                             case
-                              when a.manual=1 then 10001
-                              when a.manual=0 and a.score is not null then cast(round(min(1.0, max(0.0, a.score)) * 10000.0) as integer)
+                              when a.manual=1 and a.score is null then 10001
+                              when a.manual>=0 and a.score is not null then cast(round(min(1.0, max(0.0, a.score)) * 10000.0) as integer)
                               else null
                             end
                      from assignments_v0 a
@@ -718,7 +718,124 @@ pub fn migrate_if_needed(db: &mut Connection) -> Result<()> {
     }
     if user_version < 9 {
         ensure_column(db, "photos", "animated", "integer not null default 0")?;
-        db.execute_batch(&format!("pragma user_version={CURRENT_SCHEMA_VERSION};"))?;
+        db.execute_batch("pragma user_version=9;")?;
+    }
+    if user_version < 10 {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "create index if not exists assignments_manual_only
+             on assignments(photo,tid) where weight_q = 10001;",
+        )?;
+        let mut affected_tids = std::collections::HashSet::<i64>::new();
+
+        // 1. Re-project artwork representatives whose tags currently hold weight_q = 10001
+        //    so overlapping (manual=1 + local model score_q) tags use the model's score_q.
+        let art_works: Vec<i64> = tx
+            .prepare(
+                "select distinct ap.work
+                 from assignments a
+                 join art_pages ap on ap.photo=a.photo
+                 where a.weight_q=10001",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for work in art_works {
+            for trash in [false, true] {
+                let rep: Option<i64> = tx
+                    .prepare_cached(
+                        "select m.photo
+                         from art_pages m cross join photos p on p.id=m.photo
+                         where m.work=?1 and (p.recycled>0)=?2 and p.archived=0 and p.missing=0
+                         order by m.page limit 1",
+                    )?
+                    .query_row(params![work, trash], |r| r.get(0))
+                    .optional()?;
+                let Some(rep) = rep else {
+                    continue;
+                };
+                let changed: Vec<(i64, i64)> = tx
+                    .prepare_cached(
+                        "with proj as (
+                           select a.tid,
+                             coalesce(
+                               max(case when a.manual>=0 then a.score_q end),
+                               max(case when a.manual=1 then 10001 end)
+                             ) as new_wq
+                           from art_pages m cross join photos p on p.id=m.photo
+                           cross join assignments a on a.photo=m.photo
+                           where m.work=?1 and (p.recycled>0)=?2 and p.archived=0 and p.missing=0
+                           group by a.tid
+                         )
+                         select p.tid, p.new_wq
+                         from proj p
+                         join assignments cur on cur.photo=?3 and cur.tid=p.tid
+                         where p.new_wq is not null and cur.weight_q is not p.new_wq",
+                    )?
+                    .query_map(params![work, trash, rep], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut upd = tx.prepare_cached(
+                    "update assignments set weight_q=?1 where photo=?2 and tid=?3",
+                )?;
+                for (tid, new_wq) in changed {
+                    upd.execute(params![new_wq, rep, tid])?;
+                    affected_tids.insert(tid);
+                }
+            }
+        }
+
+        // 2. Downgrade non-artwork overlapping rows (manual=1 and score_q is not null)
+        //    from weight_q=10001 to their local model score_q.
+        let non_art_overlaps: Vec<(i64, i64, i64)> = tx
+            .prepare(
+                "select a.photo, a.tid, a.score_q
+                 from assignments a
+                 where a.weight_q=10001 and a.manual=1 and a.score_q is not null
+                   and not exists(select 1 from art_pages ap where ap.photo=a.photo)",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        {
+            let mut upd = tx.prepare_cached(
+                "update assignments set weight_q=?1 where photo=?2 and tid=?3",
+            )?;
+            for (photo, tid, sq) in non_art_overlaps {
+                upd.execute(params![sq, photo, tid])?;
+                affected_tids.insert(tid);
+            }
+        }
+
+        // 3. Recompute cover weights for affected tags and their categories.
+        if !affected_tids.is_empty() {
+            let mut affected_cats = std::collections::HashSet::<(String, String)>::new();
+            let mut cat_stmt = tx.prepare_cached("select cat, sub from categories where tid=?")?;
+            for &tid in &affected_tids {
+                crate::stats::recompute_tag_cover(&tx, tid)?;
+                let rows = cat_stmt
+                    .query_map([tid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (cat, sub) in rows {
+                    affected_cats.insert((cat.clone(), String::new()));
+                    if !sub.is_empty() {
+                        affected_cats.insert((cat, sub));
+                    }
+                }
+            }
+            for (cat, sub) in affected_cats {
+                crate::stats::recompute_category_cover(&tx, &cat, &sub)?;
+            }
+            let _ = bump(&tx)?;
+        }
+
+        tx.execute_batch("pragma user_version=10;")?;
+        tx.commit()?;
+    }
+    if user_version < 11 {
+        ensure_column(db, "folder_stats", "ignored_count", "integer not null default 0")?;
+        db.execute_batch(
+            "create index if not exists by_cl_ignored
+             on photos(id desc) where archived=0 and missing=0 and recycled=0 and cl_done=-2;
+             pragma user_version=11;",
+        )?;
     }
     Ok(())
 }

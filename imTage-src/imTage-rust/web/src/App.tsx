@@ -19,7 +19,7 @@ import {
 import { BottomDock, type DockTab, type DockTabMenuOption } from '@/components/chrome/BottomDock'
 import { FloatingScrollbar } from '@/components/chrome/FloatingScrollbar'
 import { ToastBanner } from '@/components/chrome/ToastBanner'
-import { TopBar, type TopBarTagSuggestion } from '@/components/chrome/TopBar'
+import { TopBar } from '@/components/chrome/TopBar'
 import { WindowResizeEdges } from '@/components/chrome/WindowResizeEdges'
 import {
   ButtonGlass,
@@ -36,6 +36,7 @@ import {
   ModalGlassTitle,
 } from '@/components/glass'
 import { adminApi } from '@/lib/api/admin'
+import { applyBookmarkTag, resolveLocalTagMeta } from '@/lib/api/local'
 import {
   getRememberedWorkPage,
   getWorkAuthor,
@@ -59,7 +60,7 @@ import type {
   ViewerItem,
 } from '@/lib/api/types'
 import { useKeyboardModality } from '@/lib/hooks/useKeyboardModality'
-import { fmtNum } from '@/lib/utils'
+import { fmtNum, normTagKey } from '@/lib/utils'
 import {
   PhotoContextMenu,
   type PhotoContextMenuState,
@@ -68,7 +69,7 @@ import { DensityHud } from '@/modules/gallery/DensityHud'
 import { LocalPhotoCard } from '@/modules/gallery/LocalPhotoCard'
 import { OnlineMasonrySkeleton } from '@/modules/gallery/OnlineMasonrySkeleton'
 import { OnlineWorkCard } from '@/modules/gallery/OnlineWorkCard'
-import { useLocalGallery } from '@/modules/gallery/useLocalGallery'
+import { notifyLocalTagsDirty, useLocalGallery } from '@/modules/gallery/useLocalGallery'
 import { useOnlineGallery, type OnlineLoadingKind } from '@/modules/gallery/useOnlineGallery'
 import {
   VirtualMasonry,
@@ -188,6 +189,8 @@ export function App() {
   const clearLocalFolder = useAppStore((s) => s.clearLocalFolder)
   const localInclude = useAppStore((s) => s.localInclude)
   const localExclude = useAppStore((s) => s.localExclude)
+  const localGlobalExclude = useAppStore((s) => s.localGlobalExclude)
+  const toggleLocalGlobalExclude = useAppStore((s) => s.toggleLocalGlobalExclude)
   const localRecentTags = useAppStore((s) => s.localRecentTags)
   const clearLocalRecentTags = useAppStore((s) => s.clearLocalRecentTags)
   const browseLocalWithTag = useAppStore((s) => s.browseLocalWithTag)
@@ -270,7 +273,6 @@ export function App() {
   const [contextMenu, setContextMenu] = useState<PhotoContextMenuState | null>(null)
   const [systemRecycle, setSystemRecycle] = useState<LocalPhoto | null>(null)
   const [recycleDialogOpen, setRecycleDialogOpen] = useState(false)
-  const [tagSearchSuggestions, setTagSearchSuggestions] = useState<TopBarTagSuggestion[]>([])
   const [focusSearchNonce, setFocusSearchNonce] = useState(0)
 
   // Open Tag Canvas geometry aligned pixel-flush to TopBar right capsules:
@@ -1295,6 +1297,52 @@ export function App() {
         onFlipActiveTag={(tag, isExc) =>
           mode === 'local' ? flipLocalTagFilter(tag, isExc) : flipOnlineTagFilter(tag, isExc)
         }
+        onBookmarkActiveTag={async (tag, resolvedMeta) => {
+          if (mode === 'local') {
+            try {
+              const meta = resolvedMeta ?? (await resolveLocalTagMeta(tag.id))
+              if (!meta) {
+                showToast(`未找到标签「${tag.name}」的本地记录`)
+                return
+              }
+              await applyBookmarkTag(meta)
+              notifyLocalTagsDirty()
+              showToast(
+                meta.bookmarked
+                  ? `已取消收藏标签「${tag.name}」`
+                  : `已收藏并置顶标签「${tag.name}」`
+              )
+            } catch (err) {
+              showToast((err as Error).message || '收藏标签失败')
+            }
+          } else {
+            await onlineTags.toggleBookmark(tag)
+          }
+        }}
+        isActiveTagBookmarked={(tag) => (mode === 'online' ? onlineTags.isBookmarked(tag) : false)}
+        onGlobalExcludeActiveTag={(tag) => {
+          if (mode === 'local') {
+            const added = toggleLocalGlobalExclude({ id: tag.id, name: tag.name, raw: tag.raw })
+            showToast(
+              added ? `已全局排除标签「${tag.name}」` : `已取消全局排除「${tag.name}」`,
+              added
+                ? {
+                    undoLabel: '撤销',
+                    onUndo: () => {
+                      toggleLocalGlobalExclude({ id: tag.id, name: tag.name, raw: tag.raw })
+                    },
+                  }
+                : undefined
+            )
+          } else {
+            void onlineTags.toggleGlobalExclude(tag)
+          }
+        }}
+        isActiveTagGloballyExcluded={(tag) =>
+          mode === 'local'
+            ? localGlobalExclude.some((t) => normTagKey(t.id) === normTagKey(tag.id))
+            : Boolean(onlineTags.excludedTerm(tag))
+        }
         onClearActiveTags={() => (mode === 'local' ? clearLocalFilters() : clearOnlineFilters())}
         sortOptions={showTopBarActiveFilters ? topBarSortOptions : undefined}
         currentSort={mode === 'local' ? localSort : onlineSort}
@@ -1310,14 +1358,7 @@ export function App() {
         tagSearchTargetWidth={tagGridWidth}
         tagSearchQuery={tagSearchQuery}
         onTagSearchQueryChange={setTagSearchQuery}
-        tagSuggestions={tagSearchSuggestions}
-        onPickTagSuggestion={(sug, fMode) => {
-          setTagSearchQuery('')
-          const chip = { id: sug.id, name: sug.name, raw: sug.raw, site: sug.site }
-          if (mode === 'local') toggleLocalTagFilter(chip, fMode)
-          else toggleOnlineTagFilter(chip, fMode)
-        }}
-        onCommitTagSearch={(picked) => tagPanelRef.current?.commitSearch(picked)}
+        onCommitTagSearch={() => tagPanelRef.current?.commitSearch()}
         onBackspaceEmptyTagSearch={() =>
           mode === 'local' ? removeLastLocalTagFilter() : removeLastOnlineTagFilter()
         }
@@ -1629,7 +1670,6 @@ export function App() {
         activeCategory={mode === 'local' ? localTagCategory : onlineTagCategory}
         searchDraft={tagSearchQuery}
         onClearSearchDraft={() => setTagSearchQuery('')}
-        onSuggestionsChange={setTagSearchSuggestions}
         onSelectCategory={(cat) =>
           mode === 'local' ? setLocalTagCategory(cat) : setOnlineTagCategory(cat)
         }

@@ -26,7 +26,7 @@ export const DropdownMenuGlassContent = React.forwardRef<
       className={cn(
         'im-radix-pop z-[60] min-w-[180px] overflow-hidden rounded-xl p-1.5',
         tone === 'dark'
-          ? 'glass-viewer text-white/92 border-white/[0.15] [background:linear-gradient(180deg,rgb(255_255_255_/_0.09)_0%,rgb(255_255_255_/_0.03)_100%),rgb(26_28_34_/_0.86)] shadow-[0_14px_38px_rgba(0,0,0,0.52)]'
+          ? 'glass-viewer viewer-accent-surface text-white/94 [background:linear-gradient(180deg,rgb(255_255_255_/_0.11)_0%,rgb(255_255_255_/_0.04)_55%,rgb(255_255_255_/_0.06)_100%),rgb(38_41_50_/_0.34)]'
           : 'glass-panel text-slate-900',
         className
       )}
@@ -57,7 +57,7 @@ export const DropdownMenuGlassSubContent = React.forwardRef<
         className={cn(
           'im-radix-pop z-[65] min-w-[160px] overflow-hidden rounded-xl p-1.5',
           resolvedTone === 'dark'
-            ? 'glass-viewer text-white/92 border-white/[0.15] [background:linear-gradient(180deg,rgb(255_255_255_/_0.09)_0%,rgb(255_255_255_/_0.03)_100%),rgb(26_28_34_/_0.86)] shadow-[0_14px_38px_rgba(0,0,0,0.52)]'
+            ? 'glass-viewer viewer-accent-surface text-white/94 [background:linear-gradient(180deg,rgb(255_255_255_/_0.11)_0%,rgb(255_255_255_/_0.04)_55%,rgb(255_255_255_/_0.06)_100%),rgb(38_41_50_/_0.34)]'
             : 'glass-panel text-slate-900',
           className
         )}

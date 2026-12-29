@@ -14,7 +14,7 @@ export function SettingsGroup({
     <section className="space-y-2">
       {(title || action) && (
         <div className="flex items-center justify-between px-1">
-          {title && <h4 className="text-xs font-semibold tracking-wide text-slate-800/85 [text-shadow:0_1px_4px_rgba(255,255,255,0.5)]">{title}</h4>}
+          {title && <h4 className="text-xs font-semibold tracking-wide text-slate-700">{title}</h4>}
           {action}
         </div>
       )}

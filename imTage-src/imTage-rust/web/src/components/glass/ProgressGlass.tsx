@@ -4,6 +4,7 @@ export interface ProgressGlassProps {
   value: number
   failValue?: number
   indeterminate?: boolean
+  tone?: 'info' | 'success'
   size?: 'sm' | 'md'
   className?: string
 }
@@ -12,6 +13,7 @@ export function ProgressGlass({
   value,
   failValue = 0,
   indeterminate = false,
+  tone = 'info',
   size = 'sm',
   className,
 }: ProgressGlassProps) {
@@ -20,7 +22,7 @@ export function ProgressGlass({
   return (
     <div
       className={cn(
-        'relative w-full overflow-hidden rounded-full bg-slate-900/[0.09]',
+        'relative w-full overflow-hidden rounded-full bg-slate-900/[0.08]',
         size === 'md' ? 'h-2' : 'h-1.5',
         className
       )}
@@ -30,7 +32,10 @@ export function ProgressGlass({
       ) : (
         <div className="flex h-full w-full">
           <div
-            className="h-full bg-[var(--status-info)] transition-[width] duration-300 ease-out"
+            className={cn(
+              'h-full transition-[width,background-color] duration-300 ease-out',
+              tone === 'success' ? 'bg-[var(--status-success)]' : 'bg-[var(--status-info)]'
+            )}
             style={{ width: `${clamped}%` }}
           />
           {clampedFail > 0 && (

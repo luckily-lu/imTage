@@ -7,7 +7,7 @@ import type {
   TagCatalog,
   TagChip,
 } from './types'
-import { randomKey } from '@/lib/utils'
+import { normTagKey, randomKey } from '@/lib/utils'
 
 export function photoPath(id: string): string {
   return `/v1/photos/${encodeURIComponent(id)}`
@@ -296,6 +296,26 @@ export async function applyLocalAction(
   }
 
   return { succeeded, failed, revision, previousRevision }
+}
+
+export async function resolveLocalTagMeta(
+  tagId: string,
+  signal?: AbortSignal
+): Promise<{ id: string; version: number; bookmarked: boolean } | null> {
+  const res = await fetchLocalTags({ q: tagId, limit: 32 }, signal)
+  const target = normTagKey(tagId)
+  const hit = (res.items || []).find(
+    (it) =>
+      it.id === tagId ||
+      normTagKey(it.id) === target ||
+      Boolean(it.raw && normTagKey(it.raw) === target)
+  )
+  if (!hit || !Number.isInteger(hit.version)) return null
+  return {
+    id: hit.id,
+    version: hit.version as number,
+    bookmarked: Boolean(hit.bookmarked),
+  }
 }
 
 export async function applyBookmarkTag(

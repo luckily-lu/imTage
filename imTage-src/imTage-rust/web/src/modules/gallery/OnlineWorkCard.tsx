@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Download, Heart, Layers, Loader2, Play } from 'lucide-react'
+import { TooltipGlass } from '@/components/glass'
 import {
   getCachedOnlineDetail,
   getRememberedWorkPage,
@@ -401,47 +402,55 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
 
         <div data-card-actions="true" className="flex shrink-0 items-center gap-1.5">
           {!effectiveWork.animated && (
+            <TooltipGlass
+              side="top"
+              delayDuration={300}
+              content={downloading ? '正在保存到本地…' : work.saved ? '已保存到本地' : '保存到本地'}
+            >
+              <button
+                type="button"
+                aria-label={downloading ? '正在保存' : work.saved ? '已保存到本地' : '保存到本地'}
+                disabled={downloading}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onSave(effectiveWork)
+                }}
+                className={cn(
+                  actionButtonClass,
+                  work.saved
+                    ? 'border-emerald-400/35 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35'
+                    : 'border-white/18 bg-black/45 text-white/88 hover:bg-black/70 hover:text-white'
+                )}
+              >
+                {downloading ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : work.saved ? (
+                  <Check className="size-3.5" />
+                ) : (
+                  <Download className="size-3.5" />
+                )}
+              </button>
+            </TooltipGlass>
+          )}
+
+          <TooltipGlass side="top" delayDuration={300} content={work.favorite ? '取消收藏' : '收藏'}>
             <button
               type="button"
-              aria-label={downloading ? '正在保存' : work.saved ? '已保存到本地' : '保存到本地'}
-              disabled={downloading}
+              aria-label={work.favorite ? '取消收藏' : '收藏'}
               onClick={(e) => {
                 e.stopPropagation()
-                onSave(effectiveWork)
+                onToggleFavorite(effectiveWork)
               }}
               className={cn(
                 actionButtonClass,
-                work.saved
-                  ? 'border-emerald-400/35 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35'
+                work.favorite
+                  ? 'border-rose-400/35 bg-rose-500/28 text-rose-300 hover:bg-rose-500/40'
                   : 'border-white/18 bg-black/45 text-white/88 hover:bg-black/70 hover:text-white'
               )}
             >
-              {downloading ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : work.saved ? (
-                <Check className="size-3.5" />
-              ) : (
-                <Download className="size-3.5" />
-              )}
+              <Heart className={cn('size-3.5', work.favorite && 'fill-current')} />
             </button>
-          )}
-
-          <button
-            type="button"
-            aria-label={work.favorite ? '取消收藏' : '收藏'}
-            onClick={(e) => {
-              e.stopPropagation()
-              onToggleFavorite(effectiveWork)
-            }}
-            className={cn(
-              actionButtonClass,
-              work.favorite
-                ? 'border-rose-400/35 bg-rose-500/28 text-rose-300 hover:bg-rose-500/40'
-                : 'border-white/18 bg-black/45 text-white/88 hover:bg-black/70 hover:text-white'
-            )}
-          >
-            <Heart className={cn('size-3.5', work.favorite && 'fill-current')} />
-          </button>
+          </TooltipGlass>
         </div>
       </div>
     </div>

@@ -45,15 +45,6 @@ struct CurrentItem {
     source_id: String,
 }
 
-#[derive(Clone)]
-struct TagError {
-    id: String,
-    name: String,
-    path: String,
-    error: String,
-    at: i64,
-}
-
 struct TaggerState {
     state: &'static str,
     user_paused: bool,
@@ -68,7 +59,7 @@ struct TaggerState {
     recent_durations: VecDeque<f64>,
     current: Option<CurrentItem>,
     last_error: String,
-    recent_errors: VecDeque<TagError>,
+    recent_error_times: HashMap<String, i64>,
 }
 
 impl Default for TaggerState {
@@ -86,7 +77,7 @@ impl Default for TaggerState {
             recent_durations: VecDeque::with_capacity(40),
             current: None,
             last_error: String::new(),
-            recent_errors: VecDeque::with_capacity(50),
+            recent_error_times: HashMap::new(),
         }
     }
 }
@@ -188,8 +179,9 @@ impl Tagger {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let scope = if source_id.is_some() { " and folder in (select id from folders where source=?)" } else { "" };
             let (photos, folders) = if retag_all {
-                ("update photos set cl_done=0,cl_error='',version=version+1 where archived=0 and missing=0 and recycled=0",
-                 "update folder_stats set pending_count=active_count,tagged_count=0,failed_count=0 where 1")
+                // Preserve explicitly ignored photos (cl_done = -2) across bulk re-tags.
+                ("update photos set cl_done=0,cl_error='',version=version+1 where archived=0 and missing=0 and recycled=0 and cl_done!=-2",
+                 "update folder_stats set pending_count=max(0,active_count-ignored_count),tagged_count=0,failed_count=0 where 1")
             } else {
                 ("update photos set cl_done=0,cl_error='' where archived=0 and missing=0 and recycled=0 and cl_done=-1",
                  "update folder_stats set pending_count=pending_count+failed_count,failed_count=0 where failed_count>0")
@@ -205,7 +197,7 @@ impl Tagger {
             host.note_change(rev, false, false);
         }
         if source_id.is_none() {
-            self.state.lock().unwrap().recent_errors.clear();
+            self.state.lock().unwrap().recent_error_times.clear();
         }
         let scope = source_id.map_or(TagScope::AllSources, TagScope::SingleSource);
         self.start(host, scope)
@@ -213,6 +205,132 @@ impl Tagger {
 
     pub fn retry_failed(self: &Arc<Self>, host: Shared, source_id: Option<i64>) -> Result<Value> {
         self.reset_and_start(host, source_id, false)
+    }
+
+    pub fn ignore_failed(
+        &self,
+        host: &Host,
+        photo_id: Option<i64>,
+        source_id: Option<i64>,
+    ) -> Result<Value> {
+        {
+            let mut db = host.db()?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(pid) = photo_id {
+                if let Some(old) = stats::load_photo_state(&tx, pid)?
+                    && old.is_visible()
+                    && old.cl_done == -1
+                {
+                    tx.prepare_cached("update photos set cl_done=-2 where id=?")?
+                        .execute([pid])?;
+                    let mut new = old.clone();
+                    new.cl_done = -2;
+                    let mut batch = stats::StatsBatch::default();
+                    batch.edit_folder(Some(&old), Some(&new));
+                    batch.flush(&tx)?;
+                }
+            } else {
+                let scope = if source_id.is_some() {
+                    " and folder in (select id from folders where source=?)"
+                } else {
+                    ""
+                };
+                for sql in [
+                    "update photos set cl_done=-2 where archived=0 and missing=0 and recycled=0 and cl_done=-1",
+                    "update folder_stats set ignored_count=ignored_count+failed_count,failed_count=0 where failed_count>0",
+                ] {
+                    tx.prepare_cached(&format!("{sql}{scope}"))?
+                        .execute(params_from_iter(source_id))?;
+                }
+            }
+            tx.commit()?;
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            if let Some(pid) = photo_id {
+                s.recent_error_times.remove(&pid.to_string());
+            } else if source_id.is_none() {
+                s.recent_error_times.clear();
+            }
+        }
+        self.status(host)
+    }
+
+    pub fn restore_ignored(
+        self: &Arc<Self>,
+        host: Shared,
+        photo_id: Option<i64>,
+        source_id: Option<i64>,
+        retry: bool,
+    ) -> Result<Value> {
+        if retry {
+            ensure!(!*host.shutdown.borrow(), "主机正在关闭");
+        }
+        let mut launch_scope: Option<TagScope> = None;
+        {
+            let mut db = host.db()?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(pid) = photo_id {
+                if let Some(old) = stats::load_photo_state(&tx, pid)?
+                    && old.is_visible()
+                    && old.cl_done == -2
+                {
+                    let target_cl = if retry { 0 } else { -1 };
+                    if retry {
+                        tx.prepare_cached("update photos set cl_done=0, cl_error='' where id=?")?
+                            .execute([pid])?;
+                    } else {
+                        tx.prepare_cached("update photos set cl_done=-1 where id=?")?
+                            .execute([pid])?;
+                    }
+                    let mut new = old.clone();
+                    new.cl_done = target_cl;
+                    let mut batch = stats::StatsBatch::default();
+                    batch.edit_folder(Some(&old), Some(&new));
+                    batch.flush(&tx)?;
+                    if retry {
+                        let sid: Option<i64> = tx
+                            .prepare_cached("select source from folders where id=?")?
+                            .query_row([old.folder], |r| r.get(0))
+                            .optional()?;
+                        launch_scope =
+                            Some(sid.map_or(TagScope::AllSources, TagScope::SingleSource));
+                    }
+                }
+            } else {
+                let scope = if source_id.is_some() {
+                    " and folder in (select id from folders where source=?)"
+                } else {
+                    ""
+                };
+                let (photos, folders) = if retry {
+                    (
+                        "update photos set cl_done=0,cl_error='' where archived=0 and missing=0 and recycled=0 and cl_done=-2",
+                        "update folder_stats set pending_count=pending_count+ignored_count,ignored_count=0 where ignored_count>0",
+                    )
+                } else {
+                    (
+                        "update photos set cl_done=-1 where archived=0 and missing=0 and recycled=0 and cl_done=-2",
+                        "update folder_stats set failed_count=failed_count+ignored_count,ignored_count=0 where ignored_count>0",
+                    )
+                };
+                let changed = tx
+                    .prepare_cached(&format!("{photos}{scope}"))?
+                    .execute(params_from_iter(source_id))?;
+                tx.prepare_cached(&format!("{folders}{scope}"))?
+                    .execute(params_from_iter(source_id))?;
+                if retry && changed > 0 {
+                    launch_scope = Some(source_id.map_or(TagScope::AllSources, TagScope::SingleSource));
+                }
+            }
+            tx.commit()?;
+        }
+        if let Some(scope) = launch_scope
+            && host.cl_ready()
+        {
+            return self.start(host, scope);
+        }
+        self.status(&host)
     }
 
     pub fn retag(self: &Arc<Self>, host: Shared, source_id: Option<i64>) -> Result<Value> {
@@ -238,6 +356,7 @@ impl Tagger {
         let mut tagged = 0_i64;
         let mut pending = 0_i64;
         let mut failed = 0_i64;
+        let mut ignored = 0_i64;
         let mut auto_pending = 0_i64;
         let mut source_meta: Vec<(i64, String, i64)> = Vec::new();
 
@@ -248,7 +367,8 @@ impl Tagger {
                         coalesce(sum(fs.active_count), 0),
                         coalesce(sum(fs.tagged_count), 0),
                         coalesce(sum(fs.pending_count), 0),
-                        coalesce(sum(fs.failed_count), 0)
+                        coalesce(sum(fs.failed_count), 0),
+                        coalesce(sum(fs.ignored_count), 0)
                  from sources s
                  left join folders f on f.source=s.id
                  left join folder_stats fs on fs.folder=f.id
@@ -265,10 +385,12 @@ impl Tagger {
                 let s_tagged = r.get::<_, i64>(5)?;
                 let s_pending = r.get::<_, i64>(6)?;
                 let s_failed = r.get::<_, i64>(7)?;
+                let s_ignored = r.get::<_, i64>(8)?;
                 total += s_total;
                 tagged += s_tagged;
                 pending += s_pending;
                 failed += s_failed;
+                ignored += s_ignored;
                 if auto_tag {
                     auto_pending += s_pending;
                 }
@@ -282,17 +404,37 @@ impl Tagger {
                     "tagged": s_tagged,
                     "pending": s_pending,
                     "failed": s_failed,
+                    "ignored": s_ignored,
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let need_db_errors = failed > 0 && self.state.lock().unwrap().recent_errors.is_empty();
-        let db_errors = if need_db_errors {
+        let db_errors: Vec<(String, String, String, String)> = if failed > 0 {
             db.prepare_cached(
                 "select p.id, p.name, p.path, p.cl_error
                  from photos p indexed by by_cl_failed join folders f on f.id=p.folder join sources s on s.id=f.source
                  where p.archived=0 and p.missing=0 and p.recycled=0 and p.cl_done=-1 and s.removed=0
                  order by p.id desc limit 30",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.to_string(),
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+
+        let ignored_items: Vec<Value> = if ignored > 0 {
+            db.prepare_cached(
+                "select p.id, p.name, p.path, p.cl_error
+                 from photos p indexed by by_cl_ignored join folders f on f.id=p.folder join sources s on s.id=f.source
+                 where p.archived=0 and p.missing=0 and p.recycled=0 and p.cl_done=-2 and s.removed=0
+                 order by p.id desc limit 50",
             )?
             .query_map([], |r| {
                 Ok(json!({
@@ -333,24 +475,27 @@ impl Tagger {
             .filter(|r| *r > 0.0 && scope_pending > 0 && s.thread_active)
             .map(|r| (scope_pending as f64 / r).ceil() as u64);
 
-        let errors: Vec<Value> = if !s.recent_errors.is_empty() {
-            s.recent_errors
-                .iter()
-                .rev()
-                .take(30)
-                .map(|e| {
+        let errors: Vec<Value> = db_errors
+            .into_iter()
+            .map(|(id, name, path, error)| {
+                if let Some(&at) = s.recent_error_times.get(&id) {
                     json!({
-                        "id": e.id,
-                        "name": e.name,
-                        "path": e.path,
-                        "error": e.error,
-                        "at": e.at,
+                        "id": id,
+                        "name": name,
+                        "path": path,
+                        "error": error,
+                        "at": at,
                     })
-                })
-                .collect()
-        } else {
-            db_errors
-        };
+                } else {
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "path": path,
+                        "error": error,
+                    })
+                }
+            })
+            .collect();
 
         let (model_ready, runtime_ready, worker_ready, consent) = host.cl_details();
         Ok(json!({
@@ -373,6 +518,7 @@ impl Tagger {
                 "tagged": tagged,
                 "pending": pending,
                 "failed": failed,
+                "ignored": ignored,
                 "autoPending": auto_pending,
                 "scopePending": scope_pending,
             },
@@ -392,6 +538,7 @@ impl Tagger {
             })),
             "sources": sources,
             "recentErrors": errors,
+            "ignoredItems": ignored_items,
         }))
     }
 }
@@ -461,19 +608,13 @@ fn queued_photos(db: &Connection, scope: TagScope, after_id: i64) -> Result<Vec<
     }
 }
 
-fn push_error(tagger: &Tagger, id: i64, name: &str, path: &Path, msg: &str) {
+fn push_error(tagger: &Tagger, id: i64, _name: &str, _path: &Path, _msg: &str) {
     let mut s = tagger.state.lock().unwrap();
     s.session_failed += 1;
-    if s.recent_errors.len() >= 50 {
-        s.recent_errors.pop_front();
+    if s.recent_error_times.len() >= 100 {
+        s.recent_error_times.clear();
     }
-    s.recent_errors.push_back(TagError {
-        id: id.to_string(),
-        name: name.to_owned(),
-        path: path.display().to_string(),
-        error: msg.to_owned(),
-        at: now(),
-    });
+    s.recent_error_times.insert(id.to_string(), now());
 }
 
 fn mark_photo_failed(host: &Host, id: i64, err: &str) {
@@ -1066,7 +1207,7 @@ fn store_batch_results(
                 "insert into assignments(photo,tid,score_q,manual,weight_q) values(?1,?2,?3,0,?3)
                  on conflict(photo,tid) do update set
                    score_q=excluded.score_q,
-                   weight_q=case when assignments.manual=1 then 10001 when assignments.manual=0 then excluded.score_q else null end",
+                   weight_q=case when assignments.manual>=0 then excluded.score_q else null end",
             )?;
             for &(tid, sq) in &resolved {
                 upsert.execute(params![item.id, tid, sq])?;
@@ -1129,5 +1270,335 @@ fn queue_wraps_and_obeys_source_flags_with_many_folders() -> Result<()> {
     assert_eq!(ids(TagScope::AllSources, 1)?, [2, 5]);
     assert_eq!(ids(TagScope::SingleSource(2), 5)?, [2]);
     assert!(ids(TagScope::SingleSource(3), 0)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn model_tags_override_overlapping_manual_tags_and_preserve_manual_only() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "imtage_manual_ai_overlap_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let ol_root = dir.join("imTageOL");
+    std::fs::create_dir_all(ol_root.join(".imtage"))?;
+    std::fs::create_dir_all(ol_root.join("danbooru"))?;
+    let p10_path = ol_root.join("danbooru").join("100_p0.jpg");
+    let p11_path = ol_root.join("danbooru").join("100_p1.jpg");
+    let p20_path = dir.join("local_20.jpg");
+    std::fs::write(&p10_path, b"img10")?;
+    std::fs::write(&p11_path, b"img11")?;
+    std::fs::write(&p20_path, b"img20")?;
+    let s10 = file_stamp(&p10_path)?;
+    let s11 = file_stamp(&p11_path)?;
+    let s20 = file_stamp(&p20_path)?;
+
+    let lock = Host::lock_data_dir(&dir)?;
+    let host = Host::open_with_lock(
+        lock,
+        dir.clone(),
+        dir.join("worker.exe"),
+        dir.join("model"),
+        dir.join("runtime"),
+        TagBackend::DirectMl,
+        0,
+        0,
+    )?;
+
+    {
+        let db = host.db()?;
+        db.execute(
+            "insert into sources(id,path,label,auto_tag,auto_vector) values(1,?,'imTageOL',1,0),(2,?,'Local',1,0)",
+            params![ol_root.to_str().unwrap(), dir.to_str().unwrap()],
+        )?;
+        db.execute("insert into folders(id,source,rel) values(1,1,'danbooru'),(2,2,'')", [])?;
+        db.execute(
+            "insert into photos(id,folder,path,name,width,height,bytes,format,mtime,imported,version,thumb_version)
+             values(10,1,?,'100_p0.jpg',100,100,?,'jpeg',?,100,1,1),
+                   (11,1,?,'100_p1.jpg',100,100,?,'jpeg',?,101,1,1),
+                   (20,2,?,'local_20.jpg',100,100,?,'jpeg',?,102,1,1)",
+            params![
+                p10_path.to_str().unwrap(), s10.0, s10.1,
+                p11_path.to_str().unwrap(), s11.0, s11.1,
+                p20_path.to_str().unwrap(), s20.0, s20.1,
+            ],
+        )?;
+        let (t_boots, _) = host.register_tag_tracked(&db, "boots", "General")?;
+        let (t_1girl, _) = host.register_tag_tracked(&db, "1girl", "General")?;
+        let (t_holo, _) = host.register_tag_tracked(&db, "hololive", "Copyright")?;
+        let (t_custom, _) = host.register_tag_tracked(&db, "my custom tag", "")?;
+        db.execute(
+            "insert into artworks(id,source,site,remote,total,title,author,tags,last,heart,dirty)
+             values(1,1,'danbooru','100',2,'Art','Artist','[\"boots\",\"1girl\",\"hololive\"]',0,0,0)",
+            [],
+        )?;
+        db.execute(
+            "insert into art_pages(photo,work,page,sha,fav,hidden) values(10,1,0,'a',0,0),(11,1,1,'b',0,1)",
+            [],
+        )?;
+        for tid in [t_boots, t_1girl, t_holo] {
+            db.execute("insert into art_rules(work,tid,manual) values(1,?,1)", [tid])?;
+            db.execute("insert into assignments(photo,tid,score_q,manual,weight_q) values(10,?,null,1,10001),(11,?,null,1,null)", params![tid, tid])?;
+        }
+        db.execute(
+            "insert into assignments(photo,tid,score_q,manual,weight_q) values(20,?,null,1,10001),(20,?,null,1,10001)",
+            params![t_boots, t_custom],
+        )?;
+        stats::rebuild_all_stats(&db)?;
+    }
+
+    // Before AI tagging: all online/manual tags are classified as manual.
+    let before = crate::browse::detail(&host, 10)?;
+    let before_sources: HashMap<String, String> = before["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["id"].as_str().unwrap().to_owned(), t["source"].as_str().unwrap().to_owned()))
+        .collect();
+    assert_eq!(before_sources.get("boots").map(String::as_str), Some("manual"));
+    assert_eq!(before_sources.get("1girl").map(String::as_str), Some("manual"));
+    assert_eq!(before_sources.get("hololive").map(String::as_str), Some("manual"));
+
+    // Run local AI tagging on p10, p11, p20.
+    let batch = vec![
+        (
+            PreparedItem { id: 10, path: p10_path.clone(), name: "100_p0.jpg".into(), stamp: s10 },
+            vec![
+                TagReply { name: "boots".into(), category: "General".into(), score: 0.84, selected: true },
+                TagReply { name: "1girl".into(), category: "General".into(), score: 0.92, selected: true },
+                TagReply { name: "gloves".into(), category: "General".into(), score: 0.71, selected: true },
+            ],
+        ),
+        (
+            PreparedItem { id: 11, path: p11_path.clone(), name: "100_p1.jpg".into(), stamp: s11 },
+            vec![
+                TagReply { name: "1girl".into(), category: "General".into(), score: 0.88, selected: true },
+            ],
+        ),
+        (
+            PreparedItem { id: 20, path: p20_path.clone(), name: "local_20.jpg".into(), stamp: s20 },
+            vec![
+                TagReply { name: "boots".into(), category: "General".into(), score: 0.79, selected: true },
+            ],
+        ),
+    ];
+    let (committed, errs) = store_batch_results(&host, &batch)?;
+    assert_eq!(committed, 3);
+    assert!(errs.is_empty());
+
+    // Work representative (p10, page=false): overlapping tags switch to AI with real scores; only hololive stays manual.
+    let after_work = crate::browse::detail(&host, 10)?;
+    let map_tags = |v: &Value| -> HashMap<String, (String, Option<f64>)> {
+        v["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["id"].as_str().unwrap().to_owned(),
+                    (t["source"].as_str().unwrap().to_owned(), t["score"].as_f64()),
+                )
+            })
+            .collect()
+    };
+    let work_tags = map_tags(&after_work);
+    assert_eq!(work_tags["boots"].0, "ai");
+    assert!((work_tags["boots"].1.unwrap() - 0.84).abs() < 1e-3);
+    assert_eq!(work_tags["1girl"].0, "ai");
+    assert!((work_tags["1girl"].1.unwrap() - 0.92).abs() < 1e-3);
+    assert_eq!(work_tags["gloves"].0, "ai");
+    assert_eq!(work_tags["hololive"], ("manual".into(), None));
+
+    // Page-level view: p10 has boots=ai; p11 (no model boots) keeps boots=manual while 1girl=ai.
+    let p10_page = map_tags(&crate::browse::detail_scope(&host, 10, true)?);
+    assert_eq!(p10_page["boots"].0, "ai");
+    assert_eq!(p10_page["hololive"].0, "manual");
+    let p11_page = map_tags(&crate::browse::detail_scope(&host, 11, true)?);
+    assert_eq!(p11_page["1girl"].0, "ai");
+    assert_eq!(p11_page["boots"].0, "manual");
+    assert_eq!(p11_page["hololive"].0, "manual");
+
+    // Non-artwork photo p20: boots=ai, my custom tag=manual.
+    let p20_tags = map_tags(&crate::browse::detail(&host, 20)?);
+    assert_eq!(p20_tags["boots"].0, "ai");
+    assert!((p20_tags["boots"].1.unwrap() - 0.79).abs() < 1e-3);
+    assert_eq!(p20_tags["my custom tag"], ("manual".into(), None));
+
+    // Tag catalog '人工标签' category (both unfiltered and filtered): MUST only contain hololive & my custom tag!
+    let mut manual_q = std::collections::BTreeMap::new();
+    manual_q.insert("category".into(), "人工标签".into());
+    let manual_cat = crate::browse::tags_from_db(&*host.read_db()?, &manual_q, Some(&host))?;
+    let manual_ids: std::collections::HashSet<String> = manual_cat["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(manual_ids.contains("hololive"));
+    assert!(manual_ids.contains("my custom tag"));
+    assert!(!manual_ids.contains("boots"), "overlapping tag 'boots' leaked into 人工标签: {manual_ids:?}");
+    assert!(!manual_ids.contains("1girl"), "overlapping tag '1girl' leaked into 人工标签: {manual_ids:?}");
+
+    let mut filtered_q = std::collections::BTreeMap::new();
+    filtered_q.insert("category".into(), "人工标签".into());
+    filtered_q.insert("include".into(), "1girl".into());
+    let filtered_cat = crate::browse::tags_from_db(&*host.read_db()?, &filtered_q, Some(&host))?;
+    let filtered_ids: std::collections::HashSet<String> = filtered_cat["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(filtered_ids, std::collections::HashSet::from(["hololive".to_owned()]));
+
+    // Adding an already AI-tagged tag via manual action must not move it into 人工标签.
+    let p20_ver = crate::browse::detail(&host, 20)?["version"].as_i64().unwrap();
+    let add_res = crate::actions::apply(
+        &host,
+        "local",
+        true,
+        "k-add-overlap",
+        &json!({
+            "action": "tag_add",
+            "tag": "boots",
+            "ids": ["20"],
+            "versions": { "20": p20_ver }
+        }),
+    )?;
+    assert_eq!(add_res["items"][0]["ok"], true);
+    assert_eq!(map_tags(&crate::browse::detail(&host, 20)?)["boots"].0, "ai");
+
+    // Retagging fallback: if a later model pass no longer predicts 'boots' on p20,
+    // the preserved manual=1 rule cleanly falls back to manual (never lost).
+    let (retagged, errs2) = store_batch_results(
+        &host,
+        &[(
+            PreparedItem { id: 20, path: p20_path.clone(), name: "local_20.jpg".into(), stamp: s20 },
+            vec![],
+        )],
+    )?;
+    assert_eq!(retagged, 1);
+    assert!(errs2.is_empty());
+    let after_retag = map_tags(&crate::browse::detail(&host, 20)?);
+    assert_eq!(after_retag["boots"], ("manual".into(), None));
+    assert_eq!(after_retag["my custom tag"], ("manual".into(), None));
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ignore_and_restore_failed_tagging_items_keep_stats_and_lists_consistent() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "imtage_ignore_failed_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let lock = Host::lock_data_dir(&dir)?;
+    let host = Host::open_with_lock(
+        lock,
+        dir.clone(),
+        dir.join("worker.exe"),
+        dir.join("model"),
+        dir.join("runtime"),
+        TagBackend::DirectMl,
+        0,
+        0,
+    )?;
+
+    {
+        let db = host.db()?;
+        db.execute(
+            "insert into sources(id,path,label,auto_tag,auto_vector) values(1,'C:\\a','A',1,0),(2,'C:\\b','B',1,0)",
+            [],
+        )?;
+        db.execute("insert into folders(id,source,rel) values(10,1,''),(20,2,'')", [])?;
+        db.execute(
+            "insert into photos(id,folder,path,name,width,height,bytes,format,mtime,imported,cl_done,cl_error)
+             values(101,10,'C:\\a\\ok.jpg','ok.jpg',100,100,10,'jpeg',1,1,1,''),
+                   (102,10,'C:\\a\\bad1.jpg','bad1.jpg',100,100,10,'jpeg',1,2,-1,'CL 推理失败：truncated_jpeg'),
+                   (103,10,'C:\\a\\bad2.jpg','bad2.jpg',100,100,10,'jpeg',1,3,-1,'推理前原图不可用或已变更：\\\\?\\C:\\a\\bad2.jpg'),
+                   (201,20,'C:\\b\\bad3.jpg','bad3.jpg',100,100,10,'jpeg',1,4,-1,'CL 推理失败：decode_error')",
+            [],
+        )?;
+        stats::rebuild_all_stats(&db)?;
+    }
+
+    let s0 = host.tagger.status(&host)?;
+    assert_eq!(s0["totals"]["total"], 4);
+    assert_eq!(s0["totals"]["tagged"], 1);
+    assert_eq!(s0["totals"]["failed"], 3);
+    assert_eq!(s0["totals"]["ignored"], 0);
+    assert_eq!(s0["recentErrors"].as_array().unwrap().len(), 3);
+    assert_eq!(s0["ignoredItems"].as_array().unwrap().len(), 0);
+
+    // 1. Ignore single photo 102
+    let s1 = host.tagger.ignore_failed(&host, Some(102), None)?;
+    assert_eq!(s1["totals"]["failed"], 2);
+    assert_eq!(s1["totals"]["ignored"], 1);
+    assert_eq!(s1["recentErrors"].as_array().unwrap().len(), 2);
+    assert_eq!(s1["ignoredItems"].as_array().unwrap().len(), 1);
+    assert_eq!(s1["ignoredItems"][0]["id"], "102");
+    assert_eq!(s1["ignoredItems"][0]["error"], "CL 推理失败：truncated_jpeg");
+    assert_eq!(s1["sources"][0]["failed"], 1);
+    assert_eq!(s1["sources"][0]["ignored"], 1);
+
+    // 2. Ignore remaining failures in source 1 only (photo 103)
+    let s2 = host.tagger.ignore_failed(&host, None, Some(1))?;
+    assert_eq!(s2["totals"]["failed"], 1);
+    assert_eq!(s2["totals"]["ignored"], 2);
+    assert_eq!(s2["sources"][0]["failed"], 0);
+    assert_eq!(s2["sources"][0]["ignored"], 2);
+    assert_eq!(s2["sources"][1]["failed"], 1);
+    assert_eq!(s2["sources"][1]["ignored"], 0);
+
+    // 3. Undo ignore on 102 (retry=false) restores back to failed with original cl_error intact
+    let s3 = host.tagger.restore_ignored(host.clone(), Some(102), None, false)?;
+    assert_eq!(s3["totals"]["failed"], 2);
+    assert_eq!(s3["totals"]["ignored"], 1);
+    assert!(s3["recentErrors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "102" && e["error"] == "CL 推理失败：truncated_jpeg"));
+
+    // 4. Ignore all remaining failures globally
+    let s4 = host.tagger.ignore_failed(&host, None, None)?;
+    assert_eq!(s4["totals"]["failed"], 0);
+    assert_eq!(s4["totals"]["ignored"], 3);
+    assert!(s4["recentErrors"].as_array().unwrap().is_empty());
+    assert_eq!(s4["ignoredItems"].as_array().unwrap().len(), 3);
+
+    // 5. Restore 103 with retry=true moves it to pending and clears cl_error
+    let s5 = host.tagger.restore_ignored(host.clone(), Some(103), None, true)?;
+    assert_eq!(s5["totals"]["pending"], 1);
+    assert_eq!(s5["totals"]["ignored"], 2);
+    assert_eq!(s5["totals"]["failed"], 0);
+    {
+        let db = host.read_db()?;
+        let (cl_done, cl_error): (i64, String) = db.query_row(
+            "select cl_done, cl_error from photos where id=103",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(cl_done, 0);
+        assert!(cl_error.is_empty());
+    }
+
+    // 6. Rebuild stats matches incremental stats 100%
+    {
+        let db = host.db()?;
+        stats::rebuild_all_stats(&db)?;
+    }
+    let s6 = host.tagger.status(&host)?;
+    assert_eq!(s6["totals"], s5["totals"]);
+    assert_eq!(s6["sources"], s5["sources"]);
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

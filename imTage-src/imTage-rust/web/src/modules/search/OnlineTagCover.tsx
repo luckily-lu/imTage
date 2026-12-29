@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ImageOff, RotateCw } from 'lucide-react'
+import { TooltipGlass } from '@/components/glass'
 import { onlineApi, onlineMediaUrl } from '@/lib/api/online'
 import type { OnlineTagItem, TagCover } from '@/lib/api/types'
 import { RetryThumbnail } from '@/modules/gallery/RetryThumbnail'
@@ -164,15 +165,25 @@ export const OnlineTagCover = memo(function OnlineTagCover({
   queue,
   excluded,
   compact,
+  onResolveSite,
+  mediaHeight,
+  mediaClassName,
+  imgClassName,
 }: {
   tag: OnlineTagItem
   queue: CoverQueue
   excluded?: boolean
   compact?: boolean
+  onResolveSite?: (site: string) => void
+  mediaHeight?: number
+  mediaClassName?: string
+  imgClassName?: string
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const tagRef = useRef(tag)
   tagRef.current = tag
+  const onResolveSiteRef = useRef(onResolveSite)
+  onResolveSiteRef.current = onResolveSite
 
   const isExcluded = excluded ?? Boolean(tag.excluded)
   const tagId = tag.id
@@ -189,7 +200,7 @@ export const OnlineTagCover = memo(function OnlineTagCover({
     const cached = queue.getCached(tagId, tagSite)
     if (cached && cached !== 'missing') return cached
     if (tagThumb) {
-      const initial: TagCover = { thumb: tagThumb, fallback: tagThumbFallback }
+      const initial: TagCover = { thumb: tagThumb, fallback: tagThumbFallback, site: tagSite }
       queue.lockCover(tagId, tagSite, initial)
       return initial
     }
@@ -203,6 +214,12 @@ export const OnlineTagCover = memo(function OnlineTagCover({
   const hasResolvedThumb = Boolean(thumb)
 
   useEffect(() => {
+    if (cachedObj?.site) {
+      onResolveSiteRef.current?.(cachedObj.site)
+    }
+  }, [cachedObj?.site])
+
+  useEffect(() => {
     const existing = queue.getCached(tagId, tagSite)
     if (existing && existing !== 'missing') {
       setResult((prev) =>
@@ -211,7 +228,7 @@ export const OnlineTagCover = memo(function OnlineTagCover({
       return
     }
     if (tagThumb) {
-      const locked: TagCover = { thumb: tagThumb, fallback: tagThumbFallback }
+      const locked: TagCover = { thumb: tagThumb, fallback: tagThumbFallback, site: tagSite }
       queue.lockCover(tagId, tagSite, locked)
       setResult((prev) =>
         typeof prev === 'object' && prev?.thumb === locked.thumb ? prev : locked
@@ -242,34 +259,46 @@ export const OnlineTagCover = memo(function OnlineTagCover({
   return (
     <div ref={ref} className="absolute inset-0 bg-slate-700">
       {thumb ? (
-        <RetryThumbnail
-          src={onlineMediaUrl(thumb)}
-          fallback={onlineMediaUrl(fallback)}
-          alt={`${tagName}封面`}
-          lazy
-          compact={compact}
-          className="size-full object-cover"
-        />
+        <div
+          style={mediaHeight ? { height: mediaHeight } : undefined}
+          className={
+            mediaHeight
+              ? `absolute inset-x-0 top-1/2 -translate-y-1/2 ${mediaClassName || ''}`
+              : `size-full ${mediaClassName || ''}`
+          }
+        >
+          <RetryThumbnail
+            src={onlineMediaUrl(thumb)}
+            fallback={onlineMediaUrl(fallback)}
+            alt={`${tagName}封面`}
+            lazy
+            compact={compact}
+            className={imgClassName || 'size-full object-cover'}
+          />
+        </div>
       ) : isExcluded && !hasResolvedThumb ? null : result === undefined ? (
         <div className="size-full bg-gradient-to-br from-slate-700/95 via-slate-600/75 to-slate-800/95" />
       ) : result === 'failed' ? (
-        <button
-          type="button"
-          aria-label={`重试加载${tagName}封面`}
-          title="重试加载封面"
-          onKeyDown={(event) => event.stopPropagation()}
-          onClick={(event) => {
-            event.stopPropagation()
-            setAttempt((n) => n + 1)
-          }}
-          className="absolute top-1.5 left-1.5 z-10 rounded-lg bg-black/45 p-1.5 text-white/85 transition-colors hover:bg-black/70"
-        >
-          <RotateCw className="size-3.5" />
-        </button>
+        <TooltipGlass side="top" content="重试加载封面">
+          <button
+            type="button"
+            aria-label={`重试加载${tagName}封面`}
+            onKeyDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation()
+              setAttempt((n) => n + 1)
+            }}
+            className="absolute top-1.5 left-1.5 z-10 rounded-lg bg-black/45 p-1.5 text-white/85 transition-colors hover:bg-black/70"
+          >
+            <RotateCw className="size-3.5" />
+          </button>
+        </TooltipGlass>
       ) : (
-        <span title="当前筛选下暂无可用封面" className="absolute top-2 left-2 text-white/60">
-          <ImageOff className="size-3.5" />
-        </span>
+        <TooltipGlass side="top" content="当前筛选下暂无可用封面">
+          <span className="absolute top-2 left-2 text-white/60">
+            <ImageOff className="size-3.5" />
+          </span>
+        </TooltipGlass>
       )}
     </div>
   )

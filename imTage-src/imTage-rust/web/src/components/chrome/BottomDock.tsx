@@ -203,19 +203,19 @@ export function BottomDock({
         onSelectTab(primaryTab.id)
       }}
       className={cn(
-        'relative flex h-[30px] w-[56px] shrink-0 items-center justify-center rounded-[8px] text-xs font-medium transition-colors duration-150',
+        'relative flex h-[30px] w-[56px] shrink-0 items-center justify-center rounded-[9px] text-xs font-medium transition-colors duration-150',
         tagBrowseActive
           ? 'pointer-events-none'
           : primarySelected
             ? 'font-semibold text-slate-950'
-            : 'text-slate-700 hover:text-slate-950'
+            : 'text-slate-700 hover:bg-white/18 hover:text-slate-950'
       )}
     >
       {primarySelected && (
         <m.span
           layoutId="im-dock-active-indicator"
           transition={reduceMotion ? { duration: 0 } : INDICATOR_SPRING}
-          className="absolute inset-0 rounded-[8px] border border-white/40 bg-white/32 shadow-[0_1px_5px_rgba(15,23,42,0.10),inset_0_1px_0_rgba(255,255,255,0.55)]"
+          className="im-dock-lens pointer-events-none"
         />
       )}
       <m.span
@@ -266,42 +266,57 @@ export function BottomDock({
               : 'transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]'
         )}
       >
-      {/* Main Slim Pure-Text Optical Frosted Navigation (exact concentric geometry: 40px outer / 30px inner) */}
-      <div className="glass-chrome pointer-events-auto flex h-[40px] items-center rounded-[13px] p-[4px]">
+      {/* Main Slim Pure-Text Optical Frosted Navigation (exact concentric geometry: 40px outer / 14px radius -> 30px inner / 9px radius) */}
+      <div className="glass-chrome im-dock-shell pointer-events-auto flex h-[40px] items-center rounded-[14px] p-[4px]">
         {selectMode ? (
           <div className="flex items-center gap-1 px-0.5">
             {!isTrashPage && (
+              <TooltipGlass
+                side="top"
+                disabled={settingsOpen || hidden}
+                content={allSelectedFavorited ? '取消收藏所选照片' : '收藏所选照片'}
+              >
+                <button
+                  type="button"
+                  disabled={selectedCount === 0}
+                  onClick={onBatchFavorite}
+                  className="flex h-[30px] items-center gap-1.5 rounded-[9px] px-3 text-xs font-medium text-slate-900 transition-colors hover:bg-white/45 hover:text-slate-950 disabled:opacity-40"
+                >
+                  <Heart className={cn('size-3.5', allSelectedFavorited && 'fill-rose-500 text-rose-500')} />
+                  <span>{allSelectedFavorited ? '取消收藏' : '收藏'}</span>
+                </button>
+              </TooltipGlass>
+            )}
+            <TooltipGlass
+              side="top"
+              disabled={settingsOpen || hidden}
+              content={isTrashPage ? '恢复所选照片到原文件夹' : '将所选照片移入回收站'}
+              shortcut={!isTrashPage ? 'Del' : undefined}
+            >
               <button
                 type="button"
                 disabled={selectedCount === 0}
-                onClick={onBatchFavorite}
-                className="flex h-[30px] items-center gap-1.5 rounded-[8px] px-3 text-xs font-medium text-slate-900 transition-colors hover:bg-slate-900/[0.09] hover:text-slate-950 disabled:opacity-40"
+                onClick={onBatchTrashOrRestore}
+                className={cn(
+                  'flex h-[30px] items-center gap-1.5 rounded-[9px] px-3 text-xs font-medium transition-colors disabled:opacity-40',
+                  isTrashPage
+                    ? 'text-slate-900 hover:bg-white/45 hover:text-slate-950'
+                    : 'text-rose-600 hover:bg-rose-500/14 hover:text-rose-700'
+                )}
               >
-                <Heart className={cn('size-3.5', allSelectedFavorited && 'fill-rose-500 text-rose-500')} />
-                <span>{allSelectedFavorited ? '取消收藏' : '收藏'}</span>
+                {isTrashPage ? <RotateCcw className="size-3.5" /> : <Trash2 className="size-3.5" />}
+                <span>{isTrashPage ? '恢复照片' : '移入回收站'}</span>
               </button>
-            )}
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={onBatchTrashOrRestore}
-              className={cn(
-                'flex h-[30px] items-center gap-1.5 rounded-[8px] px-3 text-xs font-medium transition-colors disabled:opacity-40',
-                isTrashPage
-                  ? 'text-slate-900 hover:bg-slate-900/[0.09] hover:text-slate-950'
-                  : 'text-rose-600 hover:bg-rose-500/14 hover:text-rose-700'
-              )}
-            >
-              {isTrashPage ? <RotateCcw className="size-3.5" /> : <Trash2 className="size-3.5" />}
-              <span>{isTrashPage ? '恢复照片' : '移入回收站'}</span>
-            </button>
+            </TooltipGlass>
           </div>
         ) : (
           <>
             {/* Fixed-width Local / Online Mode Switch for exact dock alignment across modes */}
             <TooltipGlass
               side="top"
-              content={isOnline ? '当前：在线图库（点击切回本地）' : '当前：本地图库（点击切换在线）'}
+              disabled={settingsOpen || hidden}
+              content={isOnline ? '当前：在线图库' : '当前：本地图库'}
+              hint={isOnline ? '点击切回本地图库' : '点击切换至在线图库'}
             >
               <button
                 type="button"
@@ -313,10 +328,10 @@ export function BottomDock({
                   onToggleMode()
                 }}
                 className={cn(
-                  'relative flex h-[30px] w-[68px] shrink-0 items-center justify-center gap-1.5 rounded-[8px] text-xs font-medium transition-colors duration-150',
+                  'relative flex h-[30px] w-[68px] shrink-0 items-center justify-center gap-1.5 rounded-[9px] text-xs font-medium transition-[background-color,color,transform] duration-150 active:scale-[0.96]',
                   isOnline
                     ? 'bg-slate-900/[0.08] text-slate-950 hover:bg-slate-900/[0.13]'
-                    : 'text-slate-700 hover:bg-slate-900/[0.07] hover:text-slate-950'
+                    : 'text-slate-700 hover:bg-white/28 hover:text-slate-950'
                 )}
               >
                 {isOnline ? (
@@ -356,7 +371,7 @@ export function BottomDock({
                     <m.span
                       layoutId="im-dock-active-indicator"
                       transition={reduceMotion ? { duration: 0 } : INDICATOR_SPRING}
-                      className="pointer-events-none absolute inset-0 rounded-[8px] border border-white/44 bg-white/36 shadow-[0_2px_8px_rgba(15,23,42,0.11),inset_0_1px_0_rgba(255,255,255,0.62)]"
+                      className="im-dock-lens pointer-events-none"
                     />
                   )}
 
@@ -366,9 +381,10 @@ export function BottomDock({
                   {/* Slot 1: 标签 */}
                   <TooltipGlass
                     side="top"
+                    disabled={settingsOpen || hidden}
                     content={
                       !tagBrowseActive && activeTagFilterCount > 0
-                        ? `标签浏览（当前已筛选 ${activeTagFilterCount} 项）`
+                        ? `标签浏览（已筛选 ${activeTagFilterCount} 项）`
                         : ''
                     }
                   >
@@ -384,10 +400,10 @@ export function BottomDock({
                         onToggleTagBrowse()
                       }}
                       className={cn(
-                        'relative flex h-[30px] w-[56px] shrink-0 items-center justify-center rounded-[8px] text-xs font-medium transition-colors duration-150',
+                        'relative flex h-[30px] w-[56px] shrink-0 items-center justify-center rounded-[9px] text-xs font-medium transition-colors duration-150',
                         tagBrowseActive
                           ? 'pointer-events-none'
-                          : 'text-slate-700 hover:text-slate-950'
+                          : 'text-slate-700 hover:bg-white/18 hover:text-slate-950'
                       )}
                     >
                       <m.span
@@ -419,7 +435,12 @@ export function BottomDock({
                   </TooltipGlass>
 
                   {/* Unified Merged Hit Layer & Converged "标签浏览" Typography */}
-                  <TooltipGlass side="top" content={tagBrowseActive ? '点击收起标签栏' : ''}>
+                  <TooltipGlass
+                    side="top"
+                    disabled={settingsOpen || hidden}
+                    content={tagBrowseActive ? '点击收起标签栏' : ''}
+                    shortcut={tagBrowseActive ? 'Esc' : undefined}
+                  >
                     <button
                       type="button"
                       data-dock-tab={`${mode}-tag-browse`}
@@ -433,7 +454,7 @@ export function BottomDock({
                         onToggleTagBrowse()
                       }}
                       className={cn(
-                        'absolute inset-0 z-10 flex items-center justify-center rounded-[8px] text-xs font-semibold tracking-wide text-slate-950',
+                        'absolute inset-0 z-10 flex items-center justify-center rounded-[9px] text-xs font-semibold tracking-wide text-slate-950',
                         tagBrowseActive ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'
                       )}
                     >
@@ -488,18 +509,18 @@ export function BottomDock({
                         onSelectTab(tab.id)
                       }}
                       className={cn(
-                        'relative flex h-[30px] shrink-0 items-center justify-center rounded-[8px] px-2.5 text-xs font-medium transition-colors duration-150',
+                        'relative flex h-[30px] shrink-0 items-center justify-center rounded-[9px] px-2.5 text-xs font-medium transition-colors duration-150',
                         tab.slotClassName,
                         selected
                           ? 'font-semibold text-slate-950'
-                          : 'text-slate-700 hover:text-slate-950'
+                          : 'text-slate-700 hover:bg-white/18 hover:text-slate-950'
                       )}
                     >
                       {selected && (
                         <m.span
                           layoutId="im-dock-active-indicator"
                           transition={reduceMotion ? { duration: 0 } : INDICATOR_SPRING}
-                          className="absolute inset-0 rounded-[8px] border border-white/40 bg-white/32 shadow-[0_1px_5px_rgba(15,23,42,0.10),inset_0_1px_0_rgba(255,255,255,0.55)]"
+                          className="im-dock-lens pointer-events-none"
                         />
                       )}
                       <span className="relative z-10 whitespace-nowrap">{tab.label}</span>
@@ -518,8 +539,8 @@ export function BottomDock({
         )}
       </div>
 
-      {/* Independent Companion Settings Block (Concentric 40×40px / 13px radius matching Dock) */}
-      <TooltipGlass side="top" content="设置">
+      {/* Independent Companion Settings Block (Concentric 40×40px / 14px radius matching Dock) */}
+      <TooltipGlass side="top" disabled={settingsOpen || hidden} content="设置">
         <button
           type="button"
           aria-label="设置"
@@ -527,7 +548,7 @@ export function BottomDock({
             setOpenMenuTabId(null)
             onOpenSettings()
           }}
-          className="glass-chrome pointer-events-auto relative flex size-[40px] items-center justify-center rounded-[13px] text-slate-900 transition-colors duration-150 hover:bg-white/45 hover:text-slate-950"
+          className="glass-chrome im-dock-shell pointer-events-auto relative flex size-[40px] items-center justify-center rounded-[14px] text-slate-800 transition-[background-color,color,transform] duration-150 hover:bg-white/32 hover:text-slate-950 active:scale-[0.95]"
         >
           <Settings className="size-4" />
           {settingsActiveDot && (

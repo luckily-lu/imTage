@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, m } from 'motion/react'
+import { TooltipGlassToneProvider } from '@/components/glass'
 import { fetchLocalArtworkPages, originalUrl, previewUrl, thumbUrl } from '@/lib/api/local'
 import {
   getCachedOnlineDetail,
@@ -524,6 +525,14 @@ function PhotoViewerActive({
     window.addEventListener('resize', updateVars)
     return () => window.removeEventListener('resize', updateVars)
   }, [effectiveInspectorForVars, effectiveFilmstripForVars])
+
+  useEffect(() => {
+    const root = document.documentElement
+    root.style.setProperty('--viewer-accent', palette.accent)
+    return () => {
+      root.style.removeProperty('--viewer-accent')
+    }
+  }, [palette.accent])
 
   useEffect(() => {
     return () => {
@@ -1102,6 +1111,7 @@ function PhotoViewerActive({
   const isExitFlipMounted = flipTransition?.variant === 'exit'
 
   return (
+    <TooltipGlassToneProvider tone="dark">
     <div
       data-viewer-root="true"
       data-viewer-closing={effectiveClosing ? 'true' : 'false'}
@@ -1339,5 +1349,6 @@ function PhotoViewerActive({
         />
       )}
     </div>
+    </TooltipGlassToneProvider>
   )
 }

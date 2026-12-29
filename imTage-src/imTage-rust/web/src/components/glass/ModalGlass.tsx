@@ -3,6 +3,7 @@ import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { ButtonGlass } from './ButtonGlass'
+import { TooltipGlass } from './TooltipGlass'
 
 export const ModalGlassRoot = DialogPrimitive.Root
 export const ModalGlassTitle = DialogPrimitive.Title
@@ -22,29 +23,33 @@ export const ModalGlassContent = React.forwardRef<
         overlayClassName
       )}
     />
-    <DialogPrimitive.Content
-      ref={ref}
-      className={cn(
-        'im-radix-modal fixed top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2',
-        'glass-modal rounded-2xl text-slate-900 outline-none',
-        className
-      )}
-      {...props}
-    >
-      {children}
-      {showCloseButton && (
-        <DialogPrimitive.Close
-          aria-label="关闭"
-          className={cn(
-            'absolute top-3.5 right-3.5 flex size-8 items-center justify-center rounded-lg',
-            'bg-slate-900/[0.06] text-slate-600 border border-slate-900/[0.09]',
-            'transition-colors duration-150 hover:bg-slate-900/[0.12] hover:text-slate-950'
-          )}
-        >
-          <X className="size-4" />
-        </DialogPrimitive.Close>
-      )}
-    </DialogPrimitive.Content>
+    <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-4">
+      <DialogPrimitive.Content
+        ref={ref}
+        className={cn(
+          'im-radix-modal pointer-events-auto relative',
+          'glass-modal rounded-2xl text-slate-900 outline-none',
+          className
+        )}
+        {...props}
+      >
+        {children}
+        {showCloseButton && (
+          <TooltipGlass side="bottom" align="end" content="关闭" shortcut="Esc">
+            <DialogPrimitive.Close
+              aria-label="关闭"
+              className={cn(
+                'absolute top-3.5 right-3.5 flex size-8 items-center justify-center rounded-full',
+                'bg-white/55 text-slate-600 border border-slate-900/[0.08] shadow-[0_1px_3px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.85)]',
+                'transition-[background-color,color,transform,box-shadow] duration-150 hover:bg-white/85 hover:text-slate-950 active:scale-95'
+              )}
+            >
+              <X className="size-4" />
+            </DialogPrimitive.Close>
+          </TooltipGlass>
+        )}
+      </DialogPrimitive.Content>
+    </div>
   </DialogPrimitive.Portal>
 ))
 ModalGlassContent.displayName = 'ModalGlassContent'

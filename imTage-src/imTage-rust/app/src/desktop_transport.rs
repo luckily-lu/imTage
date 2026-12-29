@@ -746,6 +746,8 @@ fn post(client: &LocalHost, request: &Request<Vec<u8>>, owner: &Window) -> Respo
         | "/v1/admin/tagging/start"
         | "/v1/admin/tagging/pause"
         | "/v1/admin/tagging/retry-failed"
+        | "/v1/admin/tagging/ignore-failed"
+        | "/v1/admin/tagging/restore-ignored"
         | "/v1/admin/tagging/retag"
         | "/v1/admin/tasks/cancel"
         | "/v1/admin/tasks/clear"
@@ -845,12 +847,43 @@ fn post(client: &LocalHost, request: &Request<Vec<u8>>, owner: &Window) -> Respo
             }
         }
         "/desktop/open-folder" => {
+            let mut select_file = false;
             let resolved = if value["target"].as_str() == Some("dataDir") {
                 client.get_json("/v1/admin/status").and_then(|s| {
                     s["dataDir"]
                         .as_str()
                         .map(str::to_owned)
                         .context("图库路径不可用")
+                })
+            } else if value["target"].as_str() == Some("onlineRoot") {
+                resolve_data_dir()
+                    .and_then(|dir| imtage_online::config::read(&dir))
+                    .and_then(|cfg| imtage_online::config::public(&cfg))
+                    .and_then(|pub_cfg| {
+                        pub_cfg["root"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                pub_cfg["defaultRoot"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .map(str::to_owned)
+                            .context("尚未设置在线保存目录")
+                    })
+            } else if let Some(pid) = value["photoId"].as_str() {
+                select_file = true;
+                client.get_json("/v1/admin/tagging").and_then(|t| {
+                    ["recentErrors", "ignoredItems"]
+                        .into_iter()
+                        .find_map(|key| {
+                            t[key]
+                                .as_array()
+                                .and_then(|arr| arr.iter().find(|e| e["id"].as_str() == Some(pid)))
+                                .and_then(|e| e["path"].as_str())
+                        })
+                        .map(str::to_owned)
+                        .context("未找到该文件的记录")
                 })
             } else if let Some(id) = value["sourceId"].as_str().or_else(|| value["id"].as_str()) {
                 client.get_json("/v1/admin/tasks").and_then(|t| {
@@ -876,6 +909,41 @@ fn post(client: &LocalHost, request: &Request<Vec<u8>>, owner: &Window) -> Respo
                 raw
             };
             let target = std::path::Path::new(&clean);
+            if select_file {
+                if target.is_file() {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let escaped = clean.replace('"', "");
+                        if let Err(e) = Command::new("explorer.exe")
+                            .raw_arg(format!("/select,\"{escaped}\""))
+                            .spawn()
+                        {
+                            return error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("无法打开资源管理器：{e}"),
+                            );
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        if let Some(parent) = target.parent() {
+                            let _ = Command::new("explorer.exe").arg(parent).spawn();
+                        }
+                    }
+                    return json_reply(json!({"ok": true}));
+                }
+                if let Some(parent) = target.parent().filter(|p| p.is_dir()) {
+                    if let Err(e) = Command::new("explorer.exe").arg(parent).spawn() {
+                        return error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("无法打开资源管理器：{e}"),
+                        );
+                    }
+                    return json_reply(json!({"ok": true}));
+                }
+                return error(StatusCode::BAD_REQUEST, "目标文件及其目录当前不存在或无法访问");
+            }
             if !target.is_dir() {
                 return error(StatusCode::BAD_REQUEST, "文件夹当前不存在或无法访问");
             }

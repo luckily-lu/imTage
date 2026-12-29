@@ -8,6 +8,7 @@ import {
   useState,
 } from 'react'
 import { ChevronLeft, ChevronRight, Loader2 } from 'lucide-react'
+import { TooltipGlass } from '@/components/glass'
 import type { ViewerItem } from '@/lib/api/types'
 import { normalizeMotionKind } from '@/lib/onlineMotion'
 import { cn } from '@/lib/utils'
@@ -645,41 +646,45 @@ export const ViewerStage = forwardRef<ViewerStageHandle, ViewerStageProps>(funct
 
       {/* Prev / Next Edge Navigation Zones */}
       {canPrev && (
-        <button
-          type="button"
-          aria-label="上一张"
-          onClick={(e) => {
-            e.stopPropagation()
-            onPrev()
-          }}
-          className={cn(
-            'av-edge-zone group fixed top-[72px] bottom-[72px] left-[66px] z-25 flex w-14 items-center justify-start pl-1.5 transition-opacity duration-160',
-            chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-          )}
-        >
-          <span className="glass-viewer flex size-9 items-center justify-center rounded-full text-white/85 opacity-0 transition-all duration-180 group-hover:opacity-100 group-focus-visible:opacity-100 hover:bg-white/[0.18] hover:text-white">
-            <ChevronLeft className="size-5" />
-          </span>
-        </button>
+        <TooltipGlass tone="dark" side="right" content={chromeVisible ? '上一张' : ''} shortcut="←">
+          <button
+            type="button"
+            aria-label="上一张"
+            onClick={(e) => {
+              e.stopPropagation()
+              onPrev()
+            }}
+            className={cn(
+              'av-edge-zone group fixed top-[72px] bottom-[72px] left-[66px] z-25 flex w-14 items-center justify-start pl-1.5 transition-opacity duration-160',
+              chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+            )}
+          >
+            <span className="glass-viewer flex size-9 items-center justify-center rounded-full text-white/85 opacity-0 transition-all duration-180 group-hover:opacity-100 group-focus-visible:opacity-100 hover:bg-white/[0.18] hover:text-white">
+              <ChevronLeft className="size-5" />
+            </span>
+          </button>
+        </TooltipGlass>
       )}
       {canNext && (
-        <button
-          type="button"
-          aria-label="下一张"
-          onClick={(e) => {
-            e.stopPropagation()
-            onNext()
-          }}
-          style={{ right: nextEdgeRight }}
-          className={cn(
-            'av-edge-zone group fixed top-[72px] bottom-[72px] z-25 flex w-14 items-center justify-end pr-1.5 transition-[right,opacity] duration-220',
-            chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-          )}
-        >
-          <span className="glass-viewer flex size-9 items-center justify-center rounded-full text-white/85 opacity-0 transition-all duration-180 group-hover:opacity-100 group-focus-visible:opacity-100 hover:bg-white/[0.18] hover:text-white">
-            <ChevronRight className="size-5" />
-          </span>
-        </button>
+        <TooltipGlass tone="dark" side="left" content={chromeVisible ? '下一张' : ''} shortcut="→">
+          <button
+            type="button"
+            aria-label="下一张"
+            onClick={(e) => {
+              e.stopPropagation()
+              onNext()
+            }}
+            style={{ right: nextEdgeRight }}
+            className={cn(
+              'av-edge-zone group fixed top-[72px] bottom-[72px] z-25 flex w-14 items-center justify-end pr-1.5 transition-[right,opacity] duration-220',
+              chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+            )}
+          >
+            <span className="glass-viewer flex size-9 items-center justify-center rounded-full text-white/85 opacity-0 transition-all duration-180 group-hover:opacity-100 group-focus-visible:opacity-100 hover:bg-white/[0.18] hover:text-white">
+              <ChevronRight className="size-5" />
+            </span>
+          </button>
+        </TooltipGlass>
       )}
     </div>
   )

@@ -62,6 +62,7 @@ struct FolderDelta {
     tagged: i64,
     pending: i64,
     failed: i64,
+    ignored: i64,
     cover_changed: bool,
 }
 
@@ -80,6 +81,7 @@ impl FolderDelta {
             self.tagged += sign * i64::from(p.cl_done == 1);
             self.pending += sign * i64::from(p.cl_done == 0);
             self.failed += sign * i64::from(p.cl_done == -1);
+            self.ignored += sign * i64::from(p.cl_done == -2);
         }
     }
 }
@@ -113,8 +115,9 @@ fn update_folder_delta_row(tx: &Connection, folder: i64, d: FolderDelta) -> Resu
                 archived_fav = max(0, archived_fav + ?6),
                 tagged_count = max(0, tagged_count + ?7),
                 pending_count = max(0, pending_count + ?8),
-                failed_count = max(0, failed_count + ?9)
-             where folder = ?10",
+                failed_count = max(0, failed_count + ?9),
+                ignored_count = max(0, ignored_count + ?10)
+             where folder = ?11",
         )?
         .execute(params![
             d.active,
@@ -126,6 +129,7 @@ fn update_folder_delta_row(tx: &Connection, folder: i64, d: FolderDelta) -> Resu
             d.tagged,
             d.pending,
             d.failed,
+            d.ignored,
             folder,
         ])?;
         if d.cover_changed {
@@ -442,7 +446,7 @@ fn populate_folder_stats(tx: &Connection, source_id: Option<i64>) -> Result<()> 
     const SELECT_BASE: &str = "insert into folder_stats(
             folder, active_count, trash_count, missing_count,
             archived_count, archived_tagged, archived_fav,
-            tagged_count, pending_count, failed_count,
+            tagged_count, pending_count, failed_count, ignored_count,
             cover_photo, cover_imported, cover_thumb
          )
          select f.id,
@@ -455,6 +459,7 @@ fn populate_folder_stats(tx: &Connection, source_id: Option<i64>) -> Result<()> 
                 count(case when p.archived=0 and p.missing=0 and p.recycled=0 and p.cl_done=1 then 1 end),
                 count(case when p.archived=0 and p.missing=0 and p.recycled=0 and p.cl_done=0 then 1 end),
                 count(case when p.archived=0 and p.missing=0 and p.recycled=0 and p.cl_done=-1 then 1 end),
+                count(case when p.archived=0 and p.missing=0 and p.recycled=0 and p.cl_done=-2 then 1 end),
                 null, 0, 0
          from folders f left join photos p on p.folder=f.id";
     let folders: Vec<i64> = if let Some(sid) = source_id {

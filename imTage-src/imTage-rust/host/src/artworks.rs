@@ -74,10 +74,18 @@ pub fn project(host: &Host, db: &Connection, work: i64) -> Result<()> {
             params![scope.any(|p| p.2), rep],
         )?;
         db.prepare_cached("insert into assignments(photo,tid,weight_q)
-          select ?1,a.tid,max(case a.manual when 1 then 10001 when 0 then a.score_q end)
+          select ?1,a.tid,
+            coalesce(
+              max(case when a.manual>=0 then a.score_q end),
+              max(case when a.manual=1 then 10001 end)
+            )
           from art_pages m cross join photos p on p.id=m.photo cross join assignments a on a.photo=m.photo
           where m.work=?2 and (p.recycled>0)=?3 and p.archived=0 and p.missing=0
-          group by a.tid having max(case a.manual when 1 then 10001 when 0 then a.score_q end) is not null
+          group by a.tid
+          having coalesce(
+            max(case when a.manual>=0 then a.score_q end),
+            max(case when a.manual=1 then 10001 end)
+          ) is not null
           on conflict(photo,tid) do update set weight_q=excluded.weight_q")?
             .execute(params![rep, work, trash])?;
     }
@@ -1119,6 +1127,90 @@ mod tests {
 
         drop(host);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v10_migration_reclassifies_existing_overlapping_tags_and_updates_covers() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        configure_write_db(&db)?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch("drop index if exists assignments_manual_only; pragma user_version=9;")?;
+
+        db.execute(
+            "insert into sources(id,path,label,auto_tag,auto_vector) values(1,'d:/ol','imTageOL',1,0),(2,'d:/loc','Local',1,0)",
+            [],
+        )?;
+        db.execute("insert into folders(id,source,rel) values(1,1,'danbooru'),(2,2,'')", [])?;
+        db.execute(
+            "insert into photos(id,folder,path,name,width,height,bytes,format,mtime,imported,version,thumb_version,cl_done)
+             values(10,1,'d:/ol/danbooru/1_p0.png','1_p0.png',100,100,1000,'png',1,100,1,1,1),
+                   (20,2,'d:/loc/2.png','2.png',100,100,1000,'png',1,101,1,1,1),
+                   (30,2,'d:/loc/3.png','3.png',100,100,1000,'png',1,102,1,1,1)",
+            [],
+        )?;
+        db.execute(
+            "insert into tags(tid,id,name) values(1,'boots','靴子'),(2,'hololive','Hololive'),(3,'custom','自定义')",
+            [],
+        )?;
+        db.execute(
+            "insert into categories(tid,cat,sub) values(1,'服装服饰','鞋袜'),(2,'角色作品','')",
+            [],
+        )?;
+        db.execute(
+            "insert into artworks(id,source,site,remote,total,title,author,tags,last,heart,dirty)
+             values(1,1,'danbooru','1',1,'Art','Author','[\"boots\",\"hololive\"]',0,0,0)",
+            [],
+        )?;
+        db.execute("insert into art_pages(photo,work,page,sha,fav,hidden) values(10,1,0,'sha1',0,0)", [])?;
+        // Pre-v10 state: overlapping rows erroneously held weight_q = 10001
+        db.execute(
+            "insert into assignments(photo,tid,score_q,manual,weight_q)
+             values(10,1,8388,1,10001),
+                   (10,2,null,1,10001),
+                   (20,1,7900,1,10001),
+                   (20,3,null,1,10001),
+                   (30,1,9500,0,9500)",
+            [],
+        )?;
+        stats::rebuild_all_stats(&db)?;
+
+        // Before v10 migration, photo 20/10 held 10001 and overshadowed photo 30 (9500).
+        let old_cover_w: i64 = db.query_row("select cover_weight_q from tag_stats where tid=1", [], |r| r.get(0))?;
+        assert_eq!(old_cover_w, 10001);
+
+        migrate_if_needed(&mut db)?;
+        let ver: i64 = db.query_row("pragma user_version", [], |r| r.get(0))?;
+        assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+
+        let wq = |photo: i64, tid: i64| -> i64 {
+            db.query_row(
+                "select weight_q from assignments where photo=? and tid=?",
+                params![photo, tid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(wq(10, 1), 8388);
+        assert_eq!(wq(10, 2), 10001);
+        assert_eq!(wq(20, 1), 7900);
+        assert_eq!(wq(20, 3), 10001);
+        assert_eq!(wq(30, 1), 9500);
+
+        let (cover_photo, cover_w): (Option<i64>, i64) = db.query_row(
+            "select cover_photo, cover_weight_q from tag_stats where tid=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(cover_photo, Some(30));
+        assert_eq!(cover_w, 9500);
+
+        let has_idx: bool = db.query_row(
+            "select exists(select 1 from sqlite_master where type='index' and name='assignments_manual_only')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(has_idx);
         Ok(())
     }
 }

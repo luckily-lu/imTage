@@ -64,8 +64,8 @@
   background-clip: border-box;
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow-sm);
-  -webkit-backdrop-filter: blur(36px) saturate(110%);
-  backdrop-filter: blur(36px) saturate(110%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  backdrop-filter: blur(26px) saturate(165%);
 }
 
 @utility glass-viewer {
@@ -82,8 +82,8 @@
   background-clip: border-box;
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow-dock);
-  -webkit-backdrop-filter: blur(40px) saturate(110%);
-  backdrop-filter: blur(40px) saturate(110%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  backdrop-filter: blur(26px) saturate(165%);
 }
 
 @utility glass-panel {
@@ -91,8 +91,8 @@
   background-clip: border-box;
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow-md);
-  -webkit-backdrop-filter: blur(44px) saturate(110%);
-  backdrop-filter: blur(44px) saturate(110%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  backdrop-filter: blur(26px) saturate(165%);
 }
 
 @utility glass-modal {
@@ -100,8 +100,8 @@
   background-clip: border-box;
   border: 1px solid var(--glass-border-strong);
   box-shadow: var(--glass-shadow-lg);
-  -webkit-backdrop-filter: blur(48px) saturate(110%);
-  backdrop-filter: blur(48px) saturate(110%);
+  -webkit-backdrop-filter: blur(32px) saturate(150%);
+  backdrop-filter: blur(32px) saturate(150%);
 }
 
 @utility glass-card {
@@ -249,10 +249,10 @@ html[data-reduce="true"] * {
   --im-glass-alpha: 1;
   background: linear-gradient(
     180deg,
-    rgb(253 254 255 / calc(0.66 * var(--im-glass-alpha))) 0%,
-    rgb(245 247 251 / calc(0.58 * var(--im-glass-alpha))) 100%
+    rgb(253 254 255 / calc(0.68 * var(--im-glass-alpha))) 0%,
+    rgb(245 247 252 / calc(0.58 * var(--im-glass-alpha))) 100%
   );
-  border-color: rgb(15 23 42 / calc(0.10 * var(--im-glass-alpha)));
+  border-color: rgb(15 23 42 / calc(0.11 * var(--im-glass-alpha)));
   box-shadow:
     0 24px 64px rgb(15 23 42 / calc(0.18 * var(--im-glass-alpha))),
     0 6px 20px rgb(15 23 42 / calc(0.08 * var(--im-glass-alpha)));
@@ -294,8 +294,8 @@ html[data-reduce="true"] * {
   to {
     --im-glass-alpha: 1;
     scale: 1;
-    -webkit-backdrop-filter: blur(48px) saturate(110%);
-    backdrop-filter: blur(48px) saturate(110%);
+    -webkit-backdrop-filter: blur(32px) saturate(150%);
+    backdrop-filter: blur(32px) saturate(150%);
   }
 }
 
@@ -303,8 +303,8 @@ html[data-reduce="true"] * {
   from {
     --im-glass-alpha: 1;
     scale: 1;
-    -webkit-backdrop-filter: blur(48px) saturate(110%);
-    backdrop-filter: blur(48px) saturate(110%);
+    -webkit-backdrop-filter: blur(32px) saturate(150%);
+    backdrop-filter: blur(32px) saturate(150%);
   }
   to {
     --im-glass-alpha: 0;
@@ -391,16 +391,16 @@ html[data-reduce="true"] * {
   --im-glass-alpha: 1;
   background: linear-gradient(
     180deg,
-    rgb(252 253 255 / calc(0.68 * var(--im-glass-alpha))) 0%,
-    rgb(245 247 251 / calc(0.60 * var(--im-glass-alpha))) 100%
+    rgb(255 255 255 / calc(0.50 * var(--im-glass-alpha))) 0%,
+    rgb(246 248 253 / calc(0.38 * var(--im-glass-alpha))) 100%
   );
   background-clip: border-box;
   border: 1px solid rgb(15 23 42 / calc(0.095 * var(--im-glass-alpha)));
   box-shadow:
     0 14px 36px rgb(15 23 42 / calc(0.14 * var(--im-glass-alpha))),
     0 3px 10px rgb(15 23 42 / calc(0.065 * var(--im-glass-alpha)));
-  -webkit-backdrop-filter: blur(40px) saturate(110%);
-  backdrop-filter: blur(40px) saturate(110%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  backdrop-filter: blur(26px) saturate(165%);
   transform-origin: bottom center;
 }
 
@@ -408,14 +408,14 @@ html[data-reduce="true"] * {
   from {
     --im-glass-alpha: 0.48;
     transform: translateY(4px) scale(0.972);
-    -webkit-backdrop-filter: blur(18px) saturate(106%);
-    backdrop-filter: blur(18px) saturate(106%);
+    -webkit-backdrop-filter: blur(14px) saturate(135%);
+    backdrop-filter: blur(14px) saturate(135%);
   }
   to {
     --im-glass-alpha: 1;
     transform: translateY(0) scale(1);
-    -webkit-backdrop-filter: blur(40px) saturate(110%);
-    backdrop-filter: blur(40px) saturate(110%);
+    -webkit-backdrop-filter: blur(26px) saturate(165%);
+    backdrop-filter: blur(26px) saturate(165%);
   }
 }
 
@@ -423,8 +423,8 @@ html[data-reduce="true"] * {
   from {
     --im-glass-alpha: 1;
     transform: translateY(0) scale(1);
-    -webkit-backdrop-filter: blur(40px) saturate(110%);
-    backdrop-filter: blur(40px) saturate(110%);
+    -webkit-backdrop-filter: blur(26px) saturate(165%);
+    backdrop-filter: blur(26px) saturate(165%);
   }
   to {
     --im-glass-alpha: 0;
@@ -596,5 +596,189 @@ html[data-reduce="true"] .im-thin-spinner {
   .im-top-beam-finish,
   .im-thin-spinner {
     animation: none !important;
+  }
+}
+
+/* ==========================================================================
+   Optical Specular Glass Controls (BottomDock Active Lens + TopBar Capsules)
+   - Calibrated to match the translucent crystal glass clarity of ViewerSpine
+     (blur 26px + saturate 165%~175% + airy low-alpha tint + 1px specular rim).
+   ========================================================================== */
+
+.im-dock-lens {
+  position: absolute;
+  inset: 0;
+  border-radius: 9px;
+  background: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.34) 0%,
+    rgb(255 255 255 / 0.14) 54%,
+    rgb(255 255 255 / 0.20) 100%
+  );
+  box-shadow:
+    0 2px 8px rgb(15 23 42 / 0.08),
+    0 0.5px 1.5px rgb(15 23 42 / 0.05),
+    0 0 0 0.5px rgb(15 23 42 / 0.045);
+}
+
+.im-dock-shell {
+  position: relative;
+}
+
+.im-dock-shell::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.56) 0%,
+    rgb(255 255 255 / 0.14) 45%,
+    rgb(255 255 255 / 0.05) 75%,
+    rgb(255 255 255 / 0.20) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.im-dock-lens::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    172deg,
+    rgb(255 255 255 / 0.72) 0%,
+    rgb(255 255 255 / 0.20) 36%,
+    rgb(255 255 255 / 0.06) 68%,
+    rgb(255 255 255 / 0.26) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.im-topbar-capsule {
+  position: relative;
+  background: var(--glass-topbar-bg);
+  background-clip: border-box;
+  border: 1px solid rgb(15 23 42 / 0.08);
+  box-shadow:
+    0 4px 14px rgb(15 23 42 / 0.07),
+    0 1px 2px rgb(15 23 42 / 0.04);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  backdrop-filter: blur(26px) saturate(165%);
+}
+
+.im-topbar-capsule::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.58) 0%,
+    rgb(255 255 255 / 0.14) 45%,
+    rgb(255 255 255 / 0.05) 76%,
+    rgb(255 255 255 / 0.20) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+/* ==========================================================================
+   Unified Glass Tooltips (Light Gallery Glass vs Viewer .glass-viewer Glass)
+   ========================================================================== */
+
+@keyframes im-tooltip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.955) translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes im-tooltip-out {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.97) translateY(1px);
+  }
+}
+
+.im-tooltip-light {
+  background: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.58) 0%,
+    rgb(246 248 253 / 0.44) 100%
+  );
+  color: #0f172a;
+  border: 1px solid rgb(15 23 42 / 0.09);
+  box-shadow:
+    0 10px 26px rgb(15 23 42 / 0.12),
+    0 2px 6px rgb(15 23 42 / 0.055),
+    inset 0 1px 0 rgb(255 255 255 / 0.72);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  backdrop-filter: blur(26px) saturate(165%);
+}
+
+/* Strictly matches Viewer titlebar, left spine & tag sheet (.glass-viewer + viewer-accent-surface) */
+.im-tooltip-dark {
+  background: var(--glass-viewer-bg);
+  background-clip: border-box;
+  color: rgb(255 255 255 / 0.94);
+  border: 1px solid color-mix(in srgb, var(--viewer-accent, #b4b8c5) 20%, rgb(255 255 255 / 0.12));
+  box-shadow:
+    0 12px 32px color-mix(in srgb, var(--viewer-accent, #b4b8c5) 10%, rgb(0 0 0 / 0.44)),
+    0 3px 10px rgb(0 0 0 / 0.24);
+  -webkit-backdrop-filter: blur(26px) saturate(175%);
+  backdrop-filter: blur(26px) saturate(175%);
+}
+
+.im-tooltip-content[data-state="delayed-open"],
+.im-tooltip-content[data-state="instant-open"] {
+  animation: im-tooltip-in 135ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.im-tooltip-content[data-state="closed"] {
+  animation: im-tooltip-out 90ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+html[data-reduce="true"] .im-tooltip-content {
+  animation-duration: 0ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .im-tooltip-content {
+    animation-duration: 0ms !important;
   }
 }

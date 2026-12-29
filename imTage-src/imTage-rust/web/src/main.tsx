@@ -50,7 +50,7 @@ createRoot(document.getElementById('root')!).render(
     <AppErrorBoundary>
       <MotionConfig reducedMotion="user">
         <LazyMotion features={domMax}>
-          <TooltipGlassProvider delayDuration={380}>
+          <TooltipGlassProvider delayDuration={360} skipDelayDuration={180} disableHoverableContent>
             <App />
           </TooltipGlassProvider>
         </LazyMotion>

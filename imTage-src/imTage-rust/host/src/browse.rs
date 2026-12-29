@@ -60,14 +60,14 @@ pub fn detail_scope(host: &Host, id: i64, page:bool) -> Result<Value> {
         .context("PHOTO_NOT_FOUND")?;
     let tags = db
         .prepare_cached(
-            if page {"select t.tid,t.id,t.name,a.manual,a.score_q,t.bookmark,t.version
+            if page {"select t.tid,t.id,t.name,(a.manual=1 and a.score_q is null),a.score_q,t.bookmark,t.version
               from assignments a join tags t on t.tid=a.tid where a.photo=? and t.hidden=0
               and (a.manual=1 or (a.manual=0 and a.score_q is not null))
-              order by a.manual desc,a.score_q desc,t.bookmark>0 desc,t.name,t.id"}
+              order by (a.manual=1 and a.score_q is null) desc,a.score_q desc,t.bookmark>0 desc,t.name,t.id"}
             else {"select t.tid,t.id,t.name,a.weight_q=10001,a.weight_q,t.bookmark,t.version
              from assignments a join tags t on t.tid=a.tid
              where a.photo=? and a.weight_q is not null and t.hidden=0
-             order by a.manual desc,a.weight_q desc,t.bookmark>0 desc,t.name,t.id"},
+             order by (a.weight_q=10001) desc,a.weight_q desc,t.bookmark>0 desc,t.name,t.id"},
         )?
         .query_map([id], |r| {
             let tid: i64 = r.get(0)?;
@@ -1726,7 +1726,9 @@ impl TagStats {
     fn load_manual(&mut self, db: &Connection, fids: Option<&[i64]>) -> Result<()> {
         let mut load = |ids: &[i64]| -> Result<()> {
             let mut sql = "select a.tid,a.photo,p.thumb_version from assignments a
-                join photos p on p.id=a.photo where a.manual=1 and p.recycled=0 and p.missing=0".to_owned();
+                join photos p on p.id=a.photo
+                join tags t on t.tid=a.tid
+                where a.weight_q=10001 and t.hidden=0 and p.archived=0 and p.recycled=0 and p.missing=0".to_owned();
             if !ids.is_empty() {
                 sql.push_str(&format!(" and p.folder in ({})", holes(ids.len())));
             }
@@ -1750,9 +1752,10 @@ impl TagStats {
         }
         // Read the thumbnail version with each photo, before expanding its tags.
         let (photos, args) = spec.matching_photos(db, "p.id,p.thumb_version", false)?;
-        let sql = format!("select a.tid,a.photo,a.weight_q,a.manual,p.thumb_version
+        let sql = format!("select a.tid,a.photo,a.weight_q,p.thumb_version
             from ({photos} limit 12000) p cross join assignments a on a.photo=p.id
-            where a.weight_q is not null");
+            cross join tags t on t.tid=a.tid
+            where a.weight_q is not null and t.hidden=0");
         let mut stmt = db.prepare_cached(&sql)?;
         let mut rows = stmt.query(params_from_iter(args))?;
         let mut groups = HashMap::<i64, (i64, Vec<(i64, CoverPhoto)>)>::new();
@@ -1765,14 +1768,15 @@ impl TagStats {
         while let Some(row) = rows.next()? {
             let tid = row.get(0)?;
             let id = row.get(1)?;
-            let thumb = row.get(4)?;
+            let wq: i64 = row.get(2)?;
+            let thumb = row.get(3)?;
             let (count, pool) = groups.entry(tid).or_default();
             *count += 1;
-            if row.get::<_, i64>(3)? != 0 {
+            if wq == 10001 {
                 self.manual_tids.insert(tid);
                 self.manual_photos.insert(id, thumb);
             }
-            pool.push((row.get(2)?, (id, thumb)));
+            pool.push((wq, (id, thumb)));
             if pool.len() == 192 {
                 keep_best(pool);
             }

@@ -285,6 +285,7 @@ pub fn tasks(host: &Host) -> Result<Value> {
                     coalesce(sum(fs.tagged_count), 0),
                     coalesce(sum(fs.pending_count), 0),
                     coalesce(sum(fs.failed_count), 0),
+                    coalesce(sum(fs.ignored_count), 0),
                     coalesce(sum(fs.trash_count), 0),
                     coalesce(sum(fs.missing_count), 0)
              from sources s
@@ -309,8 +310,9 @@ pub fn tasks(host: &Host) -> Result<Value> {
                 "taggedCount": r.get::<_, i64>(5)?,
                 "pendingTagCount": r.get::<_, i64>(6)?,
                 "failedTagCount": r.get::<_, i64>(7)?,
-                "trashCount": r.get::<_, i64>(8)?,
-                "missingCount": r.get::<_, i64>(9)?,
+                "ignoredTagCount": r.get::<_, i64>(8)?,
+                "trashCount": r.get::<_, i64>(9)?,
+                "missingCount": r.get::<_, i64>(10)?,
                 "missingReclaimableCount": reclaimable_missing.get(&sid).copied().unwrap_or(0),
                 "scanning": active_task.is_some(),
                 "activeTaskId": active_task,

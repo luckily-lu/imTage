@@ -45,12 +45,17 @@ export const adminApi = {
   pauseTagging: () => apiPost<TaggingStatus>('/v1/admin/tagging/pause', {}),
   retryFailedTagging: (payload: { sourceId?: string } = {}) =>
     apiPost<TaggingStatus>('/v1/admin/tagging/retry-failed', payload),
+  ignoreFailedTagging: (payload: { photoId?: string; sourceId?: string } = {}) =>
+    apiPost<TaggingStatus>('/v1/admin/tagging/ignore-failed', payload),
+  restoreIgnoredTagging: (
+    payload: { photoId?: string; sourceId?: string; retry?: boolean } = {}
+  ) => apiPost<TaggingStatus>('/v1/admin/tagging/restore-ignored', payload),
   retag: (payload: { sourceId?: string; confirmed: true }) =>
     apiPost<TaggingStatus>('/v1/admin/tagging/retag', payload),
   generatePairCode: () =>
     apiPost<{ code: string; expiresAt: number; url?: string }>('/v1/admin/pair-code', {}),
   revokeDevice: (deviceId: string) => apiPost('/v1/admin/revoke', { deviceId }),
-  openFolder: (payload: { target?: 'dataDir'; sourceId?: string }) =>
+  openFolder: (payload: { target?: 'dataDir' | 'onlineRoot'; sourceId?: string; photoId?: string }) =>
     apiPost('/desktop/open-folder', payload),
   openUrl: (url: string) => apiPost('/desktop/open-url', { url }),
   checkUpdate: () => apiPost<UpdateCheckResult>('/desktop/check-update', {}),

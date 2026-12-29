@@ -16,14 +16,15 @@ import {
   Clock,
   Minus,
   Tags,
+  X,
 } from 'lucide-react'
 import {
   DropdownMenuGlass,
   DropdownMenuGlassContent,
   DropdownMenuGlassItem,
   DropdownMenuGlassTrigger,
+  TooltipGlass,
 } from '@/components/glass'
-import type { TopBarTagSuggestion } from '@/components/chrome/TopBar'
 import { applyBookmarkTag, fetchLocalTags, thumbUrl } from '@/lib/api/local'
 import { ONLINE_SITES, onlineApi } from '@/lib/api/online'
 import type {
@@ -58,12 +59,6 @@ const INITIAL_RENDER_CHUNK = 40
 const CANVAS_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1]
 const LOCAL_PAGE_SIZE = 120
 const EMPTY_ONLINE_BOOKMARKS: OnlineBookmarkedTag[] = []
-const CAT_INDICATOR_SPRING = {
-  type: 'spring' as const,
-  stiffness: 460,
-  damping: 34,
-  mass: 0.8,
-}
 
 // Fresh random seed per app boot so Online mode's 13-category covers rotate on every restart
 const ONLINE_CAT_SESSION_SEED = Math.floor(Math.random() * 0x7fffffff)
@@ -78,7 +73,7 @@ function hashStr32(str: string): number {
 }
 
 export interface TagFilterPanelHandle {
-  commitSearch: (picked?: TopBarTagSuggestion) => void
+  commitSearch: () => void
 }
 
 export interface TagFilterPanelProps {
@@ -98,7 +93,6 @@ export interface TagFilterPanelProps {
   activeCategory: string
   searchDraft: string
   onClearSearchDraft: () => void
-  onSuggestionsChange: (sugs: TopBarTagSuggestion[]) => void
   onSelectCategory: (category: string) => void
   onToggleTag: (tag: TagChip, filterMode: 'include' | 'exclude') => void
   onRemoveTag: (id: string) => void
@@ -177,6 +171,7 @@ function useHorizontalWheelRail(depKey: string | number) {
 const VisualTagCard = memo(function VisualTagCard({
   tag,
   mode,
+  onlineSite,
   compact,
   isInc,
   isExc,
@@ -187,6 +182,7 @@ const VisualTagCard = memo(function VisualTagCard({
 }: {
   tag: VisualTagRow
   mode: 'local' | 'online'
+  onlineSite: string
   compact: boolean
   isInc: boolean
   isExc: boolean
@@ -195,6 +191,24 @@ const VisualTagCard = memo(function VisualTagCard({
   onClickCard: (tag: VisualTagRow, isExc: boolean) => void
   onOpenContextMenu: (e: React.MouseEvent, tag: VisualTagRow) => void
 }) {
+  const [resolvedCoverSite, setResolvedCoverSite] = useState<string | undefined>(undefined)
+
+  useEffect(() => {
+    setResolvedCoverSite(undefined)
+  }, [tag.id])
+
+  const cachedCover = tag.onlineTag ? queue.getCached(tag.id, tag.site) : undefined
+  const cachedCoverSite = typeof cachedCover === 'object' ? cachedCover.site : undefined
+  const confirmedSite = tag.onlineTag?.sites?.find(Boolean)
+  const displaySiteKey =
+    mode === 'online'
+      ? confirmedSite || resolvedCoverSite || cachedCoverSite || tag.site || onlineSite || undefined
+      : undefined
+  const displaySiteLabel = displaySiteKey
+    ? ONLINE_SITES[displaySiteKey as OnlineSite] || displaySiteKey
+    : ''
+  const hasCount = tag.count !== undefined && tag.count > 0
+
   const heightCls = compact ? 'h-[64px]' : 'h-[70px]'
   return (
     <div
@@ -226,7 +240,13 @@ const VisualTagCard = memo(function VisualTagCard({
         )}
       >
         {tag.onlineTag ? (
-          <OnlineTagCover tag={tag.onlineTag} queue={queue} excluded={globallyExcluded} compact />
+          <OnlineTagCover
+            tag={tag.onlineTag}
+            queue={queue}
+            excluded={globallyExcluded}
+            compact
+            onResolveSite={setResolvedCoverSite}
+          />
         ) : tag.coverSrc ? (
           <img
             src={tag.coverSrc}
@@ -283,12 +303,12 @@ const VisualTagCard = memo(function VisualTagCard({
         >
           {tag.name}
         </div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-[10px] leading-[12px] tabular-nums text-white/75 [text-shadow:0_1px_2px_rgba(0,0,0,0.72)]">
-          {tag.count !== undefined && tag.count > 0 && <span>{fmtTagNum(tag.count)} 张</span>}
-          {mode === 'online' && tag.site && (
-            <span className="truncate">{ONLINE_SITES[tag.site as OnlineSite] || tag.site}</span>
-          )}
-        </div>
+        {(hasCount || displaySiteLabel) && (
+          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] leading-[12px] tabular-nums text-white/75 [text-shadow:0_1px_2px_rgba(0,0,0,0.72)]">
+            {hasCount && <span>{fmtTagNum(tag.count!)} 张</span>}
+            {displaySiteLabel && <span className="truncate">{displaySiteLabel}</span>}
+          </div>
+        )}
       </div>
     </div>
   )
@@ -297,6 +317,7 @@ const VisualTagCard = memo(function VisualTagCard({
 const CategoryRailTile = memo(function CategoryRailTile({
   label,
   tileHeight,
+  mediaStageHeight,
   active,
   dimmed,
   empty,
@@ -304,10 +325,12 @@ const CategoryRailTile = memo(function CategoryRailTile({
   coverSrc,
   onlineCoverTag,
   queue,
+  reduceMotion,
   onClick,
 }: {
   label: string
   tileHeight: number
+  mediaStageHeight: number
   active: boolean
   dimmed: boolean
   empty?: boolean
@@ -315,102 +338,184 @@ const CategoryRailTile = memo(function CategoryRailTile({
   coverSrc?: string
   onlineCoverTag?: OnlineTagItem
   queue: ReturnType<typeof useTagCoverQueue>
+  reduceMotion: boolean
   onClick: () => void
 }) {
   const hasVisual = Boolean(onlineCoverTag || coverSrc)
+  const hasDarkBackdrop = active || hasVisual || !empty
+  // Fixed-height inner media stage keeps every cover image at constant layout dimensions (90 x activeH)
+  // while the outer tile aperture smoothly breathes open/closed — zero landscape aspect-flip jitter!
+  const mediaMotionCls = cn(
+    reduceMotion
+      ? 'transition-none duration-0'
+      : 'transition-[transform,filter] duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
+    active
+      ? 'scale-100 saturate-[1.10] brightness-[1.03] group-hover:scale-[1.04]'
+      : dimmed
+        ? 'scale-100 saturate-[0.58] brightness-[0.82] group-hover:scale-[1.06] group-hover:saturate-100 group-hover:brightness-[0.98]'
+        : 'scale-100 group-hover:scale-[1.06] group-hover:brightness-[1.04]'
+  )
+
   return (
-    <button
-      type="button"
-      data-tag-category-card={label}
-      aria-pressed={active}
-      title={active ? `取消筛选「${label}」（恢复全部标签）` : `按「${label}」筛选标签`}
-      onClick={onClick}
-      style={{ height: tileHeight }}
-      className={cn(
-        'group relative w-full shrink-0 cursor-pointer overflow-hidden rounded-[6px] text-left transition-[opacity,box-shadow] duration-150',
-        active
-          ? 'opacity-100 ring-[1.5px] ring-slate-900 shadow-[0_2px_8px_rgba(15,23,42,0.18)]'
-          : dimmed
-            ? 'opacity-72 ring-1 ring-inset ring-black/[0.06] hover:opacity-100 hover:ring-slate-900/35'
-            : empty && !hasVisual
-              ? 'opacity-72 ring-1 ring-inset ring-slate-900/[0.07] hover:opacity-95'
-              : 'ring-1 ring-inset ring-black/[0.06] hover:ring-slate-900/40'
-      )}
+    <TooltipGlass
+      side="left"
+      delayDuration={420}
+      content={active ? `取消筛选「${label}」` : `按「${label}」筛选标签`}
+      hint={active ? '点击恢复全部标签' : undefined}
     >
-      {onlineCoverTag ? (
-        <OnlineTagCover tag={onlineCoverTag} queue={queue} compact />
-      ) : coverSrc ? (
-        <img
-          src={coverSrc}
-          alt=""
-          loading="lazy"
-          decoding="sync"
-          draggable={false}
-          className="absolute inset-0 size-full object-cover"
-        />
-      ) : (
+      <button
+        type="button"
+        data-tag-category-card={label}
+        data-tag-category-active={active ? 'true' : 'false'}
+        aria-pressed={active}
+        onClick={onClick}
+        style={{ height: tileHeight }}
+        className={cn(
+          'group relative w-full shrink-0 cursor-pointer overflow-hidden rounded-[7px] text-left active:scale-[0.975]',
+          reduceMotion
+            ? 'transition-none duration-0'
+            : 'transition-[height,box-shadow,transform] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
+          active
+            ? hasVisual
+              ? 'z-10 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.74),inset_0_1px_0_rgba(255,255,255,0.9),0_8px_20px_-4px_rgba(15,23,42,0.34),0_2px_6px_rgba(15,23,42,0.14)]'
+              : 'z-10 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.24),0_8px_20px_-4px_rgba(15,23,42,0.32),0_2px_6px_rgba(15,23,42,0.14)]'
+            : empty && !hasVisual
+              ? 'ring-1 ring-inset ring-slate-900/[0.08] hover:ring-slate-900/25'
+              : 'ring-1 ring-inset ring-black/[0.07] hover:ring-white/45 hover:shadow-[0_3px_10px_-2px_rgba(15,23,42,0.18)]'
+        )}
+      >
+        {onlineCoverTag ? (
+          <OnlineTagCover
+            tag={onlineCoverTag}
+            queue={queue}
+            compact
+            mediaHeight={mediaStageHeight}
+            mediaClassName={mediaMotionCls}
+            imgClassName="size-full object-cover object-[50%_22%]"
+          />
+        ) : coverSrc ? (
+          <div
+            style={{ height: mediaStageHeight }}
+            className={cn(
+              'pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2',
+              mediaMotionCls
+            )}
+          >
+            <img
+              src={coverSrc}
+              alt=""
+              loading="lazy"
+              decoding="sync"
+              draggable={false}
+              className="size-full object-cover object-[50%_22%]"
+            />
+          </div>
+        ) : (
+          <div
+            className={cn(
+              'absolute inset-0 transition-colors duration-200',
+              active
+                ? 'bg-gradient-to-br from-slate-800 via-slate-900 to-slate-950'
+                : empty
+                  ? 'bg-slate-900/[0.05] group-hover:bg-slate-900/[0.08]'
+                  : 'bg-gradient-to-br from-slate-700/85 via-slate-800/85 to-slate-900/90'
+            )}
+          />
+        )}
+
+        {hasVisual && (
+          <div
+            className={cn(
+              'pointer-events-none absolute inset-0 transition-opacity duration-200',
+              active
+                ? 'bg-gradient-to-t from-black/82 via-black/14 to-white/[0.08]'
+                : dimmed
+                  ? 'bg-gradient-to-t from-black/82 via-black/30 to-black/12 group-hover:from-black/72 group-hover:via-black/18'
+                  : 'bg-gradient-to-t from-black/80 via-black/24 to-black/8 group-hover:from-black/70 group-hover:via-black/16'
+            )}
+          />
+        )}
+
+        {/* Active Hover-Only Cancel Cue: invisible at rest for pure artwork, whispers in on hover */}
+        {active && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1.5 right-1.5 z-20 flex size-[16px] items-center justify-center rounded-full bg-black/40 text-white/90 opacity-0 backdrop-blur-[4px] transition-opacity duration-150 group-hover:opacity-100"
+          >
+            <X className="size-2.5 stroke-[2.5]" />
+          </span>
+        )}
+
+        {/* Editorial Bottom Typography: expands smoothly with whisper '筛选中' cue when active */}
         <div
           className={cn(
-            'absolute inset-0',
-            empty
-              ? 'bg-slate-900/[0.045]'
-              : 'bg-gradient-to-br from-slate-700/85 via-slate-800/85 to-slate-900/90'
-          )}
-        />
-      )}
-
-      {hasVisual && (
-        <div
-          className={cn(
-            'pointer-events-none absolute inset-0 transition-colors duration-150',
-            active
-              ? 'bg-gradient-to-t from-slate-950/86 via-slate-950/38 to-slate-950/10'
-              : 'bg-gradient-to-t from-black/80 via-black/28 to-black/8 group-hover:from-black/70'
-          )}
-        />
-      )}
-
-      {active && (
-        <m.span
-          layoutId="im-tag-cat-active-bar"
-          transition={CAT_INDICATOR_SPRING}
-          aria-hidden="true"
-          className={cn(
-            'pointer-events-none absolute top-1/2 left-[3px] h-4 w-[2.5px] -translate-y-1/2 rounded-full',
-            hasVisual ? 'bg-white shadow-[0_0_6px_rgba(255,255,255,0.85)]' : 'bg-slate-900'
-          )}
-        />
-      )}
-
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 px-1.5 pb-1.5">
-        <div
-          className={cn(
-            'flex items-center gap-1 truncate text-[11px] leading-[14px] font-semibold',
-            hasVisual ? 'text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.8)]' : 'text-slate-600'
+            'pointer-events-none absolute inset-x-0 bottom-0 z-10',
+            active ? 'px-2 pb-[7px]' : 'px-1.5 pb-1.5'
           )}
         >
-          {accent === 'manual' && (
-            <span
-              aria-hidden="true"
-              className="size-[4.5px] shrink-0 rounded-full bg-sky-300/85"
-            />
-          )}
-          {accent === 'character' && (
-            <span
-              aria-hidden="true"
-              className="size-[4.5px] shrink-0 rounded-full bg-amber-300 shadow-[0_0_5px_rgba(252,211,77,0.7)]"
-            />
-          )}
-          {accent === 'bookmark' && (
-            <Bookmark
-              aria-hidden="true"
-              className="size-2.5 shrink-0 fill-amber-300 text-amber-300"
-            />
-          )}
-          <span className="truncate">{label}</span>
+          <AnimatePresence initial={false}>
+            {active && (
+              <m.div
+                key="cat-active-cue"
+                initial={reduceMotion ? false : { opacity: 0, y: 4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 3 }}
+                transition={
+                  reduceMotion
+                    ? { duration: 0 }
+                    : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }
+                }
+                className="mb-[2px] flex items-center gap-1 text-[9.5px] leading-none font-medium tracking-[0.03em] text-white/80 [text-shadow:0_1px_2.5px_rgba(0,0,0,0.85)]"
+              >
+                <span className="size-[5px] shrink-0 rounded-full bg-white shadow-[0_0_6px_rgba(255,255,255,0.95)]" />
+                <span>筛选中</span>
+              </m.div>
+            )}
+          </AnimatePresence>
+
+          <div
+            className={cn(
+              'flex items-center gap-1 truncate transition-[color] duration-150',
+              active
+                ? 'text-[12px] leading-[15px] font-bold text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.88)]'
+                : hasDarkBackdrop
+                  ? cn(
+                      'text-[11px] leading-[14px] [text-shadow:0_1px_2px_rgba(0,0,0,0.82)]',
+                      dimmed
+                        ? 'font-medium text-white/78 group-hover:text-white'
+                        : 'font-semibold text-white'
+                    )
+                  : 'text-[11px] leading-[14px] font-semibold text-slate-600 group-hover:text-slate-900'
+            )}
+          >
+            {accent === 'manual' && (
+              <span
+                aria-hidden="true"
+                className="size-[4.5px] shrink-0 rounded-full bg-sky-300/90"
+              />
+            )}
+            {accent === 'character' && (
+              <span
+                aria-hidden="true"
+                className="size-[4.5px] shrink-0 rounded-full bg-amber-300 shadow-[0_0_5px_rgba(252,211,77,0.75)]"
+              />
+            )}
+            {accent === 'bookmark' && (
+              <Bookmark
+                aria-hidden="true"
+                className={cn(
+                  'size-2.5 shrink-0',
+                  hasDarkBackdrop
+                    ? 'fill-amber-300 text-amber-300'
+                    : 'fill-amber-500/80 text-amber-500'
+                )}
+              />
+            )}
+            <span className="truncate">{label}</span>
+          </div>
         </div>
-      </div>
-    </button>
+      </button>
+    </TooltipGlass>
   )
 })
 
@@ -441,7 +546,6 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       activeCategory,
       searchDraft,
       onClearSearchDraft,
-      onSuggestionsChange,
       onSelectCategory,
       onToggleTag,
       onRemoveTag,
@@ -472,7 +576,6 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     const [localCategories, setLocalCategories] = useState<TagCategoryNode[]>([])
     const [onlineCoverRev, setOnlineCoverRev] = useState(0)
     const [renderedCount, setRenderedCount] = useState(0)
-    const [suggestions, setSuggestions] = useState<VisualTagRow[]>([])
     const [loading, setLoading] = useState(false)
     const [dirtyNonce, setDirtyNonce] = useState(0)
     const [onlineEpoch, setOnlineEpoch] = useState(getOnlineTagSessionEpoch)
@@ -742,7 +845,6 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
         setTags(bmRows)
         setRenderedCount(Math.max(INITIAL_RENDER_CHUNK, bmRows.length))
         setHasMore(false)
-        setSuggestions([])
         setLoading(false)
         return () => ac.abort()
       }
@@ -755,7 +857,6 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
         setRenderedCount((prev) => Math.max(prev, Math.min(hit.items.length, INITIAL_RENDER_CHUNK)))
         if (hit.categories.length > 0) setLocalCategories(hit.categories)
         setHasMore(hit.hasMore)
-        setSuggestions([])
         setLoading(false)
         return () => ac.abort()
       }
@@ -787,7 +888,6 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
           setTags(mapped)
           setRenderedCount((prev) => Math.max(prev, Math.min(mapped.length, INITIAL_RENDER_CHUNK)))
           setHasMore(cachedSnap.hasMore)
-          setSuggestions(term ? mapped.slice(0, 8) : [])
           setLoading(false)
           return () => ac.abort()
         }
@@ -848,24 +948,20 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
             })
             setRenderedCount((prev) => Math.max(prev, Math.min(rows.length, INITIAL_RENDER_CHUNK)))
             setHasMore(Boolean(catalog.hasMore))
-            setSuggestions(term ? rows.slice(0, 8) : [])
           } else {
-            const [tagRes, suggList] = await Promise.all([
-              onlineApi.tags(
-                {
-                  site: onlineSite || undefined,
-                  category:
-                    !term && activeCategory && activeCategory !== '收藏标签'
-                      ? activeCategory
-                      : undefined,
-                  q: term || undefined,
-                  page: 1,
-                  limit: 0,
-                },
-                ac.signal
-              ),
-              term ? onlineApi.suggest(term, ac.signal).catch(() => []) : Promise.resolve([]),
-            ])
+            const tagRes = await onlineApi.tags(
+              {
+                site: onlineSite || undefined,
+                category:
+                  !term && activeCategory && activeCategory !== '收藏标签'
+                    ? activeCategory
+                    : undefined,
+                q: term || undefined,
+                page: 1,
+                limit: 0,
+              },
+              ac.signal
+            )
             if (ac.signal.aborted) return
             const items = tagRes.items || []
             if (!term && !activeCategory) {
@@ -899,21 +995,11 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
             setTags(mapped)
             setRenderedCount((prev) => Math.max(prev, Math.min(mapped.length, INITIAL_RENDER_CHUNK)))
             setHasMore(Boolean(tagRes.more))
-            setSuggestions(
-              suggList.slice(0, 8).map((s) => ({
-                id: s.id || s.raw || s.name || '',
-                raw: s.raw || s.id,
-                name: s.name || s.raw || s.id || '',
-                site: s.site,
-                count: s.count,
-              }))
-            )
           }
         } catch {
           if (!ac.signal.aborted) {
             setTags([])
             setHasMore(false)
-            setSuggestions([])
           }
         } finally {
           if (!ac.signal.aborted) setLoading(false)
@@ -1104,24 +1190,6 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       [localGlobalExclude]
     )
 
-    useEffect(() => {
-      if (!open || !searchNeedle) {
-        onSuggestionsChange([])
-        return
-      }
-      onSuggestionsChange(
-        suggestions.map((s) => ({
-          id: s.id,
-          name: s.name,
-          raw: s.raw,
-          site: s.site,
-          count: s.count,
-          isInc: includeSet.has(s.id),
-          isExc: excludeSet.has(s.id),
-        }))
-      )
-    }, [open, searchNeedle, suggestions, includeSet, excludeSet, onSuggestionsChange])
-
     const handleSelectTag = useCallback(
       (chip: TagChip, filterMode: 'include' | 'exclude') => {
         onClearSearchDraft()
@@ -1153,47 +1221,37 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       })
     }, [])
 
-    const commitSearch = useCallback(
-      (picked?: TopBarTagSuggestion) => {
-        const trimmed = searchDraft.trim()
-        if (!trimmed) return
-        const targetMode: 'include' | 'exclude' = isNegDraft ? 'exclude' : 'include'
-        if (picked) {
-          handleSelectTag(
-            { id: picked.id, name: picked.name, raw: picked.raw, site: picked.site },
-            targetMode
-          )
-          return
-        }
-        const needleLower = searchNeedle.toLowerCase()
-        const exact = [...suggestions, ...tags].find(
-          (t) =>
-            t.name.toLowerCase() === needleLower ||
-            t.id.toLowerCase() === needleLower ||
-            (t.raw && t.raw.toLowerCase() === needleLower)
+    const commitSearch = useCallback(() => {
+      const trimmed = searchDraft.trim()
+      if (!trimmed) return
+      const targetMode: 'include' | 'exclude' = isNegDraft ? 'exclude' : 'include'
+      const needleLower = searchNeedle.toLowerCase()
+      const exact = tags.find(
+        (t) =>
+          t.name.toLowerCase() === needleLower ||
+          t.id.toLowerCase() === needleLower ||
+          (t.raw && t.raw.toLowerCase() === needleLower)
+      )
+      if (exact) {
+        handleSelectTag(
+          { id: exact.id, name: exact.name, raw: exact.raw, site: exact.site },
+          targetMode
         )
-        if (exact) {
-          handleSelectTag(
-            { id: exact.id, name: exact.name, raw: exact.raw, site: exact.site },
-            targetMode
-          )
-          return
-        }
-        if (suggestions.length > 0) {
-          const first = suggestions[0]
-          handleSelectTag(
-            { id: first.id, name: first.name, raw: first.raw, site: first.site },
-            targetMode
-          )
-          return
-        }
-        if (searchNeedle) {
-          const cleanId = searchNeedle.replace(/\s+/g, '_')
-          handleSelectTag({ id: cleanId, raw: cleanId, name: searchNeedle }, targetMode)
-        }
-      },
-      [searchDraft, isNegDraft, searchNeedle, suggestions, tags, handleSelectTag]
-    )
+        return
+      }
+      if (tags.length > 0) {
+        const first = tags[0]
+        handleSelectTag(
+          { id: first.id, name: first.name, raw: first.raw, site: first.site },
+          targetMode
+        )
+        return
+      }
+      if (searchNeedle) {
+        const cleanId = searchNeedle.replace(/\s+/g, '_')
+        handleSelectTag({ id: cleanId, raw: cleanId, name: searchNeedle }, targetMode)
+      }
+    }, [searchDraft, isNegDraft, searchNeedle, tags, handleSelectTag])
 
     useImperativeHandle(ref, () => ({ commitSearch }), [commitSearch])
 
@@ -1371,10 +1429,30 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     // Exact TopBar-aligned right region: 14px left channel + tagGridWidth + 8px gap + catRailWidth (90px) + 14px right margin
     const totalCanvasWidth = 14 + tagGridWidth + 8 + catRailWidth + 14
     const catTileCount = Math.max(1, categoryTiles.length)
-    const catTileHeight = Math.max(
+    // Scheme 1 (Accordion Focal Expansion) with exact 0px total-height conservation:
+    // (catTileCount - 1) * catInactiveHeight + catActiveHeight === catTileCount * catIdleHeight
+    const catIdleHeight = Math.max(
       42,
-      Math.min(64, Math.floor((viewportHeight - 58 - 12 - (catTileCount - 1) * 5) / catTileCount))
+      Math.min(64, Math.floor((viewportHeight - 58 - 14 - (catTileCount - 1) * 5) / catTileCount))
     )
+    const catAccordionShrink = catTileCount > 1 ? Math.min(3, Math.max(2, catIdleHeight - 38)) : 0
+    const catInactiveHeight = catIdleHeight - catAccordionShrink
+    const catActiveHeight = catIdleHeight + (catTileCount - 1) * catAccordionShrink
+    const hasSelectedCategory = Boolean(activeCategory) && categoryTiles.some((c) => c.id === activeCategory)
+
+    // Keep the expanded active category card comfortably visible on short viewports
+    useEffect(() => {
+      if (!open || !activeCategory) return
+      const rail = catRailRef.current
+      if (!rail || rail.scrollHeight <= rail.clientHeight + 2) return
+      const raf = requestAnimationFrame(() => {
+        const el = rail.querySelector<HTMLElement>(
+          `[data-tag-category-card="${CSS.escape(activeCategory)}"]`
+        )
+        el?.scrollIntoView({ block: 'nearest', behavior: reduceMotion ? 'auto' : 'smooth' })
+      })
+      return () => cancelAnimationFrame(raf)
+    }, [open, activeCategory, reduceMotion])
 
     const menuIsBookmarked = tagMenu
       ? mode === 'online' && onlineActions && tagMenu.tag.onlineTag
@@ -1444,38 +1522,44 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                           const isInc = includeSet.has(tag.id)
                           const isExc = excludeSet.has(tag.id)
                           return (
-                            <button
+                            <TooltipGlass
                               key={`rec-${tag.id}`}
-                              type="button"
-                              title="左键包含 · 右键排除"
-                              onClick={() => onToggleTag(tag, 'include')}
-                              onContextMenu={(e) => {
-                                e.preventDefault()
-                                onToggleTag(tag, 'exclude')
-                              }}
-                              className={cn(
-                                'inline-flex h-[21px] shrink-0 items-center rounded-[5px] px-1.5 text-[11px] font-medium transition-colors duration-150',
-                                isInc
-                                  ? 'bg-slate-900 text-white'
-                                  : isExc
-                                    ? 'bg-rose-500/14 text-rose-700 ring-1 ring-inset ring-rose-500/30'
-                                    : 'bg-slate-900/[0.055] text-slate-700 hover:bg-slate-900/[0.11] hover:text-slate-950'
-                              )}
+                              side="bottom"
+                              content={tag.name}
+                              hint="左键包含 · 右键排除"
                             >
-                              <span className="max-w-[92px] truncate">{tag.name}</span>
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => onToggleTag(tag, 'include')}
+                                onContextMenu={(e) => {
+                                  e.preventDefault()
+                                  onToggleTag(tag, 'exclude')
+                                }}
+                                className={cn(
+                                  'inline-flex h-[21px] shrink-0 items-center rounded-[5px] px-1.5 text-[11px] font-medium transition-colors duration-150',
+                                  isInc
+                                    ? 'bg-slate-900 text-white'
+                                    : isExc
+                                      ? 'bg-rose-500/14 text-rose-700 ring-1 ring-inset ring-rose-500/30'
+                                      : 'bg-slate-900/[0.055] text-slate-700 hover:bg-slate-900/[0.11] hover:text-slate-950'
+                                )}
+                              >
+                                <span className="max-w-[92px] truncate">{tag.name}</span>
+                              </button>
+                            </TooltipGlass>
                           )
                         })}
                       </div>
-                      <button
-                        type="button"
-                        title="清空最近标签"
-                        aria-label="清空最近标签"
-                        onClick={onClearRecentTags}
-                        className="shrink-0 rounded-[4px] px-1 py-0.5 text-[10px] text-slate-400 opacity-0 transition-opacity group-hover/recent:opacity-100 hover:bg-slate-900/[0.08] hover:text-slate-800"
-                      >
-                        清空
-                      </button>
+                      <TooltipGlass side="bottom" align="end" content="清空最近使用标签">
+                        <button
+                          type="button"
+                          aria-label="清空最近标签"
+                          onClick={onClearRecentTags}
+                          className="shrink-0 rounded-[4px] px-1 py-0.5 text-[10px] text-slate-400 opacity-0 transition-opacity group-hover/recent:opacity-100 hover:bg-slate-900/[0.08] hover:text-slate-800"
+                        >
+                          清空
+                        </button>
+                      </TooltipGlass>
                     </>
                   ) : (
                     <span className="truncate text-[10.5px] font-medium text-slate-400/90">
@@ -1523,6 +1607,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                         key={`${mode}-${tag.id}`}
                         tag={tag}
                         mode={mode}
+                        onlineSite={onlineSite}
                         compact={isCompactCards}
                         isInc={includeSet.has(tag.id)}
                         isExc={excludeSet.has(tag.id)}
@@ -1544,29 +1629,39 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               )}
             </div>
 
-            {/* Column B: Far-Right Fixed 13-Item Visual Category Strip (aligned pixel-flush under [- □ ×]!) */}
+            {/* Column B: Far-Right 13-Item Visual Category Strip (optical 6px shadow bleed, inner tiles pixel-flush under [- □ ×]!) */}
             <nav
               ref={catRailRef}
               aria-label="标签分类"
               data-tag-category-rail="true"
-              style={{ width: catRailWidth }}
-              className="scrollbar-hide ml-[8px] flex h-full shrink-0 flex-col gap-[5px] overflow-y-auto overscroll-contain pt-[58px] pb-[12px]"
+              style={{ width: catRailWidth + 12 }}
+              className="scrollbar-hide ml-[2px] -mr-[6px] flex h-full shrink-0 flex-col gap-[5px] overflow-y-auto overscroll-contain px-[6px] pt-[58px] pb-[14px]"
             >
-              {categoryTiles.map((cat) => (
-                <CategoryRailTile
-                  key={cat.id}
-                  label={cat.label}
-                  tileHeight={catTileHeight}
-                  active={activeCategory === cat.id}
-                  dimmed={Boolean(activeCategory) && activeCategory !== cat.id}
-                  empty={cat.empty}
-                  accent={cat.accent}
-                  coverSrc={cat.coverSrc}
-                  onlineCoverTag={cat.onlineCoverTag}
-                  queue={queue}
-                  onClick={() => onSelectCategory(activeCategory === cat.id ? '' : cat.id)}
-                />
-              ))}
+              {categoryTiles.map((cat) => {
+                const isActive = activeCategory === cat.id
+                const tileHeight = !hasSelectedCategory
+                  ? catIdleHeight
+                  : isActive
+                    ? catActiveHeight
+                    : catInactiveHeight
+                return (
+                  <CategoryRailTile
+                    key={cat.id}
+                    label={cat.label}
+                    tileHeight={tileHeight}
+                    mediaStageHeight={catActiveHeight}
+                    active={isActive}
+                    dimmed={hasSelectedCategory && !isActive}
+                    empty={cat.empty}
+                    accent={cat.accent}
+                    coverSrc={cat.coverSrc}
+                    onlineCoverTag={cat.onlineCoverTag}
+                    queue={queue}
+                    reduceMotion={reduceMotion}
+                    onClick={() => onSelectCategory(isActive ? '' : cat.id)}
+                  />
+                )
+              })}
             </nav>
 
             {/* Right-Click Context Menu on Visual Tag Cards: Bookmark, Exclude & Global Exclude */}

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { m } from 'motion/react'
 import { FolderOpen } from 'lucide-react'
+import { TooltipGlass } from '@/components/glass'
 import { fetchLocalFolders, previewUrl } from '@/lib/api/local'
 import type { FolderItem } from '@/lib/api/types'
 import { fmtNum, fmtPath } from '@/lib/utils'
@@ -162,20 +163,26 @@ export function FoldersWorkspace({
               </div>
               <div className="flex flex-col gap-0.5 px-3 py-2.5">
                 <div className="flex items-baseline justify-between gap-2">
-                  <span className="truncate text-xs font-semibold text-slate-900" title={folder.name}>
-                    {folder.name}
-                  </span>
+                  <TooltipGlass side="top" onlyWhenTruncated content={folder.name}>
+                    <span className="truncate text-xs font-semibold text-slate-900">
+                      {folder.name}
+                    </span>
+                  </TooltipGlass>
                   <span className="shrink-0 text-[11px] tabular-nums text-slate-500">
                     {fmtNum(folder.count)} 张
                   </span>
                 </div>
                 {(folder.path || folder.fullPath) && (
-                  <span
-                    className="truncate font-mono text-[10px] text-slate-400"
-                    title={fmtPath(folder.fullPath || folder.path)}
+                  <TooltipGlass
+                    side="bottom"
+                    align="start"
+                    onlyWhenTruncated
+                    content={fmtPath(folder.fullPath || folder.path)}
                   >
-                    {fmtPath(folder.path || folder.fullPath)}
-                  </span>
+                    <span className="truncate font-mono text-[10px] text-slate-400">
+                      {fmtPath(folder.path || folder.fullPath)}
+                    </span>
+                  </TooltipGlass>
                 )}
               </div>
             </m.button>

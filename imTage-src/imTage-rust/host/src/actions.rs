@@ -264,7 +264,7 @@ fn mutate(
                 .optional()?;
             let (old_wq, existing_score_q) = existing.unwrap_or((None, None));
             let new_wq = match manual {
-                1 => Some(10001),
+                1 => existing_score_q.or(Some(10001)),
                 0 => existing_score_q,
                 _ => None,
             };

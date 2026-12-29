@@ -1,14 +1,13 @@
 /* ==========================================================================
-   imTage Desaturated Airy Frosted Glass Theme + Dark Frosted Photo Viewer
-   - Gallery, Chrome, Search Drawer & Settings: Neutral Airy Optical Frost
-     * Low saturation (110%) eliminates muddy color over-bleeding
-     * Wide Gaussian blur (36-48px) + calibrated frost veil restores crisp
-       foreground/background hierarchy while staying light and translucent:
-       - TopBar controls (.glass-topbar):     ~30% neutral frost
-       - BottomDock (.glass-chrome):          ~42% neutral frost
-       - Popups / Drawer (.glass-panel):      ~60% neutral frost
-       - Settings / Modals (.glass-modal):    ~62% neutral frost + dark scrim
-   - Photo Viewer ([data-viewer-root]): Strictly Preserved 7.5 / 10 Dark Frost
+   imTage Unified Crystal Frosted Glass Theme + Dark Frosted Photo Viewer
+   - Gallery, Chrome, Search Drawer & Settings: Luminous Optical Frost
+     aligned to the Viewer left spine clarity (blur 26px, saturate 165%):
+       - TopBar controls (.glass-topbar):     20–30% luminous frost
+       - BottomDock (.glass-chrome):          21–32% luminous frost
+       - Popups / Menus / Tooltips:           44–54% luminous frost
+       - Settings / Modals (.glass-modal):    58–68% frost (blur 32px) + scrim
+   - Photo Viewer ([data-viewer-root]): Unified 7.5 / 10 Dark Frost
+     (25% slate tint + luminous sheen, blur 26px, saturate 175%)
    ========================================================================== */
 
 :root,
@@ -20,33 +19,33 @@
   --im-bg-elevated: #ffffff;
   --im-bg-subtle: #edf0f5;
 
-  /* Balanced Neutral Frosted Glass Layers (30% / 42% / 60% / 62%) */
+  /* Calibrated Luminous Optical Glass Layers (consistent with Viewer 7.5/10 crystal translucency) */
   --glass-topbar-bg: linear-gradient(
     180deg,
-    rgb(252 253 255 / 0.34) 0%,
-    rgb(244 246 250 / 0.26) 100%
+    rgb(255 255 255 / 0.30) 0%,
+    rgb(246 248 253 / 0.20) 100%
   );
   --glass-chrome-bg: linear-gradient(
     180deg,
-    rgb(252 253 255 / 0.46) 0%,
-    rgb(244 246 250 / 0.38) 100%
+    rgb(255 255 255 / 0.32) 0%,
+    rgb(246 248 253 / 0.21) 100%
   );
   --glass-chrome-hover: linear-gradient(
     180deg,
-    rgb(255 255 255 / 0.62) 0%,
-    rgb(248 250 253 / 0.50) 100%
+    rgb(255 255 255 / 0.44) 0%,
+    rgb(248 250 253 / 0.30) 100%
   );
   --glass-panel-bg: linear-gradient(
     180deg,
-    rgb(252 253 255 / 0.64) 0%,
-    rgb(245 247 251 / 0.56) 100%
+    rgb(255 255 255 / 0.54) 0%,
+    rgb(246 248 253 / 0.44) 100%
   );
   --glass-modal-bg: linear-gradient(
     180deg,
-    rgb(253 254 255 / 0.66) 0%,
-    rgb(245 247 251 / 0.58) 100%
+    rgb(253 254 255 / 0.68) 0%,
+    rgb(245 247 252 / 0.58) 100%
   );
-  --glass-card-bg: rgb(255 255 255 / 0.52);
+  --glass-card-bg: rgb(255 255 255 / 0.54);
   --glass-card-hover-bg: rgb(255 255 255 / 0.72);
 
   /* Dark Viewer Glass ALWAYS pinned to 7.5 / 10 dark frosted glass (clean uniform 1px edge, zero top double-line) */

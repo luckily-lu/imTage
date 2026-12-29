@@ -76,6 +76,7 @@ export function ViewerFilmstrip({
                   button={{
                     'data-active': active,
                     'aria-label': item.title,
+                    title: `${idx + 1} · ${item.title}`,
                     onClick: () => onSelect(idx),
                     className: cn(
                       'relative h-12 shrink-0 overflow-hidden rounded-lg transition-all duration-150',

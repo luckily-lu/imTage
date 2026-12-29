@@ -9,6 +9,7 @@ import {
   DropdownMenuGlassTrigger,
   InputGlass,
   SwitchGlass,
+  TooltipGlass,
 } from '@/components/glass'
 import {
   ONLINE_SITES,
@@ -207,14 +208,16 @@ export function OnlineSourcesTab({
                   className="inline-flex items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 text-xs text-rose-700"
                 >
                   <span>{tag}</span>
-                  <button
-                    type="button"
-                    aria-label={`移除 ${tag}`}
-                    onClick={() => void patch({ removeExcludedTag: tag }, `已移除排除「${tag}」`)}
-                    className="text-rose-500 hover:text-rose-800"
-                  >
-                    <X className="size-3" />
-                  </button>
+                  <TooltipGlass side="top" content={`移除全局排除「${tag}」`}>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${tag}`}
+                      onClick={() => void patch({ removeExcludedTag: tag }, `已移除排除「${tag}」`)}
+                      className="text-rose-500 hover:text-rose-800"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </TooltipGlass>
                 </span>
               ))}
             </div>

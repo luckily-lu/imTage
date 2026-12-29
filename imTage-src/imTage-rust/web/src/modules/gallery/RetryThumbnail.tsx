@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ButtonHTMLAttributes } from 'react'
 import { RotateCw } from 'lucide-react'
+import { TooltipGlass } from '@/components/glass'
 
 // The native transport cools down a host for 5s on connection errors and
 // 25s after rate limits. Never spin on a failed thumbnail.
@@ -143,17 +144,25 @@ export function RetryThumbnail({ src, fallback, alt, className, lazy, compact, b
 
   // In the filmstrip / multi-page strip, reuse the existing page button instead of nesting controls.
   if (button) {
-    return (
+    const { title: buttonTitle, ...restButton } = button
+    const tipText = failed ? retryLabel : buttonTitle
+    const btnEl = (
       <button
         type="button"
-        {...button}
+        {...restButton}
         aria-label={failed ? retryLabel : button['aria-label']}
-        title={failed ? retryLabel : button.title}
         onClick={failed ? retry : button.onClick}
       >
         {image}
         {button.children}
       </button>
+    )
+    return tipText ? (
+      <TooltipGlass side="top" delayDuration={420} content={tipText}>
+        {btnEl}
+      </TooltipGlass>
+    ) : (
+      btnEl
     )
   }
 
@@ -161,20 +170,21 @@ export function RetryThumbnail({ src, fallback, alt, className, lazy, compact, b
 
   if (compact) {
     return (
-      <button
-        type="button"
-        aria-label={retryLabel}
-        title="重试加载"
-        data-card-actions="true"
-        onKeyDown={(event) => event.stopPropagation()}
-        onClick={(event) => {
-          event.stopPropagation()
-          retry()
-        }}
-        className="absolute top-1.5 left-1.5 z-20 flex size-6 items-center justify-center rounded-lg bg-black/55 text-white/90 transition-colors hover:bg-black/80"
-      >
-        {image}
-      </button>
+      <TooltipGlass side="top" content="重试加载">
+        <button
+          type="button"
+          aria-label={retryLabel}
+          data-card-actions="true"
+          onKeyDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation()
+            retry()
+          }}
+          className="absolute top-1.5 left-1.5 z-20 flex size-6 items-center justify-center rounded-lg bg-black/55 text-white/90 transition-colors hover:bg-black/80"
+        >
+          {image}
+        </button>
+      </TooltipGlass>
     )
   }
 
