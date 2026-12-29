@@ -21,8 +21,24 @@ interface SiteFeedBucket {
   page: number
   cursor: string | number | null
   done: boolean
+  failStreak?: number
+  nextRetryAt?: number
   error?: string
 }
+
+interface OnlineScopeCacheEntry {
+  items: OnlineWork[]
+  buckets: SiteFeedBucket[]
+  hasMore: boolean
+  canDeepScanMore: boolean
+  clientFilteredSites: OnlineSite[]
+  seed: string
+  period: string
+  viewGroupKey: string
+  configKey: string
+}
+
+const MAX_ONLINE_SCOPE_CACHE = 6
 
 interface BatchBucket {
   site: OnlineSite
@@ -190,6 +206,7 @@ export function useOnlineGallery(enabled: boolean) {
   const requestScope = useRef('')
   const lastRefreshTickRef = useRef(onlineRefreshTick)
   const emptyMoreStreakRef = useRef(0)
+  const scopeCacheRef = useRef<Map<string, OnlineScopeCacheEntry>>(new Map())
   itemsRef.current = items
 
   // Structural equality guard so periodic polling in SettingsModal never triggers spurious reloads
@@ -435,21 +452,63 @@ export function useOnlineGallery(enabled: boolean) {
     )
   }, [onlineTab, onlineHistory, onlineSiteFilter, onlineQuery, filterExcluded])
 
+  const contentConfigKey = useMemo(
+    () =>
+      [
+        disabledKey,
+        ratingsFilterKey,
+        cfg.ai || '',
+        cfg.thumbQuality || '',
+        cfg.route || '',
+        cfg.pixiv ? '1' : '0',
+        excludedKey,
+      ].join('|'),
+    [disabledKey, ratingsFilterKey, cfg.ai, cfg.thumbQuality, cfg.route, cfg.pixiv, excludedKey]
+  )
+
+  useEffect(() => {
+    scopeCacheRef.current.clear()
+  }, [contentConfigKey])
+
+  const saveCurrentScopeSnapshot = useCallback(
+    (
+      scopeKeyToSave: string,
+      list: OnlineWork[],
+      buckets: SiteFeedBucket[],
+      moreFlag: boolean,
+      deepScanFlag: boolean,
+      cfSites: OnlineSite[],
+      vgKey: string,
+      periodVal: string
+    ) => {
+      if (!scopeKeyToSave || list.length === 0) return
+      const map = scopeCacheRef.current
+      map.delete(scopeKeyToSave)
+      map.set(scopeKeyToSave, {
+        items: list,
+        buckets: buckets.map((b) => ({ ...b })),
+        hasMore: moreFlag,
+        canDeepScanMore: deepScanFlag,
+        clientFilteredSites: [...cfSites],
+        seed: seedRef.current,
+        period: periodVal,
+        viewGroupKey: vgKey,
+        configKey: contentConfigKey,
+      })
+      while (map.size > MAX_ONLINE_SCOPE_CACHE) {
+        const oldest = map.keys().next().value
+        if (oldest !== undefined) map.delete(oldest)
+        else break
+      }
+    },
+    [contentConfigKey]
+  )
+
   // Fetch initial feed, scope change, or background manual refresh
   useEffect(() => {
-    if (!enabled || !started || onlineTab === 'history') {
-      if (onlineTab === 'history') {
-        setLoading(false)
-        setRefreshing(false)
-        setHasMore(false)
-        setCanDeepScanMore(false)
-        setError('')
-        setItemsScopeKey(feedScopeKey)
-        setItemsViewGroupKey(viewGroupKey)
-        setSettledScopeKey(feedScopeKey)
-      }
-      return
-    }
+    // History is a separate in-memory projection. Keep the loaded feed, its
+    // scope and pagination together so returning can take the same-scope path.
+    if (!enabled || !started || onlineTab === 'history') return
     const ac = new AbortController()
     const isManualRefresh =
       committedScope.current === feedScopeKey &&
@@ -458,9 +517,6 @@ export function useOnlineGallery(enabled: boolean) {
     const isSameScope = committedScope.current === feedScopeKey && itemsRef.current.length > 0
     requestScope.current = feedScopeKey
     lastRefreshTickRef.current = onlineRefreshTick
-    emptyMoreStreakRef.current = 0
-    setCanDeepScanMore(false)
-
     if (isSameScope && !isManualRefresh) {
       // A cancelled navigation may still have a pending loading flag.
       setLoading(false)
@@ -470,6 +526,32 @@ export function useOnlineGallery(enabled: boolean) {
       return () => ac.abort()
     }
 
+    // Restore previously loaded tab/filter scope instantly from bounded in-memory cache
+    // so switching Discover <-> Rank <-> Favorites <-> History never blanks to a cold skeleton!
+    if (!isManualRefresh && onlineTab !== 'favorites') {
+      const cached = scopeCacheRef.current.get(feedScopeKey)
+      if (cached && cached.configKey === contentConfigKey && cached.items.length > 0) {
+        emptyMoreStreakRef.current = 0
+        seedRef.current = cached.seed
+        bucketsRef.current = cached.buckets.map((b) => ({ ...b }))
+        committedScope.current = feedScopeKey
+        setItems(filterExcluded(cached.items))
+        setItemsScopeKey(feedScopeKey)
+        setItemsViewGroupKey(cached.viewGroupKey)
+        setItemsPeriod(cached.period)
+        setSettledScopeKey(feedScopeKey)
+        setHasMore(cached.hasMore)
+        setCanDeepScanMore(cached.canDeepScanMore)
+        setClientFilteredSites(cached.clientFilteredSites)
+        setError('')
+        setLoading(false)
+        setRefreshing(false)
+        return () => ac.abort()
+      }
+    }
+
+    emptyMoreStreakRef.current = 0
+    setCanDeepScanMore(false)
     if (isManualRefresh) {
       setLoading(false)
       setRefreshing(true)
@@ -570,6 +652,46 @@ export function useOnlineGallery(enabled: boolean) {
       }))
 
       const filteredSitesSet = new Set<OnlineSite>()
+      const partialReady: BatchBucket[] = []
+      let earlyCommitted = false
+      let earlyKeys = new Set<string>()
+      let earlyTimer = 0
+      let earlyCommitPromise: Promise<void> | null = null
+      ac.signal.addEventListener(
+        'abort',
+        () => {
+          window.clearTimeout(earlyTimer)
+          if (earlyCommitted) loadingMoreRef.current = false
+        },
+        { once: true }
+      )
+
+      const commitEarlyIfReady = () => {
+        if (ac.signal.aborted || isManualRefresh || earlyCommitted || partialReady.length === 0) {
+          return
+        }
+        const mergedPartial = mergeFeedBatch(partialReady, mode)
+        if (mergedPartial.length === 0) return
+        earlyCommitted = true
+        loadingMoreRef.current = true
+        const snapshotBuckets = freshBuckets.slice()
+        earlyCommitPromise = (async () => {
+          const overlaid = await overlayLocalStatus(mergedPartial)
+          if (ac.signal.aborted) return
+          earlyKeys = new Set(overlaid.map(workUid))
+          bucketsRef.current = snapshotBuckets
+          committedScope.current = feedScopeKey
+          setClientFilteredSites(Array.from(filteredSitesSet))
+          setItems(overlaid)
+          setItemsScopeKey(feedScopeKey)
+          setItemsViewGroupKey(viewGroupKey)
+          setItemsPeriod(onlinePeriod)
+          setSettledScopeKey(feedScopeKey)
+          setHasMore(true)
+          setLoading(false)
+        })()
+      }
+
       const batchResults: BatchBucket[] = await Promise.all(
         freshBuckets.map(async (bucket) => {
           try {
@@ -600,7 +722,14 @@ export function useOnlineGallery(enabled: boolean) {
             const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
             bucket.done = Boolean(res.done || res.unsupported || !canMore)
             bucket.error = res.error
-            return { site: bucket.site, items: filtered }
+            const result = { site: bucket.site, items: filtered }
+            if (!isManualRefresh && freshBuckets.length > 1 && filtered.length > 0 && !earlyCommitted) {
+              partialReady.push(result)
+              if (!earlyTimer) {
+                earlyTimer = window.setTimeout(commitEarlyIfReady, 450)
+              }
+            }
+            return result
           } catch (err) {
             if (!ac.signal.aborted) {
               bucket.done = true
@@ -610,6 +739,9 @@ export function useOnlineGallery(enabled: boolean) {
           }
         })
       )
+      window.clearTimeout(earlyTimer)
+      if (earlyCommitPromise) await earlyCommitPromise
+      if (earlyCommitted) loadingMoreRef.current = false
       if (ac.signal.aborted) return
       setClientFilteredSites(Array.from(filteredSitesSet))
 
@@ -638,7 +770,18 @@ export function useOnlineGallery(enabled: boolean) {
               return updated ? mergeRefreshedItem(old, updated) : old
             })
           )
-          return freshNew.length > 0 ? [...freshNew, ...updatedPrev] : updatedPrev
+          const merged = freshNew.length > 0 ? [...freshNew, ...updatedPrev] : updatedPrev
+          saveCurrentScopeSnapshot(
+            feedScopeKey,
+            merged,
+            bucketsRef.current,
+            bucketsRef.current.some((b) => !b.done),
+            false,
+            Array.from(filteredSitesSet),
+            viewGroupKey,
+            onlinePeriod
+          )
+          return merged
         })
 
         // Keep deeper pagination progress for chronological/rank/search feeds; reset for discover new seed
@@ -659,15 +802,49 @@ export function useOnlineGallery(enabled: boolean) {
           showToast('已是最新内容')
         }
         setRefreshing(false)
+      } else if (earlyCommitted) {
+        // Append late-arriving site results strictly to the tail so early-rendered tiles stay 100% still!
+        bucketsRef.current = freshBuckets
+        const nextMore = freshBuckets.some((b) => !b.done)
+        const lateAdditions = freshBatch.filter((w) => !earlyKeys.has(workUid(w)))
+        setItems((prev) => {
+          const seen = new Set(prev.map(workUid))
+          const tail = lateAdditions.filter((w) => !seen.has(workUid(w)))
+          const next = tail.length > 0 ? [...prev, ...tail] : prev
+          saveCurrentScopeSnapshot(
+            feedScopeKey,
+            next,
+            freshBuckets,
+            nextMore,
+            false,
+            Array.from(filteredSitesSet),
+            viewGroupKey,
+            onlinePeriod
+          )
+          return next
+        })
+        setHasMore(nextMore)
+        setLoading(false)
       } else {
         bucketsRef.current = freshBuckets
         committedScope.current = feedScopeKey
+        const nextMore = freshBuckets.some((b) => !b.done)
         setItems(freshBatch)
         setItemsScopeKey(feedScopeKey)
         setItemsViewGroupKey(viewGroupKey)
         setItemsPeriod(onlinePeriod)
         setSettledScopeKey(feedScopeKey)
-        setHasMore(freshBuckets.some((b) => !b.done))
+        setHasMore(nextMore)
+        saveCurrentScopeSnapshot(
+          feedScopeKey,
+          freshBatch,
+          freshBuckets,
+          nextMore,
+          false,
+          Array.from(filteredSitesSet),
+          viewGroupKey,
+          onlinePeriod
+        )
         if (freshBatch.length === 0) {
           const errs = freshBuckets
             .filter((b) => b.error)
@@ -693,9 +870,11 @@ export function useOnlineGallery(enabled: boolean) {
     activeSites,
     feedScopeKey,
     viewGroupKey,
+    contentConfigKey,
     onlineRefreshTick,
     filterExcluded,
     overlayLocalStatus,
+    saveCurrentScopeSnapshot,
     showToast,
   ])
 
@@ -715,6 +894,25 @@ export function useOnlineGallery(enabled: boolean) {
     const reqBuckets = bucketsRef.current
     loadingMoreRef.current = true
     setLoadingMore(true)
+    const now = Date.now()
+    let readyBuckets = opts?.force
+      ? active
+      : active.filter((b) => !b.nextRetryAt || b.nextRetryAt <= now)
+    if (readyBuckets.length === 0) {
+      const soonest = Math.min(...active.map((b) => b.nextRetryAt || now))
+      const waitMs = Math.max(200, Math.min(1800, soonest - now))
+      await new Promise<void>((resolve) => window.setTimeout(resolve, waitMs))
+      if (requestScope.current !== reqScope || bucketsRef.current !== reqBuckets) {
+        loadingMoreRef.current = false
+        setLoadingMore(false)
+        return
+      }
+      const afterWait = Date.now()
+      readyBuckets = active.filter((b) => !b.done && (!b.nextRetryAt || b.nextRetryAt <= afterWait))
+      if (readyBuckets.length === 0) {
+        readyBuckets = active.filter((b) => !b.done)
+      }
+    }
     const mode = onlineRelated
       ? 'related'
       : effectiveQuery || onlineArtistId > 0 || onlineArtistTag
@@ -723,7 +921,7 @@ export function useOnlineGallery(enabled: boolean) {
     const effectiveSort = mode === 'search' ? onlineSort || undefined : undefined
     try {
       const batchResults: BatchBucket[] = await Promise.all(
-        active.map(async (bucket) => {
+        readyBuckets.map(async (bucket) => {
           try {
             const res = await onlineApi.feed({
               site: bucket.site,
@@ -749,12 +947,20 @@ export function useOnlineGallery(enabled: boolean) {
                 : bucket.page + 1
             bucket.cursor = res.nextCursor ?? null
             const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
+            bucket.failStreak = 0
+            bucket.nextRetryAt = undefined
             // Never mark a bucket done purely because client-side filters dropped all items on one page;
             // only stop when the upstream source genuinely reports no more pages.
             bucket.done = Boolean(res.done || res.unsupported || !canMore)
             return { site: bucket.site, items: nextItems }
-          } catch {
-            bucket.done = true
+          } catch (err) {
+            const msg = String((err as Error)?.message || '')
+            const permanent = /\b(403|404|422)\b/.test(msg)
+            bucket.failStreak = (bucket.failStreak || 0) + 1
+            bucket.nextRetryAt = Date.now() + Math.min(3200, 1100 * bucket.failStreak)
+            if (permanent || bucket.failStreak >= 4) {
+              bucket.done = true
+            }
             return { site: bucket.site, items: [] }
           }
         })
@@ -774,7 +980,7 @@ export function useOnlineGallery(enabled: boolean) {
         emptyMoreStreakRef.current += 1
       }
       const anyUpstreamMore = bucketsRef.current.some((b) => !b.done)
-      const pausedForEmptyStreak = anyUpstreamMore && emptyMoreStreakRef.current >= 4
+      const pausedForEmptyStreak = anyUpstreamMore && emptyMoreStreakRef.current >= 8
       setCanDeepScanMore(pausedForEmptyStreak)
       setHasMore(anyUpstreamMore && !pausedForEmptyStreak)
 
@@ -782,7 +988,18 @@ export function useOnlineGallery(enabled: boolean) {
         setItems((prev) => {
           const seen = new Set(prev.map(workUid))
           const appended = overlaid.filter((m) => !seen.has(workUid(m)))
-          return appended.length > 0 ? [...prev, ...appended] : prev
+          const next = appended.length > 0 ? [...prev, ...appended] : prev
+          saveCurrentScopeSnapshot(
+            reqScope,
+            next,
+            bucketsRef.current,
+            anyUpstreamMore && !pausedForEmptyStreak,
+            pausedForEmptyStreak,
+            clientFilteredSites,
+            viewGroupKey,
+            onlinePeriod
+          )
+          return next
         })
       }
     } finally {
@@ -799,6 +1016,9 @@ export function useOnlineGallery(enabled: boolean) {
     onlineRelated,
     filterExcluded,
     overlayLocalStatus,
+    clientFilteredSites,
+    viewGroupKey,
+    saveCurrentScopeSnapshot,
   ])
 
   const resolveForDownload = useCallback(async (work: OnlineWork): Promise<OnlineWork> => {
@@ -841,7 +1061,18 @@ export function useOnlineGallery(enabled: boolean) {
           `已加入下载队列：${resolved.title || `${ONLINE_SITES[work.site]} #${work.remote}`}`
         )
         setItems((prev) =>
-          prev.map((w) => (workUid(w) === key ? { ...resolved, saved: true } : w))
+          prev.map((w) =>
+            workUid(w) === key
+              ? {
+                  ...resolved,
+                  width: w.width > 1 ? w.width : resolved.width,
+                  height: w.height > 1 ? w.height : resolved.height,
+                  thumb: w.thumb || resolved.thumb,
+                  thumbFallback: w.thumb ? w.thumbFallback || resolved.thumbFallback : resolved.thumbFallback,
+                  saved: true,
+                }
+              : w
+          )
         )
         patchOnlineHistoryWork(work.site, work.remote, { saved: true })
       } catch (err) {
@@ -949,7 +1180,7 @@ export function useOnlineGallery(enabled: boolean) {
     hasMore: isHistoryTab || isCrossTabLoading ? false : hasMore,
     canDeepScanMore: isHistoryTab || isCrossTabLoading ? false : canDeepScanMore,
     clientFilteredSites,
-    error,
+    error: isHistoryTab ? '' : error,
     downloadingKeys,
     feedScopeKey,
     loadMore,

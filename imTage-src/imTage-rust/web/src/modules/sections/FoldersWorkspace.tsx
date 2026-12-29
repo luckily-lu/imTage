@@ -1,11 +1,14 @@
 import { useEffect, useState } from 'react'
+import { m } from 'motion/react'
 import { FolderOpen } from 'lucide-react'
 import { fetchLocalFolders, previewUrl } from '@/lib/api/local'
 import type { FolderItem } from '@/lib/api/types'
 import { fmtNum, fmtPath } from '@/lib/utils'
+import { useAppStore } from '@/store/appStore'
 
 const MAX_FOLDER_CACHE_ENTRIES = 16
 const localFoldersCache = new Map<string, FolderItem[]>()
+let prewarmFoldersStarted = false
 
 function putFoldersCache(key: string, items: FolderItem[]) {
   localFoldersCache.delete(key)
@@ -15,6 +18,27 @@ function putFoldersCache(key: string, items: FolderItem[]) {
     if (oldest !== undefined) localFoldersCache.delete(oldest)
     else break
   }
+}
+
+/** Silently pre-warms the root local folders list + cover thumbnails so switching to Folders hits Frame 0 with zero blank white frames. */
+export function prewarmLocalFolders() {
+  if (prewarmFoldersStarted || localFoldersCache.has('')) return
+  prewarmFoldersStarted = true
+  fetchLocalFolders({})
+    .then((res) => {
+      const next = res.items || []
+      putFoldersCache('', next)
+      for (const f of next.slice(0, 12)) {
+        if (f.coverId) {
+          const img = new Image()
+          img.decoding = 'async'
+          img.src = previewUrl(f.coverId, f.thumbnailVersion)
+        }
+      }
+    })
+    .catch(() => {
+      prewarmFoldersStarted = false
+    })
 }
 
 export interface FoldersWorkspaceProps {
@@ -30,11 +54,22 @@ export function FoldersWorkspace({
   onOpenFolder,
   onOpenSettingsImport,
 }: FoldersWorkspaceProps) {
+  const reduceMotion = useAppStore((s) => s.prefs.reduceMotion)
   const cacheKey = query.trim()
   const [items, setItems] = useState<FolderItem[]>(
     () => localFoldersCache.get(cacheKey) ?? []
   )
   const [loading, setLoading] = useState(() => !localFoldersCache.has(cacheKey))
+  const [showSkeletonDelayed, setShowSkeletonDelayed] = useState(false)
+
+  useEffect(() => {
+    if (!loading || items.length > 0) {
+      setShowSkeletonDelayed(false)
+      return
+    }
+    const t = window.setTimeout(() => setShowSkeletonDelayed(true), 140)
+    return () => window.clearTimeout(t)
+  }, [loading, items.length])
 
   useEffect(() => {
     const ac = new AbortController()
@@ -63,13 +98,20 @@ export function FoldersWorkspace({
   }, [cacheKey, refreshTick])
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 pt-[64px] pb-[82px]">
+    <m.div
+      initial={reduceMotion ? false : { opacity: 0.9, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+      className="mx-auto max-w-[1440px] px-4 pt-[64px] pb-[82px]"
+    >
       {loading && items.length === 0 ? (
-        <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {Array.from({ length: 10 }).map((_, i) => (
-            <div key={i} className="h-[196px] animate-pulse rounded-2xl bg-slate-900/[0.06]" />
-          ))}
-        </div>
+        showSkeletonDelayed ? (
+          <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            {Array.from({ length: 10 }).map((_, i) => (
+              <div key={i} className="h-[196px] animate-pulse rounded-2xl bg-slate-900/[0.06]" />
+            ))}
+          </div>
+        ) : null
       ) : items.length === 0 ? (
         <div className="glass-card flex h-64 flex-col items-center justify-center gap-2.5 rounded-2xl text-slate-500">
           <FolderOpen className="size-8 text-slate-400" />
@@ -88,12 +130,19 @@ export function FoldersWorkspace({
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {items.map((folder) => (
-            <button
+          {items.map((folder, idx) => (
+            <m.button
               key={folder.id}
               type="button"
+              initial={reduceMotion ? false : { opacity: 0.85, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={
+                reduceMotion
+                  ? { duration: 0 }
+                  : { duration: 0.2, delay: Math.min(idx * 0.02, 0.14), ease: [0.22, 1, 0.36, 1] }
+              }
               onClick={() => onOpenFolder(folder.id, folder.name)}
-              className="glass-card group flex flex-col overflow-hidden rounded-2xl text-left transition-all duration-200 hover:border-slate-900/[0.16] hover:bg-white/90 hover:shadow-md"
+              className="glass-card group flex flex-col overflow-hidden rounded-2xl text-left transition-[transform,box-shadow,border-color,background-color] duration-200 ease-out hover:-translate-y-0.5 hover:border-slate-900/[0.16] hover:bg-white/90 hover:shadow-md active:scale-[0.985]"
             >
               <div className="relative aspect-[16/10] w-full overflow-hidden bg-slate-900/[0.05]">
                 {folder.coverId ? (
@@ -129,10 +178,10 @@ export function FoldersWorkspace({
                   </span>
                 )}
               </div>
-            </button>
+            </m.button>
           ))}
         </div>
       )}
-    </div>
+    </m.div>
   )
 }

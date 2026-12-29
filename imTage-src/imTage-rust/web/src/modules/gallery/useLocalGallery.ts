@@ -13,8 +13,23 @@ import { useAppStore } from '@/store/appStore'
 // the stale pre-switch wall and firing a chaotic cross-column prepend FLIP (O-08).
 let onlineSaveDirty = false
 
+const MAX_LOCAL_SCOPE_CACHE = 8
+
+interface LocalScopeSnapshot {
+  items: LocalPhoto[]
+  totalCount: number | null
+  nextCursor: string | null
+  seed: string
+  hasMore: boolean
+  page: string
+  folder: string
+}
+
+const localScopeCache = new Map<string, LocalScopeSnapshot>()
+
 export function markLocalDirtyFromOnline() {
   onlineSaveDirty = true
+  localScopeCache.clear()
 }
 
 export function notifyLocalTagsDirty() {
@@ -105,7 +120,11 @@ export function useLocalGallery(enabled: boolean) {
 
   const requestScopeKey = `${localPage}|${localSort}|${effectiveLocalQuery}|${localScopeFolder}|${localInclude.map((t) => t.id).join(',')}|${effectiveExclude.map((t) => t.id).join(',')}`
   const [settledScopeKey, setSettledScopeKey] = useState<string>('')
-  const [itemsScopeKey, setItemsScopeKey] = useState<string>(requestScopeKey)
+  const [itemsScope, setItemsScope] = useState({
+    key: requestScopeKey, page: localPage, folder: localScopeFolder,
+  })
+  const [showSkeletonDelayed, setShowSkeletonDelayed] = useState(false)
+  const lastLocalRefreshTickRef = useRef(localRefreshTick)
 
   const currentQuery: LocalPhotoQueryParams = {
     page: localPage,
@@ -120,12 +139,32 @@ export function useLocalGallery(enabled: boolean) {
   queryParamsRef.current = currentQuery
 
   useEffect(() => {
+    if (lastLocalRefreshTickRef.current !== localRefreshTick) {
+      lastLocalRefreshTickRef.current = localRefreshTick
+      localScopeCache.clear()
+    }
+  }, [localRefreshTick])
+
+  useEffect(() => {
     if (!enabled || !isGridPage) return
     const ac = new AbortController()
-    setLoading(true)
-    setError('')
-    cursorRef.current = null
-    seedRef.current = localRandomSeed
+    const cached = !onlineSaveDirty ? localScopeCache.get(requestScopeKey) : undefined
+    if (cached && cached.page === localPage && cached.folder === localScopeFolder) {
+      setItems(cached.items)
+      setTotalCount(cached.totalCount)
+      setItemsScope({ key: requestScopeKey, page: localPage, folder: localScopeFolder })
+      setSettledScopeKey(requestScopeKey)
+      cursorRef.current = cached.nextCursor
+      seedRef.current = cached.seed
+      setHasMore(cached.hasMore)
+      setLoading(false)
+      setError('')
+    } else {
+      setLoading(true)
+      setError('')
+      cursorRef.current = null
+      seedRef.current = localRandomSeed
+    }
 
     const params: LocalPhotoQueryParams = {
       page: localPage,
@@ -144,20 +183,36 @@ export function useLocalGallery(enabled: boolean) {
         if (ac.signal.aborted) return
         onlineSaveDirty = false
         setItems(res.items)
-        setItemsScopeKey(requestScopeKey)
+        setItemsScope({ key: requestScopeKey, page: localPage, folder: localScopeFolder })
         setSettledScopeKey(requestScopeKey)
         cursorRef.current = res.nextCursor
         if (res.seed) seedRef.current = res.seed
         const more = Boolean(res.nextCursor)
         setHasMore(more)
-        if (!more) setTotalCount(res.items.length)
+        const nextTotal = !more ? res.items.length : undefined
+        if (nextTotal !== undefined) setTotalCount(nextTotal)
+        localScopeCache.delete(requestScopeKey)
+        localScopeCache.set(requestScopeKey, {
+          items: res.items,
+          totalCount: nextTotal ?? cached?.totalCount ?? null,
+          nextCursor: res.nextCursor,
+          seed: res.seed || localRandomSeed,
+          hasMore: more,
+          page: localPage,
+          folder: localScopeFolder,
+        })
+        while (localScopeCache.size > MAX_LOCAL_SCOPE_CACHE) {
+          const oldest = localScopeCache.keys().next().value
+          if (oldest !== undefined) localScopeCache.delete(oldest)
+          else break
+        }
       })
       .catch((err) => {
         if (ac.signal.aborted || err?.name === 'AbortError') return
         onlineSaveDirty = false
         setError((err as Error).message || '读取图库失败')
         setItems([])
-        setItemsScopeKey(requestScopeKey)
+        setItemsScope({ key: requestScopeKey, page: localPage, folder: localScopeFolder })
         setSettledScopeKey(requestScopeKey)
         setHasMore(false)
       })
@@ -169,6 +224,8 @@ export function useLocalGallery(enabled: boolean) {
       .then((res) => {
         if (!ac.signal.aborted && Number.isFinite(res.count)) {
           setTotalCount(res.count)
+          const snap = localScopeCache.get(requestScopeKey)
+          if (snap) snap.totalCount = res.count
         }
       })
       .catch(() => {})
@@ -271,6 +328,7 @@ export function useLocalGallery(enabled: boolean) {
         if (res.failed.length) showToast(res.failed[0])
         if (res.succeeded.length > 0) {
           const updatedMap = new Map(res.succeeded.map((r) => [r.id, r]))
+          localScopeCache.clear()
           setItems((prev) =>
             localPage === 'favorites' && !nextVal
               ? prev.filter((p) => !updatedMap.has(p.id))
@@ -310,6 +368,7 @@ export function useLocalGallery(enabled: boolean) {
         if (res.failed.length) showToast(res.failed[0])
         if (res.succeeded.length > 0) {
           const idSet = new Set(res.succeeded.map((r) => r.id))
+          localScopeCache.clear()
           setItems((prev) => prev.filter((p) => !idSet.has(p.id)))
           setTotalCount((c) => (c !== null ? Math.max(0, c - res.succeeded.length) : c))
           notifyLocalTagsDirty()
@@ -337,6 +396,7 @@ export function useLocalGallery(enabled: boolean) {
         if (res.failed.length) showToast(res.failed[0])
         if (res.succeeded.length > 0) {
           const idSet = new Set(res.succeeded.map((r) => r.id))
+          localScopeCache.clear()
           setItems((prev) => prev.filter((p) => !idSet.has(p.id)))
           setTotalCount((c) => (c !== null ? Math.max(0, c - res.succeeded.length) : c))
           notifyLocalTagsDirty()
@@ -362,6 +422,7 @@ export function useLocalGallery(enabled: boolean) {
         const res = await applyLocalAction('system_recycle', [photo], { confirmed: true })
         if (res.failed.length) showToast(res.failed[0])
         if (res.succeeded.length > 0) {
+          localScopeCache.clear()
           setItems((prev) => prev.filter((p) => p.id !== photo.id))
           setTotalCount((c) => (c !== null ? Math.max(0, c - 1) : c))
           notifyLocalTagsDirty()
@@ -418,17 +479,57 @@ export function useLocalGallery(enabled: boolean) {
     [showToast, bumpLocalRefresh]
   )
 
-  const reentryDirty = enabled && isGridPage && onlineSaveDirty
+  // A freshly mounted wall must never present the previous folder or tab
+  // under its new title. Check bounded in-memory scope cache first so tab/folder
+  // switches hit Frame 0 instantaneously without flashing a 1-frame gray skeleton!
+  const cachedHit = !onlineSaveDirty ? localScopeCache.get(requestScopeKey) : undefined
+  const hasWarmCache = Boolean(cachedHit && cachedHit.page === localPage && cachedHit.folder === localScopeFolder)
+  const needsReload = isGridPage && !hasWarmCache && (
+    onlineSaveDirty || itemsScope.page !== localPage || itemsScope.folder !== localScopeFolder
+  )
+  const reentryDirty = enabled && needsReload
+
+  // Only reveal the loading skeleton if a genuinely cold reload takes > 140ms (eliminates L05 1-frame gray strobe!).
+  useEffect(() => {
+    if (!reentryDirty) {
+      setShowSkeletonDelayed(false)
+      return
+    }
+    const timer = window.setTimeout(() => setShowSkeletonDelayed(true), 140)
+    return () => window.clearTimeout(timer)
+  }, [reentryDirty])
+
   const effectiveLoading =
-    loading || reentryDirty || (enabled && isGridPage && settledScopeKey !== requestScopeKey)
+    loading || reentryDirty || (enabled && isGridPage && !hasWarmCache && settledScopeKey !== requestScopeKey)
+  // Keep previous local items mounted during the brief (<140ms) cold SQLite fetch so
+  // switching Local tabs never flashes a 1-frame solid white void before the ~8ms query settles!
+  const effectiveItems = showSkeletonDelayed
+    ? []
+    : hasWarmCache && itemsScope.key !== requestScopeKey
+      ? cachedHit!.items
+      : items
+  const effectiveScopeKey = showSkeletonDelayed
+    ? requestScopeKey
+    : hasWarmCache && itemsScope.key !== requestScopeKey
+      ? requestScopeKey
+      : itemsScope.key
+  const effectiveTotal = showSkeletonDelayed
+    ? null
+    : hasWarmCache && itemsScope.key !== requestScopeKey
+      ? cachedHit!.totalCount
+      : reentryDirty
+        ? null
+        : totalCount
 
   return {
-    items: reentryDirty ? [] : items,
-    itemsScopeKey: `local|${reentryDirty ? requestScopeKey : itemsScopeKey}`,
-    totalCount: reentryDirty ? null : totalCount,
+    needsReload,
+    showSkeleton: reentryDirty && showSkeletonDelayed,
+    items: effectiveItems,
+    itemsScopeKey: `local|${effectiveScopeKey}`,
+    totalCount: effectiveTotal,
     loading: effectiveLoading,
     loadingMore,
-    hasMore: reentryDirty ? false : hasMore,
+    hasMore: reentryDirty ? false : hasWarmCache && itemsScope.key !== requestScopeKey ? cachedHit!.hasMore : hasMore,
     error,
     loadMore,
     updateLocalPhotoInList,

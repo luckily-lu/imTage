@@ -21,6 +21,7 @@ import { ViewerMotionStage } from './ViewerMotionStage'
 import type { ZoomPreset } from './ViewerSpine'
 import {
   WebGLPhotoStage,
+  takeViewerCanvas,
   type ExitSnapshot,
   type StageTelemetry,
 } from './webgl-stage'
@@ -71,7 +72,7 @@ export interface ViewerStageProps {
   onFrameChange: (frame: StageFrameResult) => void
   onMediaDimensions?: (pageKey: string, dims: { w: number; h: number }) => void
   contentVisible: boolean
-  neighborUrls: Array<{ url: string; width: number; height: number; large?: boolean }>
+  neighborUrls: Array<{ url: string; thumbUrl?: string; width: number; height: number; large?: boolean }>
 }
 
 export const ViewerStage = forwardRef<ViewerStageHandle, ViewerStageProps>(function ViewerStage(
@@ -107,7 +108,7 @@ export const ViewerStage = forwardRef<ViewerStageHandle, ViewerStageProps>(funct
   ref
 ) {
   const stageRef = useRef<HTMLDivElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const canvasHostRef = useRef<HTMLDivElement>(null)
   const webglStageRef = useRef<WebGLPhotoStage | null>(null)
 
   const [dragging, setDragging] = useState(false)
@@ -242,8 +243,12 @@ export const ViewerStage = forwardRef<ViewerStageHandle, ViewerStageProps>(funct
 
   // Mount / dispose WebGLPhotoStage once per ViewerStage lifecycle
   useLayoutEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas) return
+    const host = canvasHostRef.current
+    if (!host) return
+    const canvas = takeViewerCanvas()
+    canvas.dataset.viewerWebglCanvas = 'true'
+    canvas.className = 'size-full'
+    host.appendChild(canvas)
     const engine = new WebGLPhotoStage(canvas, camera, {
       onLoadingChange: (isLoading) => setLoading(isLoading),
       onErrorChange: (msg) => setErrorMsg(msg),
@@ -253,6 +258,7 @@ export const ViewerStage = forwardRef<ViewerStageHandle, ViewerStageProps>(funct
     webglStageRef.current = engine
     return () => {
       engine.dispose()
+      canvas.remove()
       webglStageRef.current = null
     }
   }, [camera, handleDimsFromEngine])
@@ -583,9 +589,8 @@ export const ViewerStage = forwardRef<ViewerStageHandle, ViewerStageProps>(funct
       />
 
       {/* WebGL2 Tiled + Mipmap + Bicubic Static Renderer */}
-      <canvas
-        ref={canvasRef}
-        data-viewer-webgl-canvas="true"
+      <div
+        ref={canvasHostRef}
         className={cn(
           'pointer-events-none fixed inset-0 z-[1] size-full',
           isMotionItem && 'invisible'

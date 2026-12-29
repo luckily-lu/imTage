@@ -226,7 +226,7 @@ export function SharedElementOverlay({
         position: 'fixed',
         top: 0,
         left: 0,
-        zIndex: 24,
+        zIndex: 45,
         pointerEvents: 'none',
         overflow: 'hidden',
         x,

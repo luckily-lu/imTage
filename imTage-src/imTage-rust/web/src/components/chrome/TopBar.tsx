@@ -522,31 +522,42 @@ export function TopBar({
                   ·
                 </span>
                 <div className="flex min-w-0 items-center gap-1">
-                  {inlineActiveTags.map(({ tag, excluded }) => (
-                    <button
-                      key={`tb-chip-${excluded ? 'exc' : 'inc'}-${tag.id}`}
-                      type="button"
-                      data-topbar-active-chip={tag.id}
-                      data-topbar-chip-mode={excluded ? 'exclude' : 'include'}
-                      title={excluded ? `「${tag.name}」排除中 · 点击移除 · 右键切换为包含` : `「${tag.name}」筛选中 · 点击移除 · 右键切换为排除`}
-                      onClick={() => onRemoveActiveTag?.(tag.id)}
-                      onContextMenu={(e) => {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        onFlipActiveTag?.(tag, excluded)
-                      }}
-                      className={cn(
-                        'inline-flex h-[22px] max-w-[104px] shrink-0 items-center gap-1 rounded-full text-[11px] font-medium transition-colors',
-                        excluded
-                          ? 'border border-rose-500/30 bg-rose-500/14 pr-1.5 pl-1.5 text-rose-700 hover:bg-rose-500/22'
-                          : 'bg-slate-900/[0.13] pr-1.5 pl-2 text-slate-900 ring-1 ring-inset ring-slate-900/[0.06] hover:bg-slate-900/[0.19] hover:text-slate-950'
-                      )}
-                    >
-                      {excluded && <Minus className="size-2.5 shrink-0" />}
-                      <span className="truncate">{tag.name}</span>
-                      <X className="size-2.5 shrink-0 opacity-60" />
-                    </button>
-                  ))}
+                  <AnimatePresence initial={false} mode="popLayout">
+                    {inlineActiveTags.map(({ tag, excluded }) => (
+                      <m.button
+                        key={`tb-chip-${excluded ? 'exc' : 'inc'}-${tag.id}`}
+                        layout={!reduceMotion}
+                        initial={reduceMotion ? false : { opacity: 0, scale: 0.86 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        exit={reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.84 }}
+                        transition={
+                          reduceMotion
+                            ? { duration: 0 }
+                            : { type: 'spring', stiffness: 500, damping: 32, mass: 0.7 }
+                        }
+                        type="button"
+                        data-topbar-active-chip={tag.id}
+                        data-topbar-chip-mode={excluded ? 'exclude' : 'include'}
+                        title={excluded ? `「${tag.name}」排除中 · 点击移除 · 右键切换为包含` : `「${tag.name}」筛选中 · 点击移除 · 右键切换为排除`}
+                        onClick={() => onRemoveActiveTag?.(tag.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          onFlipActiveTag?.(tag, excluded)
+                        }}
+                        className={cn(
+                          'inline-flex h-[22px] max-w-[104px] shrink-0 items-center gap-1 rounded-full text-[11px] font-medium transition-colors active:scale-95',
+                          excluded
+                            ? 'border border-rose-500/30 bg-rose-500/14 pr-1.5 pl-1.5 text-rose-700 hover:bg-rose-500/22'
+                            : 'bg-slate-900/[0.13] pr-1.5 pl-2 text-slate-900 ring-1 ring-inset ring-slate-900/[0.06] hover:bg-slate-900/[0.19] hover:text-slate-950'
+                        )}
+                      >
+                        {excluded && <Minus className="size-2.5 shrink-0" />}
+                        <span className="truncate">{tag.name}</span>
+                        <X className="size-2.5 shrink-0 opacity-60" />
+                      </m.button>
+                    ))}
+                  </AnimatePresence>
 
                   {overflowActiveCount > 0 && (
                     <button

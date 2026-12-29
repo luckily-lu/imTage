@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { m } from 'motion/react'
 import {
   ArrowDownWideNarrow,
   CheckSquare,
@@ -77,7 +78,7 @@ import {
 import { invalidateOnlineTagSessionCache } from '@/modules/search/onlineTagSessionCache'
 import { TagFilterPanel, type TagFilterPanelHandle } from '@/modules/search/TagFilterPanel'
 import { useOnlineTags } from '@/modules/search/useOnlineTags'
-import { FoldersWorkspace } from '@/modules/sections/FoldersWorkspace'
+import { FoldersWorkspace, prewarmLocalFolders } from '@/modules/sections/FoldersWorkspace'
 import { SettingsModal } from '@/modules/settings/SettingsModal'
 import { AI_CHOICES, useOnlineSettings } from '@/modules/settings/useOnlineSettings'
 import { PhotoViewer } from '@/modules/viewer/PhotoViewer'
@@ -288,7 +289,25 @@ export function App() {
   const tagGridWidth = Math.max(244, Math.min(392, Math.round(viewportWidth * 0.245)))
   const totalTagCanvasWidth = 14 + tagGridWidth + 8 + catRailWidth + 14
 
-  const localGallery = useLocalGallery(mode === 'local')
+  const [returningToLocal, setReturningToLocal] = useState(false)
+  const [openingFolder, setOpeningFolder] = useState('')
+  const localGallery = useLocalGallery(mode === 'local' || returningToLocal)
+  useEffect(() => {
+    if (mode !== 'local') return
+    const timer = window.setTimeout(prewarmLocalFolders, 80)
+    return () => window.clearTimeout(timer)
+  }, [mode])
+  const keepFoldersVisible = mode === 'local' && localPage === 'photos' &&
+    !!openingFolder && openingFolder === localScopeFolder && localGallery.needsReload
+  useEffect(() => {
+    if (!openingFolder) return
+    if (!keepFoldersVisible) {
+      setOpeningFolder('')
+      return
+    }
+    const timer = window.setTimeout(() => setOpeningFolder(''), 150)
+    return () => window.clearTimeout(timer)
+  }, [openingFolder, keepFoldersVisible])
   const onlineGallery = useOnlineGallery(mode === 'online')
   const onlineSettings = useOnlineSettings(onlineGallery.cfg, onlineGallery.setCfg, showToast)
   const onlineTags = useOnlineTags(onlineGallery.cfg, onlineGallery.setCfg, showToast)
@@ -375,6 +394,25 @@ export function App() {
     [armSuppressScrollSave]
   )
 
+  // After a save, keep the online wall in place for the first local query.
+  // Commit scroll restoration and the new wall together, even on a fast host.
+  useLayoutEffect(() => {
+    if (!returningToLocal) return
+    const finish = () => {
+      setReturningToLocal(false)
+      if (mode !== 'online' || viewer) return
+      prepareScrollSwitch(`local:${localPage}:${localScopeFolder}`)
+      setMode('local')
+    }
+    if (!localGallery.needsReload || mode !== 'online' || viewer) {
+      finish()
+      return
+    }
+    // A slow host should not trap the user on the previous tab.
+    const timer = window.setTimeout(finish, 150)
+    return () => window.clearTimeout(timer)
+  }, [returningToLocal, localGallery.needsReload, mode, viewer, localPage, localScopeFolder, prepareScrollSwitch, setMode])
+
   useEffect(() => {
     const scroller = scrollerRef.current
     if (!scroller) return
@@ -416,17 +454,26 @@ export function App() {
   const viewing = !!viewer
   const current = viewer?.items[viewer.index]
   const heldKey = current?.key
+  const viewerSourceScope = useRef<string | null>(null)
   const gallery = mode === 'local' ? localGallery : onlineGallery
   const count = mode === 'local' ? localGallery.totalCount : null
   useLayoutEffect(() => {
-    if (!viewing || viewerClosing || (gallery.items.length === 0 && gallery.loading)) return
+    if (!viewing) {
+      viewerSourceScope.current = null
+      return
+    }
+    if (viewerClosing || (gallery.items.length === 0 && gallery.loading)) return
     const items =
       mode === 'local'
         ? localGallery.items.map(localPhotoToViewerItem)
         : onlineGallery.items.map(onlineWorkToViewerItem)
     // If a live tag filter / global exclusion toggled from the viewer removes the open work
     // from the background wall, keep the currently inspected work in place until navigation or close.
-    if (heldKey && !items.some((item) => item.key === heldKey)) {
+    // A removal within the same scope (trash, restore, unfavorite) must
+    // advance to a neighbor or close the last item, never resurrect it.
+    if (heldKey && items.some((item) => item.key === heldKey)) {
+      viewerSourceScope.current = gallery.itemsScopeKey
+    } else if (heldKey && viewerSourceScope.current !== gallery.itemsScopeKey) {
       const session = useAppStore.getState().viewer
       if (session && session.items[session.index]?.key === heldKey) {
         const clampedIdx = Math.min(session.index, items.length)
@@ -443,6 +490,7 @@ export function App() {
     onlineGallery.items,
     count,
     gallery.loading,
+    gallery.itemsScopeKey,
     updateViewerItems,
   ])
 
@@ -1287,9 +1335,24 @@ export function App() {
         className="scrollbar-hide absolute inset-0 overflow-x-hidden overflow-y-auto outline-none"
       >
         {/* LOCAL MODE VIEWS */}
-        {mode === 'local' && isLocalGrid && (
-          localGallery.items.length === 0 && !localGallery.loading ? (
-            <div
+        {mode === 'local' && isLocalGrid && !keepFoldersVisible && (
+          localGallery.showSkeleton ? (
+            <OnlineMasonrySkeleton
+              scrollerRef={scrollerRef}
+              density={prefs.density}
+              customColumns={prefs.columns}
+              paddingTop={58}
+              paddingBottom={76}
+              gutter={6}
+              insetX={12}
+              insetRight={wallInsetRight}
+            />
+          ) : localGallery.items.length === 0 && !localGallery.loading ? (
+            <m.div
+              key={`local-empty-${localPage}-${localScopeFolder}`}
+              initial={prefs.reduceMotion ? false : { opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
               style={{ paddingRight: tagPanelActive ? totalTagCanvasWidth : 0 }}
               className="flex h-full min-h-[70vh] flex-col items-center justify-center gap-3 px-6 text-center transition-[padding] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
             >
@@ -1324,47 +1387,58 @@ export function App() {
                   清空筛选条件
                 </ButtonGlass>
               )}
-            </div>
+            </m.div>
           ) : (
-            <VirtualMasonry
-              ref={masonryRef}
-              items={localMasonryItems}
-              scrollerRef={scrollerRef}
-              density={prefs.density}
-              customColumns={prefs.columns}
-              onColumnsChange={handleColumnsChange}
-              hasMore={localGallery.hasMore}
-              loadingMore={localGallery.loading || localGallery.loadingMore}
-              onEndReached={() => void localGallery.loadMore()}
-              scopeKey={localGallery.itemsScopeKey}
-              paddingTop={58}
-              gutter={6}
-              insetX={12}
-              insetRight={wallInsetRight}
-              renderItem={(box) => (
-                <LocalPhotoCard
-                  photo={box.item.photo}
-                  selectMode={localSelectMode}
-                  selected={selectedIdSet.has(box.item.photo.id)}
-                  hoverMotionEnabled={!prefs.reduceMotion}
-                  onOpen={(photo, el) => openLocalPhotoInViewer(photo, el, false)}
-                  onToggleSelect={handleToggleSelectLocal}
-                  onContextMenu={(e, photo) => {
-                    e.preventDefault()
-                    const targets = selectedIdSet.has(photo.id) ? selectedPhotos : [photo]
-                    setContextMenu({ x: e.clientX, y: e.clientY, photos: targets })
-                  }}
-                />
-              )}
-            />
+            <m.div
+              key="local-grid-shell"
+              initial={prefs.reduceMotion ? false : { opacity: 0.92, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            >
+              <VirtualMasonry
+                ref={masonryRef}
+                items={localMasonryItems}
+                scrollerRef={scrollerRef}
+                density={prefs.density}
+                customColumns={prefs.columns}
+                onColumnsChange={handleColumnsChange}
+                hasMore={localGallery.hasMore}
+                loadingMore={localGallery.loading || localGallery.loadingMore}
+                onEndReached={() => void localGallery.loadMore()}
+                scopeKey={localGallery.itemsScopeKey}
+                animateScopeSwap={!tagPanelActive}
+                paddingTop={58}
+                gutter={6}
+                insetX={12}
+                insetRight={wallInsetRight}
+                renderItem={(box) => (
+                  <LocalPhotoCard
+                    photo={box.item.photo}
+                    selectMode={localSelectMode}
+                    selected={selectedIdSet.has(box.item.photo.id)}
+                    hoverMotionEnabled={!prefs.reduceMotion}
+                    onOpen={(photo, el) => openLocalPhotoInViewer(photo, el, false)}
+                    onToggleSelect={handleToggleSelectLocal}
+                    onContextMenu={(e, photo) => {
+                      e.preventDefault()
+                      const targets = selectedIdSet.has(photo.id) ? selectedPhotos : [photo]
+                      setContextMenu({ x: e.clientX, y: e.clientY, photos: targets })
+                    }}
+                  />
+                )}
+              />
+            </m.div>
           )
         )}
 
-        {mode === 'local' && localPage === 'folders' && (
+        {mode === 'local' && (localPage === 'folders' || keepFoldersVisible) && (
           <FoldersWorkspace
             query={localQuery}
             refreshTick={localRefreshTick}
-            onOpenFolder={enterLocalFolder}
+            onOpenFolder={(id, title) => {
+              setOpeningFolder(id)
+              enterLocalFolder(id, title)
+            }}
             onOpenSettingsImport={() => openSettings('library')}
           />
         )}
@@ -1386,7 +1460,11 @@ export function App() {
             !onlineGallery.loading &&
             !onlineGallery.isCrossTabLoading &&
             !onlineGallery.isScopeTransitioning ? (
-            <div
+            <m.div
+              key={`online-empty-${onlineTab}`}
+              initial={prefs.reduceMotion ? false : { opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
               style={{ paddingRight: tagPanelActive ? totalTagCanvasWidth : 0 }}
               className="flex h-full min-h-[70vh] flex-col items-center justify-center gap-3 px-6 text-center transition-[padding] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
             >
@@ -1418,41 +1496,48 @@ export function App() {
                   </ButtonGlass>
                 </div>
               )}
-            </div>
+            </m.div>
           ) : (
-            <VirtualMasonry
-              ref={masonryRef}
-              wallId="ol-wall"
-              items={onlineMasonryItems}
-              scrollerRef={scrollerRef}
-              density={prefs.density}
-              customColumns={prefs.columns}
-              onColumnsChange={handleColumnsChange}
-              hasMore={onlineGallery.hasMore}
-              loadingMore={onlineGallery.loading || onlineGallery.refreshing || onlineGallery.loadingMore}
-              onEndReached={() => void onlineGallery.loadMore()}
-              scopeKey={onlineGallery.itemsScopeKey}
-              revealOnMount={onlineRevealFromSkeleton}
-              animateScopeSwap={!tagPanelActive}
-              paddingTop={58}
-              gutter={6}
-              insetX={12}
-              insetRight={wallInsetRight}
-              renderItem={(box) => {
-                const w = box.item.work
-                const key = `${w.site}-${w.remote}`
-                return (
-                  <OnlineWorkCard
-                    work={w}
-                    hoverMotionEnabled={onlineGallery.cfg.hoverMotion !== false && !prefs.reduceMotion}
-                    downloading={onlineGallery.downloadingKeys.has(key)}
-                    onOpen={openOnlineWorkInViewer}
-                    onSave={(work) => void onlineGallery.saveWork(work)}
-                    onToggleFavorite={(work) => void onlineGallery.toggleFavoriteWork(work)}
-                  />
-                )
-              }}
-            />
+            <m.div
+              key="online-grid-shell"
+              initial={prefs.reduceMotion ? false : { opacity: 0.92, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            >
+              <VirtualMasonry
+                ref={masonryRef}
+                wallId="ol-wall"
+                items={onlineMasonryItems}
+                scrollerRef={scrollerRef}
+                density={prefs.density}
+                customColumns={prefs.columns}
+                onColumnsChange={handleColumnsChange}
+                hasMore={onlineGallery.hasMore}
+                loadingMore={onlineGallery.loading || onlineGallery.refreshing || onlineGallery.loadingMore}
+                onEndReached={() => void onlineGallery.loadMore()}
+                scopeKey={onlineGallery.itemsScopeKey}
+                revealOnMount={onlineRevealFromSkeleton}
+                animateScopeSwap={!tagPanelActive}
+                paddingTop={58}
+                gutter={6}
+                insetX={12}
+                insetRight={wallInsetRight}
+                renderItem={(box) => {
+                  const w = box.item.work
+                  const key = `${w.site}-${w.remote}`
+                  return (
+                    <OnlineWorkCard
+                      work={w}
+                      hoverMotionEnabled={onlineGallery.cfg.hoverMotion !== false && !prefs.reduceMotion}
+                      downloading={onlineGallery.downloadingKeys.has(key)}
+                      onOpen={openOnlineWorkInViewer}
+                      onSave={(work) => void onlineGallery.saveWork(work)}
+                      onToggleFavorite={(work) => void onlineGallery.toggleFavoriteWork(work)}
+                    />
+                  )
+                }}
+              />
+            </m.div>
           )
         )}
 
@@ -1545,6 +1630,10 @@ export function App() {
         mode={mode}
         onToggleMode={() => {
           const nextMode = mode === 'local' ? 'online' : 'local'
+          if (nextMode === 'local' && localGallery.needsReload) {
+            setReturningToLocal(true)
+            return
+          }
           const nextKey =
             nextMode === 'local'
               ? `local:${localPage}:${localScopeFolder}`

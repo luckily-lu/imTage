@@ -53,10 +53,17 @@ import {
 import type { OnlineTagActions } from './useOnlineTags'
 import { useAppStore } from '@/store/appStore'
 
-const PANEL_CHUNK_SIZE = 12
+const PANEL_CHUNK_SIZE = 24
+const INITIAL_RENDER_CHUNK = 40
 const CANVAS_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1]
 const LOCAL_PAGE_SIZE = 120
 const EMPTY_ONLINE_BOOKMARKS: OnlineBookmarkedTag[] = []
+const CAT_INDICATOR_SPRING = {
+  type: 'spring' as const,
+  stiffness: 460,
+  damping: 34,
+  mass: 0.8,
+}
 
 // Fresh random seed per app boot so Online mode's 13-category covers rotate on every restart
 const ONLINE_CAT_SESSION_SEED = Math.floor(Math.random() * 0x7fffffff)
@@ -203,7 +210,7 @@ const VisualTagCard = memo(function VisualTagCard({
         }
       }}
       className={cn(
-        'group relative cursor-pointer overflow-hidden rounded-[6px] transition-shadow duration-150',
+        'group relative cursor-pointer overflow-hidden rounded-[6px] transition-[box-shadow,transform] duration-150 ease-out active:scale-[0.975]',
         heightCls,
         isInc
           ? 'ring-[1.5px] ring-slate-900 shadow-[0_2px_8px_rgba(15,23,42,0.16)]'
@@ -364,7 +371,9 @@ const CategoryRailTile = memo(function CategoryRailTile({
       )}
 
       {active && (
-        <span
+        <m.span
+          layoutId="im-tag-cat-active-bar"
+          transition={CAT_INDICATOR_SPRING}
           aria-hidden="true"
           className={cn(
             'pointer-events-none absolute top-1/2 left-[3px] h-4 w-[2.5px] -translate-y-1/2 rounded-full',
@@ -475,7 +484,14 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     const localCacheRef = useRef<
       Map<string, { items: VisualTagRow[]; categories: TagCategoryNode[]; total: number; hasMore: boolean }>
     >(new Map())
+    const localCoverLockRef = useRef<Map<string, string>>(new Map())
     const onlineCategoryPoolsRef = useRef<Map<string, OnlineTagItem[]>>(new Map())
+    const lockedOnlineCatCoverRef = useRef<Map<string, OnlineTagItem>>(new Map())
+    const onlineRawItemsRef = useRef<OnlineTagItem[]>([])
+    const onlinePageRef = useRef(1)
+    onlinePageRef.current = onlinePage
+    const tagsRef = useRef<VisualTagRow[]>([])
+    tagsRef.current = tags
 
     const queue = useTagCoverQueue(onlineSite, onlineScope)
 
@@ -557,6 +573,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     useEffect(() => {
       return subscribeOnlineTagSessionReset(() => {
         onlineCategoryPoolsRef.current.clear()
+        lockedOnlineCatCoverRef.current.clear()
         setOnlineCoverRev((v) => v + 1)
         setOnlineEpoch(getOnlineTagSessionEpoch())
       })
@@ -564,16 +581,19 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
 
     useEffect(() => {
       onlineCategoryPoolsRef.current.clear()
+      lockedOnlineCatCoverRef.current.clear()
       setOnlineCoverRev((v) => v + 1)
     }, [onlineSite, onlineScope])
 
     useEffect(() => {
       localCacheRef.current.clear()
+      localCoverLockRef.current.clear()
     }, [localRefreshTick, scopeFolder])
 
     useEffect(() => {
       const onDirty = () => {
         localCacheRef.current.clear()
+        localCoverLockRef.current.clear()
         setDirtyNonce((n) => n + 1)
       }
       window.addEventListener('imtage-local-tags-dirty', onDirty)
@@ -595,11 +615,6 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       () => effectiveLocalExclude.map((t) => t.id).join(','),
       [effectiveLocalExclude]
     )
-    const onlineContextTags = useMemo(
-      () => include.slice(0, 2).map((t) => t.raw || t.id || t.name).filter(Boolean),
-      [include]
-    )
-    const onlineContextKey = onlineContextTags.join(',')
     const onlineBookmarkKey = useMemo(
       () =>
         (Array.isArray(onlineBookmarked) ? onlineBookmarked : EMPTY_ONLINE_BOOKMARKS)
@@ -613,7 +628,10 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     const isNegDraft = rawDraft.startsWith('-') && rawDraft.length > 1
     const searchNeedle = isNegDraft ? rawDraft.slice(1).trim() : rawDraft
 
-    const listScopeKey = `${mode}|${searchNeedle}|${scopeFolder}|${activeCategory}|${onlineSite}|${onlineScope}|${includeIdsKey}|${excludeIdsKey}|${onlineEpoch}`
+    // Structural scope key (ONLY changes on mode/search/folder/category/site/session change).
+    // Toggling include/exclude tags NEVER resets scroll position, wipes renderedCount, or
+    // re-orders the tag grid!
+    const structuralScopeKey = `${mode}|${searchNeedle}|${scopeFolder}|${activeCategory}|${onlineSite}|${onlineScope}|${onlineEpoch}`
 
     useEffect(() => {
       scopeGenRef.current += 1
@@ -621,10 +639,12 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       loadMoreAbortRef.current = null
       loadingMoreRef.current = false
       setLoadingMore(false)
-      setRenderedCount(0)
+      // Keep first viewport rendered immediately (no 1-frame blank white flash on category switch!)
+      setRenderedCount(INITIAL_RENDER_CHUNK)
       setOnlinePage(1)
+      onlinePageRef.current = 1
       if (listScrollRef.current) listScrollRef.current.scrollTop = 0
-    }, [listScopeKey, open])
+    }, [structuralScopeKey, open])
 
     useEffect(() => {
       if (!open || renderedCount >= tags.length) return
@@ -635,16 +655,24 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     }, [open, renderedCount, tags.length])
 
     const mapLocalTag = useCallback(
-      (item: TagCatalogItem): VisualTagRow => ({
-        id: item.id,
-        name: item.name,
-        raw: item.raw,
-        count: item.count,
-        category: normalizeFlatCategory(item.category),
-        bookmarked: Boolean(item.bookmarked),
-        version: item.version,
-        coverSrc: item.coverId ? thumbUrl(item.coverId, item.thumbnailVersion) : undefined,
-      }),
+      (item: TagCatalogItem): VisualTagRow => {
+        const freshCover = item.coverId ? thumbUrl(item.coverId, item.thumbnailVersion) : undefined
+        let lockedCover = localCoverLockRef.current.get(item.id)
+        if (!lockedCover && freshCover) {
+          localCoverLockRef.current.set(item.id, freshCover)
+          lockedCover = freshCover
+        }
+        return {
+          id: item.id,
+          name: item.name,
+          raw: item.raw,
+          count: item.count,
+          category: normalizeFlatCategory(item.category),
+          bookmarked: Boolean(item.bookmarked),
+          version: item.version,
+          coverSrc: lockedCover || freshCover,
+        }
+      },
       []
     )
 
@@ -662,11 +690,27 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       [onlineActions]
     )
 
-    // Load visual tags + categories + live TopBar autocomplete suggestions
+    const mapLocalTagRef = useRef(mapLocalTag)
+    mapLocalTagRef.current = mapLocalTag
+    const mapOnlineTagRef = useRef(mapOnlineTag)
+    mapOnlineTagRef.current = mapOnlineTag
+    const includeRef = useRef(include)
+    includeRef.current = include
+    const effectiveLocalExcludeRef = useRef(effectiveLocalExclude)
+    effectiveLocalExcludeRef.current = effectiveLocalExclude
+
+    const onlineCacheKey = `panel|${onlineScope}|${onlineSite}|${activeCategory}|${searchNeedle}`
+    const onlineCacheKeyRef = useRef(onlineCacheKey)
+    onlineCacheKeyRef.current = onlineCacheKey
+
+    // Load visual tags + categories + live TopBar autocomplete suggestions.
+    // Critical: Online catalog NEVER re-fetches or re-orders when clicking/unclicking tags
+    // (include/exclude) or when unrelated App state re-renders!
     useEffect(() => {
       if (!open) return
       const ac = new AbortController()
       const term = searchNeedle
+      const curOnlineCacheKey = `panel|${onlineScope}|${onlineSite}|${activeCategory}|${term}`
 
       if (mode === 'online' && activeCategory === '收藏标签' && !term) {
         const bmRows: VisualTagRow[] = (
@@ -692,7 +736,11 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               onlineTag,
             }
           })
+        onlineRawItemsRef.current = bmRows
+          .map((r) => r.onlineTag)
+          .filter((t): t is OnlineTagItem => Boolean(t))
         setTags(bmRows)
+        setRenderedCount(Math.max(INITIAL_RENDER_CHUNK, bmRows.length))
         setHasMore(false)
         setSuggestions([])
         setLoading(false)
@@ -700,11 +748,11 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       }
 
       const localCacheKey = `${scopeFolder}|${activeCategory}|${includeIdsKey}|${excludeIdsKey}`
-      const onlineCacheKey = `panel|${onlineScope}|${onlineSite}|${activeCategory}|${term}|${term ? '' : onlineContextKey}|${onlineBookmarkKey}`
 
       if (mode === 'local' && !term && localCacheRef.current.has(localCacheKey)) {
         const hit = localCacheRef.current.get(localCacheKey)!
         setTags(hit.items)
+        setRenderedCount((prev) => Math.max(prev, Math.min(hit.items.length, INITIAL_RENDER_CHUNK)))
         if (hit.categories.length > 0) setLocalCategories(hit.categories)
         setHasMore(hit.hasMore)
         setSuggestions([])
@@ -712,7 +760,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
         return () => ac.abort()
       }
       if (mode === 'online') {
-        const cachedSnap = getCachedOnlineTagCatalog(onlineCacheKey)
+        const cachedSnap = getCachedOnlineTagCatalog(curOnlineCacheKey)
         if (cachedSnap) {
           if (!term && !activeCategory && cachedSnap.items.length > 0) {
             let added = false
@@ -732,8 +780,12 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
             }
             if (added) setOnlineCoverRev((v) => v + 1)
           }
-          const mapped = cachedSnap.items.map(mapOnlineTag)
+          onlineRawItemsRef.current = cachedSnap.items
+          const mapped = cachedSnap.items.map((t) => mapOnlineTagRef.current(t))
+          setOnlinePage(cachedSnap.page || 1)
+          onlinePageRef.current = cachedSnap.page || 1
           setTags(mapped)
+          setRenderedCount((prev) => Math.max(prev, Math.min(mapped.length, INITIAL_RENDER_CHUNK)))
           setHasMore(cachedSnap.hasMore)
           setSuggestions(term ? mapped.slice(0, 8) : [])
           setLoading(false)
@@ -751,8 +803,8 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                 q: term || undefined,
                 folder: scopeFolder || undefined,
                 category: !term && activeCategory ? activeCategory : undefined,
-                include,
-                exclude: effectiveLocalExclude,
+                include: includeRef.current,
+                exclude: effectiveLocalExcludeRef.current,
                 sort: 'count',
                 limit: LOCAL_PAGE_SIZE,
                 offset: 0,
@@ -760,7 +812,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               ac.signal
             )
             if (ac.signal.aborted) return
-            const rows = (catalog.items || []).map(mapLocalTag)
+            const rows = (catalog.items || []).map((it) => mapLocalTagRef.current(it))
             const cats = catalog.categories || []
             const total = catalog.total || rows.length
             if (!term) {
@@ -778,7 +830,23 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
             if (cats.length > 0 || !activeCategory) {
               setLocalCategories(cats)
             }
-            setTags(rows)
+            setTags((prev) => {
+              if (!term && prev.length > 0 && rows.length > 1) {
+                const prevRank = new Map<string, number>()
+                prev.forEach((p, idx) => prevRank.set(p.id, idx))
+                return [...rows].sort((a, b) => {
+                  const ca = a.count ?? 0
+                  const cb = b.count ?? 0
+                  if (ca !== cb) return cb - ca
+                  const ra = prevRank.get(a.id)
+                  const rb = prevRank.get(b.id)
+                  if (ra !== undefined && rb !== undefined) return ra - rb
+                  return 0
+                })
+              }
+              return rows
+            })
+            setRenderedCount((prev) => Math.max(prev, Math.min(rows.length, INITIAL_RENDER_CHUNK)))
             setHasMore(Boolean(catalog.hasMore))
             setSuggestions(term ? rows.slice(0, 8) : [])
           } else {
@@ -791,9 +859,8 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                       ? activeCategory
                       : undefined,
                   q: term || undefined,
-                  contextTags: !term && onlineContextTags.length > 0 ? onlineContextTags : undefined,
                   page: 1,
-                  limit: 80,
+                  limit: 0,
                 },
                 ac.signal
               ),
@@ -819,14 +886,18 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               }
               if (added) setOnlineCoverRev((v) => v + 1)
             }
-            setCachedOnlineTagCatalog(onlineCacheKey, {
+            onlineRawItemsRef.current = items
+            setOnlinePage(1)
+            onlinePageRef.current = 1
+            setCachedOnlineTagCatalog(curOnlineCacheKey, {
               items,
               page: 1,
               hasMore: Boolean(tagRes.more),
               error: '',
             })
-            const mapped = items.map(mapOnlineTag)
+            const mapped = items.map((t) => mapOnlineTagRef.current(t))
             setTags(mapped)
+            setRenderedCount((prev) => Math.max(prev, Math.min(mapped.length, INITIAL_RENDER_CHUNK)))
             setHasMore(Boolean(tagRes.more))
             setSuggestions(
               suggList.slice(0, 8).map((s) => ({
@@ -862,15 +933,14 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       activeCategory,
       onlineSite,
       onlineScope,
-      onlineBookmarkKey,
-      onlineContextKey,
-      includeIdsKey,
-      excludeIdsKey,
+      // Only re-run bookmarks list when viewing 收藏标签
+      activeCategory === '收藏标签' ? onlineBookmarkKey : '',
+      // Only re-run local tag counts when local include/exclude changes (NEVER online!)
+      mode === 'local' ? includeIdsKey : '',
+      mode === 'local' ? excludeIdsKey : '',
       localRefreshTick,
       dirtyNonce,
       onlineEpoch,
-      mapLocalTag,
-      mapOnlineTag,
     ])
 
     const loadMoreTags = useCallback(async () => {
@@ -887,16 +957,16 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               q: searchNeedle || undefined,
               folder: scopeFolder || undefined,
               category: !searchNeedle && activeCategory ? activeCategory : undefined,
-              include,
-              exclude: effectiveLocalExclude,
+              include: includeRef.current,
+              exclude: effectiveLocalExcludeRef.current,
               sort: 'count',
               limit: LOCAL_PAGE_SIZE,
-              offset: tags.length,
+              offset: tagsRef.current.length,
             },
             ac.signal
           )
           if (ac.signal.aborted || scopeGenRef.current !== gen) return
-          const added = (catalog.items || []).map(mapLocalTag)
+          const added = (catalog.items || []).map((it) => mapLocalTagRef.current(it))
           const nextMore = Boolean(catalog.hasMore) && added.length > 0
           setTags((prev) => {
             const seen = new Set(prev.map((x) => x.id))
@@ -917,30 +987,63 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
           })
           setHasMore(nextMore)
         } else if (!searchNeedle && activeCategory !== '收藏标签') {
-          const nextPg = onlinePage + 1
-          const res = await onlineApi.tags(
-            {
-              site: onlineSite || undefined,
-              category: activeCategory || undefined,
-              page: nextPg,
-              limit: 80,
-            },
-            ac.signal
-          )
+          // Advance up to 3 pages if an intermediate page happens to contain only duplicates,
+          // and persist ALL loaded pages into onlineTagSessionCache so nothing is ever lost.
+          let nextPg = onlinePageRef.current
+          let serverMore = true
+          const seenIds = new Set(onlineRawItemsRef.current.map((x) => x.id))
+          const collectedRaw: OnlineTagItem[] = []
+          for (let hop = 0; hop < 3 && serverMore; hop++) {
+            nextPg += 1
+            const res = await onlineApi.tags(
+              {
+                site: onlineSite || undefined,
+                category: activeCategory || undefined,
+                page: nextPg,
+                limit: 0,
+              },
+              ac.signal
+            )
+            if (ac.signal.aborted || scopeGenRef.current !== gen) return
+            serverMore = Boolean(res.more)
+            for (const item of res.items || []) {
+              if (!seenIds.has(item.id)) {
+                seenIds.add(item.id)
+                collectedRaw.push(item)
+              }
+            }
+            if (collectedRaw.length >= 16) break
+          }
           if (ac.signal.aborted || scopeGenRef.current !== gen) return
-          const added = (res.items || []).map(mapOnlineTag)
+          onlinePageRef.current = nextPg
           setOnlinePage(nextPg)
-          setTags((prev) => {
-            const seen = new Set(prev.map((x) => x.id))
-            const fresh = added.filter((x) => !seen.has(x.id))
-            return fresh.length > 0 ? [...prev, ...fresh] : prev
-          })
-          setHasMore(Boolean(res.more) && added.length > 0)
+          if (collectedRaw.length > 0) {
+            const mergedRaw = [...onlineRawItemsRef.current, ...collectedRaw]
+            onlineRawItemsRef.current = mergedRaw
+            setCachedOnlineTagCatalog(onlineCacheKeyRef.current, {
+              items: mergedRaw,
+              page: nextPg,
+              hasMore: serverMore,
+              error: '',
+            })
+            const addedRows = collectedRaw.map((t) => mapOnlineTagRef.current(t))
+            setTags((prev) => {
+              const seen = new Set(prev.map((x) => x.id))
+              const fresh = addedRows.filter((x) => !seen.has(x.id))
+              return fresh.length > 0 ? [...prev, ...fresh] : prev
+            })
+          } else {
+            setCachedOnlineTagCatalog(onlineCacheKeyRef.current, {
+              items: onlineRawItemsRef.current,
+              page: nextPg,
+              hasMore: serverMore,
+              error: '',
+            })
+          }
+          setHasMore(serverMore)
         }
       } catch {
-        if (!ac.signal.aborted && scopeGenRef.current === gen) {
-          setHasMore(false)
-        }
+        // Keep hasMore true on transient network errors so scrolling again can retry cleanly
       } finally {
         if (loadMoreAbortRef.current === ac) loadMoreAbortRef.current = null
         if (scopeGenRef.current === gen) {
@@ -955,15 +1058,9 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       searchNeedle,
       scopeFolder,
       activeCategory,
-      include,
-      effectiveLocalExclude,
       includeIdsKey,
       excludeIdsKey,
-      tags.length,
-      onlinePage,
       onlineSite,
-      mapLocalTag,
-      mapOnlineTag,
     ])
 
     const allLoadedRendered = tags.length > 0 && renderedCount >= tags.length
@@ -971,18 +1068,34 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     useEffect(() => {
       const sentinel = loadMoreRef.current
       const root = listScrollRef.current
-      if (!open || !hasMore || loading || !allLoadedRendered || !sentinel || !root) return
-      const io = new IntersectionObserver(
-        (entries) => {
-          if (entries.some((e) => e.isIntersecting)) {
-            void loadMoreTags()
-          }
-        },
-        { root, rootMargin: '180px 0px' }
-      )
-      io.observe(sentinel)
-      return () => io.disconnect()
-    }, [open, hasMore, loading, allLoadedRendered, loadMoreTags])
+      if (!open || !hasMore || loading || !allLoadedRendered || !root) return
+      const checkScroll = () => {
+        if (loadingMoreRef.current) return
+        const remaining = root.scrollHeight - (root.scrollTop + root.clientHeight)
+        if (remaining < 360) {
+          void loadMoreTags()
+        }
+      }
+      root.addEventListener('scroll', checkScroll, { passive: true })
+      const rafCheck = requestAnimationFrame(checkScroll)
+      let io: IntersectionObserver | null = null
+      if (sentinel) {
+        io = new IntersectionObserver(
+          (entries) => {
+            if (entries.some((e) => e.isIntersecting)) {
+              void loadMoreTags()
+            }
+          },
+          { root, rootMargin: '320px 0px' }
+        )
+        io.observe(sentinel)
+      }
+      return () => {
+        cancelAnimationFrame(rafCheck)
+        root.removeEventListener('scroll', checkScroll)
+        io?.disconnect()
+      }
+    }, [open, hasMore, loading, allLoadedRendered, loadMoreTags, tags.length])
 
     const includeSet = useMemo(() => new Set(include.map((t) => t.id)), [include])
     const excludeSet = useMemo(() => new Set(exclude.map((t) => t.id)), [exclude])
@@ -1202,29 +1315,34 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
           }
         }
         const flatCat = cat as FlatTagCategory
-        const harvested = onlineCategoryPoolsRef.current.get(flatCat) || []
-        const reps: OnlineTagItem[] = (ONLINE_CATEGORY_REPRESENTATIVE_TAGS[flatCat] || []).map(
-          (r) => ({
-            id: r.id,
-            raw: r.raw,
-            name: r.name,
-            category: flatCat,
-          })
-        )
-        const pool = harvested.length > 0 ? harvested : reps
-        let chosen: OnlineTagItem | undefined
-        if (pool.length > 0) {
-          const seedIdx = ((ONLINE_CAT_SESSION_SEED ^ hashStr32(flatCat)) >>> 0) % pool.length
-          chosen = pool[seedIdx]
-          for (let step = 0; step < pool.length; step++) {
-            const cand = pool[(seedIdx + step) % pool.length]
-            if (cand && !usedOnlineIds.has(cand.id)) {
-              chosen = cand
-              break
+        let chosen = lockedOnlineCatCoverRef.current.get(flatCat)
+        if (!chosen) {
+          const harvested = onlineCategoryPoolsRef.current.get(flatCat) || []
+          const reps: OnlineTagItem[] = (ONLINE_CATEGORY_REPRESENTATIVE_TAGS[flatCat] || []).map(
+            (r) => ({
+              id: r.id,
+              raw: r.raw,
+              name: r.name,
+              category: flatCat,
+            })
+          )
+          const pool = harvested.length > 0 ? harvested : reps
+          if (pool.length > 0) {
+            const seedIdx = ((ONLINE_CAT_SESSION_SEED ^ hashStr32(flatCat)) >>> 0) % pool.length
+            chosen = pool[seedIdx]
+            for (let step = 0; step < pool.length; step++) {
+              const cand = pool[(seedIdx + step) % pool.length]
+              if (cand && !usedOnlineIds.has(cand.id)) {
+                chosen = cand
+                break
+              }
+            }
+            if (chosen) {
+              lockedOnlineCatCoverRef.current.set(flatCat, chosen)
             }
           }
-          if (chosen) usedOnlineIds.add(chosen.id)
         }
+        if (chosen) usedOnlineIds.add(chosen.id)
         return {
           id: cat,
           label: cat,
@@ -1246,7 +1364,10 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
 
     const isCompactCards = tagGridWidth < 258
     const gridColsClass = tagGridWidth >= 372 ? 'grid-cols-3' : 'grid-cols-2'
-    const showRecentRow = !searchNeedle && !activeCategory && recentTags.length > 0
+    // Keep a fixed 24px whisper bar slot at the top when browsing unfiltered tags so clicking
+    // the first tag NEVER inserts a 30px bar above the grid and shifts tag positions downward!
+    const showTopWhisperSlot = !searchNeedle && !activeCategory
+    const hasRecentTags = recentTags.length > 0
     // Exact TopBar-aligned right region: 14px left channel + tagGridWidth + 8px gap + catRailWidth (90px) + 14px right margin
     const totalCanvasWidth = 14 + tagGridWidth + 8 + catRailWidth + 14
     const catTileCount = Math.max(1, categoryTiles.length)
@@ -1304,59 +1425,67 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               style={{ width: tagGridWidth }}
               className="scrollbar-hide h-full shrink-0 overflow-x-hidden overflow-y-auto overscroll-contain pt-[58px] pb-[76px]"
             >
-              {/* Borderless 1-Line Recent Tags Whisper Row (scrolls naturally under TopBar / filter tray blur) */}
-              {showRecentRow && (
+              {/* Fixed-Height 24px Top Whisper Slot — zero vertical shift when first tag is clicked! */}
+              {showTopWhisperSlot && (
                 <div className="group/recent mb-[6px] flex h-[24px] items-center gap-1.5">
-                  <span className="flex shrink-0 items-center gap-1 text-[10.5px] font-medium text-slate-500">
-                    <Clock className="size-3" />
-                    <span>最近</span>
-                  </span>
-                  <div
-                    ref={recentRail.ref}
-                    data-horizontal-wheel-rail="true"
-                    style={recentRail.maskStyle}
-                    className="scrollbar-hide flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
-                  >
-                    {recentTags.map((tag) => {
-                      const isInc = includeSet.has(tag.id)
-                      const isExc = excludeSet.has(tag.id)
-                      return (
-                        <button
-                          key={`rec-${tag.id}`}
-                          type="button"
-                          title="左键包含 · 右键排除"
-                          onClick={() => onToggleTag(tag, 'include')}
-                          onContextMenu={(e) => {
-                            e.preventDefault()
-                            onToggleTag(tag, 'exclude')
-                          }}
-                          className={cn(
-                            'inline-flex h-[21px] shrink-0 items-center rounded-[5px] px-1.5 text-[11px] font-medium transition-colors',
-                            isInc
-                              ? 'bg-slate-900 text-white'
-                              : isExc
-                                ? 'bg-rose-500/14 text-rose-700 ring-1 ring-inset ring-rose-500/30'
-                                : 'bg-slate-900/[0.055] text-slate-700 hover:bg-slate-900/[0.11] hover:text-slate-950'
-                          )}
-                        >
-                          <span className="max-w-[92px] truncate">{tag.name}</span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                  <button
-                    type="button"
-                    title="清空最近标签"
-                    aria-label="清空最近标签"
-                    onClick={onClearRecentTags}
-                    className="shrink-0 rounded-[4px] px-1 py-0.5 text-[10px] text-slate-400 opacity-0 transition-opacity group-hover/recent:opacity-100 hover:bg-slate-900/[0.08] hover:text-slate-800"
-                  >
-                    清空
-                  </button>
+                  {hasRecentTags ? (
+                    <>
+                      <span className="flex shrink-0 items-center gap-1 text-[10.5px] font-medium text-slate-500">
+                        <Clock className="size-3" />
+                        <span>最近</span>
+                      </span>
+                      <div
+                        ref={recentRail.ref}
+                        data-horizontal-wheel-rail="true"
+                        style={recentRail.maskStyle}
+                        className="scrollbar-hide flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+                      >
+                        {recentTags.map((tag) => {
+                          const isInc = includeSet.has(tag.id)
+                          const isExc = excludeSet.has(tag.id)
+                          return (
+                            <button
+                              key={`rec-${tag.id}`}
+                              type="button"
+                              title="左键包含 · 右键排除"
+                              onClick={() => onToggleTag(tag, 'include')}
+                              onContextMenu={(e) => {
+                                e.preventDefault()
+                                onToggleTag(tag, 'exclude')
+                              }}
+                              className={cn(
+                                'inline-flex h-[21px] shrink-0 items-center rounded-[5px] px-1.5 text-[11px] font-medium transition-colors duration-150',
+                                isInc
+                                  ? 'bg-slate-900 text-white'
+                                  : isExc
+                                    ? 'bg-rose-500/14 text-rose-700 ring-1 ring-inset ring-rose-500/30'
+                                    : 'bg-slate-900/[0.055] text-slate-700 hover:bg-slate-900/[0.11] hover:text-slate-950'
+                              )}
+                            >
+                              <span className="max-w-[92px] truncate">{tag.name}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                      <button
+                        type="button"
+                        title="清空最近标签"
+                        aria-label="清空最近标签"
+                        onClick={onClearRecentTags}
+                        className="shrink-0 rounded-[4px] px-1 py-0.5 text-[10px] text-slate-400 opacity-0 transition-opacity group-hover/recent:opacity-100 hover:bg-slate-900/[0.08] hover:text-slate-800"
+                      >
+                        清空
+                      </button>
+                    </>
+                  ) : (
+                    <span className="truncate text-[10.5px] font-medium text-slate-400/90">
+                      左键包含筛选 · 右键排除或收藏标签
+                    </span>
+                  )}
                 </div>
               )}
 
-              {/* Compact Visual Tag Grid */}
+              {/* Compact Visual Tag Grid — smooth opacity transition during category switches (zero white flash!) */}
               {loading && tags.length === 0 ? (
                 <div className={cn('grid gap-[6px]', gridColsClass)}>
                   {Array.from({ length: 16 }).map((_, i) => (
@@ -1382,10 +1511,16 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                 </div>
               ) : (
                 <>
-                  <div className={cn('grid gap-[6px]', gridColsClass)}>
+                  <div
+                    className={cn(
+                      'grid gap-[6px] transition-opacity duration-150 ease-out',
+                      gridColsClass,
+                      loading && 'opacity-70'
+                    )}
+                  >
                     {visibleTags.map((tag) => (
                       <VisualTagCard
-                        key={`${mode}-${tag.site || 'all'}-${tag.id}`}
+                        key={`${mode}-${tag.id}`}
                         tag={tag}
                         mode={mode}
                         compact={isCompactCards}
@@ -1399,7 +1534,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                     ))}
                   </div>
                   {hasMore && allLoadedRendered && (
-                    <div ref={loadMoreRef} className="flex h-8 items-center justify-center">
+                    <div ref={loadMoreRef} className="flex h-9 items-center justify-center">
                       <span className="text-[11px] text-slate-400">
                         {loadingMore ? '加载更多标签…' : ''}
                       </span>

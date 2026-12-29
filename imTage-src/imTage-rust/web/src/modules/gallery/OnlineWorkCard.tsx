@@ -31,7 +31,7 @@ export interface OnlineWorkCardProps {
 }
 
 const actionButtonClass =
-  'flex size-7 items-center justify-center rounded-lg border opacity-0 backdrop-blur-md transition-[opacity,color,background-color,border-color] duration-200 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:opacity-100'
+  'flex size-7 items-center justify-center rounded-lg border opacity-0 backdrop-blur-md transition-[opacity,transform,color,background-color,border-color] duration-200 ease-out active:scale-90 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:opacity-100'
 
 const hoverBadgeBaseClass =
   'inline-flex h-[19px] items-center rounded-[5px] border px-1.5 text-[10px] font-bold tracking-tight text-white opacity-0 backdrop-blur-md transition-opacity duration-200 group-hover:opacity-100'

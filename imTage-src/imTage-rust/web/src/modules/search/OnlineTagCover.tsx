@@ -19,14 +19,15 @@ interface Request {
 
 interface CoverQueue {
   getCached: (tagId: string, tagSite?: string) => TagCover | 'missing' | undefined
+  lockCover: (tagId: string, tagSite: string | undefined, cover: TagCover) => void
   observe: (el: Element, request: Request) => () => void
   dispose: () => void
 }
 
 // Persistent session-level cover queues keyed by (contentScopeKey, siteFilter).
 // Reused across TagFilterPanel opens/closes and category switches so covers resolved
-// once in this app session stay instant without re-fetching; cleared only on explicit
-// user refresh or content config change.
+// once in this app session stay instant and immutable without re-fetching; cleared only
+// on explicit user refresh or content config change.
 const sharedQueues = new Map<string, CoverQueue>()
 
 subscribeOnlineTagSessionReset(() => {
@@ -34,8 +35,6 @@ subscribeOnlineTagSessionReset(() => {
   sharedQueues.clear()
 })
 
-// Resolve just the rows near the viewport. Four requests fit the engine's
-// parallel slots and let the first images paint before the next batch.
 function createCoverQueue(site: string, scopeKey: string): CoverQueue {
   const requests = new Map<Element, Request>()
   const visible = new Set<Element>()
@@ -70,6 +69,11 @@ function createCoverQueue(site: string, scopeKey: string): CoverQueue {
       const { covers, misses } = await onlineApi.tagCovers(items, site, ac.signal)
       if (!ac.signal.aborted) {
         for (const { tag, complete } of batch) {
+          const existing = getCachedOnlineTagCover(scopeKey, tag.site, tag.id)
+          if (existing && existing !== 'missing') {
+            complete(existing)
+            continue
+          }
           const next: Result = Object.prototype.hasOwnProperty.call(covers, tag.id)
             ? covers[tag.id]
             : misses?.includes(tag.id)
@@ -95,14 +99,21 @@ function createCoverQueue(site: string, scopeKey: string): CoverQueue {
     getCached(tagId: string, tagSite?: string) {
       return getCachedOnlineTagCover(scopeKey, tagSite, tagId)
     },
+    lockCover(tagId: string, tagSite: string | undefined, cover: TagCover) {
+      if (!cover.thumb) return
+      setCachedOnlineTagCover(scopeKey, tagSite, tagId, cover)
+    },
     observe(el: Element, request: Request) {
-      observer ??= new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting && requests.has(entry.target)) visible.add(entry.target)
-          else visible.delete(entry.target)
-        }
-        void drain()
-      }, { rootMargin: '80px 0px' })
+      observer ??= new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting && requests.has(entry.target)) visible.add(entry.target)
+            else visible.delete(entry.target)
+          }
+          void drain()
+        },
+        { rootMargin: '120px 0px' }
+      )
       requests.set(el, request)
       observer.observe(el)
       return () => {
@@ -171,28 +182,51 @@ export const OnlineTagCover = memo(function OnlineTagCover({
   const tagThumb = tag.thumb
   const tagThumbFallback = tag.thumbFallback
 
-  const [result, setResult] = useState<Result | undefined>(() =>
-    queue.getCached(tagId, tagSite)
-  )
+  // Session-locked resolution: if the session cache already holds a valid cover
+  // for this tagId, ALWAYS prefer it over any newly arriving tag.thumb so covers
+  // NEVER change or flicker mid-session!
+  const [result, setResult] = useState<Result | undefined>(() => {
+    const cached = queue.getCached(tagId, tagSite)
+    if (cached && cached !== 'missing') return cached
+    if (tagThumb) {
+      const initial: TagCover = { thumb: tagThumb, fallback: tagThumbFallback }
+      queue.lockCover(tagId, tagSite, initial)
+      return initial
+    }
+    return cached
+  })
   const [attempt, setAttempt] = useState(0)
-  const hasResolvedThumb = Boolean(tagThumb || (typeof result === 'object' && result?.thumb))
 
-  // Stabilize dependencies on primitive tag keys (R16-5) so parent re-renders
-  // with cloned tag objects never reset cover state or re-query, and preserve
-  // already-loaded bitmaps when a tag is globally excluded in-place (O-04).
+  const cachedObj = typeof result === 'object' ? result : undefined
+  const thumb = cachedObj?.thumb || tagThumb
+  const fallback = cachedObj?.fallback || tagThumbFallback
+  const hasResolvedThumb = Boolean(thumb)
+
   useEffect(() => {
+    const existing = queue.getCached(tagId, tagSite)
+    if (existing && existing !== 'missing') {
+      setResult((prev) =>
+        typeof prev === 'object' && prev?.thumb === existing.thumb ? prev : existing
+      )
+      return
+    }
+    if (tagThumb) {
+      const locked: TagCover = { thumb: tagThumb, fallback: tagThumbFallback }
+      queue.lockCover(tagId, tagSite, locked)
+      setResult((prev) =>
+        typeof prev === 'object' && prev?.thumb === locked.thumb ? prev : locked
+      )
+      return
+    }
     const el = ref.current
-    if (!el || tagThumb) return
-    if (attempt === 0) {
-      const cached = queue.getCached(tagId, tagSite)
-      if (cached) {
-        setResult(cached)
-        return
-      }
+    if (!el) return
+    if (attempt === 0 && existing === 'missing') {
+      setResult('missing')
+      return
     }
     if (isExcluded) return
     let active = true
-    setResult((prev) => (attempt > 0 ? undefined : prev))
+    if (attempt > 0) setResult(undefined)
     const stop = queue.observe(el, {
       tag: tagRef.current,
       complete: (next) => {
@@ -203,11 +237,7 @@ export const OnlineTagCover = memo(function OnlineTagCover({
       active = false
       stop()
     }
-  }, [tagId, tagRaw, tagName, tagSite, tagThumb, isExcluded, queue, attempt])
-
-  const cover = typeof result === 'object' ? result : undefined
-  const thumb = tagThumb || cover?.thumb
-  const fallback = tagThumbFallback || cover?.fallback
+  }, [tagId, tagRaw, tagName, tagSite, tagThumb, tagThumbFallback, isExcluded, queue, attempt])
 
   return (
     <div ref={ref} className="absolute inset-0 bg-slate-700">
@@ -232,7 +262,7 @@ export const OnlineTagCover = memo(function OnlineTagCover({
             event.stopPropagation()
             setAttempt((n) => n + 1)
           }}
-          className="absolute top-1.5 left-1.5 z-10 rounded-lg bg-black/45 p-1.5 text-white/85 hover:bg-black/70"
+          className="absolute top-1.5 left-1.5 z-10 rounded-lg bg-black/45 p-1.5 text-white/85 transition-colors hover:bg-black/70"
         >
           <RotateCw className="size-3.5" />
         </button>

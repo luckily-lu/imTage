@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AnimatePresence, LayoutGroup, m } from 'motion/react'
 import {
   Download,
   Folder,
@@ -86,6 +87,7 @@ export function SettingsModal({
   const settings = useAppStore((s) => s.settings)
   const closeSettings = useAppStore((s) => s.closeSettings)
   const pendingDrop = useAppStore((s) => s.pendingDrop)
+  const reduceMotion = useAppStore((s) => s.prefs.reduceMotion)
   const dragHandlers = useWindowDragHandlers()
 
   const [activeTab, setActiveTab] = useState<TabId>('browsing')
@@ -183,42 +185,55 @@ export function SettingsModal({
             设置
           </ModalGlassTitle>
 
-          <div className="space-y-4">
-            {NAV_GROUPS.map((group) => (
-              <div key={group.section} className="space-y-0.5">
-                <div className="px-2.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-700/80 uppercase [text-shadow:0_1px_4px_rgba(255,255,255,0.5)]">
-                  {group.section}
+          <LayoutGroup id="im-settings-nav">
+            <div className="space-y-4">
+              {NAV_GROUPS.map((group) => (
+                <div key={group.section} className="space-y-0.5">
+                  <div className="px-2.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-700/80 uppercase [text-shadow:0_1px_4px_rgba(255,255,255,0.5)]">
+                    {group.section}
+                  </div>
+                  {group.items.map((item) => {
+                    const Icon = item.icon
+                    const active = activeTab === item.id
+                    const hasDot =
+                      (item.id === 'library' && libActive) ||
+                      (item.id === 'tagging' && tagActive) ||
+                      (item.id === 'downloads' && dlActive)
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setActiveTab(item.id)}
+                        className={cn(
+                          'relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors duration-150 active:scale-[0.985]',
+                          active
+                            ? 'text-slate-950'
+                            : 'text-slate-700 hover:bg-white/44 hover:text-slate-950'
+                        )}
+                      >
+                        {active && (
+                          <m.span
+                            layoutId="im-settings-active-pill"
+                            transition={
+                              reduceMotion
+                                ? { duration: 0 }
+                                : { type: 'spring', stiffness: 460, damping: 34, mass: 0.82 }
+                            }
+                            className="absolute inset-0 rounded-lg bg-white/84 shadow-[0_2px_8px_rgba(15,23,42,0.08),inset_0_1px_0_rgba(255,255,255,0.9)] ring-1 ring-slate-900/[0.08]"
+                          />
+                        )}
+                        <Icon className="relative z-10 size-4 shrink-0 opacity-80" />
+                        <span className="relative z-10 truncate">{item.title}</span>
+                        {hasDot && (
+                          <span className="relative z-10 ml-auto size-1.5 shrink-0 rounded-full bg-[var(--status-info)] animate-pulse" />
+                        )}
+                      </button>
+                    )
+                  })}
                 </div>
-                {group.items.map((item) => {
-                  const Icon = item.icon
-                  const active = activeTab === item.id
-                  const hasDot =
-                    (item.id === 'library' && libActive) ||
-                    (item.id === 'tagging' && tagActive) ||
-                    (item.id === 'downloads' && dlActive)
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setActiveTab(item.id)}
-                      className={cn(
-                        'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors duration-150',
-                        active
-                          ? 'bg-white/84 text-slate-950 shadow-[0_2px_8px_rgba(15,23,42,0.08),inset_0_1px_0_rgba(255,255,255,0.9)] ring-1 ring-slate-900/[0.08]'
-                          : 'text-slate-700 hover:bg-white/44 hover:text-slate-950'
-                      )}
-                    >
-                      <Icon className="size-4 shrink-0 opacity-80" />
-                      <span className="truncate">{item.title}</span>
-                      {hasDot && (
-                        <span className="ml-auto size-1.5 shrink-0 rounded-full bg-[var(--status-info)] animate-pulse" />
-                      )}
-                    </button>
-                  )
-                })}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          </LayoutGroup>
         </aside>
 
         {/* Right Pane: Header + Scrollable Content */}
@@ -227,56 +242,89 @@ export function SettingsModal({
             className="shrink-0 border-b border-slate-900/[0.08] px-6 py-4 pr-14"
             {...dragHandlers}
           >
-            <h3 className="text-base font-semibold text-slate-950 [text-shadow:0_1px_6px_rgba(255,255,255,0.55)]">{currentMeta.title}</h3>
-            <p className="mt-0.5 text-xs text-slate-700/90 [text-shadow:0_1px_4px_rgba(255,255,255,0.45)]">{currentMeta.sub}</p>
+            <m.div
+              key={activeTab}
+              initial={reduceMotion ? false : { opacity: 0.45, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={
+                reduceMotion
+                  ? { duration: 0 }
+                  : { duration: 0.16, ease: [0.22, 1, 0.36, 1] }
+              }
+            >
+              <h3 className="text-base font-semibold text-slate-950 [text-shadow:0_1px_6px_rgba(255,255,255,0.55)]">
+                {currentMeta.title}
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-700/90 [text-shadow:0_1px_4px_rgba(255,255,255,0.45)]">
+                {currentMeta.sub}
+              </p>
+            </m.div>
           </header>
 
           <div className="im-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5">
-            {activeTab === 'browsing' && (
-              <BrowsingTab
-                onlineCfg={onlineCfg}
-                onOnlineCfgChange={onOnlineCfgChange}
-                onSay={say}
-              />
-            )}
-            {activeTab === 'library' && (
-              <LibraryTab tasks={tasks} busy={busy} onRun={runAction} onSay={say} />
-            )}
-            {activeTab === 'tagging' && (
-              <TaggingTab tagging={tagging} busy={busy} onRun={runAction} onSay={say} />
-            )}
-            {activeTab === 'storage' && (
-              <StorageShareTab status={status} busy={busy} onRun={runAction} onSay={say} />
-            )}
-            {activeTab === 'online' && (
-              <OnlineSourcesTab
-                cfg={onlineCfg}
-                onCfgChange={onOnlineCfgChange}
-                onSay={say}
-              />
-            )}
-            {activeTab === 'network' && (
-              <AccountNetworkTab
-                cfg={onlineCfg}
-                onCfgChange={onOnlineCfgChange}
-                onSay={say}
-              />
-            )}
-            {activeTab === 'downloads' && (
-              <DownloadsTab tasks={downloads} onReload={reloadAll} onSay={say} />
-            )}
-            {activeTab === 'about' && <AboutTab onSay={say} />}
+            <m.div
+              key={activeTab}
+              initial={reduceMotion ? false : { opacity: 0.48, y: 5 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={
+                reduceMotion
+                  ? { duration: 0 }
+                  : { duration: 0.17, ease: [0.22, 1, 0.36, 1] }
+              }
+            >
+              {activeTab === 'browsing' && (
+                <BrowsingTab
+                  onlineCfg={onlineCfg}
+                  onOnlineCfgChange={onOnlineCfgChange}
+                  onSay={say}
+                />
+              )}
+              {activeTab === 'library' && (
+                <LibraryTab tasks={tasks} busy={busy} onRun={runAction} onSay={say} />
+              )}
+              {activeTab === 'tagging' && (
+                <TaggingTab tagging={tagging} busy={busy} onRun={runAction} onSay={say} />
+              )}
+              {activeTab === 'storage' && (
+                <StorageShareTab status={status} busy={busy} onRun={runAction} onSay={say} />
+              )}
+              {activeTab === 'online' && (
+                <OnlineSourcesTab
+                  cfg={onlineCfg}
+                  onCfgChange={onOnlineCfgChange}
+                  onSay={say}
+                />
+              )}
+              {activeTab === 'network' && (
+                <AccountNetworkTab
+                  cfg={onlineCfg}
+                  onCfgChange={onOnlineCfgChange}
+                  onSay={say}
+                />
+              )}
+              {activeTab === 'downloads' && (
+                <DownloadsTab tasks={downloads} onReload={reloadAll} onSay={say} />
+              )}
+              {activeTab === 'about' && <AboutTab onSay={say} />}
+            </m.div>
           </div>
 
           {/* Inline Settings Feedback Toast */}
-          {notice && (
-            <div
-              role="status"
-              className="glass-panel pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-xl px-3.5 py-2 text-xs font-medium text-slate-900"
-            >
-              {notice}
-            </div>
-          )}
+          <AnimatePresence>
+            {notice && (
+              <m.div
+                key={notice}
+                role="status"
+                initial={reduceMotion ? false : { opacity: 0, y: 8, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                className="glass-panel pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-xl px-3.5 py-2 text-xs font-medium text-slate-900"
+              >
+                {notice}
+              </m.div>
+            )}
+          </AnimatePresence>
         </div>
       </ModalGlassContent>
     </ModalGlassRoot>

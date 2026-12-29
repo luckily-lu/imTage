@@ -37,6 +37,7 @@ import type { OnlineTagActions } from '@/modules/search/useOnlineTags'
 import { ViewerInspector, type WorkPageEntry } from './ViewerInspector'
 import { ViewerSpine, type ZoomPreset } from './ViewerSpine'
 import { ViewerStage, type EntryFlipLock, type ViewerStageHandle } from './ViewerStage'
+import { scheduleViewerWarmup } from './webgl-stage'
 
 export interface PhotoViewerProps {
   onlineTags: OnlineTagActions
@@ -94,6 +95,20 @@ function resolveInitialSeed(item: ViewerItem | null, initialPage?: number): {
 
 const softAuraCache = new Map<string, string>()
 
+// A small software raster scales to the same farthest-corner ellipse as the
+// viewport gradient, without compiling a full-window gradient on first entry.
+function paintVignette(canvas: HTMLCanvasElement | null) {
+  const ctx = canvas?.getContext('2d', { willReadFrequently: true })
+  if (!ctx || !canvas) return
+  const r = canvas.width / 2
+  const shade = ctx.createRadialGradient(r, r, 0, r, r, r * Math.SQRT2)
+  shade.addColorStop(0, 'rgba(24,26,34,0.14)')
+  shade.addColorStop(1, 'rgba(18,20,26,0.48)')
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  ctx.fillStyle = shade
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+}
+
 function softenAuraDataUrl(auraDataUrl: string): Promise<string> {
   if (!auraDataUrl) return Promise.resolve('')
   const hit = softAuraCache.get(auraDataUrl)
@@ -131,6 +146,7 @@ function softenAuraDataUrl(auraDataUrl: string): Promise<string> {
 
 export function PhotoViewer(props: PhotoViewerProps) {
   const session = useAppStore((s) => s.viewer)
+  useEffect(scheduleViewerWarmup, [])
   const sessionEpochRef = useRef(0)
   const prevOpenRef = useRef(false)
   const isOpen = Boolean(session)
@@ -300,13 +316,14 @@ function PhotoViewerActive({
       return
     }
 
-    // O-06: Ensure entry FLIP target aspect matches the actual card thumbnail pixels (preventing stretched FLIP / `+` cross)
+    // O-06: Ensure entry FLIP target aspect strictly matches the actual card thumbnail pixels
+    // (tight 0.8% tolerance prevents even brief subtle online entry stretching).
     const cardImg = cardGeom.imgEl
     if (cardImg && cardImg.complete && cardImg.naturalWidth > 1 && cardImg.naturalHeight > 1) {
       const imgAspect = cardImg.naturalWidth / cardImg.naturalHeight
       const metaAspect = Math.max(1, flipW) / Math.max(1, flipH)
-      if (Math.abs(imgAspect / metaAspect - 1) > 0.04) {
-        const area = Math.max(1, flipW * flipH)
+      if (flipW <= 1 || flipH <= 1 || Math.abs(imgAspect / metaAspect - 1) > 0.008) {
+        const area = Math.max(cardImg.naturalWidth * cardImg.naturalHeight, flipW * flipH, 1)
         const scale = Math.max(1, Math.sqrt(area / Math.max(1, cardImg.naturalWidth * cardImg.naturalHeight)))
         flipW = Math.max(1, Math.round(cardImg.naturalWidth * scale))
         flipH = Math.max(1, Math.round(cardImg.naturalHeight * scale))
@@ -994,18 +1011,18 @@ function PhotoViewerActive({
     onTrashOrRestore,
   ])
 
-  // Preload both next/prev page within multi-page work AND adjacent works!
+  // Preload both next/prev page within multi-page work AND adjacent works (original + lightweight thumb)!
   const neighborUrls = useMemo(() => {
     if (!session) return []
-    const out: Array<{ url: string; width: number; height: number; large?: boolean }> = []
+    const out: Array<{ url: string; thumbUrl?: string; width: number; height: number; large?: boolean }> = []
     if (workPages.length > 1) {
       const nextPg = workPages[activePage + 1]
       if (nextPg?.originalSrc) {
-        out.push({ url: nextPg.originalSrc, width: nextPg.width, height: nextPg.height })
+        out.push({ url: nextPg.originalSrc, thumbUrl: nextPg.thumbSrc, width: nextPg.width, height: nextPg.height })
       }
       const prevPg = workPages[activePage - 1]
       if (prevPg?.originalSrc) {
-        out.push({ url: prevPg.originalSrc, width: prevPg.width, height: prevPg.height })
+        out.push({ url: prevPg.originalSrc, thumbUrl: prevPg.thumbSrc, width: prevPg.width, height: prevPg.height })
       }
     }
     if (session.index + 1 < session.items.length) {
@@ -1016,7 +1033,7 @@ function PhotoViewerActive({
         n.width * n.height > 16_000_000 ||
         n.width > 8192 ||
         n.height > 8192
-      if (n.originalSrc) out.push({ url: n.originalSrc, width: n.width, height: n.height, large })
+      if (n.originalSrc) out.push({ url: n.originalSrc, thumbUrl: n.thumbSrc, width: n.width, height: n.height, large })
     }
     if (session.index - 1 >= 0) {
       const p = session.items[session.index - 1]
@@ -1026,7 +1043,7 @@ function PhotoViewerActive({
         p.width * p.height > 16_000_000 ||
         p.width > 8192 ||
         p.height > 8192
-      if (p.originalSrc) out.push({ url: p.originalSrc, width: p.width, height: p.height, large })
+      if (p.originalSrc) out.push({ url: p.originalSrc, thumbUrl: p.thumbSrc, width: p.width, height: p.height, large })
     }
     return out
   }, [session, workPages, activePage])
@@ -1126,9 +1143,12 @@ function PhotoViewerActive({
             />
           )}
         </AnimatePresence>
-        <div
+        <canvas
+          ref={paintVignette}
+          width={96}
+          height={96}
           aria-hidden="true"
-          className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_center,rgba(24,26,34,0.14)_0%,rgba(18,20,26,0.48)_100%)]"
+          className="pointer-events-none fixed inset-0 size-full"
         />
       </m.div>
 

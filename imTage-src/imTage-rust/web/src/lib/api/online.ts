@@ -212,10 +212,12 @@ export function mergeOnlineWorkDetail(
     artistTag: full.artistTag || prev.artistTag,
     parentId: full.parentId || prev.parentId,
     hasChildren: Boolean(full.hasChildren || prev.hasChildren),
-    width: full.width > 0 ? full.width : prev.width,
-    height: full.height > 0 ? full.height : prev.height,
-    thumb: full.thumb || prev.thumb,
-    thumbFallback: full.thumbFallback || prev.thumbFallback,
+    width: prev.width > 1 ? prev.width : full.width,
+    height: prev.height > 1 ? prev.height : full.height,
+    // Keep the already-rendered feed thumbnail URL locked on detail hydration so
+    // preview cards never swap aspect/crop renditions (e.g. Pixiv small vs master1200).
+    thumb: prev.thumb || full.thumb,
+    thumbFallback: prev.thumb ? prev.thumbFallback || full.thumbFallback : full.thumbFallback || prev.thumbFallback,
     total: mergedTotal,
     pageCount: mergedTotal,
     pages: Array.isArray(full.pages) && full.pages.length > 0 ? full.pages : prev.pages,

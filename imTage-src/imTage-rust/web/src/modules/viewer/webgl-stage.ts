@@ -24,6 +24,47 @@ const MAX_CONCURRENT_TILE_FETCHES = 6
 const ORIGINAL_CACHE_MAX = 14
 const SLIDE_TRANSITION_MS = 145
 
+const CONTEXT_OPTIONS: WebGLContextAttributes = {
+  alpha: true,
+  antialias: false,
+  depth: false,
+  stencil: false,
+  premultipliedAlpha: true,
+  powerPreference: 'high-performance',
+}
+
+// Allocate and link once while idle. A cold WebView2 driver can otherwise
+// block the first few animation frames during LINK_STATUS checks.
+let prepared: {
+  canvas: HTMLCanvasElement
+  gl: WebGL2RenderingContext
+  shadow: WebGLProgram
+  image: WebGLProgram
+} | null = null
+
+export function scheduleViewerWarmup() {
+  if (!window.requestIdleCallback) return
+  const id = window.requestIdleCallback(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 1
+    const gl = canvas.getContext('webgl2', CONTEXT_OPTIONS)
+    if (!gl) return
+    const shadow = createProgram(gl, VERT_SRC, SHADOW_FRAG_SRC)
+    const image = createProgram(gl, VERT_SRC, IMAGE_FRAG_SRC)
+    if (shadow && image) prepared = { canvas, gl, shadow, image }
+  })
+  return () => {
+    window.cancelIdleCallback(id)
+    prepared = null
+  }
+}
+
+export function takeViewerCanvas() {
+  if (prepared && !prepared.gl.isContextLost()) return prepared.canvas
+  prepared = null
+  return document.createElement('canvas')
+}
+
 const VERT_SRC = `#version 300 es
 precision highp float;
 in vec2 a_pos;
@@ -249,19 +290,58 @@ function createProgram(
   return prog
 }
 
-function findMatchingWallImg(itemKey: string, src: string): HTMLImageElement | null {
-  if (!src) return null
-  const tile = findViewerTrigger(itemKey)?.querySelector('img')
-  if (tile?.getAttribute('src') === src && tile.complete && tile.naturalWidth > 0) {
+function findMatchingWallImg({ item, pageKey, thumbSrc: src, previewSrc }: StaticSlideSpec): HTMLImageElement | null {
+  const trigger = findViewerTrigger(item.key)
+  const tile = trigger?.querySelector('img')
+  const cardPage = trigger?.getAttribute('data-card-page')
+  const isFirstPageMatch =
+    item.mode === 'online' &&
+    pageKey === `${item.key}-p0` &&
+    ((item.pageCount ?? 1) <= 1 || !cardPage || cardPage === '1')
+  if (
+    tile?.complete &&
+    tile.naturalWidth > 0 &&
+    (tile.getAttribute('src') === src ||
+      (item.thumbSrc && tile.getAttribute('src') === item.thumbSrc) ||
+      isFirstPageMatch)
+  ) {
     return tile
   }
-  const stripImg = document.querySelector<HTMLImageElement>(
-    '[data-multipage-strip] img[src="' + CSS.escape(src) + '"]'
-  )
-  if (stripImg && stripImg.complete && stripImg.naturalWidth > 0) {
-    return stripImg
+  const candidates = [src, item.thumbSrc, previewSrc].filter(Boolean)
+  for (const url of candidates) {
+    const stripImg = document.querySelector<HTMLImageElement>(
+      `:is([data-multipage-strip], .av-film-wrap) img[src="${CSS.escape(url)}"]`
+    )
+    if (stripImg && stripImg.complete && stripImg.naturalWidth > 0) {
+      return stripImg
+    }
   }
   return null
+}
+
+function fitRectToTextureAspect(
+  rect: RenderedImageRect,
+  texW: number,
+  texH: number
+): RenderedImageRect {
+  if (!(texW > 1 && texH > 1 && rect.width > 1 && rect.height > 1)) return rect
+  const texAspect = texW / texH
+  const rectAspect = rect.width / rect.height
+  if (Math.abs(texAspect / rectAspect - 1) <= 0.008) return rect
+  let w = rect.width
+  let h = rect.height
+  if (texAspect > rectAspect) {
+    h = w / texAspect
+  } else {
+    w = h * texAspect
+  }
+  return {
+    ...rect,
+    left: rect.left + (rect.width - w) * 0.5,
+    top: rect.top + (rect.height - h) * 0.5,
+    width: w,
+    height: h,
+  }
 }
 
 function closeBitmap(bm: ImageBitmap | HTMLImageElement | null | undefined) {
@@ -275,13 +355,10 @@ function closeBitmap(bm: ImageBitmap | HTMLImageElement | null | undefined) {
 }
 
 interface OutgoingSlide {
-  tex: WebGLTexture | null
-  bitmap: ImageBitmap | HTMLImageElement | null
+  tex: WebGLTexture
   w: number
   h: number
   rect: RenderedImageRect
-  direction: number
-  startAt: number
 }
 
 export class WebGLPhotoStage {
@@ -309,7 +386,8 @@ export class WebGLPhotoStage {
 
   // Current slide base texture (seeded synchronously from wall thumb, upgraded to HD overview or full original)
   private baseEntry: GpuTextureEntry | null = null
-  private baseOwnsBitmap = false
+  private lastDrawnRect: RenderedImageRect | null = null
+  private holdFrameUntil = 0
   private baseUrlLoaded = ''
   private deferredOriginal: { url: string; bitmap: ImageBitmap; w: number; h: number } | null = null
   private outgoing: OutgoingSlide | null = null
@@ -400,22 +478,17 @@ export class WebGLPhotoStage {
   }
 
   private initContext() {
-    const gl = this.canvas.getContext('webgl2', {
-      alpha: true,
-      antialias: false,
-      depth: false,
-      stencil: false,
-      premultipliedAlpha: true,
-      powerPreference: 'high-performance',
-    })
+    const gl = this.canvas.getContext('webgl2', CONTEXT_OPTIONS)
     if (!gl) {
       this.gl = null
       this.ctx2d = this.canvas.getContext('2d')
       return
     }
 
-    const shadowProg = createProgram(gl, VERT_SRC, SHADOW_FRAG_SRC)
-    const imageProg = createProgram(gl, VERT_SRC, IMAGE_FRAG_SRC)
+    const warm = prepared?.gl === gl ? prepared : null
+    if (warm) prepared = null
+    const shadowProg = warm?.shadow ?? createProgram(gl, VERT_SRC, SHADOW_FRAG_SRC)
+    const imageProg = warm?.image ?? createProgram(gl, VERT_SRC, IMAGE_FRAG_SRC)
     if (!shadowProg || !imageProg) {
       if (shadowProg) gl.deleteProgram(shadowProg)
       if (imageProg) gl.deleteProgram(imageProg)
@@ -526,15 +599,20 @@ export class WebGLPhotoStage {
     this.outgoing = null
   }
 
+  private releaseBase() {
+    if (this.baseEntry) this.deleteTex(this.baseEntry.tex)
+    this.baseEntry = null
+    this.baseUrlLoaded = ''
+    this.lastDrawnRect = null
+  }
+
   private setBaseEntry(
     source: HTMLImageElement | ImageBitmap,
     w: number,
     h: number,
-    ownsBitmap: boolean,
     urlKey: string
   ) {
     const prev = this.baseEntry
-    const prevOwned = this.baseOwnsBitmap
     const tex = this.uploadTexture(source, true)
     this.baseEntry = {
       tex,
@@ -543,14 +621,8 @@ export class WebGLPhotoStage {
       h,
       hasMipmap: Boolean(tex),
     }
-    this.baseOwnsBitmap = ownsBitmap
     this.baseUrlLoaded = urlKey
-    if (prev) {
-      this.deleteTex(prev.tex)
-      if (prevOwned && prev.bitmap !== source) {
-        closeBitmap(prev.bitmap)
-      }
-    }
+    if (prev) this.deleteTex(prev.tex)
     this.emitTelemetry()
     this.requestRender()
   }
@@ -562,6 +634,7 @@ export class WebGLPhotoStage {
       this.abortMainFetch()
       this.abortAllTileFetches()
       this.releaseOutgoing()
+      this.releaseBase()
       this.slideEnterStart = 0
       this.slideEnterDir = 0
       this.spec = null
@@ -594,7 +667,7 @@ export class WebGLPhotoStage {
     ) {
       const def = this.deferredOriginal
       this.deferredOriginal = null
-      this.setBaseEntry(def.bitmap, def.w, def.h, false, def.url)
+      this.setBaseEntry(def.bitmap, def.w, def.h, def.url)
       if (!this.tileMode) {
         this.onDimensions?.(spec.pageKey, { w: def.w, h: def.h })
       }
@@ -612,6 +685,9 @@ export class WebGLPhotoStage {
     }
 
     if (!pageChanged) {
+      if (!this.baseEntry && spec.thumbSrc && spec.thumbSrc !== prevSpec.thumbSrc) {
+        this.loadThumbImmediate(spec)
+      }
       if (this.tileMode && spec.contentVisible && !this.hidden) {
         this.scheduleTileUpdate(40)
       }
@@ -623,25 +699,25 @@ export class WebGLPhotoStage {
       return
     }
 
-    // Snapshot outgoing slide for smooth 145ms horizontal crossfade
+    // The camera already describes the incoming page. Transfer the previous
+    // texture with its last rendered geometry instead of stretching it into
+    // the new frame or uploading the entire bitmap again.
     this.releaseOutgoing()
     if (
       prevSpec &&
+      prevSpec.pageKey !== spec.pageKey &&
       !spec.instant &&
       spec.slideDirection !== 0 &&
-      this.baseEntry &&
-      this.baseEntry.bitmap
+      this.baseEntry?.tex &&
+      this.lastDrawnRect
     ) {
-      const outTex = this.uploadTexture(this.baseEntry.bitmap, true)
       this.outgoing = {
-        tex: outTex,
-        bitmap: this.baseEntry.bitmap,
+        tex: this.baseEntry.tex,
         w: this.baseEntry.w,
         h: this.baseEntry.h,
-        rect: this.camera.getImageRect(),
-        direction: spec.slideDirection,
-        startAt: performance.now(),
+        rect: this.lastDrawnRect,
       }
+      this.baseEntry.tex = null
       this.slideEnterStart = performance.now()
       this.slideEnterDir = spec.slideDirection
     } else {
@@ -651,6 +727,14 @@ export class WebGLPhotoStage {
 
     this.abortMainFetch()
     this.abortAllTileFetches()
+    // Never let a new page inherit the previous page's full-resolution
+    // marker. It would suppress the new thumbnail on a slow or failed load.
+    if (prevSpec?.pageKey !== spec.pageKey) {
+      // For a burst or uncached online slide, keep the previous composited
+      // pixels briefly while the incoming thumbnail decodes (zero dark blank flash).
+      if (this.lastDrawnRect) this.holdFrameUntil = performance.now() + 260
+      this.releaseBase()
+    }
     this.deferredOriginal = null
     this.onErrorChange?.('')
     this.onLoadingChange?.(false)
@@ -666,7 +750,7 @@ export class WebGLPhotoStage {
         spec.entryFlipAspectLock !== null &&
         Math.abs(cached.w / cached.h / spec.entryFlipAspectLock - 1) > 0.04
       if (!aspectMismatch) {
-        this.setBaseEntry(cached.bitmap, cached.w, cached.h, false, `full:${targetUrl}`)
+        this.setBaseEntry(cached.bitmap, cached.w, cached.h, `full:${targetUrl}`)
         if (!nextTileMode) {
           this.onDimensions?.(spec.pageKey, { w: cached.w, h: cached.h })
         }
@@ -677,14 +761,26 @@ export class WebGLPhotoStage {
       }
     }
 
-    // Synchronously seed base texture from already-decoded wall card thumbnail -> ZERO blank frame!
-    const wallImg = findMatchingWallImg(spec.item.key, spec.thumbSrc)
+    const wallImg = findMatchingWallImg(spec)
     if (wallImg) {
-      this.setBaseEntry(wallImg, wallImg.naturalWidth, wallImg.naturalHeight, false, `thumb:${spec.thumbSrc}`)
+      this.setBaseEntry(wallImg, wallImg.naturalWidth, wallImg.naturalHeight, `thumb:${spec.thumbSrc}`)
+      if (
+        !nextTileMode &&
+        spec.entryFlipAspectLock === null &&
+        wallImg.naturalWidth > 1 &&
+        wallImg.naturalHeight > 1
+      ) {
+        const imgAspect = wallImg.naturalWidth / wallImg.naturalHeight
+        const metaAspect = Math.max(1, spec.displayWidth) / Math.max(1, spec.displayHeight)
+        if (spec.displayWidth <= 1 || spec.displayHeight <= 1 || Math.abs(imgAspect / metaAspect - 1) > 0.008) {
+          this.onDimensions?.(spec.pageKey, { w: wallImg.naturalWidth, h: wallImg.naturalHeight })
+        }
+      }
       if (spec.contentVisible && !this.hidden) this.renderNow()
-    } else if (spec.thumbSrc) {
-      // Load thumb fast; keep canvas fresh
-      this.loadThumbImmediate(spec)
+    } else {
+      this.emitTelemetry()
+      this.requestRender()
+      if (spec.thumbSrc || spec.item.thumbSrc || spec.previewSrc) this.loadThumbImmediate(spec)
     }
 
     if (!spec.entryFlying) {
@@ -700,16 +796,43 @@ export class WebGLPhotoStage {
   }
 
   private loadThumbImmediate(spec: StaticSlideSpec) {
-    const img = new Image()
-    img.decoding = 'sync'
-    img.onload = () => {
-      if (this.disposed || this.spec?.pageKey !== spec.pageKey) return
-      if (this.baseUrlLoaded.startsWith('full:')) return
-      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-        this.setBaseEntry(img, img.naturalWidth, img.naturalHeight, false, `thumb:${spec.thumbSrc}`)
+    const candidates = Array.from(
+      new Set([spec.thumbSrc, spec.item.thumbSrc, spec.previewSrc].filter(Boolean))
+    )
+    if (candidates.length === 0) return
+    const tryIdx = (idx: number) => {
+      const url = candidates[idx]
+      if (!url) return
+      const img = new Image()
+      img.decoding = 'sync'
+      img.onload = () => {
+        if (this.disposed || this.spec?.pageKey !== spec.pageKey) return
+        if (this.baseUrlLoaded.startsWith('full:')) return
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          this.setBaseEntry(img, img.naturalWidth, img.naturalHeight, `thumb:${url}`)
+          if (
+            !this.tileMode &&
+            this.spec.entryFlipAspectLock === null
+          ) {
+            const imgAspect = img.naturalWidth / img.naturalHeight
+            const metaAspect = Math.max(1, this.spec.displayWidth) / Math.max(1, this.spec.displayHeight)
+            if (
+              this.spec.displayWidth <= 1 ||
+              this.spec.displayHeight <= 1 ||
+              Math.abs(imgAspect / metaAspect - 1) > 0.008
+            ) {
+              this.onDimensions?.(spec.pageKey, { w: img.naturalWidth, h: img.naturalHeight })
+            }
+          }
+        }
       }
+      img.onerror = () => {
+        if (this.disposed || this.spec?.pageKey !== spec.pageKey) return
+        if (idx + 1 < candidates.length) tryIdx(idx + 1)
+      }
+      img.src = url
     }
-    img.src = spec.thumbSrc
+    tryIdx(0)
   }
 
   private abortMainFetch() {
@@ -822,7 +945,7 @@ export class WebGLPhotoStage {
         if (aspectMismatch) {
           this.deferredOriginal = { url: `full:${targetUrl}`, bitmap: bm, w: bm.width, h: bm.height }
         } else {
-          this.setBaseEntry(bm, bm.width, bm.height, false, `full:${targetUrl}`)
+          this.setBaseEntry(bm, bm.width, bm.height, `full:${targetUrl}`)
           if (!tileMode) {
             this.onDimensions?.(spec.pageKey, { w: bm.width, h: bm.height })
           }
@@ -837,7 +960,10 @@ export class WebGLPhotoStage {
         this.loadingTimer = 0
         this.onLoadingChange?.(false)
         if (this.spec?.pageKey === spec.pageKey) {
-          this.onErrorChange?.((err as Error)?.message || '加载原图失败')
+          const message = err instanceof DOMException && err.name === 'InvalidStateError'
+            ? '原图解码失败，文件可能已损坏或格式不受支持'
+            : (err as Error)?.message || '加载原图失败'
+          this.onErrorChange?.(message)
         }
       } finally {
         if (this.mainFetchAc === ac) this.mainFetchAc = null
@@ -846,7 +972,7 @@ export class WebGLPhotoStage {
   }
 
   preloadNeighbors(
-    urls: Array<{ url: string; width: number; height: number; large?: boolean }>,
+    urls: Array<{ url: string; thumbUrl?: string; width: number; height: number; large?: boolean }>,
     skip: boolean
   ) {
     if (this.neighborAc) {
@@ -858,6 +984,15 @@ export class WebGLPhotoStage {
     const ac = new AbortController()
     this.neighborAc = ac
     const timer = window.setTimeout(() => {
+      // Immediately pre-warm lightweight neighbor thumbnails so rapid online switching
+      // never hits a cold-decode blank frame.
+      for (const n of urls) {
+        if (n.thumbUrl) {
+          const pre = new Image()
+          pre.decoding = 'async'
+          pre.src = n.thumbUrl
+        }
+      }
       void (async () => {
         for (const n of urls) {
           if (ac.signal.aborted || this.disposed) return
@@ -1103,6 +1238,7 @@ export class WebGLPhotoStage {
   // =========================================================================
 
   captureExitSnapshot(): ExitSnapshot | null {
+    if (!this.baseEntry) return null
     const rect = this.camera.getImageRect()
     const vw = window.innerWidth || 1160
     const vh = window.innerHeight || 811
@@ -1179,6 +1315,11 @@ export class WebGLPhotoStage {
   }
 
   private renderFrame(now: number) {
+    if (!this.baseEntry && this.spec?.contentVisible && now < this.holdFrameUntil) {
+      this.requestRender()
+      return
+    }
+    this.holdFrameUntil = 0
     const { vw, vh, dpr } = this.ensureCanvasSize()
     if (this.hidden || !this.spec || !this.spec.contentVisible) {
       this.clearCanvas()
@@ -1191,13 +1332,17 @@ export class WebGLPhotoStage {
     let outOpacity = 0
     let outOffsetX = 0
     if (this.slideEnterStart > 0) {
-      const t = clamp((now - this.slideEnterStart) / SLIDE_TRANSITION_MS, 0, 1)
+      const elapsed = now - this.slideEnterStart
+      const t = clamp(elapsed / SLIDE_TRANSITION_MS, 0, 1)
       const ease = 1 - Math.pow(1 - t, 3.2)
       inOpacity = ease
       inOffsetX = this.slideEnterDir * 26 * (1 - ease)
-      outOpacity = 1 - ease
+      // If the incoming online slide's base texture hasn't decoded yet, hold the outgoing
+      // slide gently dimmed up to 1200ms instead of dropping to an abrupt empty dark void!
+      const holdPending = !this.baseEntry && elapsed < 1200
+      outOpacity = holdPending ? Math.max(0.32, 1 - ease) : 1 - ease
       outOffsetX = -this.slideEnterDir * 26 * ease
-      if (t >= 1) {
+      if (t >= 1 && !holdPending) {
         this.slideEnterStart = 0
         this.slideEnterDir = 0
         this.releaseOutgoing()
@@ -1205,8 +1350,14 @@ export class WebGLPhotoStage {
     }
 
     const baseRect = this.camera.getImageRect()
-    const imgRect: RenderedImageRect =
+    const rawImgRect: RenderedImageRect =
       inOffsetX === 0 ? baseRect : { ...baseRect, left: baseRect.left + inOffsetX }
+    // Ironclad anti-stretch guard: NEVER stretch baseEntry.tex into a mismatched rect aspect!
+    const imgRect: RenderedImageRect =
+      this.baseEntry
+        ? fitRectToTextureAspect(rawImgRect, this.baseEntry.w, this.baseEntry.h)
+        : rawImgRect
+    if (this.baseEntry) this.lastDrawnRect = imgRect
 
     const gl = this.gl
     if (!gl || !this.imageProg || !this.shadowProg || !this.vao) {
@@ -1396,11 +1547,7 @@ export class WebGLPhotoStage {
     if (this.neighborAc) this.neighborAc.abort()
     this.releaseOutgoing()
 
-    if (this.baseEntry) {
-      this.deleteTex(this.baseEntry.tex)
-      if (this.baseOwnsBitmap) closeBitmap(this.baseEntry.bitmap)
-      this.baseEntry = null
-    }
+    this.releaseBase()
     if (this.deferredOriginal) {
       closeBitmap(this.deferredOriginal.bitmap)
       this.deferredOriginal = null

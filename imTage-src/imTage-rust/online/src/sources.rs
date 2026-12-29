@@ -5,7 +5,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const TAG_COVER_TTL_SECS: i64 = 7 * 86_400;
 const TAG_COVER_MAX_ENTRIES: usize = 2_400;
 const TAG_COVER_MISS_TTL: Duration = Duration::from_secs(600);
-const TAG_CATALOG_PAGES: i64 = 50;
+const TAG_CATALOG_PAGES: i64 = 250;
 const TAG_PAGE_SIZE: usize = 100;
 
 // Cached URLs cannot be re-checked for the other tags on their source post.
@@ -179,9 +179,11 @@ impl TagCoverStore {
             });
             examples.truncate(24);
         }
+        // Lock the primary cover for the entire TTL/session once resolved so
+        // passive feed browsing never swaps a tag's displayed cover mid-session.
+        // Only explicit refresh (`clear_session`) or TTL expiry replaces it.
         if let Some(cur) = self.entries.get(&k)
             && now - cur.ts < TAG_COVER_TTL_SECS
-            && score <= cur.score
             && !cur.url.is_empty()
         {
             return;
@@ -881,14 +883,29 @@ impl Engine {
 
         let mut motion_kind = "";
         let mut motion_url = "";
+        let file_size = number(&v["file_size"]);
+        let original_within_motion_cap = file_size <= 0 || file_size <= (32 << 20);
         if is_ugoira {
             motion_kind = "ugoira";
         } else if animated {
             let sample_video = [
-                danbooru_variant(v, &["sample", "original"], false),
-                field(v, "large_file_url"),
+                danbooru_variant(v, &["sample"], false),
                 field(v, "sample_url"),
-                raw_original,
+                if original_within_motion_cap {
+                    danbooru_variant(v, &["original"], false)
+                } else {
+                    ""
+                },
+                if original_within_motion_cap || field(v, "large_file_url") != raw_original {
+                    field(v, "large_file_url")
+                } else {
+                    ""
+                },
+                if original_within_motion_cap {
+                    raw_original
+                } else {
+                    ""
+                },
             ]
             .into_iter()
             .find(|u| is_video_url(u));
@@ -896,13 +913,16 @@ impl Engine {
                 motion_kind = "video";
                 motion_url = vid;
             } else if !raw_original.is_empty()
+                && original_within_motion_cap
                 && matches!(ext.as_str(), "gif" | "webp" | "png")
             {
                 motion_kind = "image";
                 motion_url = raw_original;
             } else {
                 let fallback_gif = first(v, &["large_file_url", "sample_url"]);
-                if url_ext(fallback_gif) == "gif" {
+                if url_ext(fallback_gif) == "gif"
+                    && (original_within_motion_cap || fallback_gif != raw_original)
+                {
                     motion_kind = "image";
                     motion_url = fallback_gif;
                 }
@@ -1668,16 +1688,21 @@ impl Engine {
             || !settings.excluded_tags.is_empty();
         let heavy_client_filter = has_overflow_terms || has_pixiv_negatives || has_content_filters;
 
-        // Verified HTTP 200 live: Danbooru, Yande.re, and Safebooru all support limit=200!
-        // Scanning 200 posts/page doubles throughput for 3+ tag queries and content post-filtering.
+        // Respect each Booru's true API limit cap (Danbooru: 200, Yande.re & Safebooru: 100)
+        // so booru_has_more never falsely terminates on page 1 when Yande.re/Safebooru return <= 100.
+        let site_max_limit: i64 = match s {
+            "danbooru" => 200,
+            "yandere" | "safebooru" => 100,
+            _ => limit,
+        };
         let upstream_limit: i64 = if s == "pixiv" {
             limit
         } else if has_overflow_terms {
-            200
+            site_max_limit
         } else if heavy_client_filter && !terms.is_empty() {
-            100
+            site_max_limit.min(100)
         } else {
-            limit
+            limit.min(site_max_limit)
         };
 
         let is_single_page_rank = (s == "danbooru" && mode == "rank")
@@ -1685,20 +1710,26 @@ impl Engine {
         let max_scan_pages: usize = if is_single_page_rank {
             1
         } else if has_overflow_terms {
-            8
+            if start_page <= 1 { 4 } else { 8 }
         } else if heavy_client_filter {
-            3
+            if start_page <= 1 { 3 } else { 5 }
         } else {
             1
         };
         let target_items: usize = if has_overflow_terms {
             (limit as usize).clamp(18, 32)
         } else if heavy_client_filter {
-            (limit as usize / 2).max(12)
+            (limit as usize / 2).max(16)
         } else {
             limit as usize
         };
-        let scan_budget = Duration::from_secs(if has_overflow_terms { 10 } else { 5 });
+        let scan_budget = Duration::from_secs(if has_overflow_terms {
+            if start_page <= 1 { 4 } else { 8 }
+        } else if start_page <= 1 {
+            4
+        } else {
+            6
+        });
         let started_at = Instant::now();
 
         let mut cur_page = start_page;
@@ -2613,51 +2644,67 @@ impl Engine {
         }
 
         drop(upsert);
-        // When browsing a specific flat category on page 1 with empty query, supplement from the
-        // embedded lexicon if trending site tags have fewer than 36 matches for that category.
-        if q.is_empty() && page == 1 && !req_category.is_empty() {
+        // When browsing a specific flat category with empty query, continuously paginate from the
+        // embedded lexicon alongside upstream site tags so categories never dead-end at 36 items.
+        let mut lexicon_has_more = false;
+        if q.is_empty() && !req_category.is_empty() {
             let target_cat = normalize_flat_category(req_category);
             let matching_count = merged
                 .values()
                 .filter(|e| normalize_flat_category(&e.category) == target_cat)
                 .count();
-            if matching_count < 36 {
-                let mut needed = 36 - matching_count;
-                for (id, zh, cat) in &lexicon().entries {
-                    if needed == 0 {
-                        break;
-                    }
-                    if normalize_flat_category(cat) != target_cat {
-                        continue;
-                    }
-                    if id.is_empty()
-                        || zh.is_empty()
-                        || id.len() > 48
-                        || is_maintenance_meta_tag(cat, id)
-                    {
-                        continue;
-                    }
-                    let key = norm(id);
-                    if merged.contains_key(&key) || matcher.matches_tag_fields(id, id, zh) {
-                        continue;
-                    }
-                    let raw_tag = id.replace(' ', "_");
-                    merged.insert(
-                        key,
-                        TagEntry {
-                            id: raw_tag.clone(),
-                            raw: raw_tag,
-                            name: zh.clone(),
-                            category: target_cat.to_owned(),
-                            count: 0,
-                            thumb: Value::Null,
-                            thumb_fallback: Value::Null,
-                            sites: vec![],
-                            rank: 4,
-                        },
-                    );
-                    needed -= 1;
+            const CAT_LEXICON_PAGE: usize = 48;
+            let desired_add = if page == 1 {
+                CAT_LEXICON_PAGE.saturating_sub(matching_count)
+            } else {
+                CAT_LEXICON_PAGE.saturating_sub(matching_count).max(24)
+            };
+            let skip_target = ((page - 1) as usize).saturating_mul(CAT_LEXICON_PAGE);
+            let mut seen_cat_idx: usize = 0;
+            let mut added_lex: usize = 0;
+            for (id, zh, cat) in &lexicon().entries {
+                if normalize_flat_category(cat) != target_cat {
+                    continue;
                 }
+                if id.is_empty()
+                    || zh.is_empty()
+                    || id.len() > 48
+                    || is_maintenance_meta_tag(cat, id)
+                {
+                    continue;
+                }
+                if matcher.matches_tag_fields(id, id, zh) {
+                    continue;
+                }
+                if seen_cat_idx < skip_target {
+                    seen_cat_idx += 1;
+                    continue;
+                }
+                if added_lex >= desired_add {
+                    lexicon_has_more = true;
+                    break;
+                }
+                seen_cat_idx += 1;
+                let key = norm(id);
+                if merged.contains_key(&key) {
+                    continue;
+                }
+                let raw_tag = id.replace(' ', "_");
+                merged.insert(
+                    key,
+                    TagEntry {
+                        id: raw_tag.clone(),
+                        raw: raw_tag,
+                        name: zh.clone(),
+                        category: target_cat.to_owned(),
+                        count: 0,
+                        thumb: Value::Null,
+                        thumb_fallback: Value::Null,
+                        sites: vec![],
+                        rank: 4,
+                    },
+                );
+                added_lex += 1;
             }
         }
         let mut list: Vec<TagEntry> = merged.into_values().collect();
@@ -2782,7 +2829,7 @@ impl Engine {
             .collect();
         Ok(json!({
             "items": items,
-            "more": more && page < TAG_CATALOG_PAGES,
+            "more": (more || lexicon_has_more) && page < TAG_CATALOG_PAGES,
             "bookmarked": settings.bookmarked_tags,
             "excludedTags": settings.excluded_tags,
             "errors": errors,
@@ -3408,9 +3455,11 @@ fn booru_has_more(raw_count: usize, requested_limit: usize) -> bool {
     if raw_count == 0 {
         return false;
     }
-    // Boorus occasionally omit 1-5 deleted/restricted posts from a full page slice;
-    // avoid falsely terminating pagination when e.g. 29/30 or 96/100 posts return.
-    let threshold = (requested_limit / 2).max(1);
+    // Boorus omit deleted/restricted/gold-only posts after applying LIMIT,
+    // so a non-terminal page can return well under requested_limit. Use a
+    // conservative 1/4 threshold so pagination never stops prematurely; if
+    // the next page is truly empty, raw_count == 0 terminates cleanly.
+    let threshold = (requested_limit / 4).max(1);
     raw_count >= threshold
 }
 

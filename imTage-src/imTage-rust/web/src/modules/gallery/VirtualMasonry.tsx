@@ -176,6 +176,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
   const wallAnimRef = useRef<Animation | null>(null)
   const pendingAnchorRef = useRef<PendingAnchor | null>(null)
   const lastCommitRef = useRef<CommitSnapshot<T> | null>(null)
+  const lastEndReachedHeightRef = useRef(-1)
   const mountedAtRef = useRef<number>(performance.now())
   const dimsRef = useRef({
     width: containerWidth,
@@ -719,22 +720,44 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       cancelAllAnims()
       if (!reduced && items.length > 0) {
         const duration = isOpening ? PANEL_OPEN_FLIP_MS : PANEL_CLOSE_FLIP_MS
-        const visMinY = targetScrollTop - topOffset - 120
-        const visMaxY = targetScrollTop - topOffset + viewH + 140
-        for (const [key, el] of tileNodesRef.current.entries()) {
-          if (!el.isConnected) continue
-          const newBox = layout.byKey.get(key)
-          if (!newBox || newBox.y + newBox.h < visMinY || newBox.y > visMaxY) continue
-          const oldBox = prev.byKey.get(key)
-          if (oldBox) {
-            const dx = oldBox.x - newBox.x
-            const dy =
-              prev.topOffset + oldBox.y - oldScrollTop - (topOffset + newBox.y - targetScrollTop)
-            const sx = oldBox.w / Math.max(1, newBox.w)
-            const sy = oldBox.h / Math.max(1, newBox.h)
-            // Direct GPU FLIP for same-column or adjacent-column shifts (accordion glide!),
-            // graceful local spatial settle for long multi-column wraps (zero diagonal collisions!).
-            if (Math.abs(dx) <= newBox.w * 1.45 && Math.abs(dy) <= 320) {
+        if (prev.colCount !== colCount) {
+          // When column count changes (e.g. 5 -> 4 or 4 -> 5), per-tile cross-column FLIP
+          // vacates empty white pockets and piles wrapped cards onto sliding neighbors.
+          // Use a calm wall-level horizontal glide/scale settle synced with the Tag Panel curve!
+          const wall = wallRef.current
+          if (wall) {
+            const originY = Math.max(0, Math.round(targetScrollTop - topOffset + viewH * 0.45))
+            wall.style.transformOrigin = `50% ${originY}px`
+            const shiftX = isOpening ? 14 : -14
+            const anim = wall.animate(
+              [
+                { transform: `translate3d(${shiftX}px, 0, 0) scale(0.994)` },
+                { transform: 'translate3d(0, 0, 0) scale(1)' },
+              ],
+              { duration: Math.min(240, duration), easing: LAYOUT_EASE }
+            )
+            wallAnimRef.current = anim
+            const clear = () => {
+              if (wallAnimRef.current === anim) wallAnimRef.current = null
+            }
+            anim.onfinish = clear
+            anim.oncancel = clear
+          }
+        } else {
+          // Same column count: every tile stays in its exact column -> pure accordion GPU FLIP (0 holes, 0 overlaps!).
+          const visMinY = targetScrollTop - topOffset - 120
+          const visMaxY = targetScrollTop - topOffset + viewH + 140
+          for (const [key, el] of tileNodesRef.current.entries()) {
+            if (!el.isConnected) continue
+            const newBox = layout.byKey.get(key)
+            if (!newBox || newBox.y + newBox.h < visMinY || newBox.y > visMaxY) continue
+            const oldBox = prev.byKey.get(key)
+            if (oldBox) {
+              const dx = oldBox.x - newBox.x
+              const dy =
+                prev.topOffset + oldBox.y - oldScrollTop - (topOffset + newBox.y - targetScrollTop)
+              const sx = oldBox.w / Math.max(1, newBox.w)
+              const sy = oldBox.h / Math.max(1, newBox.h)
               if (
                 Math.abs(dx) > 0.5 ||
                 Math.abs(dy) > 0.5 ||
@@ -754,40 +777,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
                 )
                 trackAnim(key, anim)
               }
-            } else {
-              const nudgeX = isOpening ? 20 : -20
-              const delay = Math.min(newBox.row * 10, 55)
-              const anim = el.animate(
-                [
-                  {
-                    opacity: 0.55,
-                    transform: `translate3d(${newBox.x + nudgeX}px, ${newBox.y + 6}px, 0) scale(0.975)`,
-                  },
-                  {
-                    opacity: 1,
-                    transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0) scale(1)`,
-                  },
-                ],
-                { duration: Math.max(180, duration - 20), delay, easing: LAYOUT_EASE, fill: 'backwards' }
-              )
-              trackAnim(key, anim)
             }
-          } else {
-            const nudgeX = isOpening ? 16 : -16
-            const anim = el.animate(
-              [
-                {
-                  opacity: 0.6,
-                  transform: `translate3d(${newBox.x + nudgeX}px, ${newBox.y + 5}px, 0) scale(0.98)`,
-                },
-                {
-                  opacity: 1,
-                  transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0) scale(1)`,
-                },
-              ],
-              { duration: Math.max(170, duration - 30), easing: LAYOUT_EASE, fill: 'backwards' }
-            )
-            trackAnim(key, anim)
           }
         }
       }
@@ -1094,7 +1084,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     animateScopeSwap,
   ])
 
-  // Infinite load-more when approaching bottom
+  // Infinite load-more when approaching bottom (with polite backoff when height did not grow)
   useEffect(() => {
     if (!hasMore || loadingMore || !onEndReached) return
     const scroller = scrollerRef.current
@@ -1102,7 +1092,13 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     const remaining =
       layout.totalHeight + domOffsetTop + paddingTop + extraTopOffset - (viewport.scrollTop + viewport.height)
     if (remaining < viewport.height * 3.5) {
-      onEndReached()
+      const heightUnchanged = lastEndReachedHeightRef.current === layout.totalHeight
+      const delayMs = heightUnchanged ? 340 : 60
+      const timer = window.setTimeout(() => {
+        lastEndReachedHeightRef.current = layout.totalHeight
+        onEndReached()
+      }, delayMs)
+      return () => window.clearTimeout(timer)
     }
   }, [
     hasMore,

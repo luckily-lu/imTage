@@ -9,13 +9,17 @@ export interface OnlineTagCatalogSnapshot {
 
 export type ResolvedCoverResult = TagCover | 'missing'
 
-const MAX_CATALOG_KEYS = 48
-const MAX_COVER_KEYS = 4000
+const MAX_CATALOG_KEYS = 64
+const MAX_COVER_KEYS = 6000
 
 const catalogCache = new Map<string, OnlineTagCatalogSnapshot>()
 const coverCache = new Map<string, ResolvedCoverResult>()
 let sessionEpoch = 0
 const listeners = new Set<() => void>()
+
+function normCoverTagId(tagId: string): string {
+  return tagId.trim().toLowerCase().replace(/\s+/g, '_')
+}
 
 export function getOnlineTagSessionEpoch(): number {
   return sessionEpoch
@@ -41,26 +45,49 @@ export function setCachedOnlineTagCatalog(key: string, snap: OnlineTagCatalogSna
   }
 }
 
+/**
+ * Session-locked cover lookup keyed by (contentScopeKey, normalized tagId) so
+ * the same tag ALWAYS displays the exact same cover across All/Categories,
+ * site views, tag selection toggles, and panel open/close cycles.
+ */
 export function getCachedOnlineTagCover(
   scopeKey: string,
   tagSite: string | undefined,
   tagId: string
 ): ResolvedCoverResult | undefined {
-  return coverCache.get(`${scopeKey}|${tagSite || ''}|${tagId}`)
+  const normId = normCoverTagId(tagId)
+  return (
+    coverCache.get(`${scopeKey}|${normId}`) ??
+    coverCache.get(`${scopeKey}|${tagSite || ''}|${normId}`)
+  )
 }
 
 export function setCachedOnlineTagCover(
   scopeKey: string,
   tagSite: string | undefined,
   tagId: string,
-  value: ResolvedCoverResult
+  value: ResolvedCoverResult,
+  { overwriteExisting = false }: { overwriteExisting?: boolean } = {}
 ): void {
-  const k = `${scopeKey}|${tagSite || ''}|${tagId}`
-  coverCache.delete(k)
-  coverCache.set(k, value)
-  if (coverCache.size > MAX_COVER_KEYS) {
+  const normId = normCoverTagId(tagId)
+  if (!normId) return
+  const primaryKey = `${scopeKey}|${normId}`
+  const existing = coverCache.get(primaryKey)
+  // Never downgrade or overwrite an already-locked valid cover during the session
+  if (!overwriteExisting && existing && existing !== 'missing') {
+    return
+  }
+  coverCache.delete(primaryKey)
+  coverCache.set(primaryKey, value)
+  if (tagSite) {
+    const siteKey = `${scopeKey}|${tagSite}|${normId}`
+    coverCache.delete(siteKey)
+    coverCache.set(siteKey, value)
+  }
+  while (coverCache.size > MAX_COVER_KEYS) {
     const oldest = coverCache.keys().next().value
     if (oldest) coverCache.delete(oldest)
+    else break
   }
 }
 

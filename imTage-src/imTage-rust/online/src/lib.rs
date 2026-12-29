@@ -737,95 +737,141 @@ impl Engine {
             url = Url::parse(&format!("{}/{}{}", settings.mirror, host, url.path()))?;
         }
         let target = url.host_str().unwrap().to_owned();
+        // Separate API and media cooldown & rate-limit buckets so single-host sites
+        // like safebooru.org never starve or ban thumbnails behind API errors (and
+        // one bad/transient image fetch never poisons the entire feed or tag covers).
+        let cool_key = format!("{target}:{}", if api { "api" } else { "media" });
         ensure!(
             self.cool
                 .lock()
                 .unwrap()
-                .get(&target)
+                .get(&cool_key)
                 .is_none_or(|t| *t <= Instant::now()),
             "图源冷却中，请稍后重试"
         );
-        // Separate API and media rate-limit buckets so single-host sites like
-        // safebooru.org never starve cover/thumbnail fetches behind API ticks.
-        let limit_key = format!("{target}:{}", if api { "api" } else { "media" });
         let limiter = self
             .limits
             .lock()
             .unwrap()
-            .entry(limit_key)
+            .entry(cool_key.clone())
             .or_insert_with(|| {
                 Arc::new(Limit {
-                    slots: Semaphore::new(if api { 4 } else { 8 }),
+                    slots: Semaphore::new(if api { 4 } else { 6 }),
                     next: AsyncMutex::new(Instant::now()),
                 })
             })
             .clone();
-        let _permit = limiter.slots.acquire().await?;
-        {
-            let mut tick = limiter.next.lock().await;
-            tokio::time::sleep_until((*tick).into()).await;
-            let gap_ms = if api {
-                if site == "safebooru" { 200 } else { 350 }
-            } else {
-                60
-            };
-            *tick = Instant::now() + Duration::from_millis(gap_ms);
-        }
         let direct_route = settings.route == "nosni";
-        let network = self.network_for(site, &settings.route)?;
-        let mut request = network.base
-            .get(url)
-            .timeout(Duration::from_secs(if api {
-                18
-            } else if direct_route {
-                180
-            } else if download {
-                120
-            } else {
-                45
-            }));
-        if site == "pixiv" {
-            request = request.header("Referer", "https://www.pixiv.net/");
-            if api && host == "app-api.pixiv.net" {
-                let (ts, hash) = pixiv_client_headers();
-                request = request
-                    .header("User-Agent", PIXIV_USER_AGENT)
-                    .header("App-OS", PIXIV_APP_OS)
-                    .header("App-OS-Version", PIXIV_APP_OS_VERSION)
-                    .header("App-Version", PIXIV_APP_VERSION)
-                    .header("Accept-Language", "zh-CN")
-                    .header("X-Client-Time", ts)
-                    .header("X-Client-Hash", hash)
-                    .bearer_auth(self.pixiv_token(None).await?);
+        let max_attempts: u8 = if download { 1 } else { 2 };
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for attempt in 0..max_attempts {
+            let _permit = limiter.slots.acquire().await?;
+            {
+                let mut tick = limiter.next.lock().await;
+                tokio::time::sleep_until((*tick).into()).await;
+                let gap_ms = if api {
+                    if site == "safebooru" { 220 } else { 350 }
+                } else {
+                    65
+                };
+                *tick = Instant::now() + Duration::from_millis(gap_ms);
             }
-        } else if site == "danbooru" && api {
-            let a = config::accounts(&settings)?;
-            if !field(&a, "key").is_empty() {
-                request = request.basic_auth(field(&a, "login"), Some(field(&a, "key")));
+            let network = self.network_for(site, &settings.route)?;
+            let mut request = network.base
+                .get(url.clone())
+                .timeout(Duration::from_secs(if api {
+                    18
+                } else if direct_route {
+                    180
+                } else if download {
+                    120
+                } else {
+                    45
+                }));
+            if site == "pixiv" {
+                request = request.header("Referer", "https://www.pixiv.net/");
+                if api && host == "app-api.pixiv.net" {
+                    let (ts, hash) = pixiv_client_headers();
+                    request = request
+                        .header("User-Agent", PIXIV_USER_AGENT)
+                        .header("App-OS", PIXIV_APP_OS)
+                        .header("App-OS-Version", PIXIV_APP_OS_VERSION)
+                        .header("App-Version", PIXIV_APP_VERSION)
+                        .header("Accept-Language", "zh-CN")
+                        .header("X-Client-Time", ts)
+                        .header("X-Client-Hash", hash)
+                        .bearer_auth(self.pixiv_token(None).await?);
+                }
+            } else if site == "danbooru" && api {
+                let a = config::accounts(&settings)?;
+                if !field(&a, "key").is_empty() {
+                    request = request.basic_auth(field(&a, "login"), Some(field(&a, "key")));
+                }
+            } else if site == "yandere" {
+                request = request.header("Referer", "https://yande.re/");
             }
-        } else if site == "yandere" {
-            request = request.header("Referer", "https://yande.re/");
+            let partial = stage.map(downloads::PartialFile::open).transpose()?;
+            if let Some(file) = &partial {
+                request = file.request(request);
+            }
+            let res = match network.send(request).await {
+                Ok(r) => r,
+                Err(err) => {
+                    if attempt + 1 < max_attempts {
+                        drop(_permit);
+                        tokio::time::sleep(Duration::from_millis(if api { 900 } else { 550 })).await;
+                        last_err = Some(err);
+                        continue;
+                    }
+                    if api {
+                        self.cool
+                            .lock()
+                            .unwrap()
+                            .insert(cool_key.clone(), Instant::now() + Duration::from_secs(3));
+                    }
+                    return Err(err);
+                }
+            };
+            let code = res.status().as_u16();
+            let transient_http = code == 429 || matches!(code, 502 | 503 | 504);
+            if transient_http && attempt + 1 < max_attempts {
+                let retry_after_ms = res
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| secs.saturating_mul(1000));
+                let wait_ms = if api {
+                    retry_after_ms.unwrap_or(1100).clamp(600, 3000)
+                } else {
+                    retry_after_ms.unwrap_or(700).clamp(400, 2200)
+                };
+                drop(res);
+                drop(_permit);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                last_err = Some(anyhow!("站点返回 HTTP {code}"));
+                continue;
+            }
+            if code == 429 || res.status().is_server_error() {
+                if api {
+                    self.cool
+                        .lock()
+                        .unwrap()
+                        .insert(cool_key.clone(), Instant::now() + Duration::from_secs(8));
+                } else if code == 429 {
+                    self.cool
+                        .lock()
+                        .unwrap()
+                        .insert(cool_key.clone(), Instant::now() + Duration::from_secs(2));
+                }
+            }
+            if let Some(file) = partial {
+                return file.read(res, max).await;
+            }
+            return read_body_inner(res, max, site == "safebooru" && api).await;
         }
-        let partial = stage.map(downloads::PartialFile::open).transpose()?;
-        if let Some(file) = &partial {
-            request = file.request(request);
-        }
-        let res = network.send(request).await.inspect_err(|_| {
-            self.cool
-                .lock()
-                .unwrap()
-                .insert(target.clone(), Instant::now() + Duration::from_secs(5));
-        })?;
-        if res.status().as_u16() == 429 || res.status().is_server_error() {
-            self.cool
-                .lock()
-                .unwrap()
-                .insert(target, Instant::now() + Duration::from_secs(25));
-        }
-        if let Some(file) = partial {
-            return file.read(res, max).await;
-        }
-        read_body_inner(res, max, site == "safebooru" && api).await
+        Err(last_err.unwrap_or_else(|| anyhow!("请求失败")))
     }
     fn session_cover_path(&self, key: &str) -> Option<PathBuf> {
         if self.dir.as_os_str().is_empty()

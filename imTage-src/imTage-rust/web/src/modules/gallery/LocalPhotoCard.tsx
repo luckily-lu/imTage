@@ -94,8 +94,8 @@ export const LocalPhotoCard = memo(function LocalPhotoCard({
       }}
       onContextMenu={(e) => onContextMenu(e, photo)}
       className={cn(
-        'group relative size-full cursor-pointer overflow-hidden rounded-[6px] bg-slate-900/[0.05] shadow-[0_1px_3px_rgba(15,23,42,0.06)]',
-        selected && 'ring-2 ring-slate-900 ring-offset-2 ring-offset-[#f5f6f9]'
+        'group relative size-full cursor-pointer overflow-hidden rounded-[6px] bg-slate-900/[0.05] shadow-[0_1px_3px_rgba(15,23,42,0.06)] transition-[box-shadow,transform] duration-180 ease-out',
+        selected && 'scale-[0.975] ring-2 ring-slate-900 ring-offset-2 ring-offset-[#f5f6f9]'
       )}
     >
       <img
@@ -158,10 +158,10 @@ export const LocalPhotoCard = memo(function LocalPhotoCard({
         <span
           aria-hidden="true"
           className={cn(
-            'absolute top-2 right-2 flex size-5 items-center justify-center rounded-md border transition-colors',
+            'absolute top-2 right-2 flex size-5 items-center justify-center rounded-md border transition-[transform,background-color,border-color,color] duration-150 ease-out',
             selected
-              ? 'border-slate-900 bg-slate-900 text-white'
-              : 'border-white/75 bg-slate-900/35 text-transparent backdrop-blur-sm'
+              ? 'scale-100 border-slate-900 bg-slate-900 text-white'
+              : 'scale-95 border-white/75 bg-slate-900/35 text-transparent backdrop-blur-sm'
           )}
         >
           <Check className="size-3.5 stroke-[2.8]" />
