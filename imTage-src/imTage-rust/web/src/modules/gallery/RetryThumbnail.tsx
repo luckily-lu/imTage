@@ -17,13 +17,15 @@ type Props = {
   className?: string
   lazy?: boolean
   compact?: boolean
+  onRetry?: () => void
+  onSettled?: (loaded: boolean) => void
   button?: ButtonHTMLAttributes<HTMLButtonElement> & {
     'data-page-idx'?: number
     'data-active'?: boolean
   }
 }
 
-export function RetryThumbnail({ src, fallback, alt, className, lazy, compact, button }: Props) {
+export function RetryThumbnail({ src, fallback, alt, className, lazy, compact, button, onRetry, onSettled }: Props) {
   const [displayedUrl, setDisplayedUrl] = useState(src)
   const [attempt, setAttempt] = useState(0)
   const [backup, setBackup] = useState(false)
@@ -95,13 +97,14 @@ export function RetryThumbnail({ src, fallback, alt, className, lazy, compact, b
   }, [src, fallback])
 
   const retry = useCallback(() => {
+    onRetry?.()
     const next = attemptRef.current + 1
     attemptRef.current = next
     setBackup(false)
     setFailed(false)
     setAttempt(next)
     setDisplayedUrl(withRetryParam(src, next))
-  }, [src])
+  }, [src, onRetry])
 
   useEffect(() => {
     if (!failed || attempt >= delays.length) return
@@ -124,8 +127,10 @@ export function RetryThumbnail({ src, fallback, alt, className, lazy, compact, b
       className={className || 'size-full object-cover'}
       onLoad={() => {
         hasLoadedRef.current = true
+        onSettled?.(true)
       }}
       onError={() => {
+        onSettled?.(false)
         if (!backup && fallback && fallback !== src) {
           setBackup(true)
           setDisplayedUrl(withRetryParam(fallback, attempt))

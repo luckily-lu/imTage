@@ -58,6 +58,7 @@ export interface VirtualMasonryProps<T extends MasonryMeasurable> {
   scopeKey?: string
   revealOnMount?: boolean
   animateScopeSwap?: boolean
+  keepFirstScreen?: boolean
 }
 
 interface RectSnapshot {
@@ -151,6 +152,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     scopeKey = '',
     revealOnMount = false,
     animateScopeSwap = false,
+    keepFirstScreen = false,
   }: VirtualMasonryProps<T>,
   ref: React.Ref<VirtualMasonryHandle>
 ) {
@@ -1170,12 +1172,15 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     const out: MasonryBox<T>[] = []
     for (let i = 0; i < layout.boxes.length; i++) {
       const b = layout.boxes[i]
-      if (b.y + b.h >= minY && b.y <= maxY) {
+      // During a long return-to-top animation, keep the destination thumbnails
+      // mounted instead of queuing them behind all the intermediate screens.
+      const retained = keepFirstScreen && i < 24 && b.y < viewport.height
+      if (retained || (b.y + b.h >= minY && b.y <= maxY)) {
         out.push(b)
       }
     }
     return out
-  }, [layout.boxes, minY, maxY])
+  }, [layout.boxes, minY, maxY, keepFirstScreen, viewport.height])
 
   return (
     <div
@@ -1196,6 +1201,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
           <div
             key={box.item.key}
             data-masonry-key={box.item.key}
+            inert={box.y + box.h < minY || undefined}
             ref={(node) => {
               if (node) tileNodesRef.current.set(box.item.key, node)
               else tileNodesRef.current.delete(box.item.key)

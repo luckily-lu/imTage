@@ -187,6 +187,7 @@ export function mergeOnlineWorkDetail(
   full: OnlineWork
 ): OnlineWork {
   if (!prev) return full
+  if (prev.site !== full.site || prev.remote !== full.remote) return prev
   const hasPrevTitle = Boolean(prev.title && !prev.title.startsWith('#'))
   const isPlaceholderTitle = Boolean(full.title && full.title === `#${full.remote}`)
   const mergedTags =
@@ -446,6 +447,7 @@ export const onlineApi = {
       onlineDetailCache.clear()
       inflightDetailMap.clear()
       invalidateOnlineTagSessionCache()
+      window.dispatchEvent(new Event('imtage-online-media-reset'))
     }
     return next
   },
@@ -533,6 +535,8 @@ export const onlineApi = {
   }) => onlineCall<{ ok?: boolean; id?: string }>('downloads/submit', payload as Record<string, unknown>),
   heartDownload: (site: OnlineSite, remote: string, value: boolean) =>
     onlineCall<{ ok?: boolean }>('downloads/heart', { site, remote, value }),
+  setArchivedFavorite: (site: OnlineSite, remote: string, value: boolean) =>
+    apiPost<{ changed: boolean }>('/v1/admin/artwork', { op: 'sync_favorite', site, remote, value }),
   controlDownload: (action: DownloadControlAction, id?: string) =>
     onlineCall<Record<string, unknown>>(`downloads/${action}`, id ? { id } : {}),
   clearCompletedDownloads: () => onlineCall<{ ok?: boolean }>('downloads/clear', {}),

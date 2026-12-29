@@ -20,11 +20,13 @@ import { normalizeMotionKind, resolveOnlineBadges } from '@/lib/onlineMotion'
 import { cn } from '@/lib/utils'
 import { OnlineMotionLayer, type MotionStatus } from './OnlineMotionLayer'
 import { RetryThumbnail } from './RetryThumbnail'
+import { queueThumbnail } from './thumbnailQueue'
 
 export interface OnlineWorkCardProps {
   work: OnlineWork
   hoverMotionEnabled: boolean
   downloading: boolean
+  onRecoverMedia?: (work: OnlineWork) => void
   onOpen: (work: OnlineWork, triggerEl: HTMLElement | null, initialPage?: number) => void
   onSave: (work: OnlineWork) => void
   onToggleFavorite: (work: OnlineWork) => void
@@ -35,6 +37,9 @@ const actionButtonClass =
 
 const hoverBadgeBaseClass =
   'inline-flex h-[19px] items-center rounded-[5px] border px-1.5 text-[10px] font-bold tracking-tight text-white opacity-0 backdrop-blur-md transition-opacity duration-200 group-hover:opacity-100'
+
+// A small hint for instant back-navigation. The browser owns the image data.
+const recentThumbs = new Set<string>()
 
 function preloadImageUrl(url: string) {
   if (!url) return
@@ -56,6 +61,7 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
   work,
   hoverMotionEnabled,
   downloading,
+  onRecoverMedia,
   onOpen,
   onSave,
   onToggleFavorite,
@@ -104,6 +110,29 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
   const fallbackThumb = activePageUrl
     ? getWorkPageUrls(effectiveWork, pageIdx).preview
     : getWorkThumbFallbackSrc(effectiveWork)
+  const recoverMedia = useCallback(() => onRecoverMedia?.(work), [work, onRecoverMedia])
+
+  // Only gate the first network thumbnail. Flips, manual retries and local
+  // archive thumbnails keep their immediate, in-place rendering.
+  const [queueFirst] = useState(() => primaryThumb.startsWith('/desktop/online/media/') && !recentThumbs.has(primaryThumb))
+  const [admitted, setAdmitted] = useState(!queueFirst)
+  const releaseSlot = useRef<(() => void) | undefined>(undefined)
+  useEffect(() => {
+    if (!queueFirst) return
+    const release = queueThumbnail({
+      site: work.site,
+      distance: () => {
+        const rect = triggerRef.current?.getBoundingClientRect()
+        return rect ? Math.abs((rect.top + rect.bottom - window.innerHeight) / 2) : Infinity
+      },
+      start: () => setAdmitted(true),
+    })
+    releaseSlot.current = release
+    return () => {
+      release()
+      releaseSlot.current = undefined
+    }
+  }, [queueFirst, work.site])
 
   useEffect(() => {
     setMotionActive(false)
@@ -235,6 +264,8 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
       onContextMenu={handleContextMenu}
       onClick={() => onOpen(effectiveWork, triggerRef.current, isMulti ? pageIdx : 0)}
       onKeyDown={(e) => {
+        // Nested buttons own Enter and Space, including thumbnail retry.
+        if (e.target !== e.currentTarget) return
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
           onOpen(effectiveWork, triggerRef.current, isMulti ? pageIdx : 0)
@@ -242,10 +273,18 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
       }}
       className="group relative size-full cursor-pointer overflow-hidden rounded-[6px] bg-slate-900/[0.05] shadow-[0_1px_3px_rgba(15,23,42,0.06)]"
     >
-      {primaryThumb && (
+      {primaryThumb && admitted && (
         <RetryThumbnail
           src={primaryThumb}
+          onSettled={(loaded) => {
+            releaseSlot.current?.()
+            if (loaded && primaryThumb.startsWith('/desktop/online/media/')) {
+              recentThumbs.add(primaryThumb)
+              if (recentThumbs.size > 256) recentThumbs.delete(recentThumbs.values().next().value!)
+            }
+          }}
           fallback={fallbackThumb}
+          onRetry={onRecoverMedia && recoverMedia}
           alt={work.title || work.remote}
           className="size-full object-cover transition-transform duration-300 ease-out will-change-transform group-hover:scale-[1.045]"
         />
@@ -364,7 +403,7 @@ export const OnlineWorkCard = memo(function OnlineWorkCard({
           {!effectiveWork.animated && (
             <button
               type="button"
-              aria-label={work.saved ? '已保存到本地' : '保存到本地'}
+              aria-label={downloading ? '正在保存' : work.saved ? '已保存到本地' : '保存到本地'}
               disabled={downloading}
               onClick={(e) => {
                 e.stopPropagation()

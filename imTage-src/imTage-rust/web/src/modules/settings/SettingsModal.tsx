@@ -77,11 +77,13 @@ const ALL_TABS = NAV_GROUPS.flatMap((g) => g.items)
 
 export function SettingsModal({
   onlineCfg,
-  onlineStarted = false,
+  downloads,
+  reloadDownloads,
   onOnlineCfgChange,
 }: {
   onlineCfg: OnlineConfig
-  onlineStarted?: boolean
+  downloads: OnlineDownloadTask[]
+  reloadDownloads: () => Promise<void>
   onOnlineCfgChange: (cfg: OnlineConfig) => void
 }) {
   const settings = useAppStore((s) => s.settings)
@@ -94,7 +96,6 @@ export function SettingsModal({
   const [status, setStatus] = useState<AdminStatus | null>(null)
   const [tasks, setTasks] = useState<AdminTasksResponse | null>(null)
   const [tagging, setTagging] = useState<TaggingStatus | null>(null)
-  const [downloads, setDownloads] = useState<OnlineDownloadTask[]>([])
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const lastOnlineCfgJsonRef = useRef('')
@@ -123,14 +124,12 @@ export function SettingsModal({
   }, [notice])
 
   const reloadAll = useCallback(async () => {
-    const [st, tk, tg, cfg, dl] = await Promise.all([
+    const [st, tk, tg, cfg] = await Promise.all([
       adminApi.getStatus().catch(() => null),
       adminApi.getTasks().catch(() => null),
       adminApi.getTagging().catch(() => null),
       onlineApi.getConfig().catch(() => null),
-      onlineStarted
-        ? onlineApi.listDownloads().catch(() => ({ tasks: [] as OnlineDownloadTask[] }))
-        : Promise.resolve({ tasks: [] as OnlineDownloadTask[] }),
+      reloadDownloads(),
     ])
     if (st) setStatus(st)
     if (tk) setTasks(tk)
@@ -142,8 +141,7 @@ export function SettingsModal({
         onOnlineCfgChange(cfg)
       }
     }
-    if (dl?.tasks) setDownloads(dl.tasks)
-  }, [onlineStarted, onOnlineCfgChange])
+  }, [reloadDownloads, onOnlineCfgChange])
 
   // Initial load + adaptive polling while modal is open
   useEffect(() => {

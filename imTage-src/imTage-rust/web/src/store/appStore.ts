@@ -126,6 +126,20 @@ export interface SettingsOpenRequest {
   initialTab?: string
 }
 
+type OnlineLocation = Pick<AppStoreState,
+  'onlineTab' | 'onlineTagPanelOpen' | 'onlineArtistId' | 'onlineArtistTag' |
+  'onlineArtistSite' | 'onlineArtistName' | 'onlineRelated'>
+
+function rememberOnlineLocation(s: AppStoreState): OnlineLocation[] {
+  const trail = s.onlineArtistName || s.onlineRelated ? s.onlineTrail : []
+  const { onlineTab, onlineTagPanelOpen, onlineArtistId, onlineArtistTag,
+    onlineArtistSite, onlineArtistName, onlineRelated } = s
+  // Always retain the original wall, even after many related-work hops.
+  const parents = trail.length < 20 ? trail : [trail[0], ...trail.slice(-18)]
+  return [...parents, { onlineTab, onlineTagPanelOpen, onlineArtistId,
+    onlineArtistTag, onlineArtistSite, onlineArtistName, onlineRelated }]
+}
+
 interface AppStoreState {
   mode: 'local' | 'online'
   // Local browsing state
@@ -147,6 +161,7 @@ interface AppStoreState {
 
   // Online browsing state
   onlineTab: OnlineTab
+  onlineTrail: OnlineLocation[]
   onlinePeriod: RankPeriod
   onlineSort: OnlineSort
   onlineQuery: string
@@ -227,9 +242,8 @@ interface AppStoreState {
     artistName: string,
     opts?: { artistTag?: string; site?: OnlineSite }
   ) => void
-  clearOnlineArtist: () => void
+  backOnline: () => void
   enterOnlineRelated: (target: OnlineRelatedTarget) => void
-  clearOnlineRelated: () => void
   toggleOnlineTagFilter: (
     tag: TagChip,
     mode: 'include' | 'exclude',
@@ -242,7 +256,7 @@ interface AppStoreState {
   clearOnlineFilters: () => void
   clearOnlineRecentTags: () => void
   recordOnlineHistory: (work: OnlineWork) => void
-  patchOnlineHistoryWork: (site: OnlineSite, remote: string, patch: Partial<OnlineWork>) => void
+  patchOnlineHistory: (changes: ReadonlyMap<string, Partial<OnlineWork>>) => void
   clearOnlineHistory: () => void
   bumpOnlineRefresh: () => void
   bumpOnlineTagsRefresh: () => void
@@ -294,6 +308,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     localRefreshTick: 0,
 
     onlineTab: 'discover',
+    onlineTrail: [],
     onlinePeriod: 'day',
     onlineSort: '',
     onlineQuery: '',
@@ -598,6 +613,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     setOnlineTab: (onlineTab) =>
       set((s) => ({
         onlineTab,
+        onlineTrail: [],
         onlineTagPanelOpen: onlineTab === 'discover' ? s.onlineTagPanelOpen : false,
         tagSearchQuery: onlineTab === 'discover' ? s.tagSearchQuery : '',
         onlineArtistId: 0,
@@ -609,6 +625,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     openOnlineTagBrowse: () =>
       set({
+        onlineTrail: [],
         onlineTab: 'discover',
         onlineTagPanelOpen: true,
         onlineArtistId: 0,
@@ -633,6 +650,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     enterOnlineArtist: (artistId, artistName, opts) =>
       set({
+        onlineTrail: rememberOnlineLocation(get()),
         mode: 'online',
         onlineTab: 'discover',
         onlineTagPanelOpen: false,
@@ -643,16 +661,16 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         onlineRelated: null,
       }),
 
-    clearOnlineArtist: () =>
-      set({
-        onlineArtistId: 0,
-        onlineArtistTag: '',
-        onlineArtistSite: '',
-        onlineArtistName: '',
+    backOnline: () =>
+      set((s) => {
+        const parent = s.onlineTrail.at(-1)
+        if (!parent) return s
+        return { ...parent, onlineTrail: s.onlineTrail.slice(0, -1) }
       }),
 
     enterOnlineRelated: (target) =>
       set({
+        onlineTrail: rememberOnlineLocation(get()),
         mode: 'online',
         onlineTab: 'discover',
         onlineTagPanelOpen: false,
@@ -662,8 +680,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         onlineArtistSite: '',
         onlineArtistName: '',
       }),
-
-    clearOnlineRelated: () => set({ onlineRelated: null }),
 
     toggleOnlineTagFilter: (tag, filterMode, opts) =>
       set((s) => {
@@ -760,28 +776,21 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       set((s) => {
         if (!work.site || !work.remote) return s
         const key = `${work.site}-${work.remote}`
-        // When browsing inside the History tab itself, update metadata in-place without
-        // shuffling indices so PhotoViewer navigation stays smoothly sequential.
-        if (s.onlineTab === 'history') {
-          const idx = s.onlineHistory.findIndex((w) => `${w.site}-${w.remote}` === key)
-          if (idx >= 0) {
-            const copy = s.onlineHistory.slice()
-            copy[idx] = { ...copy[idx], ...work }
-            return { onlineHistory: copy }
-          }
-          return s
-        }
+        // The history viewer consumes this very list. Writing its enriched item
+        // back on every render recursively rebuilds the viewer (React #185).
+        // Archive and media changes have their own explicit patch paths.
+        if (s.onlineTab === 'history') return s
         const filtered = s.onlineHistory.filter((w) => `${w.site}-${w.remote}` !== key)
         const next = [work, ...filtered].slice(0, MAX_ONLINE_HISTORY)
         return { onlineHistory: next }
       }),
 
-    patchOnlineHistoryWork: (site, remote, patch) =>
+    patchOnlineHistory: (changes) =>
       set((s) => {
-        const key = `${site}-${remote}`
         let changed = false
         const next = s.onlineHistory.map((w) => {
-          if (`${w.site}-${w.remote}` !== key) return w
+          const patch = changes.get(`${w.site}-${w.remote}`)
+          if (!patch) return w
           changed = true
           return { ...w, ...patch }
         })

@@ -112,7 +112,8 @@ export function AccountNetworkTab({
 
   const handleSaveProxy = async () => {
     const trimmed = proxyInput.trim()
-    if (!trimmed) {
+    const url = URL.parse(trimmed)
+    if (!url?.hostname || !['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol)) {
       onSay('请输入有效的代理地址，例如 http://127.0.0.1:7890')
       return
     }
@@ -337,7 +338,14 @@ export function AccountNetworkTab({
               variant="secondary"
               size="sm"
               disabled={busy}
-              onClick={() => void save({ mirror: mirrorInput.trim() }, '已保存图片镜像设置')}
+              onClick={() => {
+                const mirror = mirrorInput.trim()
+                if (mirror && URL.parse(mirror)?.protocol !== 'https:') {
+                  onSay('请输入完整的 HTTPS 镜像地址，或留空恢复默认')
+                  return
+                }
+                void save({ mirror }, '已保存图片镜像设置')
+              }}
             >
               保存
             </ButtonGlass>

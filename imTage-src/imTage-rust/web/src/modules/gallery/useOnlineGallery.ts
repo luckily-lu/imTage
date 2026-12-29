@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { originalUrl, previewUrl, thumbUrl } from '@/lib/api/local'
 import {
+  type LocalArtworkStatusEntry,
   getCachedOnlineDetail,
   getWorkAuthor,
   getWorkPageCount,
+  normRatings,
   ONLINE_SITES,
   onlineApi,
   resolveOnlineWorkDetail,
 } from '@/lib/api/online'
 import type { OnlineConfig, OnlineSite, OnlineWork } from '@/lib/api/types'
 import { normTagKey, randomKey } from '@/lib/utils'
+import { resolveOnlineBadges } from '@/lib/onlineMotion'
 import { useAppStore } from '@/store/appStore'
+import { useDownloadQueue } from './useDownloadQueue'
 import { markLocalDirtyFromOnline } from './useLocalGallery'
 
 const ALL_SITES: OnlineSite[] = ['pixiv', 'danbooru', 'yandere', 'safebooru']
@@ -47,6 +51,18 @@ interface BatchBucket {
 
 function workUid(w: { site: string; remote: string }): string {
   return `${w.site}-${w.remote}`
+}
+
+function archiveFields(st: LocalArtworkStatusEntry | null): Partial<OnlineWork> {
+  const savedPages = st?.saved || []
+  return {
+    saved: savedPages.length > 0,
+    favorite: Boolean(st?.favorite),
+    partialFavorite: Boolean(st?.partialFavorite),
+    savedPages,
+    localWorkId: st?.workId,
+    localPhotoId: st?.id,
+  }
 }
 
 function workTimestamp(w: OnlineWork): number {
@@ -170,6 +186,7 @@ export function useOnlineGallery(enabled: boolean) {
   const onlineSort = useAppStore((s) => s.onlineSort)
   const onlineQuery = useAppStore((s) => s.onlineQuery)
   const onlineSiteFilter = useAppStore((s) => s.onlineSiteFilter)
+  const setOnlineSiteFilter = useAppStore((s) => s.setOnlineSiteFilter)
   const onlineArtistId = useAppStore((s) => s.onlineArtistId)
   const onlineArtistTag = useAppStore((s) => s.onlineArtistTag)
   const onlineArtistSite = useAppStore((s) => s.onlineArtistSite)
@@ -177,11 +194,12 @@ export function useOnlineGallery(enabled: boolean) {
   const onlineInclude = useAppStore((s) => s.onlineInclude)
   const onlineExclude = useAppStore((s) => s.onlineExclude)
   const onlineHistory = useAppStore((s) => s.onlineHistory)
-  const patchOnlineHistoryWork = useAppStore((s) => s.patchOnlineHistoryWork)
+  const patchOnlineHistory = useAppStore((s) => s.patchOnlineHistory)
   const onlineRefreshTick = useAppStore((s) => s.onlineRefreshTick)
   const showToast = useAppStore((s) => s.showToast)
 
   const [cfg, setCfgRaw] = useState<OnlineConfig>({})
+  const [mediaRevision, setMediaRevision] = useState(0)
   const [started, setStarted] = useState(false)
   const [needsConsent, setNeedsConsent] = useState(false)
   const [items, setItems] = useState<OnlineWork[]>([])
@@ -190,7 +208,7 @@ export function useOnlineGallery(enabled: boolean) {
   const [loadingMore, setLoadingMore] = useState(false)
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState('')
-  const [downloadingKeys, setDownloadingKeys] = useState<Set<string>>(new Set())
+  const [submitting, setDownloadingKeys] = useState<Set<string>>(new Set())
   const [clientFilteredSites, setClientFilteredSites] = useState<OnlineSite[]>([])
   const [canDeepScanMore, setCanDeepScanMore] = useState(false)
   const [settledScopeKey, setSettledScopeKey] = useState<string>('')
@@ -303,6 +321,20 @@ export function useOnlineGallery(enabled: boolean) {
 
   const activeSitesKey = activeSites.join(',')
 
+  // The engine drops every handle on a route, account or content change,
+  // even when the public config (e.g. a replaced proxy) compares equal.
+  useEffect(() => {
+    const reset = () => setMediaRevision((n) => n + 1)
+    window.addEventListener('imtage-online-media-reset', reset)
+    return () => window.removeEventListener('imtage-online-media-reset', reset)
+  }, [])
+
+  useEffect(() => {
+    if (onlineSiteFilter && cfg.disabled?.includes(onlineSiteFilter as OnlineSite)) {
+      setOnlineSiteFilter('')
+    }
+  }, [cfg.disabled, onlineSiteFilter, setOnlineSiteFilter])
+
   const excludedKey = useMemo(
     () =>
       [...(cfg.excludedTags || [])]
@@ -327,9 +359,8 @@ export function useOnlineGallery(enabled: boolean) {
 
   const relatedKey = onlineRelated ? `${onlineRelated.site}:${onlineRelated.remote}` : ''
 
-  // Primary view destination key (changes on cross-tab switches, artist/related drill-down,
-  // or query/tag-filter changes; stays constant across same-tab ratings/AI/site/period/exclude tweaks
-  // so same-tab filter clicks never blank the wall with a white strobe — NEW-R1-01).
+  // A source switch changes the set of valid viewer targets. Do not let
+  // clicks on the old source race the new feed and replace the open artwork.
   const viewGroupKey = useMemo(
     () =>
       [
@@ -338,8 +369,9 @@ export function useOnlineGallery(enabled: boolean) {
         onlineArtistId,
         onlineArtistTag,
         relatedKey,
+        activeSitesKey,
       ].join('|'),
-    [onlineTab, effectiveQuery, onlineArtistId, onlineArtistTag, relatedKey]
+    [onlineTab, effectiveQuery, onlineArtistId, onlineArtistTag, relatedKey, activeSitesKey]
   )
 
   const feedScopeKey = useMemo(
@@ -355,6 +387,7 @@ export function useOnlineGallery(enabled: boolean) {
         onlineArtistSite,
         relatedKey,
         activeSitesKey,
+        mediaRevision,
         ratingsFilterKey,
         cfg.ai || '',
         cfg.thumbQuality || '',
@@ -373,6 +406,7 @@ export function useOnlineGallery(enabled: boolean) {
       onlineArtistSite,
       relatedKey,
       activeSitesKey,
+      mediaRevision,
       ratingsFilterKey,
       cfg.ai,
       cfg.thumbQuality,
@@ -418,28 +452,101 @@ export function useOnlineGallery(enabled: boolean) {
       return works.map((w) => {
         const st = map.get(workUid(w))
         if (!st) return w
-        const savedPages = Array.isArray(st.saved) ? st.saved : []
-        return {
-          ...w,
-          saved: savedPages.length > 0,
-          favorite: Boolean(st.favorite),
-          partialFavorite: Boolean(st.partialFavorite),
-          savedPages,
-          localWorkId: st.workId,
-          localPhotoId: st.id,
-        }
+        return { ...w, ...archiveFields(st) }
       })
     } catch {
       return works
     }
   }, [])
 
-  // Session viewing history filtered in-memory (fast, zero network fetch)
+  // These snapshots share work identities, not object references. Keep the
+  // layout and paging cursor, and replace only the fields owned by the host.
+  const applyArchive = useCallback((changes: Map<string, Partial<OnlineWork>>) => {
+    const update = (list: OnlineWork[]) => list.map((work) => {
+      const patch = changes.get(workUid(work))
+      return patch ? { ...work, ...patch } : work
+    })
+    for (const scope of scopeCacheRef.current.values()) scope.items = update(scope.items)
+    setItems((prev) => {
+      const next = update(prev)
+      return committedScope.current.startsWith('favorites|')
+        ? next.filter((w) => w.favorite)
+        : next
+    })
+    patchOnlineHistory(changes)
+  }, [patchOnlineHistory])
+
+  const syncArchive = useCallback(async (keys: Set<string>) => {
+    const ids = [...keys]
+    for (let i = 0; i < ids.length; i += 200) {
+      const slice = ids.slice(i, i + 200)
+      const rows = await onlineApi.localArtworkStatus(slice.map((key) => {
+        const split = key.indexOf('-')
+        return { site: key.slice(0, split), remote: key.slice(split + 1) }
+      }))
+      applyArchive(new Map(slice.map((key, j) => [key, archiveFields(rows[j])])))
+    }
+  }, [applyArchive])
+
+  const archiveChanged = useCallback(() => {
+    markLocalDirtyFromOnline()
+    const state = useAppStore.getState()
+    if (state.mode === 'local') state.bumpLocalRefresh()
+    else if (state.onlineTab === 'favorites') state.bumpOnlineRefresh()
+  }, [])
+
+  const onSettled = useCallback((keys: Set<string>) => {
+    archiveChanged()
+    void syncArchive(keys).catch(() => showToast('无法更新入库状态，请刷新列表'))
+  }, [archiveChanged, syncArchive, showToast])
+  const downloads = useDownloadQueue(started, onSettled)
+
+  // Local favorites and trash can also change while the online wall is away.
+  useEffect(() => {
+    if (!enabled || !started) return
+    const keys = new Set(itemsRef.current.map(workUid))
+    for (const w of useAppStore.getState().onlineHistory) keys.add(workUid(w))
+    for (const scope of scopeCacheRef.current.values()) {
+      for (const w of scope.items) keys.add(workUid(w))
+    }
+    void syncArchive(keys).catch(() => showToast('无法更新入库状态，请刷新列表'))
+  }, [enabled, started, syncArchive, showToast])
+
+  // A retry query parameter cannot restore a handle removed by Engine::update.
+  // Only re-resolve failed, mounted history cards, using the normal retry budget.
+  const recoverHistoryMedia = useCallback(async (work: OnlineWork) => {
+    try {
+      const detail = await resolveOnlineWorkDetail({
+        site: work.site, remote: work.remote, width: work.width, height: work.height,
+      })
+      const current = useAppStore.getState().onlineHistory.find((w) => workUid(w) === workUid(work))
+      if (!current || current.thumb !== work.thumb) return
+      patchOnlineHistory(new Map([[workUid(work), {
+        thumb: detail.thumb || detail.pages?.[0]?.thumb || detail.pages?.[0]?.preview,
+        thumbFallback: detail.thumbFallback,
+        pages: detail.pages,
+        preview: detail.preview,
+        sample: detail.sample,
+        original: detail.original,
+        motion: detail.motion,
+        motionKey: detail.motionKey,
+      }]]))
+    } catch {
+      // RetryThumbnail retains its backoff and manual retry control.
+    }
+  }, [patchOnlineHistory])
+
+  // Filter before requesting any expired media from the source.
   const historyItems = useMemo(() => {
     if (onlineTab !== 'history') return []
     const q = onlineQuery.trim().toLowerCase()
+    const ratings = normRatings(cfg)
     return filterExcluded(
       onlineHistory.filter((w) => {
+        if (cfg.disabled?.includes(w.site)) return false
+        const { age, ai } = resolveOnlineBadges(w)
+        if (!ratings.includes(age === 'R18G' ? 'r18g' : age === 'R18' ? 'r18' : 'general')) return false
+        if ((cfg.ai === 'exclude' && ai) || (cfg.ai === 'only' && !ai)) return false
         if (onlineSiteFilter && w.site !== onlineSiteFilter) return false
         if (q) {
           const hay = [w.title || '', getWorkAuthor(w), w.remote || '', w.site || '']
@@ -450,12 +557,13 @@ export function useOnlineGallery(enabled: boolean) {
         return true
       })
     )
-  }, [onlineTab, onlineHistory, onlineSiteFilter, onlineQuery, filterExcluded])
+  }, [onlineTab, onlineHistory, onlineSiteFilter, onlineQuery, filterExcluded, cfg])
 
   const contentConfigKey = useMemo(
     () =>
       [
         disabledKey,
+        mediaRevision,
         ratingsFilterKey,
         cfg.ai || '',
         cfg.thumbQuality || '',
@@ -463,7 +571,7 @@ export function useOnlineGallery(enabled: boolean) {
         cfg.pixiv ? '1' : '0',
         excludedKey,
       ].join('|'),
-    [disabledKey, ratingsFilterKey, cfg.ai, cfg.thumbQuality, cfg.route, cfg.pixiv, excludedKey]
+    [disabledKey, mediaRevision, ratingsFilterKey, cfg.ai, cfg.thumbQuality, cfg.route, cfg.pixiv, excludedKey]
   )
 
   useEffect(() => {
@@ -517,7 +625,7 @@ export function useOnlineGallery(enabled: boolean) {
     const isSameScope = committedScope.current === feedScopeKey && itemsRef.current.length > 0
     requestScope.current = feedScopeKey
     lastRefreshTickRef.current = onlineRefreshTick
-    if (isSameScope && !isManualRefresh) {
+    if (isSameScope && !isManualRefresh && onlineTab !== 'favorites') {
       // A cancelled navigation may still have a pending loading flag.
       setLoading(false)
       setRefreshing(false)
@@ -721,7 +829,9 @@ export function useOnlineGallery(enabled: boolean) {
             if (res.clientFiltered) filteredSitesSet.add(bucket.site)
             const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
             bucket.done = Boolean(res.done || res.unsupported || !canMore)
-            bucket.error = res.error
+            bucket.error = res.error || (res.unsupported && bucket.site === 'pixiv' && !cfg.pixiv
+              ? '此功能需要登录 Pixiv。未登录时可浏览公开日榜、周榜和月榜。'
+              : undefined)
             const result = { site: bucket.site, items: filtered }
             if (!isManualRefresh && freshBuckets.length > 1 && filtered.length > 0 && !earlyCommitted) {
               partialReady.push(result)
@@ -1056,25 +1166,10 @@ export function useOnlineGallery(enabled: boolean) {
           redownload: Boolean(work.saved),
           selected: Boolean(pages && pages.length > 0),
         })
-        markLocalDirtyFromOnline()
+        void downloads.reload(key)
         showToast(
           `已加入下载队列：${resolved.title || `${ONLINE_SITES[work.site]} #${work.remote}`}`
         )
-        setItems((prev) =>
-          prev.map((w) =>
-            workUid(w) === key
-              ? {
-                  ...resolved,
-                  width: w.width > 1 ? w.width : resolved.width,
-                  height: w.height > 1 ? w.height : resolved.height,
-                  thumb: w.thumb || resolved.thumb,
-                  thumbFallback: w.thumb ? w.thumbFallback || resolved.thumbFallback : resolved.thumbFallback,
-                  saved: true,
-                }
-              : w
-          )
-        )
-        patchOnlineHistoryWork(work.site, work.remote, { saved: true })
       } catch (err) {
         showToast((err as Error).message || '加入下载失败')
       } finally {
@@ -1085,55 +1180,54 @@ export function useOnlineGallery(enabled: boolean) {
         })
       }
     },
-    [resolveForDownload, showToast, patchOnlineHistoryWork]
+    [resolveForDownload, showToast, downloads.reload]
   )
 
+  const changingFavorites = useRef(new Set<string>())
   const toggleFavoriteWork = useCallback(
     async (work: OnlineWork) => {
       const key = workUid(work)
+      if (changingFavorites.current.has(key)) return
       const nextFav = !work.favorite
+      const remoteBookmark = work.site === 'pixiv' && cfg.pixiv
+      changingFavorites.current.add(key)
       try {
-        if (nextFav) {
-          if (work.saved) {
-            await onlineApi.heartDownload(work.site, work.remote, true)
-            markLocalDirtyFromOnline()
-          } else if (!work.animated) {
-            const resolved = await resolveForDownload(work)
-            const total = getWorkPageCount(resolved)
-            const allPages = Array.from({ length: total }, (_, i) => i)
-            await onlineApi.submitDownload({ work: resolved, pages: allPages, heart: true })
-            markLocalDirtyFromOnline()
+        if (work.animated && !work.saved) {
+          if (!remoteBookmark) {
+            showToast('动态作品仅支持预览，暂不能加入本地收藏')
+            return
           }
-          if (work.site === 'pixiv' && cfg.pixiv) {
-            void onlineApi.pixivBookmark(work.remote, true).catch(() => {})
-          }
-          showToast(`已收藏${work.saved || work.animated ? '' : '并加入保存队列'}`)
-        } else {
-          await onlineApi.heartDownload(work.site, work.remote, false)
-          markLocalDirtyFromOnline()
-          if (work.site === 'pixiv' && cfg.pixiv) {
-            void onlineApi.pixivBookmark(work.remote, false).catch(() => {})
-          }
-          showToast('已取消收藏')
+          await onlineApi.pixivBookmark(work.remote, nextFav)
+          applyArchive(new Map([[key, { favorite: nextFav }]]))
+          showToast(nextFav ? '已在 Pixiv 收藏' : '已取消 Pixiv 收藏')
+          return
         }
-        setItems((prev) =>
-          onlineTab === 'favorites' && !nextFav
-            ? prev.filter((w) => workUid(w) !== key)
-            : prev.map((w) =>
-                workUid(w) === key
-                  ? { ...w, favorite: nextFav, saved: nextFav && !w.animated ? true : w.saved }
-                  : w
-              )
-        )
-        patchOnlineHistoryWork(work.site, work.remote, {
-          favorite: nextFav,
-          saved: nextFav && !work.animated ? true : work.saved,
-        })
+        if (nextFav && !work.saved) {
+          const resolved = await resolveForDownload(work)
+          const pages = Array.from({ length: getWorkPageCount(resolved) }, (_, i) => i)
+          await onlineApi.submitDownload({ work: resolved, pages, heart: true })
+          void downloads.reload(key)
+          showToast('已加入下载队列，入库后将自动收藏')
+        } else {
+          // downloads/heart only updates queued pages. Already imported pages
+          // need the host transaction even when the queue has been cleared.
+          await onlineApi.heartDownload(work.site, work.remote, nextFav)
+          await onlineApi.setArchivedFavorite(work.site, work.remote, nextFav)
+          archiveChanged()
+          await syncArchive(new Set([key]))
+          showToast(nextFav ? '已收藏' : '已取消收藏')
+        }
+        if (remoteBookmark) {
+          void onlineApi.pixivBookmark(work.remote, nextFav)
+            .catch(() => showToast('Pixiv 收藏同步失败，请检查账号与网络'))
+        }
       } catch (err) {
         showToast((err as Error).message || '收藏操作失败')
+      } finally {
+        changingFavorites.current.delete(key)
       }
     },
-    [cfg.pixiv, onlineTab, resolveForDownload, showToast, patchOnlineHistoryWork]
+    [cfg.pixiv, resolveForDownload, showToast, downloads.reload, applyArchive, archiveChanged, syncArchive]
   )
 
   const isHistoryTab = onlineTab === 'history'
@@ -1168,6 +1262,7 @@ export function useOnlineGallery(enabled: boolean) {
     isExcluded,
     started,
     needsConsent,
+    noRankingSource: activeSites.length === 0,
     confirmConsent,
     items: effectiveItems,
     itemsScopeKey: `online|${isHistoryTab ? feedScopeKey : isCrossTabLoading ? feedScopeKey : itemsScopeKey || feedScopeKey}`,
@@ -1181,7 +1276,9 @@ export function useOnlineGallery(enabled: boolean) {
     canDeepScanMore: isHistoryTab || isCrossTabLoading ? false : canDeepScanMore,
     clientFilteredSites,
     error: isHistoryTab ? '' : error,
-    downloadingKeys,
+    downloads,
+    recoverHistoryMedia,
+    downloadingKeys: new Set([...submitting, ...downloads.busyKeys]),
     feedScopeKey,
     loadMore,
     saveWork,

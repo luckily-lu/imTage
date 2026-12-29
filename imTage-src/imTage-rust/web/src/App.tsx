@@ -223,10 +223,9 @@ export function App() {
   const onlineArtistTag = useAppStore((s) => s.onlineArtistTag)
   const onlineArtistName = useAppStore((s) => s.onlineArtistName)
   const enterOnlineArtist = useAppStore((s) => s.enterOnlineArtist)
-  const clearOnlineArtist = useAppStore((s) => s.clearOnlineArtist)
+  const backOnline = useAppStore((s) => s.backOnline)
   const onlineRelated = useAppStore((s) => s.onlineRelated)
   const enterOnlineRelated = useAppStore((s) => s.enterOnlineRelated)
-  const clearOnlineRelated = useAppStore((s) => s.clearOnlineRelated)
   const onlineInclude = useAppStore((s) => s.onlineInclude)
   const onlineExclude = useAppStore((s) => s.onlineExclude)
   const onlineRecentTags = useAppStore((s) => s.onlineRecentTags)
@@ -793,11 +792,28 @@ export function App() {
   const isLocalGrid =
     mode === 'local' && (localPage === 'photos' || localPage === 'favorites' || localPage === 'trash')
   const isOnlineGrid = mode === 'online'
+  // A fully filtered page has no masonry sentinel to request the next one.
+  const canContinueEmptyFeed = (onlineTab === 'rank' || onlineTab === 'discover') &&
+    onlineGallery.items.length === 0 && (onlineGallery.hasMore || onlineGallery.canDeepScanMore)
   const onlineAwaitingConsent =
     mode === 'online' &&
     (onlineGallery.needsConsent || (!onlineGallery.started && onlineGallery.cfg.consent === false))
   const onlinePreSession =
     mode === 'online' && onlineTab !== 'history' && !onlineGallery.started && !onlineGallery.error
+
+  // A local favorites read usually completes within one paint. Avoid flashing
+  // a full skeleton on the way to a populated or empty archive.
+  const waitingForFavorites = mode === 'online' && onlineTab === 'favorites' &&
+    onlineGallery.started && onlineGallery.loading && onlineGallery.items.length === 0
+  const [slowFavorites, setSlowFavorites] = useState(false)
+  useEffect(() => {
+    if (!waitingForFavorites) {
+      setSlowFavorites(false)
+      return
+    }
+    const timer = window.setTimeout(() => setSlowFavorites(true), 140)
+    return () => window.clearTimeout(timer)
+  }, [waitingForFavorites])
 
   const showOnlineSkeleton =
     mode === 'online' &&
@@ -1148,6 +1164,7 @@ export function App() {
           <DropdownMenuGlassItem
             key={site}
             checked={onlineSiteFilter === site}
+            disabled={onlineGallery.cfg.disabled?.includes(site)}
             onSelect={() => setOnlineSiteFilter(site)}
           >
             <span className="pl-5">{ONLINE_SITES[site]}</span>
@@ -1274,8 +1291,7 @@ export function App() {
         )}
         onBack={() => {
           if (mode === 'local') clearLocalFolder()
-          else if (onlineRelated) clearOnlineRelated()
-          else clearOnlineArtist()
+          else backOnline()
         }}
         onScrollTop={scrollToTop}
         activeIncludeTags={
@@ -1445,7 +1461,7 @@ export function App() {
 
         {/* ONLINE MODE VIEWS */}
         {mode === 'online' && isOnlineGrid && (
-          showOnlineSkeleton ? (
+          waitingForFavorites && !slowFavorites ? null : showOnlineSkeleton ? (
             <OnlineMasonrySkeleton
               scrollerRef={scrollerRef}
               density={prefs.density}
@@ -1482,11 +1498,34 @@ export function App() {
                     ? onlineHistory.length > 0
                       ? '当前搜索条件下没有匹配的历史浏览记录'
                       : '本次打开程序后还没有浏览过在线作品'
-                    : onlineTab === 'favorites'
-                      ? '暂无已归档的在线收藏作品'
-                      : '暂无在线作品，可尝试刷新或检查图源与网络设置'}
+                    : onlineTab === 'rank' && onlineGallery.noRankingSource
+                      ? '当前图源不提供排行，请切换至已启用的 Pixiv、Danbooru 或 Yande.re'
+                      : onlineTab === 'favorites'
+                        ? '暂无已归档的在线收藏作品'
+                        : canContinueEmptyFeed
+                          ? '本页没有符合筛选条件的作品，可以继续查看下一页'
+                          : '暂无在线作品，可尝试刷新或检查图源与网络设置'}
               </p>
-              {onlineTab !== 'history' && (
+              {onlineTab === 'rank' && onlineGallery.noRankingSource ? (
+                <ButtonGlass variant="secondary" size="sm" onClick={() => openSettings('online')}>
+                  图源与筛选
+                </ButtonGlass>
+              ) : canContinueEmptyFeed ? (
+                <div className="flex items-center gap-2">
+                  <ButtonGlass
+                    variant="secondary"
+                    size="sm"
+                    loading={onlineGallery.loadingMore}
+                    disabled={onlineGallery.refreshing}
+                    onClick={() => void onlineGallery.loadMore({ force: true })}
+                  >
+                    继续查看下一页
+                  </ButtonGlass>
+                  <ButtonGlass variant="ghost" size="sm" disabled={onlineGallery.loadingMore} onClick={bumpOnlineRefresh}>
+                    重试刷新
+                  </ButtonGlass>
+                </div>
+              ) : onlineTab !== 'history' && (
                 <div className="flex items-center gap-2">
                   <ButtonGlass variant="secondary" size="sm" onClick={bumpOnlineRefresh}>
                     重试刷新
@@ -1507,6 +1546,7 @@ export function App() {
               <VirtualMasonry
                 ref={masonryRef}
                 wallId="ol-wall"
+                keepFirstScreen
                 items={onlineMasonryItems}
                 scrollerRef={scrollerRef}
                 density={prefs.density}
@@ -1530,6 +1570,7 @@ export function App() {
                       work={w}
                       hoverMotionEnabled={onlineGallery.cfg.hoverMotion !== false && !prefs.reduceMotion}
                       downloading={onlineGallery.downloadingKeys.has(key)}
+                      onRecoverMedia={onlineTab === 'history' ? onlineGallery.recoverHistoryMedia : undefined}
                       onOpen={openOnlineWorkInViewer}
                       onSave={(work) => void onlineGallery.saveWork(work)}
                       onToggleFavorite={(work) => void onlineGallery.toggleFavoriteWork(work)}
@@ -1541,7 +1582,7 @@ export function App() {
           )
         )}
 
-        {mode === 'online' && isOnlineGrid && onlineGallery.canDeepScanMore && (
+        {mode === 'online' && isOnlineGrid && onlineGallery.canDeepScanMore && !canContinueEmptyFeed && (
           <div
             style={{ paddingRight: tagPanelActive ? totalTagCanvasWidth : 0 }}
             className="flex justify-center pb-[86px]"
@@ -1759,8 +1800,14 @@ export function App() {
             openLocalTagBrowse()
           }
         }}
-        onOpenArtist={(artistId, artistName, opts) => enterOnlineArtist(artistId, artistName, opts)}
-        onOpenRelated={(target) => enterOnlineRelated(target)}
+        onOpenArtist={(artistId, artistName, opts) => {
+          prepareScrollSwitch(`online:discover:${artistId || opts?.artistTag || ''}:`)
+          enterOnlineArtist(artistId, artistName, opts)
+        }}
+        onOpenRelated={(target) => {
+          prepareScrollSwitch(`online:discover::${target.remote}`)
+          enterOnlineRelated(target)
+        }}
         onLocalPhotoUpdated={(updated) => localGallery.updateLocalPhotoInList(updated)}
         onScrollWallToKey={(key, opts) =>
           masonryRef.current?.scrollToKey(key, opts) ?? false
@@ -1770,7 +1817,8 @@ export function App() {
       {/* 8-Tab Frosted Glass Settings Modal */}
       <SettingsModal
         onlineCfg={onlineGallery.cfg}
-        onlineStarted={onlineGallery.started}
+        downloads={onlineGallery.downloads.tasks}
+        reloadDownloads={onlineGallery.downloads.reload}
         onOnlineCfgChange={onlineGallery.setCfg}
       />
 
