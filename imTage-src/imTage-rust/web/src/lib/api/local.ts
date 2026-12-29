@@ -119,6 +119,7 @@ export interface LocalPhotoQueryParams {
   page: LocalPage
   sort: LocalSort
   query: string
+  nameOnly?: boolean
   scopeFolder: string
   include: TagChip[]
   exclude: TagChip[]
@@ -135,7 +136,10 @@ export function buildPhotoParams(q: LocalPhotoQueryParams): Record<string, strin
     sort: q.page === 'trash' ? 'recycled' : q.sort,
     limit: q.limit ?? 96,
   }
-  if (q.query.trim()) params.q = q.query.trim()
+  if (q.query.trim()) {
+    params.q = q.query.trim()
+    if (q.nameOnly) params.nameOnly = 'true'
+  }
   if (q.scopeFolder) params.folder = q.scopeFolder
   if (q.include.length) params.include = q.include.map((t) => t.id).join(',')
   if (q.exclude.length) params.exclude = q.exclude.map((t) => t.id).join(',')
@@ -219,6 +223,11 @@ export async function fetchLocalTags(
     sort?: 'count' | 'name'
     limit?: number
     offset?: number
+    include?: TagChip[]
+    exclude?: TagChip[]
+    favorites?: boolean
+    trash?: boolean
+    scopeQ?: string
   },
   signal?: AbortSignal
 ): Promise<TagCatalog> {
@@ -232,6 +241,11 @@ export async function fetchLocalTags(
   if (opts.bookmarked) params.bookmarked = 'true'
   if (!opts.bookmarked && opts.category) params.category = opts.category
   if (!opts.bookmarked && opts.subcategory) params.subcategory = opts.subcategory
+  if (opts.include?.length) params.include = opts.include.map((t) => t.id).join(',')
+  if (opts.exclude?.length) params.exclude = opts.exclude.map((t) => t.id).join(',')
+  if (opts.favorites) params.favorites = 'true'
+  if (opts.trash) params.trash = 'true'
+  if (opts.scopeQ?.trim()) params.scopeQ = opts.scopeQ.trim()
   return apiJson<TagCatalog>(buildEndpoint('/v1/tags', params), { signal })
 }
 

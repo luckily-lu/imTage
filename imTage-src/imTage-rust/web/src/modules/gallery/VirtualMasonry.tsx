@@ -50,6 +50,7 @@ export interface VirtualMasonryProps<T extends MasonryMeasurable> {
   renderItem: (box: MasonryBox<T>) => React.ReactNode
   gutter?: number
   insetX?: number
+  insetRight?: number
   paddingTop?: number
   paddingBottom?: number
   extraTopOffset?: number
@@ -77,6 +78,7 @@ interface CommitSnapshot<T extends MasonryMeasurable> {
   orderedKeys: string[]
   colCount: number
   containerWidth: number
+  insetRight: number
   scrollTop: number
   topOffset: number
   firstKey: string | null
@@ -92,6 +94,8 @@ const TARGET_WIDTH: Record<DensityPreset, number> = {
 
 const LAYOUT_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'
 const WALL_SETTLE_MS = 120
+const PANEL_OPEN_FLIP_MS = 300
+const PANEL_CLOSE_FLIP_MS = 250
 const PREPEND_ANIM_MS = 220
 const DELETE_ANIM_MS = 200
 const COLD_MOUNT_SUPPRESS_MS = 800
@@ -139,6 +143,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     renderItem,
     gutter = 6,
     insetX = 12,
+    insetRight,
     paddingTop = 58,
     paddingBottom = 76,
     extraTopOffset = 0,
@@ -347,7 +352,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     }
   }, [scrollerRef])
 
-  const innerWidth = Math.max(200, containerWidth - insetX * 2)
+  const effectiveInsetRight = insetRight ?? insetX
+  const innerWidth = Math.max(200, containerWidth - insetX - effectiveInsetRight)
   const colCount = useMemo(
     () => computeMasonryColumns(innerWidth, density, customColumns, gutter),
     [innerWidth, density, customColumns, gutter]
@@ -468,14 +474,16 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     const viewH = scroller.clientHeight || viewport.height || 800
     const topOffset = domOffsetTop + paddingTop + extraTopOffset
 
-    if (prev.colCount !== colCount) {
+    const isSidePanelToggle = prev.insetRight !== effectiveInsetRight
+    if (prev.colCount !== colCount || isSidePanelToggle) {
       let anchor = pendingAnchorRef.current
-      if (!anchor && curScrollTop <= 8) {
+      if (!anchor && curScrollTop <= 12) {
         return 0
       }
       if (!anchor) {
-        const targetX = containerWidth * 0.5
-        const targetY = curScrollTop + viewH * 0.4
+        const prevInnerW = Math.max(200, prev.containerWidth - insetX - prev.insetRight)
+        const targetX = insetX + prevInnerW * 0.5
+        const targetY = curScrollTop + viewH * 0.36
         let bestBox: MasonryBox<T> | null = null
         let bestDist = Infinity
         for (const box of prev.byKey.values()) {
@@ -549,6 +557,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     scopeKey,
     items,
     containerWidth,
+    insetX,
+    effectiveInsetRight,
     domOffsetTop,
     paddingTop,
     paddingBottom,
@@ -575,6 +585,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
         orderedKeys,
         colCount,
         containerWidth,
+        insetRight: effectiveInsetRight,
         scrollTop: scroller?.scrollTop ?? 0,
         topOffset,
         firstKey,
@@ -655,8 +666,137 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     }
 
     const isContainerResize = prev.containerWidth !== containerWidth
+    const isSidePanelToggle = prev.insetRight !== effectiveInsetRight && !isContainerResize
 
-    // 2. Column count changed (Ctrl+Wheel / Density preset / Window Maximize & Restore)
+    // 2a. Right-side Tag Panel expanded or collapsed:
+    // Anchor the focal photo vertically (whether column count changed OR stayed equal!)
+    // and run synchronized GPU FLIP + graceful spatial settle matching the Tag Panel's curve.
+    if (isSidePanelToggle) {
+      pendingAnchorRef.current = null
+      const oldScrollTop = scroller?.scrollTop ?? 0
+      const viewH = scroller?.clientHeight || 800
+      const isOpening = effectiveInsetRight > prev.insetRight
+
+      let targetScrollTop = oldScrollTop
+      if (scroller && oldScrollTop > 12) {
+        const prevInnerW = Math.max(200, prev.containerWidth - insetX - prev.insetRight)
+        const targetX = insetX + prevInnerW * 0.5
+        const targetY = oldScrollTop + viewH * 0.36
+        let bestBox: MasonryBox<T> | null = null
+        let bestDist = Infinity
+        for (const box of prev.byKey.values()) {
+          if (!layout.byKey.has(box.item.key)) continue
+          const cx = box.x + box.w * 0.5
+          const cy = prev.topOffset + box.y + box.h * 0.5
+          const d = Math.hypot(cx - targetX, cy - targetY)
+          if (d < bestDist) {
+            bestDist = d
+            bestBox = box
+          }
+        }
+        if (bestBox) {
+          const nextAnchorBox = layout.byKey.get(bestBox.item.key)
+          if (nextAnchorBox) {
+            const oldViewportY = prev.topOffset + bestBox.y + bestBox.h * 0.5 - oldScrollTop
+            const maxScroll = Math.max(
+              0,
+              layout.totalHeight + topOffset + paddingBottom - viewH
+            )
+            targetScrollTop = clamp(
+              Math.round(topOffset + nextAnchorBox.y + nextAnchorBox.h * 0.5 - oldViewportY),
+              0,
+              maxScroll
+            )
+          }
+        }
+      }
+
+      if (scroller && Math.abs(targetScrollTop - oldScrollTop) >= 1) {
+        scroller.scrollTop = targetScrollTop
+        setViewport({ scrollTop: targetScrollTop, height: viewH })
+      }
+
+      cancelAllAnims()
+      if (!reduced && items.length > 0) {
+        const duration = isOpening ? PANEL_OPEN_FLIP_MS : PANEL_CLOSE_FLIP_MS
+        const visMinY = targetScrollTop - topOffset - 120
+        const visMaxY = targetScrollTop - topOffset + viewH + 140
+        for (const [key, el] of tileNodesRef.current.entries()) {
+          if (!el.isConnected) continue
+          const newBox = layout.byKey.get(key)
+          if (!newBox || newBox.y + newBox.h < visMinY || newBox.y > visMaxY) continue
+          const oldBox = prev.byKey.get(key)
+          if (oldBox) {
+            const dx = oldBox.x - newBox.x
+            const dy =
+              prev.topOffset + oldBox.y - oldScrollTop - (topOffset + newBox.y - targetScrollTop)
+            const sx = oldBox.w / Math.max(1, newBox.w)
+            const sy = oldBox.h / Math.max(1, newBox.h)
+            // Direct GPU FLIP for same-column or adjacent-column shifts (accordion glide!),
+            // graceful local spatial settle for long multi-column wraps (zero diagonal collisions!).
+            if (Math.abs(dx) <= newBox.w * 1.45 && Math.abs(dy) <= 320) {
+              if (
+                Math.abs(dx) > 0.5 ||
+                Math.abs(dy) > 0.5 ||
+                Math.abs(sx - 1) > 0.008 ||
+                Math.abs(sy - 1) > 0.008
+              ) {
+                const anim = el.animate(
+                  [
+                    {
+                      transform: `translate3d(${newBox.x + dx}px, ${newBox.y + dy}px, 0) scale(${sx}, ${sy})`,
+                    },
+                    {
+                      transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0) scale(1, 1)`,
+                    },
+                  ],
+                  { duration, easing: LAYOUT_EASE }
+                )
+                trackAnim(key, anim)
+              }
+            } else {
+              const nudgeX = isOpening ? 20 : -20
+              const delay = Math.min(newBox.row * 10, 55)
+              const anim = el.animate(
+                [
+                  {
+                    opacity: 0.55,
+                    transform: `translate3d(${newBox.x + nudgeX}px, ${newBox.y + 6}px, 0) scale(0.975)`,
+                  },
+                  {
+                    opacity: 1,
+                    transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0) scale(1)`,
+                  },
+                ],
+                { duration: Math.max(180, duration - 20), delay, easing: LAYOUT_EASE, fill: 'backwards' }
+              )
+              trackAnim(key, anim)
+            }
+          } else {
+            const nudgeX = isOpening ? 16 : -16
+            const anim = el.animate(
+              [
+                {
+                  opacity: 0.6,
+                  transform: `translate3d(${newBox.x + nudgeX}px, ${newBox.y + 5}px, 0) scale(0.98)`,
+                },
+                {
+                  opacity: 1,
+                  transform: `translate3d(${newBox.x}px, ${newBox.y}px, 0) scale(1)`,
+                },
+              ],
+              { duration: Math.max(170, duration - 30), easing: LAYOUT_EASE, fill: 'backwards' }
+            )
+            trackAnim(key, anim)
+          }
+        }
+      }
+
+      saveCommit()
+      return
+    }
+
+    // 2b. Column count changed (Ctrl+Wheel / Density preset / Window Maximize & Restore)
     if (prev.colCount !== colCount) {
       let anchor = pendingAnchorRef.current
       pendingAnchorRef.current = null
@@ -941,6 +1081,8 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     scopeKey,
     items,
     containerWidth,
+    insetX,
+    effectiveInsetRight,
     domOffsetTop,
     paddingTop,
     paddingBottom,

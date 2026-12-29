@@ -5,7 +5,7 @@ import {
   DropdownMenuGlassTrigger,
   SwitchGlass,
 } from '@/components/glass'
-import { ChevronDown } from 'lucide-react'
+import { ChevronDown, X } from 'lucide-react'
 import { onlineApi } from '@/lib/api/online'
 import type { DensityPreset, OnlineConfig } from '@/lib/api/types'
 import { useAppStore } from '@/store/appStore'
@@ -28,6 +28,8 @@ export function BrowsingTab({
 }) {
   const prefs = useAppStore((s) => s.prefs)
   const updatePref = useAppStore((s) => s.updatePref)
+  const localGlobalExclude = useAppStore((s) => s.localGlobalExclude)
+  const removeLocalGlobalExclude = useAppStore((s) => s.removeLocalGlobalExclude)
 
   return (
     <div className="space-y-5">
@@ -124,6 +126,37 @@ export function BrowsingTab({
             />
           }
         />
+      </SettingsGroup>
+      <SettingsGroup title={`本地全局排除标签 (${localGlobalExclude.length})`}>
+        <div className="p-4">
+          {localGlobalExclude.length === 0 ? (
+            <div className="text-xs text-slate-500">
+              暂无本地全局排除标签；可在看图器标签栏中右键任意标签进行全局排除
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {localGlobalExclude.map((tag) => (
+                <span
+                  key={tag.id}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 text-xs text-rose-700"
+                >
+                  <span>{tag.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`取消排除 ${tag.name}`}
+                    onClick={() => {
+                      removeLocalGlobalExclude(tag.id)
+                      onSay(`已取消本地全局排除「${tag.name}」`)
+                    }}
+                    className="text-rose-500 hover:text-rose-800"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
       </SettingsGroup>
     </div>
   )

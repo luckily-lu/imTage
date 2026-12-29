@@ -3,16 +3,60 @@ import type {
   DensityPreset,
   LocalPage,
   LocalSort,
+  OnlineRelatedTarget,
+  OnlineSite,
+  OnlineSort,
   OnlineTab,
+  OnlineWork,
   RankPeriod,
   TagChip,
   ViewerItem,
 } from '@/lib/api/types'
 import type { ToastState } from '@/components/chrome/ToastBanner'
-import { randomKey } from '@/lib/utils'
+import { normTagKey, randomKey } from '@/lib/utils'
 
 const PREFS_KEY = 'imtage.browsing'
 const PANEL_KEY = 'imtage.viewer.inspector'
+const RECENT_LOCAL_TAGS_KEY = 'imtage.recentTags.local'
+const RECENT_ONLINE_TAGS_KEY = 'imtage.recentTags.online'
+const LOCAL_GLOBAL_EXCLUDED_KEY = 'imtage.localExcludedTags'
+const MAX_RECENT_TAGS = 20
+const MAX_LOCAL_EXCLUDED = 300
+const MAX_ONLINE_HISTORY = 500
+
+function loadTagChipList(key: string, max: number): TagChip[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || '[]')
+    if (!Array.isArray(raw)) return []
+    return raw
+      .filter((t): t is TagChip => Boolean(t && typeof t.id === 'string' && typeof t.name === 'string'))
+      .slice(0, max)
+  } catch {
+    return []
+  }
+}
+
+function saveTagChipList(key: string, tags: TagChip[], max: number) {
+  try {
+    localStorage.setItem(key, JSON.stringify(tags.slice(0, max)))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function mergeRecentTags(prev: TagChip[], added: TagChip[], storageKey: string): TagChip[] {
+  if (!added.length) return prev
+  const next: TagChip[] = []
+  const seen = new Set<string>()
+  for (const tag of [...added, ...prev]) {
+    if (!tag.id || seen.has(tag.id)) continue
+    seen.add(tag.id)
+    next.push({ id: tag.id, name: tag.name, raw: tag.raw, site: tag.site })
+    if (next.length >= MAX_RECENT_TAGS) break
+  }
+  saveTagChipList(storageKey, next, MAX_RECENT_TAGS)
+  return next
+}
 
 export interface BrowsingPreferences {
   seconds: 3 | 5 | 10
@@ -92,6 +136,10 @@ interface AppStoreState {
   localFolderTitle: string
   localInclude: TagChip[]
   localExclude: TagChip[]
+  localGlobalExclude: TagChip[]
+  localRecentTags: TagChip[]
+  localTagPanelOpen: boolean
+  localTagCategory: string
   localRandomSeed: string
   localSelectMode: boolean
   localSelectedIds: string[]
@@ -100,16 +148,26 @@ interface AppStoreState {
   // Online browsing state
   onlineTab: OnlineTab
   onlinePeriod: RankPeriod
+  onlineSort: OnlineSort
   onlineQuery: string
   onlineSiteFilter: string
   onlineArtistId: number
+  onlineArtistTag: string
+  onlineArtistSite: OnlineSite | ''
   onlineArtistName: string
+  onlineRelated: OnlineRelatedTarget | null
   onlineInclude: TagChip[]
   onlineExclude: TagChip[]
+  onlineRecentTags: TagChip[]
+  onlineTagPanelOpen: boolean
+  onlineTagCategory: string
+  onlineHistory: OnlineWork[]
   onlineRefreshTick: number
+  onlineTagsRefreshTick: number
 
   // Shared UI Chrome
-  searchDrawerOpen: boolean
+  searchBarOpen: boolean
+  tagSearchQuery: string
   settings: SettingsOpenRequest
   pendingDrop: PendingFolderDrop | null
   prefs: BrowsingPreferences
@@ -123,33 +181,74 @@ interface AppStoreState {
   // Actions
   setMode: (mode: 'local' | 'online') => void
   setLocalPage: (page: LocalPage) => void
+  openLocalTagBrowse: () => void
+  setLocalTagPanelOpen: (open: boolean) => void
+  setLocalTagCategory: (cat: string) => void
   setLocalSort: (sort: LocalSort, reshuffle?: boolean) => void
   setLocalQuery: (q: string) => void
   enterLocalFolder: (folderId: string, folderTitle: string) => void
   clearLocalFolder: () => void
-  applyViewerTags: (tags: TagChip[], mode: 'local' | 'online') => void
-  toggleLocalTagFilter: (tag: TagChip, mode: 'include' | 'exclude') => void
+  applyViewerTags: (
+    includeTags: TagChip[],
+    excludeTags: TagChip[],
+    mode: 'local' | 'online',
+    strategy?: 'replace' | 'append',
+    opts?: { openPanel?: boolean }
+  ) => void
+  toggleLocalTagFilter: (
+    tag: TagChip,
+    mode: 'include' | 'exclude',
+    opts?: { stayInPage?: boolean }
+  ) => void
+  browseLocalWithTag: (tag: TagChip, mode?: 'include' | 'exclude', opts?: { openPanel?: boolean }) => void
   flipLocalTagFilter: (tag: TagChip, currentlyExcluded: boolean) => void
   removeLocalTagFilter: (tagId: string) => void
+  removeLastLocalTagFilter: () => void
   clearLocalFilters: () => void
+  clearLocalRecentTags: () => void
+  recordLocalRecentTag: (tag: TagChip) => void
+  toggleLocalGlobalExclude: (tag: TagChip) => boolean
+  removeLocalGlobalExclude: (tagId: string) => void
   setLocalSelectMode: (on: boolean) => void
   toggleLocalSelected: (id: string) => void
   setLocalSelectedIds: (ids: string[]) => void
   bumpLocalRefresh: () => void
 
   setOnlineTab: (tab: OnlineTab) => void
+  openOnlineTagBrowse: () => void
+  setOnlineTagPanelOpen: (open: boolean) => void
+  setOnlineTagCategory: (cat: string) => void
   setOnlinePeriod: (period: RankPeriod) => void
+  setOnlineSort: (sort: OnlineSort) => void
   setOnlineQuery: (q: string) => void
   setOnlineSiteFilter: (site: string) => void
-  enterOnlineArtist: (artistId: number, artistName: string) => void
+  enterOnlineArtist: (
+    artistId: number,
+    artistName: string,
+    opts?: { artistTag?: string; site?: OnlineSite }
+  ) => void
   clearOnlineArtist: () => void
-  toggleOnlineTagFilter: (tag: TagChip, mode: 'include' | 'exclude') => void
+  enterOnlineRelated: (target: OnlineRelatedTarget) => void
+  clearOnlineRelated: () => void
+  toggleOnlineTagFilter: (
+    tag: TagChip,
+    mode: 'include' | 'exclude',
+    opts?: { stayInPage?: boolean }
+  ) => void
+  browseOnlineWithTag: (tag: TagChip, mode?: 'include' | 'exclude', opts?: { openPanel?: boolean }) => void
   flipOnlineTagFilter: (tag: TagChip, currentlyExcluded: boolean) => void
   removeOnlineTagFilter: (tagId: string) => void
+  removeLastOnlineTagFilter: () => void
   clearOnlineFilters: () => void
+  clearOnlineRecentTags: () => void
+  recordOnlineHistory: (work: OnlineWork) => void
+  patchOnlineHistoryWork: (site: OnlineSite, remote: string, patch: Partial<OnlineWork>) => void
+  clearOnlineHistory: () => void
   bumpOnlineRefresh: () => void
+  bumpOnlineTagsRefresh: () => void
 
-  setSearchDrawerOpen: (open: boolean) => void
+  setSearchBarOpen: (open: boolean) => void
+  setTagSearchQuery: (q: string) => void
   openSettings: (tab?: string) => void
   closeSettings: () => void
   setPendingDrop: (drop: PendingFolderDrop | null) => void
@@ -185,6 +284,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     localFolderTitle: '',
     localInclude: [],
     localExclude: [],
+    localGlobalExclude: loadTagChipList(LOCAL_GLOBAL_EXCLUDED_KEY, MAX_LOCAL_EXCLUDED),
+    localRecentTags: loadTagChipList(RECENT_LOCAL_TAGS_KEY, MAX_RECENT_TAGS),
+    localTagPanelOpen: false,
+    localTagCategory: '',
     localRandomSeed: randomKey(),
     localSelectMode: false,
     localSelectedIds: [],
@@ -192,15 +295,25 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     onlineTab: 'discover',
     onlinePeriod: 'day',
+    onlineSort: '',
     onlineQuery: '',
     onlineSiteFilter: '',
     onlineArtistId: 0,
+    onlineArtistTag: '',
+    onlineArtistSite: '',
     onlineArtistName: '',
+    onlineRelated: null,
     onlineInclude: [],
     onlineExclude: [],
+    onlineRecentTags: loadTagChipList(RECENT_ONLINE_TAGS_KEY, MAX_RECENT_TAGS),
+    onlineTagPanelOpen: false,
+    onlineTagCategory: '',
+    onlineHistory: [],
     onlineRefreshTick: 0,
+    onlineTagsRefreshTick: 0,
 
-    searchDrawerOpen: false,
+    searchBarOpen: false,
+    tagSearchQuery: '',
     settings: { open: false },
     pendingDrop: null,
     prefs: initialPrefs,
@@ -212,20 +325,42 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     backgroundBusy: false,
 
     setMode: (mode) =>
-      set({
+      set((s) => ({
         mode,
         localSelectMode: false,
         localSelectedIds: [],
-        searchDrawerOpen: false,
-      }),
+        tagSearchQuery: '',
+        searchBarOpen: mode === 'local' ? Boolean(s.localQuery.trim()) : Boolean(s.onlineQuery.trim()),
+      })),
 
     setLocalPage: (localPage) =>
       set((s) => ({
         localPage,
+        localTagPanelOpen: localPage === 'photos' ? s.localTagPanelOpen : false,
+        tagSearchQuery: localPage === 'photos' ? s.tagSearchQuery : '',
         localSelectMode: false,
         localSelectedIds: [],
         localSort: localPage === 'trash' ? 'latest' : s.localSort,
       })),
+
+    openLocalTagBrowse: () =>
+      set({
+        localPage: 'photos',
+        localTagPanelOpen: true,
+        localSelectMode: false,
+        localSelectedIds: [],
+      }),
+
+    setLocalTagPanelOpen: (localTagPanelOpen) =>
+      set((s) => ({
+        localTagPanelOpen,
+        localPage: localTagPanelOpen ? 'photos' : s.localPage,
+        tagSearchQuery: localTagPanelOpen ? s.tagSearchQuery : '',
+        localSelectMode: localTagPanelOpen ? false : s.localSelectMode,
+        localSelectedIds: localTagPanelOpen ? [] : s.localSelectedIds,
+      })),
+
+    setLocalTagCategory: (localTagCategory) => set({ localTagCategory }),
 
     setLocalSort: (localSort, reshuffle = false) =>
       set((s) => ({
@@ -255,34 +390,70 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         localSelectedIds: [],
       }),
 
-    applyViewerTags: (tags, mode) =>
+    applyViewerTags: (includeTags, excludeTags, mode, strategy = 'replace', opts) =>
       set((s) => {
         const online = mode === 'online'
-        const include = new Map((online ? s.onlineInclude : s.localInclude).map((t) => [t.id, t]))
-        for (const tag of tags) include.set(tag.id, tag)
-        const exclude = (online ? s.onlineExclude : s.localExclude).filter((t) => !include.has(t.id))
+        const allAdded = [...includeTags, ...excludeTags]
+        const baseInclude = strategy === 'append' ? (online ? s.onlineInclude : s.localInclude) : []
+        const baseExclude = strategy === 'append' ? (online ? s.onlineExclude : s.localExclude) : []
+        const incMap = new Map(baseInclude.map((t) => [t.id, t]))
+        const excMap = new Map(baseExclude.map((t) => [t.id, t]))
+        for (const tag of includeTags) {
+          excMap.delete(tag.id)
+          incMap.set(tag.id, tag)
+        }
+        for (const tag of excludeTags) {
+          incMap.delete(tag.id)
+          excMap.set(tag.id, tag)
+        }
+        const nextInc = [...incMap.values()]
+        const nextExc = [...excMap.values()]
         if (online) {
           return {
-            onlineQuery: '', onlineInclude: [...include.values()], onlineExclude: exclude,
-            onlineTab: s.onlineTab === 'tags' ? 'discover' : s.onlineTab,
+            onlineQuery: strategy === 'replace' ? '' : s.onlineQuery,
+            onlineArtistId: strategy === 'replace' ? 0 : s.onlineArtistId,
+            onlineArtistTag: strategy === 'replace' ? '' : s.onlineArtistTag,
+            onlineArtistSite: strategy === 'replace' ? '' : s.onlineArtistSite,
+            onlineArtistName: strategy === 'replace' ? '' : s.onlineArtistName,
+            onlineRelated: strategy === 'replace' ? null : s.onlineRelated,
+            onlineInclude: nextInc,
+            onlineExclude: nextExc,
+            onlineRecentTags: mergeRecentTags(s.onlineRecentTags, allAdded, RECENT_ONLINE_TAGS_KEY),
+            onlineTab: 'discover',
+            onlineTagPanelOpen: opts?.openPanel ?? s.onlineTagPanelOpen,
           }
         }
+        const nextSort =
+          nextInc.length > 0 && s.localSort === 'latest'
+            ? 'fit'
+            : nextInc.length === 0 && s.localSort === 'fit'
+              ? 'latest'
+              : s.localSort
         return {
-          localQuery: '', localInclude: [...include.values()], localExclude: exclude,
-          localSort: !s.localInclude.length && s.localSort === 'latest' ? 'fit' : s.localSort,
+          localQuery: strategy === 'replace' ? '' : s.localQuery,
+          localInclude: nextInc,
+          localExclude: nextExc,
+          localRecentTags: mergeRecentTags(s.localRecentTags, allAdded, RECENT_LOCAL_TAGS_KEY),
+          localSort: nextSort,
+          localPage: s.localPage === 'folders' || s.localPage === 'trash' ? 'photos' : opts?.openPanel ? 'photos' : s.localPage,
+          localTagPanelOpen: opts?.openPanel ?? s.localTagPanelOpen,
         }
       }),
 
-    toggleLocalTagFilter: (tag, filterMode) =>
+    toggleLocalTagFilter: (tag, filterMode, opts) =>
       set((s) => {
-        const inInc = s.localInclude.some((t) => t.id === tag.id)
-        const inExc = s.localExclude.some((t) => t.id === tag.id)
-        let include = s.localInclude.filter((t) => t.id !== tag.id)
-        let exclude = s.localExclude.filter((t) => t.id !== tag.id)
+        const key = normTagKey(tag.id)
+        const inInc = s.localInclude.some((t) => normTagKey(t.id) === key)
+        const inExc = s.localExclude.some((t) => normTagKey(t.id) === key)
+        let include = s.localInclude.filter((t) => normTagKey(t.id) !== key)
+        let exclude = s.localExclude.filter((t) => normTagKey(t.id) !== key)
+        let added = false
         if (filterMode === 'include' && !inInc) {
           include = [...include, tag]
+          added = true
         } else if (filterMode === 'exclude' && !inExc) {
           exclude = [...exclude, tag]
+          added = true
         }
         const nextSort =
           include.length > 0 && s.localInclude.length === 0 && s.localSort === 'latest'
@@ -291,32 +462,55 @@ export const useAppStore = create<AppStoreState>((set, get) => {
               ? 'latest'
               : s.localSort
         return {
-          localQuery: include.length > 0 || exclude.length > 0 ? '' : s.localQuery,
           localInclude: include,
           localExclude: exclude,
+          localRecentTags: added
+            ? mergeRecentTags(s.localRecentTags, [tag], RECENT_LOCAL_TAGS_KEY)
+            : s.localRecentTags,
           localSort: nextSort,
-          localPage: s.localPage === 'tags' || s.localPage === 'folders' ? 'photos' : s.localPage,
+          localPage: !opts?.stayInPage && s.localPage === 'folders' ? 'photos' : s.localPage,
         }
       }),
+
+    browseLocalWithTag: (tag, filterMode = 'include', opts) =>
+      set((s) => ({
+        localQuery: '',
+        localInclude: filterMode === 'include' ? [tag] : [],
+        localExclude: filterMode === 'exclude' ? [tag] : [],
+        localRecentTags: mergeRecentTags(s.localRecentTags, [tag], RECENT_LOCAL_TAGS_KEY),
+        localSort:
+          filterMode === 'include' && s.localSort === 'latest'
+            ? 'fit'
+            : filterMode !== 'include' && s.localSort === 'fit'
+              ? 'latest'
+              : s.localSort,
+        localPage: 'photos',
+        localTagPanelOpen: opts?.openPanel ?? true,
+      })),
 
     flipLocalTagFilter: (tag, currentlyExcluded) =>
       set((s) => {
         if (currentlyExcluded) {
+          const include = [...s.localInclude.filter((t) => t.id !== tag.id), tag]
           return {
             localExclude: s.localExclude.filter((t) => t.id !== tag.id),
-            localInclude: [...s.localInclude.filter((t) => t.id !== tag.id), tag],
+            localInclude: include,
+            localSort: include.length > 0 && s.localSort === 'latest' ? 'fit' : s.localSort,
           }
         }
+        const include = s.localInclude.filter((t) => t.id !== tag.id)
         return {
-          localInclude: s.localInclude.filter((t) => t.id !== tag.id),
+          localInclude: include,
           localExclude: [...s.localExclude.filter((t) => t.id !== tag.id), tag],
+          localSort: include.length === 0 && s.localSort === 'fit' ? 'latest' : s.localSort,
         }
       }),
 
     removeLocalTagFilter: (tagId) =>
       set((s) => {
-        const include = s.localInclude.filter((t) => t.id !== tagId)
-        const exclude = s.localExclude.filter((t) => t.id !== tagId)
+        const key = normTagKey(tagId)
+        const include = s.localInclude.filter((t) => normTagKey(t.id) !== key)
+        const exclude = s.localExclude.filter((t) => normTagKey(t.id) !== key)
         return {
           localInclude: include,
           localExclude: exclude,
@@ -324,20 +518,70 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         }
       }),
 
+    removeLastLocalTagFilter: () =>
+      set((s) => {
+        if (s.localExclude.length > 0) {
+          return { localExclude: s.localExclude.slice(0, -1) }
+        }
+        if (s.localInclude.length > 0) {
+          const include = s.localInclude.slice(0, -1)
+          return {
+            localInclude: include,
+            localSort: include.length === 0 && s.localSort === 'fit' ? 'latest' : s.localSort,
+          }
+        }
+        return s
+      }),
+
     clearLocalFilters: () =>
       set((s) => ({
-        localQuery: '',
         localInclude: [],
         localExclude: [],
         localSort: s.localSort === 'fit' ? 'latest' : s.localSort,
       })),
 
+    clearLocalRecentTags: () => {
+      saveTagChipList(RECENT_LOCAL_TAGS_KEY, [], MAX_RECENT_TAGS)
+      set({ localRecentTags: [] })
+    },
+
+    recordLocalRecentTag: (tag) =>
+      set((s) => ({
+        localRecentTags: mergeRecentTags(s.localRecentTags, [tag], RECENT_LOCAL_TAGS_KEY),
+      })),
+
+    toggleLocalGlobalExclude: (tag) => {
+      const targetKey = normTagKey(tag.id)
+      const prev = get().localGlobalExclude
+      const exists = prev.some((t) => normTagKey(t.id) === targetKey)
+      const next = exists
+        ? prev.filter((t) => normTagKey(t.id) !== targetKey)
+        : [{ id: tag.id, name: tag.name || tag.id, raw: tag.raw }, ...prev].slice(0, MAX_LOCAL_EXCLUDED)
+      saveTagChipList(LOCAL_GLOBAL_EXCLUDED_KEY, next, MAX_LOCAL_EXCLUDED)
+      set((s) => ({
+        localGlobalExclude: next,
+        // If newly globally excluded, also drop it from active include filters so nothing conflicts.
+        localInclude: exists
+          ? s.localInclude
+          : s.localInclude.filter((t) => normTagKey(t.id) !== targetKey),
+      }))
+      return !exists
+    },
+
+    removeLocalGlobalExclude: (tagId) => {
+      const targetKey = normTagKey(tagId)
+      const next = get().localGlobalExclude.filter((t) => normTagKey(t.id) !== targetKey)
+      saveTagChipList(LOCAL_GLOBAL_EXCLUDED_KEY, next, MAX_LOCAL_EXCLUDED)
+      set({ localGlobalExclude: next })
+    },
+
     setLocalSelectMode: (on) =>
-      set({
+      set((s) => ({
         localSelectMode: on,
-        localSelectedIds: on ? get().localSelectedIds : [],
-        searchDrawerOpen: on ? false : get().searchDrawerOpen,
-      }),
+        localSelectedIds: on ? s.localSelectedIds : [],
+        searchBarOpen: on ? false : s.searchBarOpen,
+        localTagPanelOpen: on ? false : s.localTagPanelOpen,
+      })),
 
     toggleLocalSelected: (id) =>
       set((s) => {
@@ -352,41 +596,115 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     bumpLocalRefresh: () => set((s) => ({ localRefreshTick: s.localRefreshTick + 1 })),
 
     setOnlineTab: (onlineTab) =>
-      set({
+      set((s) => ({
         onlineTab,
+        onlineTagPanelOpen: onlineTab === 'discover' ? s.onlineTagPanelOpen : false,
+        tagSearchQuery: onlineTab === 'discover' ? s.tagSearchQuery : '',
         onlineArtistId: 0,
+        onlineArtistTag: '',
+        onlineArtistSite: '',
+        onlineArtistName: '',
+        onlineRelated: null,
+      })),
+
+    openOnlineTagBrowse: () =>
+      set({
+        onlineTab: 'discover',
+        onlineTagPanelOpen: true,
+        onlineArtistId: 0,
+        onlineArtistTag: '',
+        onlineArtistSite: '',
+        onlineArtistName: '',
+        onlineRelated: null,
+      }),
+
+    setOnlineTagPanelOpen: (onlineTagPanelOpen) =>
+      set((s) => ({
+        onlineTagPanelOpen,
+        onlineTab: onlineTagPanelOpen ? 'discover' : s.onlineTab,
+        tagSearchQuery: onlineTagPanelOpen ? s.tagSearchQuery : '',
+      })),
+
+    setOnlineTagCategory: (onlineTagCategory) => set({ onlineTagCategory }),
+    setOnlinePeriod: (onlinePeriod) => set({ onlinePeriod }),
+    setOnlineSort: (onlineSort) => set({ onlineSort }),
+    setOnlineQuery: (onlineQuery) => set({ onlineQuery, onlineRelated: null }),
+    setOnlineSiteFilter: (onlineSiteFilter) => set({ onlineSiteFilter }),
+
+    enterOnlineArtist: (artistId, artistName, opts) =>
+      set({
+        mode: 'online',
+        onlineTab: 'discover',
+        onlineTagPanelOpen: false,
+        onlineArtistId: artistId,
+        onlineArtistTag: opts?.artistTag || '',
+        onlineArtistSite: opts?.site || (artistId > 0 ? 'pixiv' : ''),
+        onlineArtistName: artistName,
+        onlineRelated: null,
+      }),
+
+    clearOnlineArtist: () =>
+      set({
+        onlineArtistId: 0,
+        onlineArtistTag: '',
+        onlineArtistSite: '',
         onlineArtistName: '',
       }),
 
-    setOnlinePeriod: (onlinePeriod) => set({ onlinePeriod }),
-    setOnlineQuery: (onlineQuery) => set({ onlineQuery }),
-    setOnlineSiteFilter: (onlineSiteFilter) => set({ onlineSiteFilter }),
-
-    enterOnlineArtist: (artistId, artistName) =>
+    enterOnlineRelated: (target) =>
       set({
         mode: 'online',
-        onlineTab: 'latest',
-        onlineArtistId: artistId,
-        onlineArtistName: artistName,
+        onlineTab: 'discover',
+        onlineTagPanelOpen: false,
+        onlineRelated: target,
+        onlineArtistId: 0,
+        onlineArtistTag: '',
+        onlineArtistSite: '',
+        onlineArtistName: '',
       }),
 
-    clearOnlineArtist: () => set({ onlineArtistId: 0, onlineArtistName: '' }),
+    clearOnlineRelated: () => set({ onlineRelated: null }),
 
-    toggleOnlineTagFilter: (tag, filterMode) =>
+    toggleOnlineTagFilter: (tag, filterMode, opts) =>
       set((s) => {
-        const inInc = s.onlineInclude.some((t) => t.id === tag.id)
-        const inExc = s.onlineExclude.some((t) => t.id === tag.id)
-        let include = s.onlineInclude.filter((t) => t.id !== tag.id)
-        let exclude = s.onlineExclude.filter((t) => t.id !== tag.id)
-        if (filterMode === 'include' && !inInc) include = [...include, tag]
-        else if (filterMode === 'exclude' && !inExc) exclude = [...exclude, tag]
+        const key = normTagKey(tag.id)
+        const inInc = s.onlineInclude.some((t) => normTagKey(t.id) === key)
+        const inExc = s.onlineExclude.some((t) => normTagKey(t.id) === key)
+        let include = s.onlineInclude.filter((t) => normTagKey(t.id) !== key)
+        let exclude = s.onlineExclude.filter((t) => normTagKey(t.id) !== key)
+        let added = false
+        if (filterMode === 'include' && !inInc) {
+          include = [...include, tag]
+          added = true
+        } else if (filterMode === 'exclude' && !inExc) {
+          exclude = [...exclude, tag]
+          added = true
+        }
         return {
-          onlineQuery: include.length > 0 || exclude.length > 0 ? '' : s.onlineQuery,
           onlineInclude: include,
           onlineExclude: exclude,
-          onlineTab: s.onlineTab === 'tags' ? 'discover' : s.onlineTab,
+          onlineRelated: null,
+          onlineRecentTags: added
+            ? mergeRecentTags(s.onlineRecentTags, [tag], RECENT_ONLINE_TAGS_KEY)
+            : s.onlineRecentTags,
+          onlineTab: !opts?.stayInPage && s.onlineTab === 'history' ? 'discover' : s.onlineTab,
         }
       }),
+
+    browseOnlineWithTag: (tag, filterMode = 'include', opts) =>
+      set((s) => ({
+        onlineQuery: '',
+        onlineArtistId: 0,
+        onlineArtistTag: '',
+        onlineArtistSite: '',
+        onlineArtistName: '',
+        onlineRelated: null,
+        onlineInclude: filterMode === 'include' ? [tag] : [],
+        onlineExclude: filterMode === 'exclude' ? [tag] : [],
+        onlineRecentTags: mergeRecentTags(s.onlineRecentTags, [tag], RECENT_ONLINE_TAGS_KEY),
+        onlineTab: 'discover',
+        onlineTagPanelOpen: opts?.openPanel ?? true,
+      })),
 
     flipOnlineTagFilter: (tag, currentlyExcluded) =>
       set((s) => {
@@ -403,23 +721,81 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }),
 
     removeOnlineTagFilter: (tagId) =>
-      set((s) => ({
-        onlineInclude: s.onlineInclude.filter((t) => t.id !== tagId),
-        onlineExclude: s.onlineExclude.filter((t) => t.id !== tagId),
-      })),
+      set((s) => {
+        const key = normTagKey(tagId)
+        return {
+          onlineInclude: s.onlineInclude.filter((t) => normTagKey(t.id) !== key),
+          onlineExclude: s.onlineExclude.filter((t) => normTagKey(t.id) !== key),
+        }
+      }),
+
+    removeLastOnlineTagFilter: () =>
+      set((s) => {
+        if (s.onlineExclude.length > 0) {
+          return { onlineExclude: s.onlineExclude.slice(0, -1) }
+        }
+        if (s.onlineInclude.length > 0) {
+          return { onlineInclude: s.onlineInclude.slice(0, -1) }
+        }
+        return s
+      }),
 
     clearOnlineFilters: () =>
       set({
-        onlineQuery: '',
         onlineInclude: [],
         onlineExclude: [],
         onlineArtistId: 0,
+        onlineArtistTag: '',
+        onlineArtistSite: '',
         onlineArtistName: '',
+        onlineRelated: null,
       }),
 
-    bumpOnlineRefresh: () => set((s) => ({ onlineRefreshTick: s.onlineRefreshTick + 1 })),
+    clearOnlineRecentTags: () => {
+      saveTagChipList(RECENT_ONLINE_TAGS_KEY, [], MAX_RECENT_TAGS)
+      set({ onlineRecentTags: [] })
+    },
 
-    setSearchDrawerOpen: (searchDrawerOpen) => set({ searchDrawerOpen }),
+    recordOnlineHistory: (work) =>
+      set((s) => {
+        if (!work.site || !work.remote) return s
+        const key = `${work.site}-${work.remote}`
+        // When browsing inside the History tab itself, update metadata in-place without
+        // shuffling indices so PhotoViewer navigation stays smoothly sequential.
+        if (s.onlineTab === 'history') {
+          const idx = s.onlineHistory.findIndex((w) => `${w.site}-${w.remote}` === key)
+          if (idx >= 0) {
+            const copy = s.onlineHistory.slice()
+            copy[idx] = { ...copy[idx], ...work }
+            return { onlineHistory: copy }
+          }
+          return s
+        }
+        const filtered = s.onlineHistory.filter((w) => `${w.site}-${w.remote}` !== key)
+        const next = [work, ...filtered].slice(0, MAX_ONLINE_HISTORY)
+        return { onlineHistory: next }
+      }),
+
+    patchOnlineHistoryWork: (site, remote, patch) =>
+      set((s) => {
+        const key = `${site}-${remote}`
+        let changed = false
+        const next = s.onlineHistory.map((w) => {
+          if (`${w.site}-${w.remote}` !== key) return w
+          changed = true
+          return { ...w, ...patch }
+        })
+        return changed ? { onlineHistory: next } : s
+      }),
+
+    clearOnlineHistory: () => set({ onlineHistory: [] }),
+
+    bumpOnlineRefresh: () => set((s) => ({ onlineRefreshTick: s.onlineRefreshTick + 1 })),
+    bumpOnlineTagsRefresh: () =>
+      set((s) => ({ onlineTagsRefreshTick: s.onlineTagsRefreshTick + 1 })),
+
+    setSearchBarOpen: (searchBarOpen) => set({ searchBarOpen }),
+    setTagSearchQuery: (tagSearchQuery) => set({ tagSearchQuery }),
     openSettings: (initialTab) => set({ settings: { open: true, initialTab } }),
     closeSettings: () => set({ settings: { open: false } }),
     setPendingDrop: (pendingDrop) => set({ pendingDrop }),

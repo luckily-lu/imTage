@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params_from_iter, types::Valu
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
 
 pub type Query = BTreeMap<String, String>;
@@ -63,11 +63,11 @@ pub fn detail_scope(host: &Host, id: i64, page:bool) -> Result<Value> {
             if page {"select t.tid,t.id,t.name,a.manual,a.score_q,t.bookmark,t.version
               from assignments a join tags t on t.tid=a.tid where a.photo=? and t.hidden=0
               and (a.manual=1 or (a.manual=0 and a.score_q is not null))
-              order by a.manual desc,t.bookmark>0 desc,a.score_q desc,t.name,t.id"}
+              order by a.manual desc,a.score_q desc,t.bookmark>0 desc,t.name,t.id"}
             else {"select t.tid,t.id,t.name,a.weight_q=10001,a.weight_q,t.bookmark,t.version
              from assignments a join tags t on t.tid=a.tid
              where a.photo=? and a.weight_q is not null and t.hidden=0
-             order by a.manual desc,t.bookmark>0 desc,a.weight_q desc,t.name,t.id"},
+             order by a.manual desc,a.weight_q desc,t.bookmark>0 desc,t.name,t.id"},
         )?
         .query_map([id], |r| {
             let tid: i64 = r.get(0)?;
@@ -299,7 +299,8 @@ impl ScopeSpec {
         }
 
         let search = field(q, "q").trim().to_owned();
-        let matched_tags = if !include_empty && !search.is_empty() {
+        let name_only = field(q, "nameOnly") == "true";
+        let matched_tags = if !include_empty && !search.is_empty() && !name_only {
             let term = fts5_trigram_query(&search);
             let from = if term.is_some() {
                 "tags_text_fts(?2) as hits cross join tags t on t.tid=hits.rowid join tag_stats ts on ts.tid=t.tid"
@@ -1311,12 +1312,16 @@ impl CardStats {
 }
 
 fn category_rank<'a>(cat: &'a str, taxonomy: Option<&Taxonomy>) -> (usize, &'a str) {
+    if cat == "人工标签" {
+        return (0, cat);
+    }
     if let Some(tax) = taxonomy {
         if !tax.category_order.is_empty() {
-            return tax.category_rank(cat);
+            let (rank, name) = tax.category_rank(cat);
+            return (rank.saturating_add(1), name);
         }
     }
-    if cat == "其他" { (usize::MAX, cat) } else { (0, cat) }
+    if cat == "其他" { (usize::MAX, cat) } else { (1, cat) }
 }
 
 #[derive(Default)]
@@ -1414,7 +1419,7 @@ impl TagMeta {
 // Load metadata once per tag, retaining SQL category order for the primary label.
 fn load_tag_meta(db: &Connection, predicate: &str, args: impl rusqlite::Params, tags: &mut Vec<TagMeta>) -> Result<()> {
     let mut stmt = db.prepare_cached(&format!(
-        "select t.tid,t.id,t.name,t.aliases,coalesce(c.cat,'其他'),coalesce(c.sub,'未分类')
+        "select t.tid,t.id,t.name,t.aliases,coalesce(c.cat,'其他'),coalesce(c.sub,'')
          from tags t left join categories c on c.tid=t.tid
          where t.hidden=0 and {predicate} order by t.tid,c.cat,c.sub"
     ))?;
@@ -1556,7 +1561,13 @@ struct TagFilter {
 }
 
 impl TagFilter {
-    fn matches_meta(&self, meta: &TagMeta, bookmark: i64, scoped: bool) -> bool {
+    fn matches_meta(
+        &self,
+        meta: &TagMeta,
+        bookmark: i64,
+        scoped: bool,
+        manual_tids: &HashSet<i64>,
+    ) -> bool {
         if self.bookmarked && bookmark <= 0 {
             return false;
         }
@@ -1566,6 +1577,9 @@ impl TagFilter {
             }
         } else if !meta.folded.iter().any(|s| s.contains(&self.needle)) {
             return false;
+        }
+        if self.category == "人工标签" {
+            return manual_tids.contains(&meta.tid);
         }
         (self.category.is_empty() && self.subs.is_empty())
             || meta.cats.iter().any(|(c, s)| {
@@ -1582,19 +1596,159 @@ struct ActiveTag {
     version: i64,
 }
 
+#[derive(Default)]
+struct CoverAlloc {
+    cursor: usize,
+    assigned: HashMap<i64, Option<(i64, i64)>>,
+    used_photos: HashSet<i64>,
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn str_hash64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn query_top_tag_candidates(
+    db: &Connection,
+    tid: i64,
+    fids: Option<&[i64]>,
+    limit: i64,
+) -> Result<Vec<(i64, i64)>> {
+    let mut out = Vec::new();
+    if let Some(fids) = fids {
+        if fids.is_empty() {
+            return Ok(out);
+        }
+        let fid_set: HashSet<i64> = fids.iter().copied().collect();
+        let scan_limit = (limit * 6).clamp(64, 1500);
+        let mut stmt = db.prepare_cached(
+            "select a.photo, p.folder, coalesce(p.thumb_version, 0)
+             from assignments a
+             join photos p on p.id = a.photo
+             where a.tid = ?1 and a.weight_q is not null
+               and p.archived = 0 and p.recycled = 0 and p.missing = 0
+             order by a.weight_q desc, a.photo desc
+             limit ?2",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![tid, scan_limit])?;
+        while let Some(r) = rows.next()? {
+            let folder: i64 = r.get(1)?;
+            if fid_set.contains(&folder) {
+                out.push((r.get(0)?, r.get(2)?));
+                if out.len() as i64 >= limit {
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut stmt = db.prepare_cached(
+            "select a.photo, coalesce(p.thumb_version, 0)
+             from assignments a
+             join photos p on p.id = a.photo
+             where a.tid = ?1 and a.weight_q is not null
+               and p.archived = 0 and p.recycled = 0 and p.missing = 0
+             order by a.weight_q desc, a.photo desc
+             limit ?2",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![tid, limit])?;
+        while let Some(r) = rows.next()? {
+            out.push((r.get(0)?, r.get(1)?));
+        }
+    }
+    Ok(out)
+}
+
+fn query_random_tag_photo(
+    db: &Connection,
+    tid: i64,
+    fids: Option<&[i64]>,
+    offset: i64,
+) -> Result<Option<(i64, i64)>> {
+    if let Some(fids) = fids {
+        if fids.is_empty() {
+            return Ok(None);
+        }
+        let cands = query_top_tag_candidates(db, tid, Some(fids), 64)?;
+        if cands.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(cands[(offset as usize) % cands.len()]));
+    }
+    let mut stmt = db.prepare_cached(
+        "select a.photo, coalesce(p.thumb_version, 0)
+         from assignments a
+         join photos p on p.id = a.photo
+         where a.tid = ?1 and a.weight_q is not null
+           and p.archived = 0 and p.recycled = 0 and p.missing = 0
+         order by a.weight_q desc, a.photo desc
+         limit 1 offset ?2",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![tid, offset])?;
+    if let Some(r) = rows.next()? {
+        return Ok(Some((r.get(0)?, r.get(1)?)));
+    }
+    Ok(None)
+}
+
+fn pick_random_category_cover(
+    db: &Connection,
+    cat: &str,
+    cat_tids: &[(i64, i64)],
+    fids: Option<&[i64]>,
+    seed: u64,
+    used_cat_photos: &mut HashSet<i64>,
+) -> Result<Option<(i64, i64)>> {
+    if cat_tids.is_empty() {
+        return Ok(None);
+    }
+    let base = seed ^ str_hash64(cat);
+    let mut fallback: Option<(i64, i64)> = None;
+    for attempt in 0u64..12 {
+        let h1 = mix64(base ^ attempt.wrapping_mul(0x517c_c1b7_2722_0a95));
+        let (tid, count) = cat_tids[(h1 as usize) % cat_tids.len()];
+        let span = count.clamp(1, 400) as u64;
+        let off = (mix64(h1 ^ (tid as u64)) % span) as i64;
+        if let Some((pid, tv)) = query_random_tag_photo(db, tid, fids, off)? {
+            if !used_cat_photos.contains(&pid) {
+                used_cat_photos.insert(pid);
+                return Ok(Some((pid, tv)));
+            }
+            if fallback.is_none() {
+                fallback = Some((pid, tv));
+            }
+        }
+    }
+    Ok(fallback)
+}
+
 pub struct TagCatalog {
     tag_rev: i64,
     folder: Option<i64>,
+    fids: Option<Vec<i64>>,
     active: Vec<ActiveTag>,
     stats_by_tid: HashMap<i64, CardStats>,
     bv_by_tid: HashMap<i64, (i64, i64)>,
+    manual_tids: HashSet<i64>,
     active_by_count: Vec<usize>,
+    rank_by_tid: HashMap<i64, usize>,
     by_name_active: OnceLock<Vec<usize>>,
     categories: BTreeMap<String, Vec<Value>>,
     tree: Value,
     bookmarks_json: Value,
     total_active: usize,
     last_filter: Mutex<Option<(TagFilter, Arc<Vec<usize>>)>>,
+    cover_alloc: Mutex<CoverAlloc>,
 }
 
 // A one-letter search can match most of the dictionary. Only order the requested page.
@@ -1647,6 +1801,9 @@ impl TagCatalog {
 
         let mut stats_by_tid: HashMap<i64, CardStats> = HashMap::new();
         let mut bv_by_tid: HashMap<i64, (i64, i64)> = HashMap::new();
+        let mut manual_tids: HashSet<i64> = HashSet::new();
+        let mut manual_photos: HashMap<i64, i64> = HashMap::new();
+        let mut manual_cover: Option<(i64, i64)> = None;
         let mut bookmarks: Vec<usize> = Vec::new();
         let mut total_active = 0usize;
 
@@ -1661,6 +1818,28 @@ impl TagCatalog {
                 stats_by_tid.extend(summary.tags.into_iter()
                     .filter(|(_, tally)| tally.count > 0)
                     .map(|(tid, tally)| (tid, tally.into())));
+                for chunk in fids.chunks(500) {
+                    let sql = format!(
+                        "select a.tid, a.photo, coalesce(p.thumb_version, 0)
+                         from assignments a
+                         join photos p on p.id = a.photo
+                         where a.manual = 1 and p.recycled = 0 and p.missing = 0
+                           and p.folder in ({})",
+                        holes(chunk.len())
+                    );
+                    let mut mstmt = db.prepare_cached(&sql)?;
+                    let mut mrows = mstmt.query(params_from_iter(chunk))?;
+                    while let Some(r) = mrows.next()? {
+                        let tid: i64 = r.get(0)?;
+                        let pid: i64 = r.get(1)?;
+                        let tv: i64 = r.get(2)?;
+                        manual_tids.insert(tid);
+                        manual_photos.entry(pid).or_insert(tv);
+                        if manual_cover.is_none_or(|(prev_pid, _)| pid > prev_pid) {
+                            manual_cover = Some((pid, tv));
+                        }
+                    }
+                }
             } else {
                 let mut cstmt = db.prepare_cached(
                     "select cs.cat,cs.sub,cs.photo_count,cs.cover_photo,coalesce(cp.thumb_version,0)
@@ -1684,6 +1863,35 @@ impl TagCatalog {
                 while let Some(r) = rows.next()? {
                     stats_by_tid.insert(r.get(0)?, CardStats { count: r.get(1)?, cover: r.get(2)?, thumb: r.get(3)? });
                 }
+
+                let mut mstmt = db.prepare_cached(
+                    "select a.tid, a.photo, coalesce(p.thumb_version, 0)
+                     from assignments a
+                     join photos p on p.id = a.photo
+                     where a.manual = 1 and p.recycled = 0 and p.missing = 0",
+                )?;
+                let mut mrows = mstmt.query([])?;
+                while let Some(r) = mrows.next()? {
+                    let tid: i64 = r.get(0)?;
+                    let pid: i64 = r.get(1)?;
+                    let tv: i64 = r.get(2)?;
+                    manual_tids.insert(tid);
+                    manual_photos.entry(pid).or_insert(tv);
+                    if manual_cover.is_none_or(|(prev_pid, _)| pid > prev_pid) {
+                        manual_cover = Some((pid, tv));
+                    }
+                }
+            }
+            if !manual_photos.is_empty() {
+                group(
+                    "人工标签".to_owned(),
+                    String::new(),
+                    CardStats {
+                        count: manual_photos.len() as i64,
+                        cover: manual_cover.map(|(p, _)| p),
+                        thumb: manual_cover.map_or(0, |(_, tv)| tv),
+                    },
+                );
             }
         }
 
@@ -1742,13 +1950,77 @@ impl TagCatalog {
             }
         }
 
-        bookmarks.sort_unstable_by_key(|&i| (Reverse(active[i].bookmark), &active[i].meta.id));
+        bookmarks.sort_unstable_by_key(|&i| (Reverse(active[i].stats.count), Reverse(active[i].bookmark), &active[i].meta.id));
+
+        if let Some(top_cats) = categories.get_mut("") {
+            top_cats.sort_by(|a, b| {
+                let ca = a["id"].as_str().unwrap_or_default();
+                let cb = b["id"].as_str().unwrap_or_default();
+                category_rank(ca, taxonomy).cmp(&category_rank(cb, taxonomy))
+            });
+
+            // Assign a fresh random photo cover per category on every app restart (deduplicated across categories)
+            let seed = host.map_or_else(rand::random::<u64>, |h| h.session_cover_seed);
+            let mut cat_tids: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+            for item in &active {
+                if item.stats.count <= 0 {
+                    continue;
+                }
+                for (cat, _) in &item.meta.cats {
+                    cat_tids
+                        .entry(cat.clone())
+                        .or_default()
+                        .push((item.meta.tid, item.stats.count));
+                }
+            }
+            let mut manual_photo_list: Vec<(i64, i64)> = manual_photos.into_iter().collect();
+            manual_photo_list.sort_unstable_by_key(|&(pid, _)| pid);
+            let mut used_cat_photos: HashSet<i64> = HashSet::new();
+            for card in top_cats.iter_mut() {
+                let cat = card["id"].as_str().unwrap_or_default();
+                let chosen = if cat == "人工标签" {
+                    if manual_photo_list.is_empty() {
+                        None
+                    } else {
+                        let base = seed ^ str_hash64(cat);
+                        let mut picked = None;
+                        for attempt in 0u64..8 {
+                            let idx = (mix64(base ^ attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize)
+                                % manual_photo_list.len();
+                            let cand = manual_photo_list[idx];
+                            if !used_cat_photos.contains(&cand.0) {
+                                used_cat_photos.insert(cand.0);
+                                picked = Some(cand);
+                                break;
+                            }
+                            if picked.is_none() {
+                                picked = Some(cand);
+                            }
+                        }
+                        picked
+                    }
+                } else if let Some(tids) = cat_tids.get(cat) {
+                    pick_random_category_cover(db, cat, tids, fids, seed, &mut used_cat_photos)?
+                } else {
+                    None
+                };
+                if let Some((pid, tv)) = chosen {
+                    card["coverId"] = json!(pid.to_string());
+                    card["thumbnailVersion"] = json!(tv);
+                }
+            }
+        }
 
         let mut active_by_count: Vec<usize> = (0..active.len()).collect();
         active_by_count.sort_unstable_by_key(|&i| {
             let a = &active[i];
-            (Reverse(a.stats.count), &a.meta.name, &a.meta.id)
+            (a.bookmark == 0, Reverse(a.stats.count), Reverse(a.bookmark), &a.meta.name, &a.meta.id)
         });
+        let rank_by_tid: HashMap<i64, usize> = active_by_count
+            .iter()
+            .enumerate()
+            .map(|(rank, &idx)| (active[idx].meta.tid, rank))
+            .collect();
 
         let tree = Value::Array(build_tree_json(&top, &branches, taxonomy));
         let bookmarks_json = Value::Array(bookmarks.into_iter().map(|i| {
@@ -1759,17 +2031,100 @@ impl TagCatalog {
         Ok(Self {
             tag_rev,
             folder,
+            fids: fids.map(|slice| slice.to_vec()),
             active,
             stats_by_tid,
             bv_by_tid,
+            manual_tids,
             active_by_count,
+            rank_by_tid,
             by_name_active: OnceLock::new(),
             categories,
             tree,
             bookmarks_json,
             total_active,
             last_filter: Default::default(),
+            cover_alloc: Mutex::new(CoverAlloc::default()),
         })
+    }
+
+    fn assign_one_cover(
+        db: &Connection,
+        fids: Option<&[i64]>,
+        alloc: &mut CoverAlloc,
+        tid: i64,
+        st: CardStats,
+    ) -> Result<Option<(i64, i64)>> {
+        if let Some(&cached) = alloc.assigned.get(&tid) {
+            return Ok(cached);
+        }
+        if st.count <= 0 {
+            alloc.assigned.insert(tid, None);
+            return Ok(None);
+        }
+        if let Some(pid) = st.cover {
+            if !alloc.used_photos.contains(&pid) {
+                alloc.used_photos.insert(pid);
+                let val = Some((pid, st.thumb));
+                alloc.assigned.insert(tid, val);
+                return Ok(val);
+            }
+        }
+        let mut chosen: Option<(i64, i64)> = None;
+        for &limit in &[32i64, 256i64] {
+            let cands = query_top_tag_candidates(db, tid, fids, limit)?;
+            for (pid, tv) in &cands {
+                if !alloc.used_photos.contains(pid) {
+                    chosen = Some((*pid, *tv));
+                    break;
+                }
+            }
+            if chosen.is_some() || (cands.len() as i64) < limit {
+                break;
+            }
+        }
+        if let Some((pid, tv)) = chosen {
+            alloc.used_photos.insert(pid);
+            let val = Some((pid, tv));
+            alloc.assigned.insert(tid, val);
+            Ok(val)
+        } else {
+            alloc.assigned.insert(tid, None);
+            Ok(None)
+        }
+    }
+
+    /// Resolve highest-match unique cover per tag: deterministic canonical allocation for
+    /// top tags + strict zero-duplicate cover photo guarantee across all tags.
+    fn resolve_unique_stats(&self, db: &Connection, tid: i64, mut st: CardStats) -> Result<CardStats> {
+        if st.count <= 0 {
+            st.cover = None;
+            st.thumb = 0;
+            return Ok(st);
+        }
+        let fids = self.fids.as_deref();
+        let mut alloc = self.cover_alloc.lock().unwrap();
+        if let Some(&cached) = alloc.assigned.get(&tid) {
+            st.cover = cached.map(|(pid, _)| pid);
+            st.thumb = cached.map_or(0, |(_, tv)| tv);
+            return Ok(st);
+        }
+        let upto = self
+            .rank_by_tid
+            .get(&tid)
+            .copied()
+            .map_or(0, |r| r.saturating_add(1).min(512))
+            .min(self.active_by_count.len());
+        while alloc.cursor < upto {
+            let idx = self.active_by_count[alloc.cursor];
+            alloc.cursor += 1;
+            let a = &self.active[idx];
+            Self::assign_one_cover(db, fids, &mut alloc, a.meta.tid, a.stats)?;
+        }
+        let chosen = Self::assign_one_cover(db, fids, &mut alloc, tid, st)?;
+        st.cover = chosen.map(|(pid, _)| pid);
+        st.thumb = chosen.map_or(0, |(_, tv)| tv);
+        Ok(st)
     }
 
     fn active_indices(&self, filter: TagFilter) -> Arc<Vec<usize>> {
@@ -1785,7 +2140,10 @@ impl TagCatalog {
         let scoped = self.folder.is_some();
         let matches = |&i: &usize| {
             let a = &self.active[i];
-            filter.matches_meta(&a.meta, a.bookmark, scoped)
+            if !filter.bookmarked && filter.needle.is_empty() && a.stats.count <= 0 {
+                return false;
+            }
+            filter.matches_meta(&a.meta, a.bookmark, scoped, &self.manual_tids)
         };
         let ordered = if filter.by_name {
             self.by_name_active.get_or_init(|| {
@@ -1812,11 +2170,11 @@ impl TagCatalog {
             bookmarked: field(q, "bookmarked") == "true",
             by_name: field(q, "sort") == "name",
         };
-        let categories = filter
-            .subs
-            .is_empty()
-            .then(|| self.categories.get(&filter.category))
-            .flatten();
+        let categories = if filter.subs.is_empty() {
+            self.categories.get("")
+        } else {
+            self.categories.get(&filter.category)
+        };
         let limit = field(q, "limit")
             .parse::<usize>()
             .ok()
@@ -1827,20 +2185,19 @@ impl TagCatalog {
             let rows = self.active_indices(filter);
             let start = offset.min(rows.len());
             let end = start.saturating_add(limit).min(rows.len());
-            let items: Vec<Value> = rows[start..end]
-                .iter()
-                .map(|&i| {
-                    let a = &self.active[i];
-                    a.meta.card(a.stats, a.bookmark, a.version)
-                })
-                .collect();
+            let mut items = Vec::with_capacity(end - start);
+            for &i in &rows[start..end] {
+                let a = &self.active[i];
+                let st = self.resolve_unique_stats(db, a.meta.tid, a.stats)?;
+                items.push(a.meta.card(st, a.bookmark, a.version));
+            }
             (rows.len(), end < rows.len(), items)
         } else {
             // Text search also includes dictionary tags without photos in this scope.
             let (base, extra) = search_tag_meta(db, host, &filter.needle)?;
             let mut matched = Vec::new();
             for meta in base.candidates(&filter.needle).chain(&extra) {
-                if filter.matches_meta(meta, 0, self.folder.is_some()) {
+                if filter.matches_meta(meta, 0, self.folder.is_some(), &self.manual_tids) {
                     let st = self.stats_by_tid.get(&meta.tid).copied().unwrap_or_default();
                     matched.push((meta, st));
                 }
@@ -1853,15 +2210,17 @@ impl TagCatalog {
                     (&m.folded[1], &m.name, Reverse(st.count), self.folder.map(|_| &m.id), m.tid)
                 });
             } else {
-                sort_page(&mut matched, start, end, |&(m, st)| (Reverse(st.count), &m.name, &m.id));
+                sort_page(&mut matched, start, end, |&(m, st)| {
+                    let bm = self.bv_by_tid.get(&m.tid).map_or(0, |&(b, _)| b);
+                    (bm == 0, Reverse(st.count), Reverse(bm), &m.name, &m.id)
+                });
             }
-            let items: Vec<Value> = matched[start..end]
-                .iter()
-                .map(|&(m, st)| {
-                    let (bm, ver) = self.bv_by_tid.get(&m.tid).copied().unwrap_or((0, 1));
-                    m.card(st, bm, ver)
-                })
-                .collect();
+            let mut items = Vec::with_capacity(end - start);
+            for &(m, st) in &matched[start..end] {
+                let (bm, ver) = self.bv_by_tid.get(&m.tid).copied().unwrap_or((0, 1));
+                let unique_st = self.resolve_unique_stats(db, m.tid, st)?;
+                items.push(m.card(unique_st, bm, ver));
+            }
             (total, end < total, items)
         };
 
@@ -1878,6 +2237,350 @@ impl TagCatalog {
     }
 }
 
+fn has_photo_scope_filters(q: &Query) -> bool {
+    !field(q, "include").trim().is_empty()
+        || !field(q, "exclude").trim().is_empty()
+        || !field(q, "scopeQ").trim().is_empty()
+        || field(q, "favorites") == "true"
+        || field(q, "trash") == "true"
+}
+
+fn scoped_tags_rest(db: &Connection, host: Option<&Host>, q: &Query) -> Result<Value> {
+    let mut photo_q = Query::new();
+    for k in ["folder", "include", "exclude", "favorites", "trash"] {
+        let v = field(q, k);
+        if !v.is_empty() {
+            photo_q.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    let scope_q = field(q, "scopeQ").trim();
+    if !scope_q.is_empty() {
+        photo_q.insert("q".to_owned(), scope_q.to_owned());
+    }
+
+    let filter = TagFilter {
+        category: field(q, "category").to_owned(),
+        subs: tag_values(q, "subcategory"),
+        needle: field(q, "q").trim().to_lowercase(),
+        bookmarked: field(q, "bookmarked") == "true",
+        by_name: field(q, "sort") == "name",
+    };
+    let limit = field(q, "limit")
+        .parse::<usize>()
+        .ok()
+        .map_or(usize::MAX, |n| n.clamp(1, 2000));
+    let offset = field(q, "offset").parse::<usize>().unwrap_or(0);
+
+    let spec = ScopeSpec::from_query(db, host, &photo_q)?;
+    let mut stats_by_tid: HashMap<i64, CardStats> = HashMap::new();
+    let mut cands_by_tid: HashMap<i64, Vec<(i64, i64, i64)>> = HashMap::new();
+    let mut manual_tids: HashSet<i64> = HashSet::new();
+    let mut manual_photos: HashMap<i64, i64> = HashMap::new();
+
+    if !spec.include_empty {
+        let (ids_sql, args) = spec.matching_ids(db, false)?;
+        let capped_sql = format!("{ids_sql} limit 12000");
+        let photo_ids: Vec<i64> = db
+            .prepare_cached(&capped_sql)?
+            .query_map(params_from_iter(args), |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if !photo_ids.is_empty() {
+            let mut thumb_by_photo: HashMap<i64, i64> = HashMap::with_capacity(photo_ids.len());
+            for chunk in photo_ids.chunks(500) {
+                let sql = format!(
+                    "select id, thumb_version from photos where id in ({})",
+                    holes(chunk.len())
+                );
+                let mut stmt = db.prepare_cached(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk))?;
+                while let Some(r) = rows.next()? {
+                    thumb_by_photo.insert(r.get(0)?, r.get(1)?);
+                }
+            }
+            for chunk in photo_ids.chunks(500) {
+                let sql = format!(
+                    "select a.tid, a.photo, a.weight_q, a.manual
+                     from assignments a
+                     where a.photo in ({}) and a.weight_q is not null",
+                    holes(chunk.len())
+                );
+                let mut stmt = db.prepare_cached(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk))?;
+                while let Some(r) = rows.next()? {
+                    let tid: i64 = r.get(0)?;
+                    let pid: i64 = r.get(1)?;
+                    let wq: i64 = r.get(2)?;
+                    let is_manual: i64 = r.get(3)?;
+                    let entry = stats_by_tid.entry(tid).or_default();
+                    entry.count += 1;
+                    let tv = thumb_by_photo.get(&pid).copied().unwrap_or(0);
+                    if is_manual != 0 {
+                        manual_tids.insert(tid);
+                        manual_photos.entry(pid).or_insert(tv);
+                    }
+                    let cands = cands_by_tid.entry(tid).or_default();
+                    cands.push((wq, pid, tv));
+                    if cands.len() >= 192 {
+                        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                        cands.truncate(64);
+                    }
+                }
+            }
+            for (&tid, cands) in cands_by_tid.iter_mut() {
+                cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                cands.truncate(64);
+                if let Some(&(_, pid, tv)) = cands.first() {
+                    if let Some(st) = stats_by_tid.get_mut(&tid) {
+                        st.cover = Some(pid);
+                        st.thumb = tv;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut bv_by_tid: HashMap<i64, (i64, i64)> = HashMap::new();
+    {
+        let mut versions = db.prepare_cached(
+            "select tid, bookmark, version from tags where hidden=0 and (bookmark>0 or version>1)",
+        )?;
+        let mut rows = versions.query([])?;
+        while let Some(r) = rows.next()? {
+            bv_by_tid.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+        }
+    }
+
+    let taxonomy = host.map(|h| &h.taxonomy);
+    let seed = host.map_or_else(rand::random::<u64>, |h| h.session_cover_seed);
+    let total_active = stats_by_tid.len();
+
+    // Load metadata for all active scoped tags so we can build scoped flat categories + bookmarks accurately.
+    let mut active_tids: Vec<i64> = stats_by_tid.keys().copied().collect();
+    if filter.bookmarked {
+        for (&tid, &(bm, _)) in &bv_by_tid {
+            if bm > 0 && !stats_by_tid.contains_key(&tid) {
+                active_tids.push(tid);
+            }
+        }
+    }
+    active_tids.sort_unstable();
+    let mut all_scoped_metas = Vec::with_capacity(active_tids.len());
+    for ids in active_tids.chunks(500) {
+        let predicate = format!("t.tid in ({})", holes(ids.len()));
+        load_tag_meta(db, &predicate, params_from_iter(ids), &mut all_scoped_metas)?;
+    }
+
+    let mut cat_tally: HashMap<String, (i64, Vec<(i64, i64)>)> = HashMap::new();
+    let mut scoped_bookmarks: Vec<(&TagMeta, CardStats, i64, i64)> = Vec::new();
+    for m in &all_scoped_metas {
+        let st = stats_by_tid.get(&m.tid).copied().unwrap_or_default();
+        let (bm, ver) = bv_by_tid.get(&m.tid).copied().unwrap_or((0, 1));
+        if bm > 0 && st.count > 0 {
+            scoped_bookmarks.push((m, st, bm, ver));
+        }
+        if st.count <= 0 {
+            continue;
+        }
+        let primary_cat = m
+            .cats
+            .iter()
+            .find(|(c, _)| c != "其他")
+            .map(|(c, _)| c.as_str())
+            .unwrap_or("其他");
+        let entry = cat_tally
+            .entry(primary_cat.to_owned())
+            .or_insert_with(|| (0, Vec::new()));
+        entry.0 += st.count;
+        if entry.1.len() < 256 {
+            if let Some(cands) = cands_by_tid.get(&m.tid) {
+                for &(_, pid, tv) in cands.iter().take(6) {
+                    if entry.1.len() < 256 {
+                        entry.1.push((pid, tv));
+                    }
+                }
+            }
+        }
+    }
+    let mut cat_keys: Vec<String> = cat_tally
+        .iter()
+        .filter(|(_, (cnt, _))| *cnt > 0)
+        .map(|(c, _)| c.clone())
+        .collect();
+    if !manual_photos.is_empty() {
+        cat_keys.push("人工标签".to_owned());
+    }
+    cat_keys.sort_by(|a, b| category_rank(a, taxonomy).cmp(&category_rank(b, taxonomy)));
+
+    let mut used_cat_photos: HashSet<i64> = HashSet::new();
+    let mut manual_photo_list: Vec<(i64, i64)> = manual_photos.into_iter().collect();
+    manual_photo_list.sort_unstable_by_key(|&(pid, _)| pid);
+    let mut categories_json: Vec<Value> = Vec::with_capacity(cat_keys.len());
+    for cat in cat_keys {
+        let (count, mut pool) = if cat == "人工标签" {
+            (manual_photo_list.len() as i64, manual_photo_list.clone())
+        } else if let Some((cnt, p)) = cat_tally.remove(&cat) {
+            (cnt, p)
+        } else {
+            continue;
+        };
+        pool.sort_unstable_by_key(|&(pid, _)| pid);
+        pool.dedup_by_key(|x| x.0);
+        let mut chosen: Option<(i64, i64)> = None;
+        if !pool.is_empty() {
+            let base = seed ^ str_hash64(&cat);
+            for attempt in 0u64..10 {
+                let idx = (mix64(base ^ attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize) % pool.len();
+                let cand = pool[idx];
+                if !used_cat_photos.contains(&cand.0) {
+                    used_cat_photos.insert(cand.0);
+                    chosen = Some(cand);
+                    break;
+                }
+                if chosen.is_none() {
+                    chosen = Some(cand);
+                }
+            }
+        }
+        let st = CardStats {
+            count,
+            cover: chosen.map(|(p, _)| p),
+            thumb: chosen.map_or(0, |(_, tv)| tv),
+        };
+        categories_json.push(st.card(&cat, &cat, 0, 0));
+    }
+
+    scoped_bookmarks.sort_unstable_by(|a, b| {
+        b.1.count
+            .cmp(&a.1.count)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    let bookmarks_json: Vec<Value> = scoped_bookmarks
+        .into_iter()
+        .map(|(m, st, bm, ver)| m.card(st, bm, ver))
+        .collect();
+
+    // Assign highest-match strictly non-duplicate covers across a page of tags
+    // (rarest tags pick first so constrained tags are never starved by broad tags).
+    let dedup_page_cards = |page_rows: &[(&TagMeta, CardStats, i64, i64)]| -> Vec<Value> {
+        let mut order: Vec<usize> = (0..page_rows.len()).collect();
+        order.sort_unstable_by_key(|&idx| {
+            let tid = page_rows[idx].0.tid;
+            let n = cands_by_tid.get(&tid).map_or(0, Vec::len);
+            (n, idx)
+        });
+        let mut used_photos: HashSet<i64> = HashSet::new();
+        let mut assigned: Vec<Option<(i64, i64)>> = vec![None; page_rows.len()];
+        for idx in order {
+            let (m, st, _, _) = page_rows[idx];
+            if st.count <= 0 {
+                continue;
+            }
+            if let Some(cands) = cands_by_tid.get(&m.tid) {
+                for &(_, pid, tv) in cands {
+                    if !used_photos.contains(&pid) {
+                        used_photos.insert(pid);
+                        assigned[idx] = Some((pid, tv));
+                        break;
+                    }
+                }
+            }
+        }
+        page_rows
+            .iter()
+            .enumerate()
+            .map(|(idx, &(m, mut st, bm, ver))| {
+                st.cover = assigned[idx].map(|(p, _)| p);
+                st.thumb = assigned[idx].map_or(0, |(_, tv)| tv);
+                m.card(st, bm, ver)
+            })
+            .collect()
+    };
+
+    let (total, has_more, items) = if filter.needle.is_empty() || filter.bookmarked {
+        let mut matched: Vec<(&TagMeta, CardStats, i64, i64)> = all_scoped_metas
+            .iter()
+            .filter_map(|m| {
+                let (bm, ver) = bv_by_tid.get(&m.tid).copied().unwrap_or((0, 1));
+                let st = stats_by_tid.get(&m.tid).copied().unwrap_or_default();
+                if !filter.matches_meta(m, bm, true, &manual_tids) {
+                    return None;
+                }
+                if !filter.bookmarked && st.count <= 0 {
+                    return None;
+                }
+                Some((m, st, bm, ver))
+            })
+            .collect();
+        let total = matched.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        if filter.by_name {
+            matched.sort_unstable_by(|a, b| {
+                a.0.folded[1]
+                    .cmp(&b.0.folded[1])
+                    .then_with(|| a.0.name.cmp(&b.0.name))
+                    .then_with(|| b.1.count.cmp(&a.1.count))
+                    .then_with(|| a.0.id.cmp(&b.0.id))
+            });
+        } else {
+            matched.sort_unstable_by(|a, b| {
+                (a.2 == 0)
+                    .cmp(&(b.2 == 0))
+                    .then_with(|| b.1.count.cmp(&a.1.count))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.name.cmp(&b.0.name))
+                    .then_with(|| a.0.id.cmp(&b.0.id))
+            });
+        }
+        let items = dedup_page_cards(&matched[start..end]);
+        (total, end < total, items)
+    } else {
+        let (base, extra) = search_tag_meta(db, host, &filter.needle)?;
+        let mut matched = Vec::new();
+        for meta in base.candidates(&filter.needle).chain(&extra) {
+            if filter.matches_meta(meta, 0, true, &manual_tids) {
+                let st = stats_by_tid.get(&meta.tid).copied().unwrap_or_default();
+                matched.push((meta, st));
+            }
+        }
+        let total = matched.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        if filter.by_name {
+            sort_page(&mut matched, start, end, |&(m, st)| {
+                (&m.folded[1], &m.name, Reverse(st.count), &m.id, m.tid)
+            });
+        } else {
+            sort_page(&mut matched, start, end, |&(m, st)| {
+                let bm = bv_by_tid.get(&m.tid).map_or(0, |&(b, _)| b);
+                (bm == 0, Reverse(st.count), Reverse(bm), &m.name, &m.id)
+            });
+        }
+        let slice_rows: Vec<(&TagMeta, CardStats, i64, i64)> = matched[start..end]
+            .iter()
+            .map(|&(m, st)| {
+                let (bm, ver) = bv_by_tid.get(&m.tid).copied().unwrap_or((0, 1));
+                (m, st, bm, ver)
+            })
+            .collect();
+        let items = dedup_page_cards(&slice_rows);
+        (total, end < total, items)
+    };
+
+    Ok(json!({
+        "totalTags": total_active,
+        "tree": [],
+        "bookmarks": bookmarks_json,
+        "categories": categories_json,
+        "total": total,
+        "hasMore": has_more,
+        "scoped": true,
+        "items": items,
+    }))
+}
+
 fn tags_cache_key(host: &Host, q: &Query) -> String {
     let tag_rev = host.tag_rev.load(Ordering::Acquire);
     let scope = field(q, "folder");
@@ -1886,7 +2589,12 @@ fn tags_cache_key(host: &Host, q: &Query) -> String {
     } else {
         host.folder_rev.load(Ordering::Acquire)
     };
-    format!("{tag_rev}:{frev}:{q:?}")
+    let rev = if has_photo_scope_filters(q) {
+        host.current_revision()
+    } else {
+        0
+    };
+    format!("{tag_rev}:{frev}:{rev}:{q:?}")
 }
 
 fn stitch_revision(rev: i64, suffix: &str) -> Bytes {
@@ -1951,6 +2659,12 @@ fn load_tag_catalog(
 
 #[cfg(test)]
 pub fn tags_from_db(db: &Connection, q: &Query, host: Option<&Host>) -> Result<Value> {
+    if has_photo_scope_filters(q) {
+        let rev = revision(db)?;
+        let mut page = scoped_tags_rest(db, host, q)?;
+        page["revision"] = json!(rev);
+        return Ok(page);
+    }
     let (rev, catalog) = load_tag_catalog(db, q, host)?;
     let mut page = catalog.page_rest(db, host, q)?;
     page["revision"] = json!(rev);
@@ -1960,8 +2674,15 @@ pub fn tags_from_db(db: &Connection, q: &Query, host: Option<&Host>) -> Result<V
 pub fn tags_bytes(host: &Host, db: &Connection, q: &Query) -> Result<Bytes> {
     let key = tags_cache_key(host, q);
     let snapshot = db.unchecked_transaction()?;
-    let (rev, catalog) = load_tag_catalog(&snapshot, q, Some(host))?;
-    let rest = catalog.page_rest(&snapshot, Some(host), q)?;
+    let (rev, rest) = if has_photo_scope_filters(q) {
+        let rev = revision(&snapshot)?;
+        let rest = scoped_tags_rest(&snapshot, Some(host), q)?;
+        (rev, rest)
+    } else {
+        let (rev, catalog) = load_tag_catalog(&snapshot, q, Some(host))?;
+        let rest = catalog.page_rest(&snapshot, Some(host), q)?;
+        (rev, rest)
+    };
     let raw = rest.to_string();
     let suffix: Arc<str> = Arc::from(&raw[1..]);
     let out = stitch_revision(rev, &suffix);
@@ -2168,6 +2889,33 @@ mod tests {
         let books = tags_from_db(&db, &q_book, None)?;
         assert_eq!(books["total"], 1);
         assert_eq!(books["items"][0]["id"], "1girl");
+
+        // Scoped co-occurring tags: narrowing by include=long_hair drops indoor (0 matches)
+        // and updates counts accurately to the narrowed subset (1girl=2, long_hair=2, smile=1).
+        let q_scoped = Query::from([("include".into(), "long_hair".into())]);
+        let scoped = tags_from_db(&db, &q_scoped, None)?;
+        assert_eq!(scoped["scoped"], true);
+        let scoped_items = scoped["items"].as_array().unwrap();
+        let count_of = |id: &str| {
+            scoped_items
+                .iter()
+                .find(|v| v["id"] == id)
+                .and_then(|v| v["count"].as_i64())
+                .unwrap_or(0)
+        };
+        assert_eq!(count_of("1girl"), 2);
+        assert_eq!(count_of("long_hair"), 2);
+        assert_eq!(count_of("smile"), 1);
+        assert_eq!(count_of("indoor"), 0);
+
+        // Favorites-scoped tags only reflect favorited photos.
+        db.execute("update photos set favorite=1 where id=3", [])?;
+        let q_fav = Query::from([("favorites".into(), "true".into())]);
+        let fav_tags = tags_from_db(&db, &q_fav, None)?;
+        let fav_items = fav_tags["items"].as_array().unwrap();
+        assert_eq!(fav_items.len(), 2);
+        assert!(fav_items.iter().any(|v| v["id"] == "indoor" && v["count"] == 1));
+        assert!(!fav_items.iter().any(|v| v["id"] == "smile"));
         Ok(())
     }
 
@@ -2235,6 +2983,9 @@ mod tests {
         assert_eq!(photo_count(&db, &q)?["count"], 3);
         q.insert("exclude".into(), "indoor".into());
         assert_eq!(photo_count(&db, &q)?["count"], 2);
+        // nameOnly=true must strictly match photo filename and ignore tag alias hits.
+        let q_name = Query::from([("q".into(), ".jpg".into()), ("nameOnly".into(), "true".into())]);
+        assert_eq!(photo_count(&db, &q_name)?["count"], 2);
         Ok(())
     }
 

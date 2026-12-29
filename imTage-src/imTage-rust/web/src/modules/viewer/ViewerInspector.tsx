@@ -12,13 +12,19 @@ import {
   Minus,
   Plus,
   Search,
+  Sparkles,
   Square,
   User,
   X,
 } from 'lucide-react'
 import {
-  ButtonGlass, DropdownMenuGlass, DropdownMenuGlassContent, DropdownMenuGlassItem,
-  DropdownMenuGlassTrigger, TooltipGlass,
+  ButtonGlass,
+  DropdownMenuGlass,
+  DropdownMenuGlassContent,
+  DropdownMenuGlassItem,
+  DropdownMenuGlassSeparator,
+  DropdownMenuGlassTrigger,
+  TooltipGlass,
 } from '@/components/glass'
 import type { OnlineTagActions } from '@/modules/search/useOnlineTags'
 import { RetryThumbnail } from '@/modules/gallery/RetryThumbnail'
@@ -26,17 +32,29 @@ import {
   applyBookmarkTag,
   applyLocalAction,
   fetchLocalPhotoDetail,
+  fetchLocalTags,
 } from '@/lib/api/local'
 import {
   getWorkArtistId,
   getWorkAuthor,
   ONLINE_SITES,
 } from '@/lib/api/online'
-import type { LocalPhoto, OnlineWork, PhotoTagRecord, TagChip, ViewerItem } from '@/lib/api/types'
+import type {
+  LocalPhoto,
+  OnlineRelatedTarget,
+  OnlineSite,
+  OnlineWork,
+  PhotoTagRecord,
+  TagCatalogItem,
+  TagChip,
+  ViewerItem,
+} from '@/lib/api/types'
 import { desktopWindow } from '@/lib/ipc'
 import { useWindowControlsCapsuleDrag, useWindowDragHandlers } from '@/lib/hooks/useWindowDrag'
 import { useWindowState } from '@/lib/hooks/useWindowState'
-import { cn, fmtBytes, fmtDate } from '@/lib/utils'
+import { normalizeFlatCategory, VIEWER_TAG_CATEGORY_ORDER } from '@/lib/tagTaxonomy'
+import { cn, fmtBytes, fmtDate, normTagKey } from '@/lib/utils'
+import { useAppStore } from '@/store/appStore'
 
 export interface WorkPageEntry {
   key: string
@@ -49,67 +67,84 @@ export interface WorkPageEntry {
   height: number
 }
 
-/** Exact legacy imTage tag category ordering shared by BOTH Local photos and Online artworks */
-const TAG_CATEGORY_ORDER = [
-  '画师',
-  '角色',
-  '作品',
-  '裸露',
-  '性行为',
-  '性交体位',
-  '调教与束缚',
-  '配对与关系',
-  '性癖与题材',
-  '贴身与制服',
-  '日常服装',
-  '身体部位',
-  '人物属性',
-  '外貌与神态',
-  '姿态与动作',
-  '构图与画面',
-  '场景与物品',
-  '元信息',
-  '元数据',
-  '角色与作品',
-  '其他',
-]
-
-/** Exact legacy category color tones for 画师 / 角色 / 作品 / 元信息 */
-function categoryChipClass(category: string, isManual = false): string {
-  if (category === '画师') {
-    return 'bg-[rgb(255_179_64_/_0.14)] text-[#ffd591] ring-1 ring-inset ring-[rgb(255_204_128_/_0.24)] hover:bg-[rgb(255_179_64_/_0.24)] hover:text-[#ffe7bf]'
-  }
-  if (category === '角色') {
-    return 'bg-[rgb(52_211_153_/_0.13)] text-[#a3f2cf] ring-1 ring-inset ring-[rgb(110_231_183_/_0.22)] hover:bg-[rgb(52_211_153_/_0.22)] hover:text-[#cffae6]'
-  }
-  if (category === '作品') {
-    return 'bg-[rgb(168_139_250_/_0.15)] text-[#d8c8ff] ring-1 ring-inset ring-[rgb(196_181_253_/_0.24)] hover:bg-[rgb(168_139_250_/_0.24)] hover:text-[#ebe2ff]'
-  }
-  if (category === '元数据' || category === '元信息') {
-    return 'bg-white/[0.06] text-white/58 ring-1 ring-inset ring-white/[0.08] hover:bg-white/[0.12] hover:text-white/85'
-  }
-  if (isManual) {
-    return 'bg-white/[0.15] text-white ring-1 ring-inset ring-white/[0.26] hover:bg-white/[0.22]'
-  }
-  return 'bg-white/[0.11] text-white/90 ring-1 ring-inset ring-white/[0.10] hover:bg-white/[0.18] hover:text-white'
+interface InspectorTag extends TagChip {
+  category: string
+  rawCategory?: string
+  score?: number | null
+  local?: PhotoTagRecord
 }
 
-function groupByTaxonomy<T extends { category?: string }>(
-  items: T[],
-  customOrder?: string[]
-): Array<[string, T[]]> {
-  const order = customOrder && customOrder.length > 0 ? customOrder : TAG_CATEGORY_ORDER
-  const rank = new Map(order.map((c, idx) => [c, idx]))
-  const buckets = new Map<string, T[]>()
-  for (const item of items) {
-    const cat = item.category?.trim() || '其他'
-    let list = buckets.get(cat)
+/** Category header visual accent for 人工标签 & 角色作品 special display */
+function categoryHeaderClass(category: string): { text: string; dot?: string } {
+  if (category === '人工标签') {
+    return { text: 'text-sky-300/95', dot: 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.65)]' }
+  }
+  if (category === '角色作品') {
+    return { text: 'text-amber-200/95', dot: 'bg-amber-300 shadow-[0_0_8px_rgba(252,211,77,0.55)]' }
+  }
+  if (category === '元信息') {
+    return { text: 'text-white/46' }
+  }
+  return { text: 'text-white/62' }
+}
+
+/** Distinct capsule shell styles (manual & character tags use neutral shell + subtle inline colored dot) */
+function capsuleShellClass(category: string, active: boolean, excluded: boolean): string {
+  if (excluded) {
+    return 'bg-rose-500/[0.13] text-rose-200/75 ring-1 ring-inset ring-rose-400/32'
+  }
+  if (category === '元信息') {
+    return cn(
+      'bg-white/[0.06] text-white/58 ring-1 ring-inset',
+      active
+        ? 'ring-white/75 bg-white/[0.16] text-white/95'
+        : 'ring-white/[0.09] hover:bg-white/[0.12] hover:text-white/84'
+    )
+  }
+  return cn(
+    'bg-white/[0.11] text-white/92 ring-1 ring-inset',
+    active
+      ? 'ring-white/80 bg-white/[0.22] text-white'
+      : 'ring-white/[0.11] hover:bg-white/[0.17] hover:text-white'
+  )
+}
+
+function groupAndSortViewerTags(tags: InspectorTag[]): Array<[string, InspectorTag[]]> {
+  const rank = new Map<string, number>(VIEWER_TAG_CATEGORY_ORDER.map((c, idx) => [c, idx]))
+  const buckets = new Map<string, InspectorTag[]>()
+  for (const tag of tags) {
+    const groupKey = tag.local?.source === 'manual' ? '人工标签' : tag.category || '其他'
+    let list = buckets.get(groupKey)
     if (!list) {
       list = []
-      buckets.set(cat, list)
+      buckets.set(groupKey, list)
     }
-    list.push(item)
+    list.push(tag)
   }
+
+  // Within each category, sort highest match/confidence first ("匹配度高的标签在前"),
+  // then bookmarked tags, then natural name.
+  for (const [groupKey, list] of buckets.entries()) {
+    if (groupKey === '人工标签') {
+      list.sort((a, b) => {
+        const bmA = a.local?.bookmarked ? 1 : 0
+        const bmB = b.local?.bookmarked ? 1 : 0
+        if (bmA !== bmB) return bmB - bmA
+        return a.name.localeCompare(b.name, 'zh-CN')
+      })
+    } else {
+      list.sort((a, b) => {
+        const sa = typeof a.score === 'number' ? a.score : -1
+        const sb = typeof b.score === 'number' ? b.score : -1
+        if (sa !== sb) return sb - sa
+        const bmA = a.local?.bookmarked ? 1 : 0
+        const bmB = b.local?.bookmarked ? 1 : 0
+        if (bmA !== bmB) return bmB - bmA
+        return a.name.localeCompare(b.name, 'zh-CN')
+      })
+    }
+  }
+
   return Array.from(buckets.entries()).sort(([a], [b]) => {
     const ra = rank.has(a) ? rank.get(a)! : 999
     const rb = rank.has(b) ? rank.get(b)! : 999
@@ -117,8 +152,6 @@ function groupByTaxonomy<T extends { category?: string }>(
     return a.localeCompare(b, 'zh-CN')
   })
 }
-
-type InspectorTag = TagChip & { category?: string; local?: PhotoTagRecord }
 
 export interface ViewerInspectorProps {
   onlineTags: OnlineTagActions
@@ -136,19 +169,21 @@ export interface ViewerInspectorProps {
   onCloseViewer: () => void
   onToggleFullscreen: () => void
   onSelectWorkPage?: (pageIndex: number) => void
-  onFilterByTags: (tags: TagChip[]) => void
-  onOpenArtist?: (artistId: number, artistName: string) => void
+  onJumpFilterTag: (tag: TagChip) => void
+  onToggleFilterTag: (tag: TagChip, currentlyFiltered: boolean) => void
+  onOpenActiveFilteredWall: () => void
+  onOpenArtist?: (
+    artistId: number,
+    artistName: string,
+    opts?: { artistTag?: string; site?: OnlineSite }
+  ) => void
+  onOpenRelated?: (target: OnlineRelatedTarget) => void
   onDownloadOnline?: (pages?: number[]) => void
   onToggleFavorite: () => void
   onLocalPhotoUpdated: (photo: LocalPhoto) => void
-  onNotify: (msg: string) => void
+  onNotify: (msg: string, opts?: { undoLabel?: string; onUndo?: () => void }) => void
 }
 
-/**
- * Faithful legacy imTage Right Aligned Column (Layout 1) styled in 7.5/10 Dark Frosted Glass:
- * - Aligned Top-Right Bar (312px × 38px): [← Back, Counter + Multi-page indicator] | Drag | [Fullscreen | Min/Max/Close]
- * - Floating Right Tag Sheet: Search+Count+Add, Scrollbar-free Wheel-Scroll Fade Multi-Page Strip, Legacy Categorized Colored Tags, Collapsible File Info.
- */
 export function ViewerInspector({
   onlineTags,
   item,
@@ -165,8 +200,11 @@ export function ViewerInspector({
   onCloseViewer,
   onToggleFullscreen,
   onSelectWorkPage,
-  onFilterByTags,
+  onJumpFilterTag,
+  onToggleFilterTag,
+  onOpenActiveFilteredWall,
   onOpenArtist,
+  onOpenRelated,
   onDownloadOnline,
   onLocalPhotoUpdated,
   onNotify,
@@ -175,13 +213,22 @@ export function ViewerInspector({
   const winDrag = useWindowControlsCapsuleDrag()
   const { maximized, fullscreen } = useWindowState()
 
+  const activeInclude = useAppStore((s) => (item.mode === 'online' ? s.onlineInclude : s.localInclude))
+  const activeExclude = useAppStore((s) => (item.mode === 'online' ? s.onlineExclude : s.localExclude))
+  const removeTagFilter = useAppStore((s) =>
+    item.mode === 'online' ? s.removeOnlineTagFilter : s.removeLocalTagFilter
+  )
+  const clearFilters = useAppStore((s) =>
+    item.mode === 'online' ? s.clearOnlineFilters : s.clearLocalFilters
+  )
+  const localGlobalExclude = useAppStore((s) => s.localGlobalExclude)
+  const toggleLocalGlobalExclude = useAppStore((s) => s.toggleLocalGlobalExclude)
+
   const headerRef = useRef<HTMLElement>(null)
   const [loadedDetail, setDetailPhoto] = useState<LocalPhoto | null>(item.localPhoto || null)
   const loadedDetailRef = useRef<LocalPhoto | null>(loadedDetail)
   loadedDetailRef.current = loadedDetail
 
-  // Always keep detailPhoto synced with the newest item.localPhoto.version (L-02)
-  // while preserving hydrated tagRecords/categoryOrder until re-fetch settles.
   const detailPhoto = useMemo<LocalPhoto | undefined>(() => {
     const live = item.localPhoto
     const loaded = loadedDetail?.id === item.id ? loadedDetail : null
@@ -213,7 +260,6 @@ export function ViewerInspector({
     item.mode === 'local' && item.localPhoto?.tagRecords ? item.id : ''
   )
   const [tagFilter, setTagFilter] = useState('')
-  const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [menu, setMenu] = useState<{ tag: InspectorTag; x: number; y: number } | null>(null)
   const openTagMenu = (event: React.MouseEvent, tag: InspectorTag) => {
     event.preventDefault()
@@ -221,22 +267,19 @@ export function ViewerInspector({
     const panel = event.currentTarget.closest('aside')!.getBoundingClientRect()
     setMenu({ tag, x: event.clientX - panel.left, y: event.clientY - panel.top })
   }
-  const toggleSelection = (id: string) => {
-    setSelectedIds((ids) => ids.includes(id) ? ids.filter((key) => key !== id) : [...ids, id])
-  }
+
   const [addOpen, setAddOpen] = useState(false)
   const [newTagInput, setNewTagInput] = useState('')
+  const [addSuggestions, setAddSuggestions] = useState<TagCatalogItem[]>([])
   const [savingTag, setSavingTag] = useState(false)
   const [metaOpen, setMetaOpen] = useState(false)
 
-  // Multi-page strip ref + dynamic dual-edge fade state
   const stripRef = useRef<HTMLDivElement>(null)
   const [stripFade, setStripFade] = useState<{ left: boolean; right: boolean }>({
     left: false,
     right: false,
   })
 
-  // Vertical tag list ref + dynamic top/bottom smooth edge fade state
   const tagScrollRef = useRef<HTMLDivElement>(null)
   const tagContentRef = useRef<HTMLDivElement>(null)
   const [tagFade, setTagFade] = useState<{ top: boolean; bottom: boolean }>({
@@ -264,7 +307,6 @@ export function ViewerInspector({
     )
   }, [])
 
-  // Native non-passive wheel -> horizontal scroll on multi-page thumbnail strip (no scrollbar!)
   useEffect(() => {
     const el = stripRef.current
     if (!el || workPages.length <= 1) return
@@ -293,7 +335,6 @@ export function ViewerInspector({
     }
   }, [workPages.length, open, updateStripFade])
 
-  // Smoothly auto-center active page thumbnail inside the multi-page strip
   useEffect(() => {
     const el = stripRef.current
     if (!el || workPages.length <= 1) return
@@ -309,18 +350,51 @@ export function ViewerInspector({
     return () => window.clearTimeout(t)
   }, [activePage, workPages.length, item.key, updateStripFade])
 
-  // Scope editor state and asynchronous write completions to this photo.
   useLayoutEffect(() => {
     editGeneration.current++
     setTagFilter('')
     setMenu(null)
-    setSelectedIds([])
     setNewTagInput('')
+    setAddSuggestions([])
     setAddOpen(false)
     setSavingTag(false)
   }, [item.key, item.trashed])
 
-  // Release focus inside the top-right bar whenever HUD hides so tooltips never linger
+  useEffect(() => {
+    if (item.mode !== 'local' || item.trashed) return
+    const onOpenAdd = () => {
+      setAddOpen(true)
+    }
+    window.addEventListener('imtage-viewer-open-tag-add', onOpenAdd)
+    window.addEventListener('imtage-viewer-focus-add-tag', onOpenAdd)
+    return () => {
+      window.removeEventListener('imtage-viewer-open-tag-add', onOpenAdd)
+      window.removeEventListener('imtage-viewer-focus-add-tag', onOpenAdd)
+    }
+  }, [item.mode, item.trashed])
+
+  useEffect(() => {
+    const q = newTagInput.trim()
+    if (!addOpen || item.mode !== 'local' || !q) {
+      setAddSuggestions([])
+      return
+    }
+    const ac = new AbortController()
+    const t = window.setTimeout(() => {
+      fetchLocalTags({ q, sort: 'count', limit: 6 }, ac.signal)
+        .then((res) => {
+          if (!ac.signal.aborted) setAddSuggestions(res.items || [])
+        })
+        .catch(() => {
+          if (!ac.signal.aborted) setAddSuggestions([])
+        })
+    }, 120)
+    return () => {
+      window.clearTimeout(t)
+      ac.abort()
+    }
+  }, [addOpen, item.mode, newTagInput])
+
   useEffect(() => {
     if (!chromeVisible) {
       const activeEl = document.activeElement
@@ -338,10 +412,8 @@ export function ViewerInspector({
       setHydratedPhotoId('')
       return
     }
-    // L-18-1: Defer cold first-open detail fetch & tag hydration past entry FLIP frames
     if (entryFlying) return
     const existing = loadedDetailRef.current
-    // Skip redundant network round-trip if we already hold hydrated details for this exact version
     if (
       existing &&
       existing.id === item.id &&
@@ -396,7 +468,12 @@ export function ViewerInspector({
   const tags = useMemo<InspectorTag[]>(() => {
     if (item.mode === 'local') {
       return (detailPhoto?.tagRecords || []).map((local) => ({
-        id: local.id, name: local.name, category: local.category, local,
+        id: local.id,
+        name: local.name,
+        category: normalizeFlatCategory(local.category),
+        rawCategory: local.category,
+        score: local.score ?? null,
+        local,
       }))
     }
     const source = effectiveOnline?.tags?.length ? effectiveOnline.tags : effectiveOnline?.siteTags || []
@@ -406,21 +483,61 @@ export function ViewerInspector({
       const raw = tag.raw || tag.id || tag.name || ''
       const id = (tag.id || raw).trim().replace(/ /g, '_')
       if (!id || unique.has(id)) continue
-      unique.set(id, { id, raw, site: item.site, name: tag.name || raw, category: tag.category || '其他' })
+      unique.set(id, {
+        id,
+        raw,
+        site: item.site,
+        name: tag.name || raw,
+        rawCategory: tag.category,
+        category: normalizeFlatCategory(tag.category),
+      })
     }
     return [...unique.values()]
   }, [item.mode, item.site, detailPhoto?.tagRecords, effectiveOnline])
-  const selectedTags = selectedIds.flatMap((id) => tags.find((tag) => tag.id === id) || [])
+
+  const activeIncludeKeySet = useMemo(() => {
+    const s = new Set<string>()
+    for (const t of activeInclude) {
+      if (t.id) s.add(normTagKey(t.id))
+      if (t.raw) s.add(normTagKey(t.raw))
+    }
+    return s
+  }, [activeInclude])
+
+  const localGlobalExcludeSet = useMemo(
+    () => new Set(localGlobalExclude.map((t) => normTagKey(t.id))),
+    [localGlobalExclude]
+  )
+
+  const isTagFiltered = useCallback(
+    (tag: InspectorTag) =>
+      activeIncludeKeySet.has(normTagKey(tag.id)) ||
+      Boolean(tag.raw && activeIncludeKeySet.has(normTagKey(tag.raw))),
+    [activeIncludeKeySet]
+  )
+
+  const isTagGloballyExcluded = useCallback(
+    (tag: InspectorTag) => {
+      if (item.mode === 'local') {
+        return localGlobalExcludeSet.has(normTagKey(tag.id))
+      }
+      return Boolean(onlineTags.excludedTerm(tag))
+    },
+    [item.mode, localGlobalExcludeSet, onlineTags]
+  )
+
   const groupedTags = useMemo(() => {
     const q = tagFilter.trim().toLowerCase()
-    const filtered = q ? tags.filter((tag) =>
-      [tag.name, tag.id, tag.raw].some((text) => text?.toLowerCase().includes(q))
-    ) : tags
-    return groupByTaxonomy(filtered, item.mode === 'local' ? detailPhoto?.categoryOrder : effectiveOnline?.categoryOrder)
-  }, [tags, tagFilter, item.mode, detailPhoto?.categoryOrder, effectiveOnline?.categoryOrder])
+    const filtered = q
+      ? tags.filter((tag) =>
+          [tag.name, tag.id, tag.raw].some((text) => text?.toLowerCase().includes(q))
+        )
+      : tags
+    return groupAndSortViewerTags(filtered)
+  }, [tags, tagFilter])
+
   const totalTagCount = groupedTags.reduce((acc, [, list]) => acc + list.length, 0)
 
-  // Observe tag scroll container & inner content height for smooth dynamic top/bottom edge fades
   useEffect(() => {
     const el = tagScrollRef.current
     if (!el || !open) return
@@ -445,6 +562,8 @@ export function ViewerInspector({
     metaOpen,
     addOpen,
     workPages.length,
+    activeInclude.length,
+    activeExclude.length,
     updateTagFade,
   ])
 
@@ -465,14 +584,30 @@ export function ViewerInspector({
       }
       if (action === 'tag_add' && editGeneration.current === generation) {
         setNewTagInput('')
+        setAddSuggestions([])
         setAddOpen(false)
       }
       const refreshed = await fetchLocalPhotoDetail(detailPhoto.id)
       onLocalPhotoUpdated(refreshed)
       if (editGeneration.current === generation) {
         setDetailPhoto(refreshed)
-        setSelectedIds((ids) => ids.filter((id) => refreshed.tagRecords?.some((t) => t.id === id)))
-        onNotify(message)
+        const canUndoRemove = action === 'tag_block' || action === 'tag_clear'
+        const photoSnap = detailPhoto
+        onNotify(
+          message,
+          canUndoRemove
+            ? {
+                undoLabel: '撤销',
+                onUndo: () => {
+                  void applyLocalAction('tag_add', [photoSnap], { tag }).then(async () => {
+                    const restored = await fetchLocalPhotoDetail(photoSnap.id)
+                    onLocalPhotoUpdated(restored)
+                    if (editGeneration.current === generation) setDetailPhoto(restored)
+                  })
+                },
+              }
+            : undefined
+        )
       }
     } catch (err) {
       onNotify((err as Error).message || '更新标签失败')
@@ -491,13 +626,67 @@ export function ViewerInspector({
     void commitTagEdit(
       rec,
       rec.id,
-      rec.bookmarked ? `已取消常用标签「${rec.name}」` : `已收藏常用标签「${rec.name}」`
+      rec.bookmarked ? `已取消收藏标签「${rec.name}」` : `已收藏标签「${rec.name}」`
     )
   }
 
-  const bookmarked = menu && (menu.tag.local ? menu.tag.local.bookmarked : onlineTags.isBookmarked(menu.tag))
+  const handleToggleGlobalExclude = (tag: InspectorTag) => {
+    if (item.mode === 'local') {
+      const added = toggleLocalGlobalExclude({ id: tag.id, name: tag.name, raw: tag.raw })
+      onNotify(
+        added ? `已全局排除标签「${tag.name}」` : `已取消全局排除「${tag.name}」`,
+        added
+          ? {
+              undoLabel: '撤销',
+              onUndo: () => {
+                toggleLocalGlobalExclude({ id: tag.id, name: tag.name, raw: tag.raw })
+              },
+            }
+          : undefined
+      )
+    } else {
+      void onlineTags.toggleGlobalExclude(tag)
+    }
+  }
+
+  const menuBookmarked =
+    menu && (menu.tag.local ? menu.tag.local.bookmarked : onlineTags.isBookmarked(menu.tag))
+  const menuGloballyExcluded = menu ? isTagGloballyExcluded(menu.tag) : false
+
   const onlineAuthor = getWorkAuthor(effectiveOnline)
   const onlineArtistId = getWorkArtistId(effectiveOnline)
+  const onlineArtistTag =
+    effectiveOnline?.artistTag ||
+    tags.find((t) => t.rawCategory === '画师')?.raw ||
+    tags.find((t) => t.rawCategory === '画师')?.id ||
+    ''
+  const canOpenArtist =
+    item.mode === 'online' &&
+    Boolean(onOpenArtist) &&
+    ((item.site === 'pixiv' && onlineArtistId > 0 && Boolean(onlineAuthor)) ||
+      (item.site !== 'pixiv' && Boolean(onlineArtistTag)))
+  const artistDisplayName = onlineAuthor || onlineArtistTag
+  const canOpenRelated =
+    item.mode === 'online' &&
+    Boolean(onOpenRelated) &&
+    Boolean(item.site && item.remote) &&
+    (item.site === 'pixiv' || tags.length > 0 || Boolean(effectiveOnline?.parentId || effectiveOnline?.hasChildren))
+  const handleTriggerRelated = () => {
+    if (!onOpenRelated || !item.site || !item.remote) return
+    const seedTags = tags
+      .filter((t) => t.category !== '元信息')
+      .map((t) => t.raw || t.id)
+      .filter(Boolean)
+      .slice(0, 12)
+    onOpenRelated({
+      site: item.site,
+      remote: item.remote,
+      title: item.title || `#${item.remote}`,
+      parentId: effectiveOnline?.parentId,
+      hasChildren: effectiveOnline?.hasChildren,
+      relatedTags: seedTags,
+    })
+  }
   const totalPages = Math.max(workPages.length, item.pageCount || 1)
   const activePageEntry = workPages[activePage]
   const displayW = liveDimensions?.w || activePageEntry?.width || item.width
@@ -512,7 +701,6 @@ export function ViewerInspector({
     .filter(Boolean)
     .join(' · ')
 
-  // Dynamic smooth horizontal fade mask (never hard-cut!)
   const stripMask =
     stripFade.left && stripFade.right
       ? 'linear-gradient(to right, transparent 0px, black 26px, black calc(100% - 26px), transparent 100%)'
@@ -524,7 +712,7 @@ export function ViewerInspector({
 
   return (
     <div className="pointer-events-none fixed top-[8px] right-[14px] bottom-4 z-30 flex w-[312px] flex-col items-end">
-      {/* 1. Aligned Top-Right Bar (312px × 34px at y=8px, right=14px — exact pixel match with Gallery TopBar - □ ×) */}
+      {/* 1. Aligned Top-Right Bar */}
       <header
         ref={headerRef}
         aria-label="看图器顶栏"
@@ -536,7 +724,6 @@ export function ViewerInspector({
             : 'pointer-events-none -translate-y-2.5 opacity-0'
         )}
       >
-        {/* Left: Original Back/Close Viewer Button + Work/Page Counter with Portaled Frosted Tooltip */}
         <div className="relative flex min-w-0 shrink items-center gap-0.5">
           <TooltipGlass tone="dark" side="bottom" content={chromeVisible ? '返回相册' : ''} shortcut="Esc">
             <button
@@ -571,7 +758,6 @@ export function ViewerInspector({
           </TooltipGlass>
         </div>
 
-        {/* Middle: Frameless Drag Space with Subtle Hover Grip */}
         <div
           className="group flex h-full min-w-[6px] flex-1 cursor-grab items-center justify-center active:cursor-grabbing"
           {...dragHandlers}
@@ -584,7 +770,6 @@ export function ViewerInspector({
           )}
         </div>
 
-        {/* Right: Fullscreen + Divider + Window Controls (concentric 26px buttons, 2px gap matching Gallery TopBar) */}
         <div className="flex shrink-0 items-center gap-0.5">
           <TooltipGlass
             tone="dark"
@@ -641,7 +826,7 @@ export function ViewerInspector({
         </div>
       </header>
 
-      {/* 2. Floating Right Tag Sheet: bottom stays flush to bottom edge while top expands smoothly when HUD hides (L-09/O-12a) */}
+      {/* 2. Floating Right Tag Sheet */}
       <AnimatePresence>
         {open && (
           <m.aside
@@ -663,7 +848,7 @@ export function ViewerInspector({
                 'transition-[top] duration-220 ease-[cubic-bezier(0.22,1,0.36,1)]'
             )}
           >
-            {/* Compact Legacy Top Search Pill (with right-aligned tag count + inline local add button) */}
+            {/* Top Search Pill + Manual Add + Active Gallery Filter Summary */}
             <div className="shrink-0 px-3 pt-2.5 pb-2">
               <div className="flex items-center gap-1.5">
                 <label className="relative flex min-w-0 flex-1 items-center rounded-full border border-white/[0.14] bg-white/[0.08] px-3 py-1.5 transition-colors focus-within:border-white/[0.28] focus-within:bg-white/[0.11]">
@@ -672,7 +857,7 @@ export function ViewerInspector({
                     type="search"
                     value={tagFilter}
                     onChange={(e) => setTagFilter(e.target.value)}
-                    placeholder="筛选标签"
+                    placeholder="查找当前照片标签"
                     aria-label="查找照片标签"
                     className="w-full bg-transparent px-2 text-xs text-white/95 placeholder:text-white/48 outline-none"
                   />
@@ -715,83 +900,144 @@ export function ViewerInspector({
                 )}
               </div>
 
-              {selectedTags.length > 0 && (
-                <section aria-label="已选中的标签" className="mt-2.5 border-t border-white/10 pt-2">
-                  <div className="mb-1.5 flex items-center gap-2 text-[11px] font-medium text-white/70">
-                    <span className="mr-auto">已选中的标签 · {selectedTags.length}</span>
-                    <button type="button" onClick={() => setSelectedIds([])} className="hover:text-white">
+              {/* Live Active Gallery Filter Strip (synchronized with capsule +/- buttons) */}
+              {(activeInclude.length > 0 || activeExclude.length > 0) && (
+                <section aria-label="当前筛选标签" className="mt-2.5 border-t border-white/10 pt-2">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-white/70">
+                    <span className="mr-auto">
+                      正在筛选 · {activeInclude.length + activeExclude.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={clearFilters}
+                      className="rounded-md px-1.5 py-0.5 text-white/65 transition-colors hover:bg-white/10 hover:text-white"
+                    >
                       清空
                     </button>
                     <button
                       type="button"
-                      onClick={() => onFilterByTags(selectedTags.map(({ id, name, raw, site }) => ({ id, name, raw, site })))}
-                      className="rounded-md bg-white/15 px-2 py-1 text-white hover:bg-white/25"
+                      onClick={onOpenActiveFilteredWall}
+                      className="rounded-md bg-white/18 px-2 py-0.5 text-white transition-colors hover:bg-white/28"
                     >
-                      筛选
+                      查看结果
                     </button>
                   </div>
-                  <div className="im-scroll flex max-h-[min(18vh,112px)] flex-wrap gap-1.5 overflow-y-auto">
-                    {selectedTags.map((tag) => (
+                  <div className="im-scroll flex max-h-[min(15vh,84px)] flex-wrap gap-1 overflow-y-auto">
+                    {activeInclude.map((tag) => (
                       <button
-                        key={tag.id}
+                        key={`v-inc-${tag.id}`}
                         type="button"
-                        aria-label={`取消选中 ${tag.name}`}
-                        onClick={() => toggleSelection(tag.id)}
-                        onContextMenu={(e) => openTagMenu(e, tag)}
-                        className="inline-flex max-w-full items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 text-xs text-white ring-1 ring-white/25 ring-inset hover:bg-white/25"
+                        aria-label={`移出筛选 ${tag.name}`}
+                        onClick={() => removeTagFilter(tag.id)}
+                        className="inline-flex max-w-full items-center gap-1 rounded-full bg-white/16 px-2 py-0.5 text-[11px] text-white ring-1 ring-inset ring-white/26 transition-colors hover:bg-white/26"
                       >
-                        {tag.local?.source === 'manual' && <span aria-hidden className="size-[5px] shrink-0 rounded-full bg-sky-300" />}
                         <span className="truncate">{tag.name}</span>
-                        <X className="size-3 shrink-0" />
+                        <X className="size-2.5 shrink-0 opacity-80" />
+                      </button>
+                    ))}
+                    {activeExclude.map((tag) => (
+                      <button
+                        key={`v-exc-${tag.id}`}
+                        type="button"
+                        aria-label={`移出排除 ${tag.name}`}
+                        onClick={() => removeTagFilter(tag.id)}
+                        className="inline-flex max-w-full items-center gap-1 rounded-full bg-rose-500/22 px-2 py-0.5 text-[11px] text-rose-200 ring-1 ring-inset ring-rose-400/35 transition-colors hover:bg-rose-500/32"
+                      >
+                        <Minus className="size-2.5 shrink-0" />
+                        <span className="truncate">{tag.name}</span>
+                        <X className="size-2.5 shrink-0 opacity-80" />
                       </button>
                     ))}
                   </div>
                 </section>
               )}
 
-              {/* Clickable Pixiv Artist Row (when artist info exists) */}
-              {item.mode === 'online' && onlineAuthor && onlineArtistId > 0 && onOpenArtist && (
-                <button
-                  type="button"
-                  onClick={() => onOpenArtist(onlineArtistId, onlineAuthor)}
-                  className="mt-2 flex w-full items-center gap-1.5 rounded-full bg-[rgb(255_179_64_/_0.14)] px-3 py-1 text-xs font-medium text-[#ffd591] ring-1 ring-inset ring-[rgb(255_204_128_/_0.22)] transition-colors hover:bg-[rgb(255_179_64_/_0.24)] hover:text-[#ffe7bf]"
-                >
-                  <User className="size-3.5 shrink-0 opacity-80" />
-                  <span className="truncate">{onlineAuthor}</span>
-                </button>
+              {/* Clickable Artist & Similar Works Row (Online mode) */}
+              {(canOpenArtist || canOpenRelated) && (
+                <div className="mt-2 flex items-center gap-1.5">
+                  {canOpenArtist && onOpenArtist && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenArtist(
+                          item.site === 'pixiv' ? onlineArtistId : 0,
+                          artistDisplayName,
+                          item.site && item.site !== 'pixiv'
+                            ? { artistTag: onlineArtistTag, site: item.site }
+                            : undefined
+                        )
+                      }
+                      className="flex min-w-0 flex-1 items-center gap-1.5 rounded-full bg-[rgb(255_179_64_/_0.14)] px-3 py-1 text-xs font-medium text-[#ffd591] ring-1 ring-inset ring-[rgb(255_204_128_/_0.22)] transition-colors hover:bg-[rgb(255_179_64_/_0.24)] hover:text-[#ffe7bf]"
+                    >
+                      <User className="size-3.5 shrink-0 opacity-80" />
+                      <span className="truncate">{artistDisplayName}</span>
+                    </button>
+                  )}
+                  {canOpenRelated && (
+                    <button
+                      type="button"
+                      title="浏览与此作品风格或标签相近的作品"
+                      onClick={handleTriggerRelated}
+                      className={cn(
+                        'flex shrink-0 items-center justify-center gap-1 rounded-full bg-white/[0.08] px-2.5 py-1 text-xs font-medium text-white/82 ring-1 ring-inset ring-white/[0.12] transition-colors hover:bg-white/[0.16] hover:text-white',
+                        !canOpenArtist && 'flex-1'
+                      )}
+                    >
+                      <Sparkles className="size-3 shrink-0 opacity-80" />
+                      <span>相似作品</span>
+                    </button>
+                  )}
+                </div>
               )}
 
               {/* Collapsible Inline Manual Tag Editor */}
               {addOpen && item.mode === 'local' && !item.trashed && (
-                <form onSubmit={handleAddLocalTag} className="mt-2 flex items-center gap-1.5">
-                  <input
-                    autoFocus
-                    value={newTagInput}
-                    onChange={(e) => setNewTagInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        setNewTagInput('')
-                        setAddOpen(false)
-                      }
-                    }}
-                    placeholder="输入人工标签，回车确认"
-                    className="min-w-0 flex-1 rounded-full border border-white/[0.18] bg-white/[0.09] px-3 py-1 text-xs text-white/95 placeholder:text-white/45 outline-none focus:border-white/[0.34]"
-                  />
-                  <ButtonGlass
-                    type="submit"
-                    variant="secondary"
-                    size="xs"
-                    disabled={!newTagInput.trim() || savingTag || !detailPhoto}
-                  >
-                    添加
-                  </ButtonGlass>
-                </form>
+                <div className="mt-2">
+                  <form onSubmit={handleAddLocalTag} className="flex items-center gap-1.5">
+                    <input
+                      autoFocus
+                      value={newTagInput}
+                      onChange={(e) => setNewTagInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setNewTagInput('')
+                          setAddSuggestions([])
+                          setAddOpen(false)
+                        }
+                      }}
+                      placeholder="输入人工标签，回车确认"
+                      className="min-w-0 flex-1 rounded-full border border-white/[0.18] bg-white/[0.09] px-3 py-1 text-xs text-white/95 placeholder:text-white/45 outline-none focus:border-white/[0.34]"
+                    />
+                    <ButtonGlass
+                      type="submit"
+                      variant="secondary"
+                      size="xs"
+                      disabled={!newTagInput.trim() || savingTag || !detailPhoto}
+                    >
+                      添加
+                    </ButtonGlass>
+                  </form>
+                  {addSuggestions.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {addSuggestions.map((sug) => (
+                        <button
+                          key={sug.id}
+                          type="button"
+                          onClick={() => void commitTagEdit('tag_add', sug.id, `已添加标签「${sug.name}」`)}
+                          className="rounded-full bg-white/[0.09] px-2 py-0.5 text-[11px] text-white/85 ring-1 ring-inset ring-white/[0.12] hover:bg-white/[0.18] hover:text-white"
+                        >
+                          {sug.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 
-            {/* Multi-page Artwork Strip (Zero scrollbar, Hover Wheel Horizontal Scroll, Dynamic Dual-Edge Fade, 1-indexed) */}
+            {/* Multi-page Artwork Strip */}
             {workPages.length > 1 && (
               <div className="shrink-0 border-y border-white/[0.08] py-2">
                 <div className="mb-1.5 flex items-center justify-between px-3 text-[11px] text-white/62">
@@ -850,7 +1096,7 @@ export function ViewerInspector({
               </div>
             )}
 
-            {/* Categorized Tag Groups (Identical Legacy Taxonomy + Colors + Dynamic Top/Bottom Smooth Fade) */}
+            {/* Categorized Tag Groups (Flat 12 Categories + Special 人工标签 & 角色作品 + Split +/- Capsules) */}
             <div
               ref={tagScrollRef}
               data-tag-scroll="true"
@@ -870,48 +1116,139 @@ export function ViewerInspector({
                     {tagFilter ? '没有匹配的标签' : '暂无标签'}
                   </div>
                 )}
-                {!entryFlying && groupedTags.map(([category, list]) => (
-                  <div key={category}>
-                    <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold text-white/60">
-                      <span>{category}</span>
-                      <span className="tabular-nums text-white/45">{list.length}</span>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {list.map((tag) => {
-                        const manual = tag.local?.source === 'manual'
-                        const selected = selectedIds.includes(tag.id)
-                        return (
-                          <button
-                            key={tag.id}
-                            type="button"
-                            data-tag-category={category}
-                            data-tag-source={tag.local?.source || 'site'}
-                            aria-pressed={selected}
-                            aria-haspopup="menu"
-                            title={manual ? '人工标签 · 右键管理' : '右键管理标签'}
-                            onClick={() => toggleSelection(tag.id)}
-                            onContextMenu={(e) => openTagMenu(e, tag)}
-                            className={cn(
-                              'inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors',
-                              categoryChipClass(category, manual),
-                              selected && 'ring-2 ring-white/65'
+                {!entryFlying &&
+                  groupedTags.map(([category, list]) => {
+                    const headerStyle = categoryHeaderClass(category)
+                    return (
+                      <div key={category} data-viewer-tag-group={category}>
+                        <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold">
+                          <span className={cn('flex items-center gap-1.5', headerStyle.text)}>
+                            {headerStyle.dot && (
+                              <span
+                                aria-hidden="true"
+                                className={cn('size-[6px] shrink-0 rounded-full', headerStyle.dot)}
+                              />
                             )}
-                          >
-                            {manual && <span aria-hidden className="size-[5px] shrink-0 rounded-full bg-sky-300" />}
-                            <span className="truncate">{tag.name}</span>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                ))}
+                            <span>{category}</span>
+                          </span>
+                          <span className="tabular-nums text-white/45">{list.length}</span>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {list.map((tag) => {
+                            const filtered = isTagFiltered(tag)
+                            const excluded = isTagGloballyExcluded(tag)
+                            const isBookmarked = tag.local
+                              ? Boolean(tag.local.bookmarked)
+                              : onlineTags.isBookmarked(tag)
+                            const chip: TagChip = {
+                              id: tag.id,
+                              name: tag.name,
+                              raw: tag.raw,
+                              site: tag.site,
+                            }
+                            const pct =
+                              typeof tag.score === 'number' && tag.score > 0
+                                ? `匹配度 ${Math.round(tag.score * 100)}% · `
+                                : tag.local?.source === 'manual'
+                                  ? '人工标签 · '
+                                  : ''
+                            return (
+                              <div
+                                key={tag.id}
+                                data-tag-category={category}
+                                data-tag-source={tag.local?.source || 'site'}
+                                data-tag-filtered={filtered ? 'true' : 'false'}
+                                onContextMenu={(e) => openTagMenu(e, tag)}
+                                className={cn(
+                                  'inline-flex max-w-full items-center overflow-hidden rounded-full text-xs font-medium transition-colors duration-150',
+                                  capsuleShellClass(category, filtered, excluded)
+                                )}
+                              >
+                                {/* Main Tag Body: Direct Click -> Immediate Jump-Filter (no split background edge) */}
+                                <button
+                                  type="button"
+                                  title={`${pct}点击直接跳转筛选 · 右键更多`}
+                                  onClick={() => onJumpFilterTag(chip)}
+                                  className={cn(
+                                    'flex min-w-0 items-center gap-1.5 py-1 pr-1 pl-2.5 text-left transition-colors hover:text-white',
+                                    excluded && 'line-through decoration-rose-300/75'
+                                  )}
+                                >
+                                  {category === '人工标签' && (
+                                    <span
+                                      aria-hidden="true"
+                                      data-manual-tag-dot="true"
+                                      className="size-[4.5px] shrink-0 rounded-full bg-sky-300/75"
+                                    />
+                                  )}
+                                  {category === '角色作品' && (
+                                    <span
+                                      aria-hidden="true"
+                                      data-character-tag-dot="true"
+                                      className="size-[4.5px] shrink-0 rounded-full bg-amber-200/80"
+                                    />
+                                  )}
+                                  {isBookmarked && (
+                                    <Bookmark
+                                      aria-hidden="true"
+                                      className="size-2.5 shrink-0 fill-amber-300 text-amber-300"
+                                    />
+                                  )}
+                                  <span className="truncate">{tag.name}</span>
+                                </button>
+
+                                {/* Trailing + / - Circular Micro-Button (completely seamless, zero vertical seam in all states) */}
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    filtered
+                                      ? `将「${tag.name}」移出筛选`
+                                      : `将「${tag.name}」加入筛选`
+                                  }
+                                  aria-pressed={filtered}
+                                  title={filtered ? '移出筛选' : '加入筛选'}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    onToggleFilterTag(chip, filtered)
+                                  }}
+                                  className={cn(
+                                    'mr-[3px] flex size-[18px] shrink-0 items-center justify-center rounded-full transition-colors',
+                                    filtered
+                                      ? 'text-white/90 hover:bg-rose-400/35 hover:text-white'
+                                      : 'text-white/65 hover:bg-white/20 hover:text-white'
+                                  )}
+                                >
+                                  {filtered ? (
+                                    <Minus className="size-3 stroke-[2.4]" />
+                                  ) : (
+                                    <Plus className="size-3 stroke-[2.2]" />
+                                  )}
+                                </button>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )
+                  })}
               </div>
             </div>
 
+            {/* Clean Focused Right-Click Menu: 收藏标签 & 全局排除标签 (+ 移除人工标签 for manual tags) */}
             {menu && (
-              <DropdownMenuGlass open modal={false} onOpenChange={(open) => { if (!open) setMenu(null) }}>
+              <DropdownMenuGlass
+                open
+                modal={false}
+                onOpenChange={(isOpen) => {
+                  if (!isOpen) setMenu(null)
+                }}
+              >
                 <DropdownMenuGlassTrigger asChild>
-                  <span className="pointer-events-none absolute size-px" style={{ left: menu.x, top: menu.y }} />
+                  <span
+                    className="pointer-events-none absolute size-px"
+                    style={{ left: menu.x, top: menu.y }}
+                  />
                 </DropdownMenuGlassTrigger>
                 <DropdownMenuGlassContent
                   tone="dark"
@@ -922,36 +1259,43 @@ export function ViewerInspector({
                 >
                   <DropdownMenuGlassItem
                     disabled={savingTag || onlineTags.busy}
-                    onSelect={() => menu.tag.local
-                      ? handleToggleBookmarkLocalTag(menu.tag.local)
-                      : void onlineTags.toggleBookmark(menu.tag)}
+                    onSelect={() =>
+                      menu.tag.local
+                        ? handleToggleBookmarkLocalTag(menu.tag.local)
+                        : void onlineTags.toggleBookmark(menu.tag)
+                    }
                   >
-                    <Bookmark className={cn('size-3.5', bookmarked && 'fill-amber-400 text-amber-300')} />
-                    {bookmarked ? '取消收藏标签' : '收藏标签'}
+                    <Bookmark
+                      className={cn('size-3.5', menuBookmarked && 'fill-amber-400 text-amber-300')}
+                    />
+                    {menuBookmarked ? '取消收藏标签' : '收藏标签'}
                   </DropdownMenuGlassItem>
-                  {menu.tag.local && !item.trashed && (
-                    <DropdownMenuGlassItem
-                      disabled={savingTag}
-                      onSelect={() => void commitTagEdit('tag_block', menu.tag.id, `已排除「${menu.tag.name}」`)}
-                    >
-                      <Ban className="size-3.5" />
-                      排除此标签
-                    </DropdownMenuGlassItem>
-                  )}
+
+                  <DropdownMenuGlassItem
+                    disabled={onlineTags.busy}
+                    onSelect={() => handleToggleGlobalExclude(menu.tag)}
+                  >
+                    <Ban className={cn('size-3.5', menuGloballyExcluded && 'text-rose-300')} />
+                    {menuGloballyExcluded ? '取消全局排除' : '全局排除标签'}
+                  </DropdownMenuGlassItem>
+
                   {menu.tag.local?.source === 'manual' && !item.trashed && (
-                    <DropdownMenuGlassItem
-                      disabled={savingTag}
-                      onSelect={() => void commitTagEdit('tag_clear', menu.tag.id, `已移除「${menu.tag.name}」`)}
-                    >
-                      <X className="size-3.5" />
-                      移除人工标签
-                    </DropdownMenuGlassItem>
-                  )}
-                  {!menu.tag.local && (
-                    <DropdownMenuGlassItem disabled={onlineTags.busy} onSelect={() => void onlineTags.toggleGlobalExclude(menu.tag)}>
-                      <Ban className="size-3.5" />
-                      {onlineTags.excludedTerm(menu.tag) ? '取消全局屏蔽' : '全局屏蔽此标签'}
-                    </DropdownMenuGlassItem>
+                    <>
+                      <DropdownMenuGlassSeparator />
+                      <DropdownMenuGlassItem
+                        disabled={savingTag}
+                        onSelect={() =>
+                          void commitTagEdit(
+                            'tag_clear',
+                            menu.tag.id,
+                            `已移除人工标签「${menu.tag.name}」`
+                          )
+                        }
+                      >
+                        <X className="size-3.5" />
+                        移除此人工标签
+                      </DropdownMenuGlassItem>
+                    </>
                   )}
                 </DropdownMenuGlassContent>
               </DropdownMenuGlass>

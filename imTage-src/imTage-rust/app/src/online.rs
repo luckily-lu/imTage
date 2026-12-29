@@ -279,7 +279,14 @@ pub fn dispatch(
                 let res: Result<_> = async {
                     if let Some(key) = path.strip_prefix("media/") {
                         let (mime, buf) = e.media(key).await?;
-                        return Ok(transport::reply(StatusCode::OK, mime, (*buf).clone()));
+                        // Media handles are random 128-bit per-session identifiers, so
+                        // caching them in WebView2 prevents reloading covers on drawer/tab re-open.
+                        return Ok(transport::reply_with_cache(
+                            StatusCode::OK,
+                            mime,
+                            (*buf).clone(),
+                            "private, max-age=86400, immutable",
+                        ));
                     }
                     if let Some(key) = path.strip_prefix("motion/") {
                         let (mime, buf) = e.motion(key).await?;

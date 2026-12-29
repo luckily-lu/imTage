@@ -578,7 +578,7 @@ mod tests {
         }))?;
         let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&next)?)?;
         let view = public(&saved)?;
-        assert_eq!(view["bookmarkedTags"][0]["category"], "外貌与神态");
+        assert_eq!(view["bookmarkedTags"][0]["category"], "人物属性");
         assert_eq!(view["bookmarkedTags"][1]["category"], "画师");
         let removed = patched(&saved, &json!({"toggleBookmarkedTag":{"id":"long hair"}}))?;
         assert_eq!(removed.bookmarked_tags.len(), 1);

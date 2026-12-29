@@ -186,7 +186,7 @@ struct Groups {
 fn build_part(db: &Connection, folder: i64, block: i64, groups: &mut Groups) -> Result<Summary> {
     // Fetch memberships once per distinct tag encountered across the entire subtree.
     let mut categories = db.prepare_cached(
-        "select coalesce(c.cat,'其他'), coalesce(c.sub,'未分类')
+        "select coalesce(c.cat,'其他'), coalesce(c.sub,'')
          from tags t left join categories c on c.tid=t.tid where t.tid=? and t.hidden=0",
     )?;
     let mut totals = vec![Tally::default(); groups.names.len()];
@@ -208,7 +208,13 @@ fn build_part(db: &Connection, folder: i64, block: i64, groups: &mut Groups) -> 
                 let mut cats = categories.query([tid])?;
                 while let Some(row) = cats.next()? {
                     let cat: String = row.get(0)?;
-                    for key in [(cat.clone(), String::new()), (cat, row.get(1)?)] {
+                    let sub: String = row.get(1)?;
+                    let keys: Vec<(String, String)> = if sub.is_empty() {
+                        vec![(cat, String::new())]
+                    } else {
+                        vec![(cat.clone(), String::new()), (cat, sub)]
+                    };
+                    for key in keys {
                         let next = groups.names.len();
                         let group = *groups.names.entry(key).or_insert(next);
                         if !member.contains(&group) {

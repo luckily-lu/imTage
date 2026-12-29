@@ -105,13 +105,23 @@ export interface FoldersCatalog {
   revision?: number
 }
 
-export type LocalPage = 'photos' | 'tags' | 'folders' | 'favorites' | 'trash'
-export type OnlineTab = 'discover' | 'latest' | 'rank' | 'tags' | 'favorites'
+export type LocalPage = 'photos' | 'folders' | 'favorites' | 'trash'
+export type OnlineTab = 'discover' | 'rank' | 'favorites' | 'history'
 export type LocalSort = 'latest' | 'fit' | 'random'
+export type OnlineSort = '' | 'latest' | 'popular' | 'random'
 export type DensityPreset = 'large' | 'standard' | 'small'
 export type RankPeriod = 'day' | 'week' | 'month'
 export type OnlineSite = 'pixiv' | 'danbooru' | 'yandere' | 'safebooru'
 export type RatingTier = 'general' | 'r18' | 'r18g'
+
+export interface OnlineRelatedTarget {
+  site: OnlineSite
+  remote: string
+  title: string
+  parentId?: number
+  hasChildren?: boolean
+  relatedTags?: string[]
+}
 
 export interface OnlineBookmarkedTag {
   id: string
@@ -164,6 +174,9 @@ export interface OnlineWork {
   author?: string
   artist?: string
   artistId?: string | number
+  artistTag?: string
+  parentId?: number
+  hasChildren?: boolean
   width: number
   height: number
   rating?: RatingTier | string

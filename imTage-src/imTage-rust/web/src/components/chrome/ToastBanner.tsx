@@ -13,10 +13,12 @@ export interface ToastState {
 export function ToastBanner({
   toast,
   tone = 'light',
+  shiftLeft = 0,
   onDismiss,
 }: {
   toast: ToastState | null
   tone?: 'light' | 'dark'
+  shiftLeft?: number
   onDismiss: () => void
 }) {
   const isDark = tone === 'dark'
@@ -29,7 +31,7 @@ export function ToastBanner({
         bottom: 'calc(64px + var(--im-viewer-filmstrip-open, 0) * 32px)',
       }
     : {
-        left: '50%',
+        left: shiftLeft > 0 ? `calc(50% - ${shiftLeft}px)` : '50%',
         bottom: densityHudOpen
           ? '108px'
           : 'calc(64px + var(--im-density-hud-open, 0) * 44px)',

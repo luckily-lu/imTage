@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { originalUrl, previewUrl, thumbUrl } from '@/lib/api/local'
 import {
   getCachedOnlineDetail,
+  getWorkAuthor,
   getWorkPageCount,
   ONLINE_SITES,
   onlineApi,
@@ -150,11 +151,17 @@ export type OnlineLoadingKind = 'idle' | 'cold' | 'period' | 'filter' | 'refresh
 export function useOnlineGallery(enabled: boolean) {
   const onlineTab = useAppStore((s) => s.onlineTab)
   const onlinePeriod = useAppStore((s) => s.onlinePeriod)
+  const onlineSort = useAppStore((s) => s.onlineSort)
   const onlineQuery = useAppStore((s) => s.onlineQuery)
   const onlineSiteFilter = useAppStore((s) => s.onlineSiteFilter)
   const onlineArtistId = useAppStore((s) => s.onlineArtistId)
+  const onlineArtistTag = useAppStore((s) => s.onlineArtistTag)
+  const onlineArtistSite = useAppStore((s) => s.onlineArtistSite)
+  const onlineRelated = useAppStore((s) => s.onlineRelated)
   const onlineInclude = useAppStore((s) => s.onlineInclude)
   const onlineExclude = useAppStore((s) => s.onlineExclude)
+  const onlineHistory = useAppStore((s) => s.onlineHistory)
+  const patchOnlineHistoryWork = useAppStore((s) => s.patchOnlineHistoryWork)
   const onlineRefreshTick = useAppStore((s) => s.onlineRefreshTick)
   const showToast = useAppStore((s) => s.showToast)
 
@@ -168,6 +175,8 @@ export function useOnlineGallery(enabled: boolean) {
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState('')
   const [downloadingKeys, setDownloadingKeys] = useState<Set<string>>(new Set())
+  const [clientFilteredSites, setClientFilteredSites] = useState<OnlineSite[]>([])
+  const [canDeepScanMore, setCanDeepScanMore] = useState(false)
   const [settledScopeKey, setSettledScopeKey] = useState<string>('')
   const [itemsScopeKey, setItemsScopeKey] = useState<string>('')
   const [itemsViewGroupKey, setItemsViewGroupKey] = useState<string>('')
@@ -232,11 +241,10 @@ export function useOnlineGallery(enabled: boolean) {
     }
   }, [showToast])
 
-  // Compose effective online query string: when tags are selected, free-text query is ignored
+  // Compose effective online query string: free-text keywords and selected tags coexist cleanly.
   const effectiveQuery = useMemo(() => {
     const parts: string[] = []
-    const hasSelectedTags = onlineInclude.length > 0 || onlineExclude.length > 0
-    if (!hasSelectedTags && onlineQuery.trim()) parts.push(onlineQuery.trim())
+    if (onlineQuery.trim()) parts.push(onlineQuery.trim())
     for (const inc of onlineInclude) parts.push(inc.raw || inc.id || inc.name)
     for (const exc of onlineExclude) parts.push(`-${exc.raw || exc.id || exc.name}`)
     return parts.join(' ').trim()
@@ -249,6 +257,15 @@ export function useOnlineGallery(enabled: boolean) {
 
   const activeSites = useMemo(() => {
     const disabled = new Set(disabledKey ? disabledKey.split(',') : [])
+    if (onlineRelated) {
+      return disabled.has(onlineRelated.site) ? [] : [onlineRelated.site]
+    }
+    if (onlineArtistId > 0) {
+      return disabled.has('pixiv') ? [] : (['pixiv'] as OnlineSite[])
+    }
+    if (onlineArtistTag && onlineArtistSite) {
+      return disabled.has(onlineArtistSite) ? [] : [onlineArtistSite]
+    }
     let list = ALL_SITES.filter((s) => !disabled.has(s))
     if (onlineSiteFilter && list.includes(onlineSiteFilter as OnlineSite)) {
       list = [onlineSiteFilter as OnlineSite]
@@ -256,11 +273,16 @@ export function useOnlineGallery(enabled: boolean) {
     if (onlineTab === 'rank') {
       list = list.filter((s) => s !== 'safebooru')
     }
-    if (onlineArtistId > 0) {
-      list = list.filter((s) => s === 'pixiv')
-    }
     return list
-  }, [disabledKey, onlineSiteFilter, onlineTab, onlineArtistId])
+  }, [
+    disabledKey,
+    onlineSiteFilter,
+    onlineTab,
+    onlineArtistId,
+    onlineArtistTag,
+    onlineArtistSite,
+    onlineRelated,
+  ])
 
   const activeSitesKey = activeSites.join(',')
 
@@ -286,12 +308,21 @@ export function useOnlineGallery(enabled: boolean) {
     [cfg.ratings, cfg.rating]
   )
 
-  // Primary view destination key (changes on cross-tab switches, artist drill-down,
+  const relatedKey = onlineRelated ? `${onlineRelated.site}:${onlineRelated.remote}` : ''
+
+  // Primary view destination key (changes on cross-tab switches, artist/related drill-down,
   // or query/tag-filter changes; stays constant across same-tab ratings/AI/site/period/exclude tweaks
   // so same-tab filter clicks never blank the wall with a white strobe — NEW-R1-01).
   const viewGroupKey = useMemo(
-    () => [onlineTab, effectiveQuery, onlineArtistId].join('|'),
-    [onlineTab, effectiveQuery, onlineArtistId]
+    () =>
+      [
+        onlineTab,
+        effectiveQuery,
+        onlineArtistId,
+        onlineArtistTag,
+        relatedKey,
+      ].join('|'),
+    [onlineTab, effectiveQuery, onlineArtistId, onlineArtistTag, relatedKey]
   )
 
   const feedScopeKey = useMemo(
@@ -299,9 +330,13 @@ export function useOnlineGallery(enabled: boolean) {
       [
         onlineTab,
         onlineTab === 'rank' ? onlinePeriod : '',
+        onlineSort,
         effectiveQuery,
         onlineSiteFilter,
         onlineArtistId,
+        onlineArtistTag,
+        onlineArtistSite,
+        relatedKey,
         activeSitesKey,
         ratingsFilterKey,
         cfg.ai || '',
@@ -313,9 +348,13 @@ export function useOnlineGallery(enabled: boolean) {
     [
       onlineTab,
       onlinePeriod,
+      onlineSort,
       effectiveQuery,
       onlineSiteFilter,
       onlineArtistId,
+      onlineArtistTag,
+      onlineArtistSite,
+      relatedKey,
       activeSitesKey,
       ratingsFilterKey,
       cfg.ai,
@@ -378,9 +417,39 @@ export function useOnlineGallery(enabled: boolean) {
     }
   }, [])
 
+  // Session viewing history filtered in-memory (fast, zero network fetch)
+  const historyItems = useMemo(() => {
+    if (onlineTab !== 'history') return []
+    const q = onlineQuery.trim().toLowerCase()
+    return filterExcluded(
+      onlineHistory.filter((w) => {
+        if (onlineSiteFilter && w.site !== onlineSiteFilter) return false
+        if (q) {
+          const hay = [w.title || '', getWorkAuthor(w), w.remote || '', w.site || '']
+            .join(' ')
+            .toLowerCase()
+          if (!hay.includes(q)) return false
+        }
+        return true
+      })
+    )
+  }, [onlineTab, onlineHistory, onlineSiteFilter, onlineQuery, filterExcluded])
+
   // Fetch initial feed, scope change, or background manual refresh
   useEffect(() => {
-    if (!enabled || !started || onlineTab === 'tags') return
+    if (!enabled || !started || onlineTab === 'history') {
+      if (onlineTab === 'history') {
+        setLoading(false)
+        setRefreshing(false)
+        setHasMore(false)
+        setCanDeepScanMore(false)
+        setError('')
+        setItemsScopeKey(feedScopeKey)
+        setItemsViewGroupKey(viewGroupKey)
+        setSettledScopeKey(feedScopeKey)
+      }
+      return
+    }
     const ac = new AbortController()
     const isManualRefresh =
       committedScope.current === feedScopeKey &&
@@ -390,6 +459,7 @@ export function useOnlineGallery(enabled: boolean) {
     requestScope.current = feedScopeKey
     lastRefreshTickRef.current = onlineRefreshTick
     emptyMoreStreakRef.current = 0
+    setCanDeepScanMore(false)
 
     if (isSameScope && !isManualRefresh) {
       // A cancelled navigation may still have a pending loading flag.
@@ -483,7 +553,12 @@ export function useOnlineGallery(enabled: boolean) {
       return () => ac.abort()
     }
 
-    const mode = effectiveQuery || onlineArtistId > 0 ? 'search' : onlineTab
+    const mode = onlineRelated
+      ? 'related'
+      : effectiveQuery || onlineArtistId > 0 || onlineArtistTag
+        ? 'search'
+        : onlineTab
+    const effectiveSort = mode === 'search' ? onlineSort || undefined : undefined
     const sitesSnapshot = activeSites
 
     ;(async () => {
@@ -494,6 +569,7 @@ export function useOnlineGallery(enabled: boolean) {
         done: false,
       }))
 
+      const filteredSitesSet = new Set<OnlineSite>()
       const batchResults: BatchBucket[] = await Promise.all(
         freshBuckets.map(async (bucket) => {
           try {
@@ -501,18 +577,26 @@ export function useOnlineGallery(enabled: boolean) {
               {
                 site: bucket.site,
                 mode,
+                sort: effectiveSort,
                 page: 1,
                 limit: ONLINE_FEED_LIMIT,
                 period: onlineTab === 'rank' ? onlinePeriod : undefined,
                 q: effectiveQuery || undefined,
                 artistId: onlineArtistId || undefined,
+                artistTag: onlineArtistTag || undefined,
+                relatedRemote: onlineRelated?.remote || undefined,
+                parentId: onlineRelated?.parentId || undefined,
+                hasChildren: onlineRelated?.hasChildren || undefined,
+                relatedTags: onlineRelated?.relatedTags || undefined,
                 seed: seedRef.current,
               },
               ac.signal
             )
             const filtered = filterExcluded(res.items || [])
-            bucket.page = 2
+            bucket.page =
+              typeof res.nextPage === 'number' && res.nextPage > 1 ? res.nextPage : 2
             bucket.cursor = res.nextCursor ?? null
+            if (res.clientFiltered) filteredSitesSet.add(bucket.site)
             const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
             bucket.done = Boolean(res.done || res.unsupported || !canMore)
             bucket.error = res.error
@@ -527,6 +611,7 @@ export function useOnlineGallery(enabled: boolean) {
         })
       )
       if (ac.signal.aborted) return
+      setClientFilteredSites(Array.from(filteredSitesSet))
 
       const freshBatch = await overlayLocalStatus(mergeFeedBatch(batchResults, mode))
       if (ac.signal.aborted) return
@@ -569,11 +654,7 @@ export function useOnlineGallery(enabled: boolean) {
         }
         setHasMore(bucketsRef.current.some((b) => !b.done))
         if (addedCount > 0) {
-          showToast(
-            mode === 'latest'
-              ? `顶部新增 ${addedCount} 张最新作品`
-              : `已刷新，新增 ${addedCount} 张作品`
-          )
+          showToast(`已刷新，新增 ${addedCount} 张作品`)
         } else {
           showToast('已是最新内容')
         }
@@ -603,9 +684,12 @@ export function useOnlineGallery(enabled: boolean) {
     started,
     onlineTab,
     onlinePeriod,
+    onlineSort,
     effectiveQuery,
     onlineSiteFilter,
     onlineArtistId,
+    onlineArtistTag,
+    onlineRelated,
     activeSites,
     feedScopeKey,
     viewGroupKey,
@@ -615,18 +699,28 @@ export function useOnlineGallery(enabled: boolean) {
     showToast,
   ])
 
-  const loadMore = useCallback(async () => {
-    if (onlineTab === 'favorites' || onlineTab === 'tags' || loadingMoreRef.current) return
+  const loadMore = useCallback(async (opts?: { force?: boolean }) => {
+    if (onlineTab === 'favorites' || onlineTab === 'history' || loadingMoreRef.current) return
     const active = bucketsRef.current.filter((b) => !b.done)
     if (active.length === 0) {
       setHasMore(false)
+      setCanDeepScanMore(false)
       return
+    }
+    if (opts?.force) {
+      emptyMoreStreakRef.current = 0
+      setCanDeepScanMore(false)
     }
     const reqScope = requestScope.current
     const reqBuckets = bucketsRef.current
     loadingMoreRef.current = true
     setLoadingMore(true)
-    const mode = effectiveQuery || onlineArtistId > 0 ? 'search' : onlineTab
+    const mode = onlineRelated
+      ? 'related'
+      : effectiveQuery || onlineArtistId > 0 || onlineArtistTag
+        ? 'search'
+        : onlineTab
+    const effectiveSort = mode === 'search' ? onlineSort || undefined : undefined
     try {
       const batchResults: BatchBucket[] = await Promise.all(
         active.map(async (bucket) => {
@@ -634,19 +728,30 @@ export function useOnlineGallery(enabled: boolean) {
             const res = await onlineApi.feed({
               site: bucket.site,
               mode,
+              sort: effectiveSort,
               page: bucket.page,
               limit: ONLINE_FEED_LIMIT,
               period: onlineTab === 'rank' ? onlinePeriod : undefined,
               q: effectiveQuery || undefined,
               artistId: onlineArtistId || undefined,
+              artistTag: onlineArtistTag || undefined,
+              relatedRemote: onlineRelated?.remote || undefined,
+              parentId: onlineRelated?.parentId || undefined,
+              hasChildren: onlineRelated?.hasChildren || undefined,
+              relatedTags: onlineRelated?.relatedTags || undefined,
               cursor: bucket.cursor ?? undefined,
               seed: seedRef.current,
             })
             const nextItems = filterExcluded(res.items || [])
-            bucket.page += 1
+            bucket.page =
+              typeof res.nextPage === 'number' && res.nextPage > bucket.page
+                ? res.nextPage
+                : bucket.page + 1
             bucket.cursor = res.nextCursor ?? null
             const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
-            bucket.done = Boolean(res.done || res.unsupported || !canMore || nextItems.length === 0)
+            // Never mark a bucket done purely because client-side filters dropped all items on one page;
+            // only stop when the upstream source genuinely reports no more pages.
+            bucket.done = Boolean(res.done || res.unsupported || !canMore)
             return { site: bucket.site, items: nextItems }
           } catch {
             bucket.done = true
@@ -668,9 +773,10 @@ export function useOnlineGallery(enabled: boolean) {
       } else {
         emptyMoreStreakRef.current += 1
       }
-      const stillMore =
-        bucketsRef.current.some((b) => !b.done) && emptyMoreStreakRef.current < 3
-      setHasMore(stillMore)
+      const anyUpstreamMore = bucketsRef.current.some((b) => !b.done)
+      const pausedForEmptyStreak = anyUpstreamMore && emptyMoreStreakRef.current >= 4
+      setCanDeepScanMore(pausedForEmptyStreak)
+      setHasMore(anyUpstreamMore && !pausedForEmptyStreak)
 
       if (overlaid.length > 0) {
         setItems((prev) => {
@@ -683,7 +789,17 @@ export function useOnlineGallery(enabled: boolean) {
       loadingMoreRef.current = false
       setLoadingMore(false)
     }
-  }, [onlineTab, onlinePeriod, effectiveQuery, onlineArtistId, filterExcluded, overlayLocalStatus])
+  }, [
+    onlineTab,
+    onlinePeriod,
+    onlineSort,
+    effectiveQuery,
+    onlineArtistId,
+    onlineArtistTag,
+    onlineRelated,
+    filterExcluded,
+    overlayLocalStatus,
+  ])
 
   const resolveForDownload = useCallback(async (work: OnlineWork): Promise<OnlineWork> => {
     const total = getWorkPageCount(work)
@@ -727,6 +843,7 @@ export function useOnlineGallery(enabled: boolean) {
         setItems((prev) =>
           prev.map((w) => (workUid(w) === key ? { ...resolved, saved: true } : w))
         )
+        patchOnlineHistoryWork(work.site, work.remote, { saved: true })
       } catch (err) {
         showToast((err as Error).message || '加入下载失败')
       } finally {
@@ -737,7 +854,7 @@ export function useOnlineGallery(enabled: boolean) {
         })
       }
     },
-    [resolveForDownload, showToast]
+    [resolveForDownload, showToast, patchOnlineHistoryWork]
   )
 
   const toggleFavoriteWork = useCallback(
@@ -777,24 +894,30 @@ export function useOnlineGallery(enabled: boolean) {
                   : w
               )
         )
+        patchOnlineHistoryWork(work.site, work.remote, {
+          favorite: nextFav,
+          saved: nextFav && !work.animated ? true : work.saved,
+        })
       } catch (err) {
         showToast((err as Error).message || '收藏操作失败')
       }
     },
-    [cfg.pixiv, onlineTab, resolveForDownload, showToast]
+    [cfg.pixiv, onlineTab, resolveForDownload, showToast, patchOnlineHistoryWork]
   )
 
+  const isHistoryTab = onlineTab === 'history'
   const isPendingSession = !started && !needsConsent && !error
   const isCrossTabLoading =
-    enabled && started && onlineTab !== 'tags' && itemsViewGroupKey !== viewGroupKey
+    !isHistoryTab && enabled && started && itemsViewGroupKey !== viewGroupKey
   const isScopeTransitioning = isCrossTabLoading
-  const effectiveLoading =
-    loading ||
-    (enabled && isPendingSession) ||
-    isCrossTabLoading ||
-    (enabled && started && onlineTab !== 'tags' && settledScopeKey !== feedScopeKey)
+  const effectiveLoading = isHistoryTab
+    ? false
+    : loading ||
+      (enabled && isPendingSession) ||
+      isCrossTabLoading ||
+      (enabled && started && settledScopeKey !== feedScopeKey)
 
-  const loadingKind: OnlineLoadingKind = !enabled
+  const loadingKind: OnlineLoadingKind = !enabled || isHistoryTab
     ? 'idle'
     : refreshing
       ? 'refresh'
@@ -806,6 +929,8 @@ export function useOnlineGallery(enabled: boolean) {
             : 'filter'
         : 'idle'
 
+  const effectiveItems = isHistoryTab ? historyItems : isCrossTabLoading ? [] : items
+
   return {
     cfg,
     setCfg,
@@ -813,15 +938,17 @@ export function useOnlineGallery(enabled: boolean) {
     started,
     needsConsent,
     confirmConsent,
-    items: isCrossTabLoading ? [] : items,
-    itemsScopeKey: `online|${isCrossTabLoading ? feedScopeKey : itemsScopeKey || feedScopeKey}`,
+    items: effectiveItems,
+    itemsScopeKey: `online|${isHistoryTab ? feedScopeKey : isCrossTabLoading ? feedScopeKey : itemsScopeKey || feedScopeKey}`,
     isCrossTabLoading,
     isScopeTransitioning,
     loading: effectiveLoading,
     loadingKind,
-    refreshing,
-    loadingMore,
-    hasMore: isCrossTabLoading ? false : hasMore,
+    refreshing: isHistoryTab ? false : refreshing,
+    loadingMore: isHistoryTab ? false : loadingMore,
+    hasMore: isHistoryTab || isCrossTabLoading ? false : hasMore,
+    canDeepScanMore: isHistoryTab || isCrossTabLoading ? false : canDeepScanMore,
+    clientFilteredSites,
     error,
     downloadingKeys,
     feedScopeKey,

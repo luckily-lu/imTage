@@ -9,7 +9,14 @@ import {
   rememberWorkPage,
   resolveOnlineWorkDetail,
 } from '@/lib/api/online'
-import type { LocalPhoto, OnlineWork, TagChip, ViewerItem } from '@/lib/api/types'
+import type {
+  LocalPhoto,
+  OnlineRelatedTarget,
+  OnlineSite,
+  OnlineWork,
+  TagChip,
+  ViewerItem,
+} from '@/lib/api/types'
 import { deriveViewerPalette } from '@/lib/color'
 import { useWindowDragHandlers } from '@/lib/hooks/useWindowDrag'
 import { clamp, cn } from '@/lib/utils'
@@ -36,8 +43,15 @@ export interface PhotoViewerProps {
   onToggleFavorite: (item: ViewerItem) => Promise<void>
   onTrashOrRestore: (item: ViewerItem) => Promise<void>
   onDownloadOnline: (item: ViewerItem, pages?: number[]) => Promise<void>
-  onFilterByTags: (tags: TagChip[], mode: 'local' | 'online') => void
-  onOpenArtist: (artistId: number, artistName: string) => void
+  onJumpFilterTag: (tag: TagChip, mode: 'local' | 'online') => void
+  onToggleFilterTag: (tag: TagChip, mode: 'local' | 'online', currentlyFiltered: boolean) => void
+  onOpenActiveFilteredWall: (mode: 'local' | 'online') => void
+  onOpenArtist: (
+    artistId: number,
+    artistName: string,
+    opts?: { artistTag?: string; site?: OnlineSite }
+  ) => void
+  onOpenRelated: (target: OnlineRelatedTarget) => void
   onLocalPhotoUpdated: (photo: LocalPhoto) => void
   onScrollWallToKey: (key: string, opts?: { onlyIfOffscreen?: boolean }) => boolean
 }
@@ -134,8 +148,11 @@ function PhotoViewerActive({
   onToggleFavorite,
   onTrashOrRestore,
   onDownloadOnline,
-  onFilterByTags,
+  onJumpFilterTag,
+  onToggleFilterTag,
+  onOpenActiveFilteredWall,
   onOpenArtist,
+  onOpenRelated,
   onLocalPhotoUpdated,
   onScrollWallToKey,
 }: PhotoViewerProps) {
@@ -150,6 +167,7 @@ function PhotoViewerActive({
   const prefs = useAppStore((s) => s.prefs)
   const updatePref = useAppStore((s) => s.updatePref)
   const showToast = useAppStore((s) => s.showToast)
+  const recordOnlineHistory = useAppStore((s) => s.recordOnlineHistory)
 
   const dragHandlers = useWindowDragHandlers()
 
@@ -574,6 +592,26 @@ function PhotoViewerActive({
     }
   }, [session, workPages.length, activePage, setViewerIndex, playing, resetZoomPan])
 
+  const goPrevWork = useCallback(() => {
+    if (!session || session.index <= 0) return
+    enterFromRightRef.current = false
+    setSlideDir(-1)
+    setViewerIndex(session.index - 1)
+  }, [session, setViewerIndex])
+
+  const goNextWork = useCallback(() => {
+    if (!session) return
+    if (session.index < session.items.length - 1) {
+      enterFromRightRef.current = false
+      setSlideDir(1)
+      setViewerIndex(session.index + 1)
+    } else if (playing && session.items.length > 1) {
+      enterFromRightRef.current = false
+      setSlideDir(1)
+      setViewerIndex(0)
+    }
+  }, [session, setViewerIndex, playing])
+
   const handleSelectWorkPage = useCallback(
     (pageIdx: number) => {
       if (pageIdx === activePage || pageIdx < 0 || pageIdx >= workPages.length) return
@@ -832,26 +870,71 @@ function PhotoViewerActive({
         }
         return
       }
+      const cmd = e.ctrlKey || e.metaKey
       const lower = e.key.toLowerCase()
+
+      if (cmd && !e.shiftKey && lower === 'z') {
+        const undoFn = useAppStore.getState().toast?.onUndo
+        if (undoFn) {
+          e.preventDefault()
+          useAppStore.getState().dismissToast()
+          undoFn()
+        }
+        return
+      }
       if (e.key === 'ArrowLeft') {
         e.preventDefault()
-        goPrev()
+        if (cmd) goPrevWork()
+        else goPrev()
       } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        if (cmd) goNextWork()
+        else goNext()
+      } else if (e.key === 'PageUp') {
+        e.preventDefault()
+        goPrevWork()
+      } else if (e.key === 'PageDown') {
+        e.preventDefault()
+        goNextWork()
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        if (!stageRef.current?.panStep(0, 140)) goPrev()
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        if (!stageRef.current?.panStep(0, -140)) goNext()
+      } else if (!cmd && !e.altKey && lower === 'a') {
+        e.preventDefault()
+        goPrev()
+      } else if (!cmd && !e.altKey && lower === 'd') {
         e.preventDefault()
         goNext()
       } else if (e.key === 'F5' && currentItem.mode === 'local' && !currentItem.trashed) {
         e.preventDefault()
         setPlaying(true)
         setPlayPaused(false)
-      } else if (lower === 'i' || lower === 'm') {
+      } else if (!cmd && (lower === 'i' || lower === 'm')) {
         e.preventDefault()
         setInspectorOpen(!inspectorOpen)
-      } else if (lower === 'g') {
+      } else if (!cmd && lower === 'h') {
+        e.preventDefault()
+        handleToggleChrome()
+      } else if (!cmd && lower === 'g') {
         e.preventDefault()
         setFilmstripOpen((v) => !v)
-      } else if (lower === 'f' || lower === 'n') {
+      } else if (!cmd && (lower === 'f' || lower === 'n') && !currentItem.trashed) {
         e.preventDefault()
         void onToggleFavorite(currentItem)
+      } else if (!cmd && lower === 's' && currentItem.mode === 'online' && !currentItem.animated && !savingOnline) {
+        e.preventDefault()
+        const targetPages = e.shiftKey && workPages.length > 1 ? [activePage] : undefined
+        setSavingOnline(true)
+        void onDownloadOnline(currentItem, targetPages).finally(() => setSavingOnline(false))
+      } else if (!cmd && lower === 't' && currentItem.mode === 'local' && !currentItem.trashed) {
+        e.preventDefault()
+        if (!inspectorOpen) setInspectorOpen(true)
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('imtage-viewer-focus-add-tag'))
+        }, 40)
       } else if (e.key === '+' || e.key === '=') {
         e.preventDefault()
         stageRef.current?.zoomStep(1.25)
@@ -861,6 +944,9 @@ function PhotoViewerActive({
       } else if (e.key === '0') {
         e.preventDefault()
         handleSelectZoomPreset('fit')
+      } else if (e.key === '1') {
+        e.preventDefault()
+        handleSelectZoomPreset(zoomPreset === 'raw' ? 'fit' : 'raw')
       } else if (e.key === 'F11') {
         e.preventDefault()
         handleToggleFullscreen()
@@ -870,8 +956,21 @@ function PhotoViewerActive({
         void onTrashOrRestore(currentItem)
       }
     }
+    const onMouseBackForward = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault()
+        goPrev()
+      } else if (e.button === 4) {
+        e.preventDefault()
+        goNext()
+      }
+    }
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('mouseup', onMouseBackForward)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('mouseup', onMouseBackForward)
+    }
   }, [
     session,
     currentItem,
@@ -881,8 +980,16 @@ function PhotoViewerActive({
     requestClose,
     goPrev,
     goNext,
+    goPrevWork,
+    goNextWork,
+    handleToggleChrome,
     handleSelectZoomPreset,
     handleToggleFullscreen,
+    zoomPreset,
+    savingOnline,
+    workPages.length,
+    activePage,
+    onDownloadOnline,
     onToggleFavorite,
     onTrashOrRestore,
   ])
@@ -960,6 +1067,12 @@ function PhotoViewerActive({
       onlineWork: merged,
     }
   }, [currentItem, resolvedOnlineDetail])
+
+  // Record every viewed online work into session history (since app launch)
+  useEffect(() => {
+    if (!enrichedItem || enrichedItem.mode !== 'online' || !enrichedItem.onlineWork) return
+    recordOnlineHistory(enrichedItem.onlineWork)
+  }, [enrichedItem?.key, enrichedItem?.onlineWork, recordOnlineHistory])
 
   if (!session || !currentItem || !enrichedItem) return null
 
@@ -1162,15 +1275,28 @@ function PhotoViewerActive({
         onCloseViewer={requestClose}
         onToggleFullscreen={handleToggleFullscreen}
         onSelectWorkPage={handleSelectWorkPage}
-        onFilterByTags={(tags) => {
+        onJumpFilterTag={(tag) => {
           fadeCloseViewer()
           restoreHiddenTrigger()
-          onFilterByTags(tags, currentItem.mode)
+          onJumpFilterTag(tag, currentItem.mode)
         }}
-        onOpenArtist={(artistId, artistName) => {
+        onToggleFilterTag={(tag, currentlyFiltered) => {
+          onToggleFilterTag(tag, currentItem.mode, currentlyFiltered)
+        }}
+        onOpenActiveFilteredWall={() => {
           fadeCloseViewer()
           restoreHiddenTrigger()
-          onOpenArtist(artistId, artistName)
+          onOpenActiveFilteredWall(currentItem.mode)
+        }}
+        onOpenArtist={(artistId, artistName, opts) => {
+          fadeCloseViewer()
+          restoreHiddenTrigger()
+          onOpenArtist(artistId, artistName, opts)
+        }}
+        onOpenRelated={(target) => {
+          fadeCloseViewer()
+          restoreHiddenTrigger()
+          onOpenRelated(target)
         }}
         onDownloadOnline={
           enrichedItem.mode === 'online' && !enrichedItem.animated
@@ -1179,7 +1305,7 @@ function PhotoViewerActive({
         }
         onToggleFavorite={() => void onToggleFavorite(enrichedItem)}
         onLocalPhotoUpdated={onLocalPhotoUpdated}
-        onNotify={(msg) => showToast(msg)}
+        onNotify={(msg, opts) => showToast(msg, opts)}
       />
 
       {/* Shared-Element Crop-Morphing FLIP Transition Overlay */}

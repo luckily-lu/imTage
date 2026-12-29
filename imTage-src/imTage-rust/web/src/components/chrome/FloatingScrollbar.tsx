@@ -5,6 +5,8 @@ import { clamp, cn } from '@/lib/utils'
 export interface FloatingScrollbarProps {
   scrollerRef: React.RefObject<HTMLElement | null>
   contentVersion?: number | string
+  rightShift?: number
+  reduceMotion?: boolean
   hidden?: boolean
 }
 
@@ -14,7 +16,13 @@ interface ScrollbarMetrics {
   scrollable: boolean
 }
 
-export function FloatingScrollbar({ scrollerRef, contentVersion, hidden }: FloatingScrollbarProps) {
+export function FloatingScrollbar({
+  scrollerRef,
+  contentVersion,
+  rightShift = 0,
+  reduceMotion = false,
+  hidden,
+}: FloatingScrollbarProps) {
   const trackRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
   const [metrics, setMetrics] = useState<ScrollbarMetrics>({
@@ -119,7 +127,7 @@ export function FloatingScrollbar({ scrollerRef, contentVersion, hidden }: Float
       }
       setActive(true)
       window.clearTimeout(idleTimerRef.current)
-      idleTimerRef.current = window.setTimeout(() => setActive(false), 1200)
+      idleTimerRef.current = window.setTimeout(() => setActive(false), 750)
     }
 
     const ro = new ResizeObserver(schedule)
@@ -157,13 +165,23 @@ export function FloatingScrollbar({ scrollerRef, contentVersion, hidden }: Float
       ref={trackRef}
       aria-hidden="true"
       data-floating-scrollbar="true"
+      style={{
+        transform: rightShift > 0 ? `translate3d(-${rightShift}px, 0, 0)` : 'translate3d(0, 0, 0)',
+      }}
       className={cn(
-        'fixed top-14 right-0.5 bottom-4 z-20 w-3 transition-opacity duration-220 ease-out',
+        'group/sb fixed top-14 right-0.5 bottom-4 z-20 w-3 will-change-transform',
+        reduceMotion
+          ? 'transition-opacity duration-0'
+          : rightShift > 0
+            ? 'transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
+            : 'transition-[opacity,transform] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]',
         hidden
           ? 'pointer-events-none opacity-0'
-          : active || dragging
-            ? 'opacity-100'
-            : 'opacity-30 hover:opacity-100'
+          : dragging
+            ? 'opacity-95'
+            : active
+              ? 'opacity-65 hover:opacity-95'
+              : 'opacity-[0.14] hover:opacity-90'
       )}
       onPointerDown={(e) => {
         const scroller = scrollerRef.current
@@ -229,8 +247,12 @@ export function FloatingScrollbar({ scrollerRef, contentVersion, hidden }: Float
         ref={thumbRef}
         data-sb-thumb="true"
         className={cn(
-          'mx-auto rounded-full bg-slate-900/25 transition-[width,background-color] duration-150',
-          dragging ? 'w-2 bg-slate-900/55' : 'w-1.5 hover:w-2 hover:bg-slate-900/42'
+          'mx-auto rounded-full transition-[width,background-color] duration-150',
+          dragging
+            ? 'w-[5px] bg-slate-900/42'
+            : active
+              ? 'w-[3.5px] bg-slate-900/22 group-hover/sb:w-[5px] group-hover/sb:bg-slate-900/36'
+              : 'w-[3px] bg-slate-900/18 group-hover/sb:w-[5px] group-hover/sb:bg-slate-900/36'
         )}
         style={{
           height: metrics.thumbH,

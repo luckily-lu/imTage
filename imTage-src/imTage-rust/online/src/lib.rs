@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -144,6 +144,7 @@ struct Resource {
     site: String,
     original: bool,
     motion: bool,
+    cover: bool,
 }
 #[derive(Default)]
 struct Cache {
@@ -155,7 +156,10 @@ struct Cache {
     data: VecDeque<(String, Arc<Vec<u8>>)>,
     used: usize,
     locks: HashMap<String, Arc<AsyncMutex<()>>>,
-    tags_cache: HashMap<String, (Instant, Value)>,
+    tags_cache: HashMap<String, Value>,
+    danbooru_tag_counts: HashMap<String, i64>,
+    danbooru_aliases: HashMap<String, String>,
+    danbooru_related: HashMap<String, Vec<Value>>,
 }
 const CACHE_BUDGET: usize = 128 << 20;
 const PIXIV_DEFAULT_CLIENT_ID: &str = "MOBrBDS8blbauoSck0ZfDbtuzpyT";
@@ -261,6 +265,7 @@ pub struct Engine {
     tag_covers: Mutex<sources::TagCoverStore>,
     sync: Arc<pixiv_sync::SyncCoordinator>,
     sync_loop_started: AtomicBool,
+    danbooru_tag_cap: AtomicU8,
 }
 impl Engine {
     fn network_for(&self, site: &str, route: &str) -> Result<Network> {
@@ -282,7 +287,14 @@ impl Engine {
         ensure!(s.consent, "需要确认联网");
         let queue = downloads::Queue::read(&s.root)?;
         let taste = recommend::TasteStore::load(&dir);
-        let tag_covers = sources::TagCoverStore::load(&dir);
+        // Start each application session with a clean local cover cache so tag covers are
+        // fetched once per app launch and reused locally until restart or explicit refresh.
+        let cover_dir = (!dir.as_os_str().is_empty()).then(|| dir.join("session-tag-covers"));
+        if let Some(ref cdir) = cover_dir {
+            let _ = fs::remove_dir_all(cdir);
+            let _ = fs::create_dir_all(cdir);
+        }
+        let tag_covers = sources::TagCoverStore::fresh(&dir);
         let sync = Arc::new(pixiv_sync::SyncCoordinator::open(&dir));
         let mut network = clients(&s)?;
         network.warm(&s);
@@ -303,6 +315,7 @@ impl Engine {
             tag_covers: Mutex::new(tag_covers),
             sync,
             sync_loop_started: AtomicBool::new(false),
+            danbooru_tag_cap: AtomicU8::new(0),
         }))
     }
     pub fn settings(&self) -> Settings {
@@ -372,7 +385,11 @@ impl Engine {
         *token = None;
         self.cancel();
         *self.cache.lock().unwrap() = Cache::default();
+        self.clear_session_tag_cache();
         self.cool.lock().unwrap().clear();
+        if data["clearDan"] == true || data["key"].is_string() || data["login"].is_string() {
+            self.danbooru_tag_cap.store(0, Ordering::Release);
+        }
         let pub_cfg = config::public(&s)?;
         drop(s);
         drop(token);
@@ -810,13 +827,41 @@ impl Engine {
         }
         read_body_inner(res, max, site == "safebooru" && api).await
     }
+    fn session_cover_path(&self, key: &str) -> Option<PathBuf> {
+        if self.dir.as_os_str().is_empty()
+            || key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        Some(self.dir.join("session-tag-covers").join(format!("{key}.bin")))
+    }
+    pub(crate) fn clear_session_tag_cache(&self) {
+        self.cache.lock().unwrap().tags_cache.clear();
+        self.tag_covers.lock().unwrap().clear_session();
+        if !self.dir.as_os_str().is_empty() {
+            let cdir = self.dir.join("session-tag-covers");
+            let _ = fs::remove_dir_all(&cdir);
+            let _ = fs::create_dir_all(&cdir);
+        }
+    }
     fn handle(&self, site: &str, url: &str, original: bool) -> Value {
-        self.handle_kind(site, url, original, false)
+        self.handle_kind(site, url, original, false, false)
+    }
+    fn handle_cover(&self, site: &str, url: &str) -> Value {
+        self.handle_kind(site, url, false, false, true)
     }
     fn handle_motion(&self, site: &str, url: &str) -> Value {
-        self.handle_kind(site, url, false, true)
+        self.handle_kind(site, url, false, true, false)
     }
-    fn handle_kind(&self, site: &str, url: &str, original: bool, motion: bool) -> Value {
+    fn handle_kind(
+        &self,
+        site: &str,
+        url: &str,
+        original: bool,
+        motion: bool,
+        cover: bool,
+    ) -> Value {
         let Ok(url) = Url::parse(url) else {
             return Value::Null;
         };
@@ -840,7 +885,12 @@ impl Engine {
         }
         let mut c = self.cache.lock().unwrap();
         let tag = format!("{original}:{motion} {url}");
-        if let Some(key) = c.reverse.get(&tag) {
+        if let Some(key) = c.reverse.get(&tag).cloned() {
+            if cover
+                && let Some(res) = c.handles.get_mut(&key)
+            {
+                res.cover = true;
+            }
             return json!(key);
         }
         let key = format!("{:032x}", rand::random::<u128>());
@@ -861,6 +911,7 @@ impl Engine {
                 site: site.into(),
                 original,
                 motion,
+                cover,
             },
         );
         json!(key)
@@ -945,12 +996,31 @@ impl Engine {
         if let Some(b) = self.cache_get(key) {
             return Ok(b);
         }
+        if !download
+            && spec.cover
+            && let Some(path) = self.session_cover_path(key)
+            && let Ok(disk_bytes) = fs::read(&path)
+            && image_info(&disk_bytes).is_ok()
+        {
+            let buf = Arc::new(disk_bytes);
+            self.cache_put(key, &buf);
+            return Ok(buf);
+        }
         let buf = Arc::new(
             self.fetch(&spec.site, spec.url, false, 128 << 20, stage)
                 .await?,
         );
         image_info(&buf)?;
         if !download {
+            if spec.cover
+                && buf.len() <= (8 << 20)
+                && let Some(path) = self.session_cover_path(key)
+            {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = config::atomic(&path, &buf);
+            }
             self.cache_put(key, &buf);
         }
         Ok(buf)
@@ -1076,6 +1146,10 @@ impl Engine {
                 Ok(json!({}))
             }
             "suggest" => Ok(sources::suggest(field(&data, "q"))),
+            "tags/refresh" => {
+                self.clear_session_tag_cache();
+                Ok(json!({"ok": true}))
+            }
             "tags" => {
                 tokio::select! {r=self.tags_catalog(&data)=>r,_=rx.changed()=>bail!("已取消")}
             }
@@ -1101,7 +1175,9 @@ impl Engine {
                 let is_discover = op == "feed"
                     && field(&data, "mode") == "discover"
                     && field(&data, "q").trim().is_empty()
-                    && number(&data["artistId"]) <= 0;
+                    && number(&data["artistId"]) <= 0
+                    && field(&data, "artistTag").trim().is_empty()
+                    && field(&data, "sort").trim().is_empty();
                 if is_discover {
                     tokio::select! {r=self.discover_feed(&data)=>r,_=rx.changed()=>bail!("已取消")}
                 } else {

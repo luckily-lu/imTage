@@ -62,6 +62,18 @@ fn cover_key(site: &str, rating_mode: &str, ai_mode: &str, raw_or_id: &str) -> S
 }
 
 impl TagCoverStore {
+    pub(crate) fn fresh(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            entries: HashMap::new(),
+            examples: HashMap::new(),
+            misses: HashMap::new(),
+            dirty: 0,
+            last_save: Instant::now(),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn load(dir: &Path) -> Self {
         let now = unix_now_secs();
         let mut entries = HashMap::new();
@@ -85,6 +97,14 @@ impl TagCoverStore {
             dirty: 0,
             last_save: Instant::now(),
         }
+    }
+
+    pub(crate) fn clear_session(&mut self) {
+        self.entries.clear();
+        self.examples.clear();
+        self.misses.clear();
+        self.dirty = 0;
+        self.last_save = Instant::now();
     }
 
     fn get(
@@ -262,6 +282,8 @@ fn lexicon() -> &'static Lexicon {
     LEX.get_or_init(|| {
         let csv =
             include_bytes!("../../../../imTage-assets/imTage-tag-zh/imTage-cl-tagger-v2-zh.csv");
+        let extra_csv =
+            include_bytes!("../../../../imTage-assets/imTage-tag-zh/imTage-online-tags-zh.csv");
         let mut entries = vec![];
         let mut by = HashMap::new();
         for r in csv::Reader::from_reader(&csv[..])
@@ -277,9 +299,45 @@ fn lexicon() -> &'static Lexicon {
             }
             entries.push((k, zh, r[4].to_string()));
         }
+        // Supplemental online dictionary (JoyTag extras, canonical Booru aliases,
+        // 100% of remaining 50-page Danbooru/Yande.re/Safebooru catalog, and high-frequency Pixiv tags).
+        for r in csv::Reader::from_reader(&extra_csv[..])
+            .records()
+            .flatten()
+            .filter(|r| r.len() >= 3)
+        {
+            let k = norm(&r[0]);
+            let zh = r[1].trim().to_string();
+            let cat = r[2].trim().to_string();
+            if k.is_empty() || zh.is_empty() || by.contains_key(&k) {
+                continue;
+            }
+            let idx = entries.len();
+            by.insert(k.clone(), idx);
+            by.entry(norm(&zh)).or_insert(idx);
+            entries.push((k, zh, if cat.is_empty() { "其他".into() } else { cat }));
+        }
         Lexicon { entries, by }
     })
 }
+pub(crate) fn normalize_flat_category(cat: &str) -> &'static str {
+    match cat.trim() {
+        "角色作品" | "角色与作品" | "角色" | "作品" | "画师" | "社团" => "角色作品",
+        "人物属性" | "外貌与神态" => "人物属性",
+        "非人生物" => "非人生物",
+        "动作姿势" | "姿态与动作" => "动作姿势",
+        "身体部位" => "身体部位",
+        "性癖题材" | "性癖与题材" | "性行为" | "性交体位" | "调教与束缚" | "配对与关系" | "裸露" => "性癖题材",
+        "重口猎奇" => "重口猎奇",
+        "服装服饰" | "贴身与制服" | "日常服装" => "服装服饰",
+        "物品道具" => "物品道具",
+        "场景场所" | "场景与物品" => "场景场所",
+        "画面构图" | "构图与画面" => "画面构图",
+        "元信息" | "元数据" => "元信息",
+        _ => "其他",
+    }
+}
+
 pub(crate) fn norm(t: &str) -> String {
     t.trim().replace('_', " ").to_lowercase()
 }
@@ -314,10 +372,43 @@ pub(crate) fn default_feed_limit(raw: i64) -> i64 {
 pub(crate) fn translate(tag: &str) -> (String, String, String) {
     let k = norm(tag);
     let lex = lexicon();
-    lex.by
-        .get(&k)
-        .map(|&i| lex.entries[i].clone())
-        .unwrap_or_else(|| (k, tag.into(), "其他".into()))
+    if let Some(&i) = lex.by.get(&k) {
+        return lex.entries[i].clone();
+    }
+    // Try hyphen/space equivalence (e.g. Yande.re `see_through` <-> `see-through`).
+    if k.contains(' ') {
+        let hyphened = k.replace(' ', "-");
+        if let Some(&i) = lex.by.get(&hyphened) {
+            return lex.entries[i].clone();
+        }
+    } else if k.contains('-') {
+        let spaced = k.replace('-', " ");
+        if let Some(&i) = lex.by.get(&spaced) {
+            return lex.entries[i].clone();
+        }
+    }
+    // Pixiv bookmark milestone tags: `<optional_prefix><N>users入り`.
+    if let Some(stem) = k.strip_suffix("users入り") {
+        let digits_start = stem
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map_or(0, |pos| pos + stem[pos..].chars().next().map_or(1, char::len_utf8));
+        let num_part = &stem[digits_start..];
+        let prefix = stem[..digits_start].trim();
+        if !num_part.is_empty() {
+            if prefix.is_empty() {
+                let label = format!("{num_part}+收藏");
+                return (k, label, "元信息".into());
+            }
+            let (_, prefix_zh, prefix_cat) = translate(prefix);
+            let label = if !prefix_zh.is_empty() && norm(&prefix_zh) != prefix {
+                format!("{prefix_zh} · {num_part}+收藏")
+            } else {
+                format!("{prefix} · {num_part}+收藏")
+            };
+            return (k, label, prefix_cat);
+        }
+    }
+    (k, tag.into(), "其他".into())
 }
 pub(crate) fn is_r18_tag_str(raw: &str) -> bool {
     let n = norm_badge_token(raw);
@@ -559,9 +650,28 @@ fn timestamp(v: &Value) -> i64 {
 fn tags(row: &Value, site: &str) -> Vec<Value> {
     let mut out = vec![];
     let mut add = |t: &str, translated: &str, kind: &str| {
-        let (id, mut name, mut category) = translate(t);
+        let (mut id, mut name, mut category) = translate(t);
         if !translated.is_empty() {
-            name = translated.into();
+            let (_, tr_zh, tr_cat) = translate(translated);
+            let t_norm = norm(t);
+            let name_was_untranslated = norm(&name) == t_norm;
+            if !tr_zh.is_empty() && !tr_zh.is_ascii() {
+                // Translated Pixiv English/alias tag into Simplified Chinese!
+                if name_was_untranslated || name.is_ascii() {
+                    name = tr_zh;
+                    if category == "其他" && !tr_cat.is_empty() {
+                        category = tr_cat;
+                    }
+                }
+            } else if !translated.is_ascii() {
+                name = translated.into();
+            } else if name_was_untranslated {
+                let (tr_id, _, _) = translate(translated);
+                if !tr_id.is_empty() && tr_id.is_ascii() {
+                    id = tr_id;
+                }
+                name = translated.into();
+            }
         }
         if !kind.is_empty() {
             category = kind.into();
@@ -923,21 +1033,366 @@ impl Engine {
                 }
             }
         }
+        let artist_tag = if pix {
+            String::new()
+        } else {
+            field(v, "tag_string_artist")
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+                .or_else(|| {
+                    tags.iter()
+                        .find(|t| field(t, "category") == "画师")
+                        .map(|t| field(t, "raw").to_owned())
+                })
+                .unwrap_or_default()
+        };
+        let parent_id = number(&v["parent_id"]);
+        let has_children = v["has_children"] == true;
         Some(
             json!({"site":s,"remote":id.to_string(),"total":total,"title":if title.is_empty(){format!("#{id}")}else{title.to_string()},
         "author":if author.is_empty(){field(v,"user_name")}else{author},
         "artistId":number(&v["user"]["id"]).max(number(&v["user_id"])).max(number(&v["userId"])).to_string(),
+        "artistTag":artist_tag,
+        "parentId":parent_id,
+        "hasChildren":has_children,
         "thumb":thumb_handle,"thumbFallback":thumb_fallback_handle,"pages":pages,"width":width,"height":height,
         "animated":animated,"motion":motion_handle,"motionKind":motion_kind,"ai":ai,"rating":rating,"gore":is_gore,"contentBadge":content_badge,"sanity":sanity,"popularity":popularity,"tags":tags,
         "time":(["created_at","change","create_date","createDate","date_timestamp"]).iter().map(|k|timestamp(&v[*k])).max().unwrap_or(0)}),
         )
     }
+    async fn resolve_danbooru_tag_cap(&self, danbooru_has_auth: bool) -> usize {
+        if !danbooru_has_auth {
+            return 2;
+        }
+        let cached = self.danbooru_tag_cap.load(Ordering::Acquire);
+        if cached >= 2 {
+            return cached as usize;
+        }
+        // Query /profile.json once per session to detect Member (2) / Gold (6) / Platinum (12).
+        if let Ok(url) = Url::parse("https://danbooru.donmai.us/profile.json")
+            && let Ok(bytes) = self.fetch("danbooru", url, true, 512 * 1024, None).await
+            && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+        {
+            let cap = number(&v["tag_query_limit"]).clamp(2, 12) as u8;
+            if cap >= 2 {
+                self.danbooru_tag_cap.store(cap, Ordering::Release);
+                return cap as usize;
+            }
+        }
+        6
+    }
+
+    async fn resolve_danbooru_counts_and_aliases(
+        &self,
+        terms: &mut [ParsedTerm],
+    ) -> HashMap<String, i64> {
+        let mut counts = HashMap::new();
+        let mut missing_names: Vec<String> = Vec::new();
+        {
+            let c = self.cache.lock().unwrap();
+            for t in terms.iter_mut() {
+                if t.is_meta || t.booru.contains('*') || t.booru.starts_with('~') {
+                    continue;
+                }
+                if let Some(aliased) = c.danbooru_aliases.get(&t.booru) {
+                    t.booru = aliased.clone();
+                    t.norm_key = norm(aliased);
+                }
+                if let Some(&cnt) = c.danbooru_tag_counts.get(&t.booru) {
+                    counts.insert(t.booru.clone(), cnt);
+                } else if !missing_names.iter().any(|x| x == &t.booru) {
+                    missing_names.push(t.booru.clone());
+                }
+            }
+        }
+        if !missing_names.is_empty() {
+            let joined = missing_names.join(",");
+            if let Ok(mut url) = Url::parse("https://danbooru.donmai.us/tags.json") {
+                url.query_pairs_mut().extend_pairs([
+                    ("search[name_comma]", joined.as_str()),
+                    ("limit", "40"),
+                ]);
+                if let Ok(bytes) = self.fetch("danbooru", url, true, 2 << 20, None).await
+                    && let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&bytes)
+                {
+                    let mut c = self.cache.lock().unwrap();
+                    if c.danbooru_tag_counts.len() > 2048 {
+                        c.danbooru_tag_counts.clear();
+                    }
+                    let mut found = HashSet::new();
+                    for item in arr {
+                        let name = field(&item, "name").to_lowercase();
+                        let cnt = number(&item["post_count"]);
+                        if !name.is_empty() {
+                            found.insert(name.clone());
+                            c.danbooru_tag_counts.insert(name.clone(), cnt);
+                            counts.insert(name, cnt);
+                        }
+                    }
+                    for m in &missing_names {
+                        if !found.contains(m) {
+                            c.danbooru_tag_counts.insert(m.clone(), 0);
+                            counts.insert(m.clone(), 0);
+                        }
+                    }
+                }
+            }
+        }
+        // Automatically resolve zero-count positive tags via Danbooru active tag aliases
+        // (e.g. china_dress -> qipao, eyes_closed -> closed_eyes).
+        let zero_tags: Vec<String> = terms
+            .iter()
+            .filter(|t| {
+                !t.neg
+                    && !t.is_meta
+                    && !t.booru.contains('*')
+                    && !t.booru.starts_with('~')
+                    && counts.get(&t.booru).copied() == Some(0)
+            })
+            .map(|t| t.booru.clone())
+            .collect();
+        if !zero_tags.is_empty() {
+            let mut remapped: Vec<(String, String)> = Vec::new();
+            for z in zero_tags.into_iter().take(4) {
+                let already_checked = self.cache.lock().unwrap().danbooru_aliases.contains_key(&z);
+                if already_checked {
+                    continue;
+                }
+                if let Ok(mut url) = Url::parse(
+                    "https://danbooru.donmai.us/tag_aliases.json?search[status]=active&limit=1",
+                ) {
+                    url.query_pairs_mut().append_pair("search[antecedent_name]", &z);
+                    if let Ok(bytes) = self.fetch("danbooru", url, true, 512 * 1024, None).await
+                        && let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&bytes)
+                        && let Some(first) = arr.first()
+                    {
+                        let target = field(first, "consequent_name").to_lowercase();
+                        if !target.is_empty() && target != z {
+                            remapped.push((z, target));
+                        }
+                    }
+                }
+            }
+            if !remapped.is_empty() {
+                let mut need_counts = Vec::new();
+                {
+                    let mut c = self.cache.lock().unwrap();
+                    if c.danbooru_aliases.len() > 1024 {
+                        c.danbooru_aliases.clear();
+                    }
+                    for (old, new_name) in &remapped {
+                        c.danbooru_aliases.insert(old.clone(), new_name.clone());
+                        if !c.danbooru_tag_counts.contains_key(new_name) {
+                            need_counts.push(new_name.clone());
+                        }
+                    }
+                }
+                for t in terms.iter_mut() {
+                    if let Some((_, new_name)) = remapped.iter().find(|(old, _)| old == &t.booru) {
+                        t.booru = new_name.clone();
+                        t.norm_key = norm(new_name);
+                    }
+                }
+                if !need_counts.is_empty()
+                    && let Ok(mut url) = Url::parse("https://danbooru.donmai.us/tags.json")
+                {
+                    let joined = need_counts.join(",");
+                    url.query_pairs_mut().extend_pairs([
+                        ("search[name_comma]", joined.as_str()),
+                        ("limit", "20"),
+                    ]);
+                    if let Ok(bytes) = self.fetch("danbooru", url, true, 1024 * 1024, None).await
+                        && let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&bytes)
+                    {
+                        let mut c = self.cache.lock().unwrap();
+                        for item in arr {
+                            let name = field(&item, "name").to_lowercase();
+                            let cnt = number(&item["post_count"]);
+                            if !name.is_empty() {
+                                c.danbooru_tag_counts.insert(name.clone(), cnt);
+                                counts.insert(name, cnt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    async fn source_related(
+        &self,
+        s: &str,
+        related_remote: &str,
+        data: &Value,
+        start_page: i64,
+        cursor: &str,
+        settings: &Settings,
+        rating_set: config::RatingSet,
+        limit: i64,
+        pixiv_public: bool,
+        danbooru_has_auth: bool,
+    ) -> Result<Value> {
+        if s == "pixiv" {
+            if pixiv_public {
+                return Ok(json!({"items":[],"more":false,"unsupported":true}));
+            }
+            let url = if let Some(next_url) = self.resolve_cursor(cursor) {
+                next_url
+            } else {
+                let mut u = Url::parse("https://app-api.pixiv.net/v2/illust/related")?;
+                u.query_pairs_mut().extend_pairs([
+                    ("illust_id", related_remote),
+                    ("filter", "for_android"),
+                ]);
+                u
+            };
+            let bytes = self.fetch("pixiv", url, true, 12 << 20, None).await?;
+            let result: Value = serde_json::from_slice(&bytes).context("Pixiv 关联推荐格式无效")?;
+            let list = result["illusts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let items: Vec<Value> = list
+                .iter()
+                .filter_map(|v| self.convert("pixiv", v))
+                .filter(|w| field(w, "remote") != related_remote)
+                .collect();
+            let next_cursor = self.cursor_handle(field(&result, "next_url"));
+            return Ok(json!({
+                "items": items,
+                "more": !next_cursor.is_null(),
+                "public": false,
+                "nextPage": start_page + 1,
+                "nextCursor": next_cursor,
+            }));
+        }
+
+        // For Boorus: combine parent/child variations (page 1) + rarest specific non-stop tags.
+        let mut parent_items: Vec<Value> = Vec::new();
+        let parent_id = number(&data["parentId"]);
+        let has_children = data["hasChildren"] == true;
+        let root_id = if parent_id > 0 {
+            parent_id
+        } else if has_children {
+            related_remote.parse::<i64>().unwrap_or(0)
+        } else {
+            0
+        };
+        if start_page == 1 && root_id > 0 && matches!(s, "danbooru" | "yandere") {
+            let parent_url = if s == "danbooru" {
+                Url::parse(&format!(
+                    "https://danbooru.donmai.us/posts.json?tags=parent:{root_id}&limit=40"
+                ))
+            } else {
+                Url::parse(&format!(
+                    "https://yande.re/post.json?tags=parent:{root_id}&limit=40"
+                ))
+            };
+            if let Ok(u) = parent_url
+                && let Ok(bytes) = self.fetch(s, u, true, 4 << 20, None).await
+                && let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&bytes)
+            {
+                for raw in &arr {
+                    if let Some(work) = self.convert(s, raw)
+                        && field(&work, "remote") != related_remote
+                    {
+                        parent_items.push(work);
+                    }
+                }
+            }
+        }
+
+        let related_tags: Vec<String> = data["relatedTags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+            .filter(|t| {
+                let n = norm(t);
+                !recommend::is_stop_tag(&n) && !is_maintenance_meta_tag("", t)
+            })
+            .take(12)
+            .collect();
+        if related_tags.is_empty() {
+            return Ok(json!({
+                "items": parent_items,
+                "more": false,
+                "public": false,
+                "nextPage": start_page + 1,
+                "nextCursor": Value::Null,
+            }));
+        }
+
+        let mut terms = parse_search_terms(&related_tags.join(" "));
+        let server_budget = match s {
+            "danbooru" => self.resolve_danbooru_tag_cap(danbooru_has_auth).await,
+            "yandere" => 6,
+            "safebooru" => 16,
+            _ => 32,
+        };
+        let counts = if s == "danbooru" {
+            self.resolve_danbooru_counts_and_aliases(&mut terms).await
+        } else {
+            HashMap::new()
+        };
+        // Pick the 2 most distinctive tags (preferring character/copyright/rarest general) so
+        // related search yields rich visually/thematically similar results rather than 0-hit exact intersections.
+        let (seed_tokens, _) = select_booru_server_terms_with_counts(&terms, 2.min(server_budget), &counts);
+        let seed_query = seed_tokens.join(" ");
+        let seed_terms = parse_search_terms(&seed_query);
+        let mut res = self
+            .source_feed_scanned(
+                s,
+                "search",
+                "popular",
+                "day",
+                start_page,
+                0,
+                cursor,
+                settings,
+                rating_set,
+                &seed_query,
+                &seed_terms,
+                limit,
+                false,
+                server_budget,
+                &counts,
+            )
+            .await?;
+
+        let mut merged = Vec::new();
+        let mut seen = HashSet::new();
+        seen.insert(related_remote.to_owned());
+        for w in parent_items {
+            let r = field(&w, "remote").to_owned();
+            if !r.is_empty() && seen.insert(r) {
+                merged.push(w);
+            }
+        }
+        if let Some(arr) = res["items"].as_array() {
+            for w in arr {
+                let r = field(w, "remote").to_owned();
+                if !r.is_empty() && seen.insert(r) {
+                    merged.push(w.clone());
+                }
+            }
+        }
+        res["items"] = Value::Array(merged);
+        Ok(res)
+    }
+
     pub(crate) async fn source(&self, data: &Value, detail: bool) -> Result<Value> {
         let s = site(data)?;
         let mode = field(data, "mode");
-        let page = number(&data["page"]).clamp(1, 10000);
+        let sort = match field(data, "sort") {
+            "popular" => "popular",
+            "random" => "random",
+            "latest" => "latest",
+            _ => "",
+        };
+        let start_page = number(&data["page"]).clamp(1, 10000);
         let id = number(&data["remote"]);
         let artist = number(&data["artistId"]);
+        let artist_tag = field(data, "artistTag").trim();
         ensure!(!detail || id > 0, "无效作品编号");
         let period = match field(data, "period") {
             "week" => "week",
@@ -946,185 +1401,483 @@ impl Engine {
         };
         let settings = self.settings();
         let rating_set = config::RatingSet::from_settings(&settings);
-        let query = field(data, "q");
-        ensure!(query.len() <= 1024, "关键词过长");
-        let terms = query
-            .split_whitespace()
-            .take(32)
-            .map(|v| {
-                (
-                    v.starts_with('-'),
-                    translate(v.trim_start_matches('-')).0.replace(' ', "_"),
-                )
-            })
-            .collect::<Vec<_>>();
-        let limit = default_feed_limit(number(&data["limit"]));
-        let take = if s == "danbooru" { 2 } else { 8 };
-        let mut search_tokens: Vec<String> = terms
-            .iter()
-            .take(take)
-            .map(|(neg, k)| if *neg { format!("-{k}") } else { k.clone() })
-            .collect();
-        let has_rating_term = search_tokens
-            .iter()
-            .any(|t| t.contains("rating:") || t.contains("r-18") || t.contains("r18"));
-        let mut search = search_tokens.join(" ");
-        let mut args = vec![];
-        let mut public = false;
-        let mut can_page = true;
-        let cursor = field(data, "cursor");
-        let mut explicit_url: Option<Url> = None;
-        let mut blend_pixiv_r18_rank: Option<&'static str> = None;
-        let url = match s {
-            "danbooru" => {
-                if detail {
-                    format!("https://danbooru.donmai.us/posts/{id}.json")
-                } else if mode == "rank" {
-                    args.push(("scale", period.into()));
-                    "https://danbooru.donmai.us/explore/posts/popular.json".into()
-                } else {
-                    if mode == "discover" && query.is_empty() {
-                        search_tokens.push("order:rank".into());
-                    }
-                    if !has_rating_term && search_tokens.len() < 2 {
-                        if rating_set.only_gore() {
-                            search_tokens.push("guro".into());
-                        } else if rating_set.adult_only() {
-                            search_tokens.push("-rating:g".into());
-                        } else if !rating_set.allows_adult() {
-                            search_tokens.push("rating:g".into());
-                        } else if rating_set.excludes_gore() {
-                            search_tokens.push("-guro".into());
-                        }
-                    }
-                    search = search_tokens.join(" ");
-                    args.push(("tags", search));
-                    "https://danbooru.donmai.us/posts.json".into()
-                }
+        let raw_query = field(data, "q").trim();
+        let combined_query = if !artist_tag.is_empty() && s != "pixiv" {
+            let clean_artist = artist_tag.replace(' ', "_");
+            if raw_query.is_empty() {
+                clean_artist
+            } else {
+                format!("{clean_artist} {raw_query}")
             }
+        } else {
+            raw_query.to_owned()
+        };
+        let query = combined_query.as_str();
+        ensure!(query.len() <= 1024, "关键词过长");
+        let mut terms = parse_search_terms(query);
+        let limit = default_feed_limit(number(&data["limit"]));
+        let accounts = config::accounts(&settings)?;
+        let danbooru_has_auth = !field(&accounts, "key").is_empty();
+        let pixiv_public =
+            s == "pixiv" && field(&accounts, "token").is_empty() && field(&accounts, "refresh").is_empty();
+
+        if detail {
+            return self.source_detail(s, id, pixiv_public).await;
+        }
+
+        if mode == "related" {
+            let related_remote = field(data, "relatedRemote").trim();
+            ensure!(!related_remote.is_empty(), "缺少目标作品编号");
+            return self
+                .source_related(
+                    s,
+                    related_remote,
+                    data,
+                    start_page,
+                    field(data, "cursor"),
+                    &settings,
+                    rating_set,
+                    limit,
+                    pixiv_public,
+                    danbooru_has_auth,
+                )
+                .await;
+        }
+
+        if mode == "follow" {
+            if s != "pixiv" || pixiv_public {
+                return Ok(json!({"items":[],"more":false,"unsupported":true}));
+            }
+            let cursor = field(data, "cursor");
+            let url = if let Some(next_url) = self.resolve_cursor(cursor) {
+                next_url
+            } else {
+                let mut u = Url::parse("https://app-api.pixiv.net/v2/illust/follow")?;
+                u.query_pairs_mut().extend_pairs([
+                    ("restrict", "all"),
+                    ("filter", "for_android"),
+                    ("offset", &((start_page - 1) * 30).to_string()),
+                ]);
+                u
+            };
+            let bytes = self.fetch("pixiv", url, true, 12 << 20, None).await?;
+            let result: Value = serde_json::from_slice(&bytes).context("Pixiv 关注列表格式无效")?;
+            let list = result["illusts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let items: Vec<Value> = list
+                .iter()
+                .filter_map(|v| self.convert("pixiv", v))
+                .collect();
+            let next_cursor = self.cursor_handle(field(&result, "next_url"));
+            return Ok(json!({
+                "items": items,
+                "more": !next_cursor.is_null(),
+                "public": false,
+                "nextPage": start_page + 1,
+                "nextCursor": next_cursor,
+            }));
+        }
+
+        if s == "safebooru" && (mode == "rank" || !rating_set.general) {
+            return Ok(json!({"items":[],"more":false,"unsupported":true}));
+        }
+        if s == "pixiv"
+            && pixiv_public
+            && (!query.is_empty() || mode == "latest" || artist > 0 || rating_set.adult_only())
+        {
+            return Ok(json!({"items":[],"more":false,"unsupported":true}));
+        }
+        if !artist_tag.is_empty() && s == "pixiv" && artist <= 0 {
+            return Ok(json!({"items":[],"more":false,"unsupported":true}));
+        }
+
+        let initial_budget = match s {
+            "danbooru" => self.resolve_danbooru_tag_cap(danbooru_has_auth).await,
+            "yandere" => 6,
+            "safebooru" => 16,
+            _ => 32,
+        };
+
+        // For Danbooru searches with 1+ tags: fetch exact post counts & resolve active aliases
+        // (batched, session-cached) so 3+ tag queries always pick the mathematically rarest 2 tags!
+        let danbooru_counts = if s == "danbooru" && !terms.is_empty() && mode != "rank" {
+            self.resolve_danbooru_counts_and_aliases(&mut terms).await
+        } else {
+            HashMap::new()
+        };
+
+        match self
+            .source_feed_scanned(
+                s,
+                mode,
+                sort,
+                period,
+                start_page,
+                artist,
+                field(data, "cursor"),
+                &settings,
+                rating_set,
+                query,
+                &terms,
+                limit,
+                pixiv_public,
+                initial_budget,
+                &danbooru_counts,
+            )
+            .await
+        {
+            Ok(val) => Ok(val),
+            Err(err)
+                if s == "danbooru"
+                    && initial_budget > 2
+                    && err.to_string().contains("HTTP 422") =>
+            {
+                self.danbooru_tag_cap.store(2, Ordering::Release);
+                self.source_feed_scanned(
+                    s,
+                    mode,
+                    sort,
+                    period,
+                    start_page,
+                    artist,
+                    field(data, "cursor"),
+                    &settings,
+                    rating_set,
+                    query,
+                    &terms,
+                    limit,
+                    pixiv_public,
+                    2,
+                    &danbooru_counts,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn source_detail(&self, s: &str, id: i64, public: bool) -> Result<Value> {
+        let mut args: Vec<(&str, String)> = vec![];
+        let base_url = match s {
+            "danbooru" => format!("https://danbooru.donmai.us/posts/{id}.json"),
             "yandere" => {
-                if detail {
-                    search = format!("id:{id}");
-                } else if !has_rating_term && !(query.is_empty() && mode == "rank") {
-                    if rating_set.only_gore() {
-                        search_tokens.push("guro".into());
-                    } else if rating_set.adult_only() {
-                        search_tokens.push("-rating:s".into());
-                    } else if !rating_set.allows_adult() {
-                        search_tokens.push("rating:s".into());
-                    }
-                    if rating_set.excludes_gore() && search_tokens.len() < 6 {
-                        search_tokens.push("-guro".into());
-                    }
-                    search = search_tokens.join(" ");
-                }
-                if !detail && query.is_empty() && mode == "rank" {
-                    can_page = false;
-                    args.push((
-                        "period",
-                        match period {
-                            "week" => "1w",
-                            "month" => "1m",
-                            _ => "1d",
-                        }
-                        .into(),
-                    ));
-                    "https://yande.re/post/popular_recent.json".into()
-                } else {
-                    args.push(("tags", search));
-                    "https://yande.re/post.json".into()
-                }
+                args.push(("tags", format!("id:{id}")));
+                "https://yande.re/post.json".into()
             }
             "safebooru" => {
-                if !detail && (mode == "rank" || !rating_set.general) {
-                    return Ok(json!({"items":[],"more":false,"unsupported":true}));
-                }
-                if detail {
-                    args.push(("id", id.to_string()));
-                } else {
-                    if settings.route != "nosni" && query.is_empty() && mode == "discover" {
-                        search_tokens.push("sort:score:desc".into());
-                    }
-                    if !has_rating_term && !rating_set.allows_adult() {
-                        search_tokens.push("rating:safe".into());
-                    }
-                    search = search_tokens.join(" ");
-                }
-                args.push(("tags", search));
-                args.push(("pid", (page - 1).to_string()));
+                args.push(("id", id.to_string()));
                 "https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1".into()
             }
             _ => {
-                let a = config::accounts(&settings)?;
-                public = field(&a, "token").is_empty() && field(&a, "refresh").is_empty();
                 if public {
-                    if detail {
-                        format!("https://www.pixiv.net/ajax/illust/{id}/pages")
+                    format!("https://www.pixiv.net/ajax/illust/{id}/pages")
+                } else {
+                    args.push(("illust_id", id.to_string()));
+                    "https://app-api.pixiv.net/v1/illust/detail".into()
+                }
+            }
+        };
+        let mut url = Url::parse(&base_url)?;
+        if !args.is_empty() {
+            url.query_pairs_mut().extend_pairs(args);
+        }
+        let bytes = self.fetch(s, url, true, 12 << 20, None).await?;
+        if s == "safebooru" && bytes.is_empty() {
+            bail!("作品不存在");
+        }
+        let result: Value = serde_json::from_slice(&bytes).context("图源没有返回 JSON 数据")?;
+        if public && s == "pixiv" {
+            let rows = result["body"].as_array().context("Pixiv 作品需要登录")?;
+            let meta = rows
+                .iter()
+                .map(|p| {
+                    json!({
+                        "image_urls": {
+                            "small": p["urls"]["small"],
+                            "large": p["urls"]["regular"],
+                            "original": p["urls"]["original"]
+                        },
+                        "width": p["width"],
+                        "height": p["height"]
+                    })
+                })
+                .collect::<Vec<_>>();
+            ensure!(!rows.is_empty(), "作品已下架");
+            let row = json!({
+                "id": id,
+                "meta_pages": meta,
+                "page_count": rows.len(),
+                "url": rows[0]["urls"]["small"],
+                "tags": []
+            });
+            return self.convert(s, &row).context("作品已过滤");
+        }
+        let list: &[Value] = if let Some(arr) = result.as_array() {
+            arr.as_slice()
+        } else {
+            std::slice::from_ref(if s == "pixiv" {
+                &result["illust"]
+            } else {
+                &result
+            })
+        };
+        self.convert(s, list.first().context("作品不存在")?)
+            .filter(|v| number(&v["remote"]) == id)
+            .context("该作品不可用或被过滤")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn source_feed_scanned(
+        &self,
+        s: &str,
+        mode: &str,
+        sort: &str,
+        period: &str,
+        start_page: i64,
+        artist: i64,
+        initial_cursor: &str,
+        settings: &Settings,
+        rating_set: config::RatingSet,
+        query: &str,
+        terms: &[ParsedTerm],
+        limit: i64,
+        public: bool,
+        server_budget: usize,
+        danbooru_counts: &HashMap<String, i64>,
+    ) -> Result<Value> {
+        // Reserve 1 server slot for sort metatag on Yande.re / Safebooru (or Danbooru when
+        // user doesn't already fill all slots with positive tags).
+        let wants_server_sort = matches!(sort, "popular" | "random") && mode != "rank";
+        let tag_select_budget = if s == "pixiv" {
+            0
+        } else if wants_server_sort && server_budget > 2 && terms.len() >= server_budget {
+            server_budget - 1
+        } else {
+            server_budget
+        };
+        let (booru_tokens, sent_indices) = if s == "pixiv" {
+            (Vec::new(), HashSet::new())
+        } else {
+            select_booru_server_terms_with_counts(terms, tag_select_budget, danbooru_counts)
+        };
+        let has_overflow_terms = s != "pixiv" && sent_indices.len() < terms.len();
+        let has_pixiv_negatives = s == "pixiv" && terms.iter().any(|t| t.neg);
+        let has_content_filters = !rating_set.general
+            || !rating_set.r18
+            || !rating_set.r18g
+            || !settings.ai.is_empty()
+            || !settings.excluded_tags.is_empty();
+        let heavy_client_filter = has_overflow_terms || has_pixiv_negatives || has_content_filters;
+
+        // Verified HTTP 200 live: Danbooru, Yande.re, and Safebooru all support limit=200!
+        // Scanning 200 posts/page doubles throughput for 3+ tag queries and content post-filtering.
+        let upstream_limit: i64 = if s == "pixiv" {
+            limit
+        } else if has_overflow_terms {
+            200
+        } else if heavy_client_filter && !terms.is_empty() {
+            100
+        } else {
+            limit
+        };
+
+        let is_single_page_rank = (s == "danbooru" && mode == "rank")
+            || (s == "yandere" && query.is_empty() && mode == "rank");
+        let max_scan_pages: usize = if is_single_page_rank {
+            1
+        } else if has_overflow_terms {
+            8
+        } else if heavy_client_filter {
+            3
+        } else {
+            1
+        };
+        let target_items: usize = if has_overflow_terms {
+            (limit as usize).clamp(18, 32)
+        } else if heavy_client_filter {
+            (limit as usize / 2).max(12)
+        } else {
+            limit as usize
+        };
+        let scan_budget = Duration::from_secs(if has_overflow_terms { 10 } else { 5 });
+        let started_at = Instant::now();
+
+        let mut cur_page = start_page;
+        let mut cur_cursor = initial_cursor.to_owned();
+        let mut collected: Vec<Value> = Vec::new();
+        let mut seen_remotes: HashSet<String> = HashSet::new();
+        let mut has_more: bool;
+        let mut scanned_pages: usize = 0;
+        let mut client_sort_popular = false;
+        let mut client_shuffle = false;
+
+        loop {
+            scanned_pages += 1;
+            let mut search_tokens = booru_tokens.clone();
+            let has_rating_term = search_tokens
+                .iter()
+                .any(|t| t.contains("rating:") || t.contains("r-18") || t.contains("r18"));
+            let has_order_term = search_tokens
+                .iter()
+                .any(|t| t.starts_with("order:") || t.starts_with("sort:"));
+            let mut args: Vec<(&str, String)> = vec![];
+            let mut can_page = true;
+            let mut explicit_url: Option<Url> = None;
+            let mut blend_pixiv_r18_rank: Option<&'static str> = None;
+            let mut danbooru_cursor_eligible = false;
+            let mut pixiv_popular_preview = false;
+
+            let url_base: String = match s {
+                "danbooru" => {
+                    if mode == "rank" {
+                        args.push(("scale", period.into()));
+                        "https://danbooru.donmai.us/explore/posts/popular.json".into()
                     } else {
-                        if !query.is_empty()
-                            || mode == "latest"
-                            || artist > 0
-                            || rating_set.adult_only()
-                        {
-                            return Ok(json!({"items":[],"more":false,"unsupported":true}));
+                        if !has_order_term {
+                            if sort == "popular" {
+                                if search_tokens.len() < server_budget {
+                                    search_tokens.push("order:score".into());
+                                } else {
+                                    client_sort_popular = true;
+                                }
+                            } else if sort == "random" {
+                                if search_tokens.len() < server_budget {
+                                    search_tokens.push("order:random".into());
+                                } else {
+                                    client_shuffle = true;
+                                }
+                            } else if mode == "discover" && query.is_empty() && search_tokens.len() < server_budget {
+                                search_tokens.push("order:rank".into());
+                            }
                         }
+                        if !has_rating_term && search_tokens.len() < server_budget {
+                            if rating_set.only_gore() {
+                                search_tokens.push("guro".into());
+                            } else if rating_set.adult_only() {
+                                search_tokens.push("-rating:g".into());
+                            } else if !rating_set.allows_adult() {
+                                search_tokens.push("rating:g".into());
+                            } else if rating_set.excludes_gore() {
+                                search_tokens.push("-guro".into());
+                            }
+                        }
+                        let search = search_tokens.join(" ");
+                        danbooru_cursor_eligible = !search.contains("order:");
+                        args.push(("tags", search));
+                        "https://danbooru.donmai.us/posts.json".into()
+                    }
+                }
+                "yandere" => {
+                    if !has_order_term && !(query.is_empty() && mode == "rank") {
+                        if sort == "popular" && search_tokens.len() < server_budget {
+                            search_tokens.push("order:score".into());
+                        } else if sort == "random" && search_tokens.len() < server_budget {
+                            search_tokens.push("order:random".into());
+                        }
+                    }
+                    if !has_rating_term && !(query.is_empty() && mode == "rank") {
+                        if search_tokens.len() < server_budget {
+                            if rating_set.only_gore() {
+                                search_tokens.push("guro".into());
+                            } else if rating_set.adult_only() {
+                                search_tokens.push("-rating:s".into());
+                            } else if !rating_set.allows_adult() {
+                                search_tokens.push("rating:s".into());
+                            }
+                        }
+                        if rating_set.excludes_gore() && search_tokens.len() < server_budget {
+                            search_tokens.push("-guro".into());
+                        }
+                    }
+                    if query.is_empty() && mode == "rank" {
+                        can_page = false;
+                        args.push((
+                            "period",
+                            match period {
+                                "week" => "1w",
+                                "month" => "1m",
+                                _ => "1d",
+                            }
+                            .into(),
+                        ));
+                        "https://yande.re/post/popular_recent.json".into()
+                    } else {
+                        args.push(("tags", search_tokens.join(" ")));
+                        "https://yande.re/post.json".into()
+                    }
+                }
+                "safebooru" => {
+                    if !has_order_term && settings.route != "nosni" && search_tokens.len() < server_budget {
+                        if sort == "popular" || (query.is_empty() && mode == "discover" && sort.is_empty()) {
+                            search_tokens.push("sort:score:desc".into());
+                        } else if sort == "random" {
+                            search_tokens.push("sort:random".into());
+                        }
+                    }
+                    if !has_rating_term
+                        && !rating_set.allows_adult()
+                        && search_tokens.len() < server_budget
+                    {
+                        search_tokens.push("rating:safe".into());
+                    }
+                    args.push(("tags", search_tokens.join(" ")));
+                    args.push(("pid", (cur_page - 1).to_string()));
+                    "https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1".into()
+                }
+                _ => {
+                    if public {
                         args.extend([
                             ("mode", format!("{period}ly").replace("dayly", "daily")),
-                            ("p", page.to_string()),
+                            ("p", cur_page.to_string()),
                         ]);
                         "https://www.pixiv.net/ranking.php?format=json".into()
-                    }
-                } else {
-                    if !detail && let Some(next_url) = self.resolve_cursor(cursor) {
+                    } else if let Some(next_url) = self.resolve_cursor(&cur_cursor) {
                         explicit_url = Some(next_url);
                         String::new()
                     } else {
-                        if !detail {
-                            args.push(("offset", ((page - 1) * 30).to_string()));
-                            args.push(("filter", "for_android".into()));
-                        }
-                        let path = if detail {
-                            args.push(("illust_id", id.to_string()));
-                            "illust/detail"
-                        } else if artist > 0 {
+                        let offset = if sort == "random" && !query.is_empty() && cur_page == 1 {
+                            (rand::random::<u32>() % 6) as i64 * 30
+                        } else {
+                            (cur_page - 1) * 30
+                        };
+                        args.push(("offset", offset.to_string()));
+                        args.push(("filter", "for_android".into()));
+                        let path = if artist > 0 {
                             args.push(("user_id", artist.to_string()));
                             "user/illusts"
                         } else if !query.is_empty() {
-                            let mut positive_q = query
-                                .split_whitespace()
-                                .filter(|w| !w.starts_with('-'))
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            if rating_set.only_gore()
-                                && !positive_q.to_lowercase().contains("r-18g")
-                                && !positive_q.to_lowercase().contains("r18g")
-                            {
-                                if !positive_q.is_empty() {
-                                    positive_q.push(' ');
+                            let pixiv_word = build_pixiv_search_word(terms, rating_set);
+                            if pixiv_word.is_empty() {
+                                args.push(("content_type", "illust".into()));
+                                if mode == "latest" {
+                                    "illust/new"
+                                } else {
+                                    "illust/recommended"
                                 }
-                                positive_q.push_str("R-18G");
-                            } else if rating_set.adult_only()
-                                && !positive_q.to_lowercase().contains("r-18")
-                                && !positive_q.to_lowercase().contains("r18")
-                            {
-                                if !positive_q.is_empty() {
-                                    positive_q.push(' ');
+                            } else if sort == "popular" && cur_page == 1 {
+                                // Free-account compatible Pixiv popular search endpoint!
+                                // Returns top popular works on page 1; page 2+ continues into date_desc seamlessly.
+                                pixiv_popular_preview = true;
+                                args.retain(|(k, _)| *k != "offset");
+                                args.extend([
+                                    ("word", pixiv_word),
+                                    ("search_target", "partial_match_for_tags".into()),
+                                    ("include_translated_tag_results", "true".into()),
+                                    ("merge_plain_keyword_results", "true".into()),
+                                ]);
+                                "search/popular-preview/illust"
+                            } else {
+                                if sort == "random" {
+                                    client_shuffle = true;
                                 }
-                                positive_q.push_str("R-18");
+                                args.extend([
+                                    ("word", pixiv_word),
+                                    ("search_target", "partial_match_for_tags".into()),
+                                    ("sort", "date_desc".into()),
+                                    ("include_translated_tag_results", "true".into()),
+                                    ("merge_plain_keyword_results", "true".into()),
+                                ]);
+                                "search/illust"
                             }
-                            args.extend([
-                                (
-                                    "word",
-                                    if positive_q.is_empty() {
-                                        query.into()
-                                    } else {
-                                        positive_q
-                                    },
-                                ),
-                                ("search_target", "partial_match_for_tags".into()),
-                                ("sort", "date_desc".into()),
-                            ]);
-                            "search/illust"
                         } else if mode == "rank" {
                             let rank_mode = if rating_set.only_gore() {
                                 "week_r18g"
@@ -1151,137 +1904,166 @@ impl Engine {
                         format!("https://app-api.pixiv.net/v1/{path}")
                     }
                 }
-            }
-        };
-        if s != "pixiv" && !detail {
-            args.push(("limit", limit.to_string()));
-            if s != "safebooru" {
-                args.push(("page", page.to_string()));
-            }
-        }
-        let url = if let Some(u) = explicit_url {
-            u
-        } else {
-            let mut url = Url::parse(&url)?;
-            url.query_pairs_mut().extend_pairs(args);
-            url
-        };
-        let bytes = self.fetch(s, url, true, 12 << 20, None).await?;
-        if s == "safebooru" && bytes.is_empty() {
-            ensure!(!detail, "作品不存在");
-            return Ok(json!({"items":[],"more":false,"public":public,"nextCursor":Value::Null}));
-        }
-        let result: Value = serde_json::from_slice(&bytes).context("图源没有返回 JSON 数据")?;
-        if public && detail {
-            let rows = result["body"].as_array().context("Pixiv 作品需要登录")?;
-            let meta=rows.iter().map(|p|json!({"image_urls":{"small":p["urls"]["small"],"large":p["urls"]["regular"],"original":p["urls"]["original"]},"width":p["width"],"height":p["height"]})).collect::<Vec<_>>();
-            ensure!(!rows.is_empty(), "作品已下架");
-            let row = json!({"id":id,"meta_pages":meta,"page_count":rows.len(),"url":rows[0]["urls"]["small"],"tags":[]});
-            return self.convert(s, &row).context("作品已过滤");
-        }
-        let mut combined_owned: Vec<Value> = Vec::new();
-        let list: &[Value] = if detail {
-            if let Some(arr) = result.as_array() {
-                arr.as_slice()
-            } else {
-                std::slice::from_ref(if s == "pixiv" {
-                    &result["illust"]
-                } else {
-                    &result
-                })
-            }
-        } else if let Some(r18_mode) = blend_pixiv_r18_rank {
-            let base = result["illusts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let r18_url = Url::parse(&format!(
-                "https://app-api.pixiv.net/v1/illust/ranking?mode={r18_mode}&filter=for_android&offset={}",
-                (page - 1) * 30
-            ))?;
-            let r18_rows: Vec<Value> = match self.fetch("pixiv", r18_url, true, 12 << 20, None).await {
-                Ok(b) => serde_json::from_slice::<Value>(&b)
-                    .ok()
-                    .and_then(|v| v["illusts"].as_array().cloned())
-                    .unwrap_or_default(),
-                Err(_) => vec![],
             };
-            let max_len = base.len().max(r18_rows.len());
-            let mut seen = HashSet::new();
-            for i in 0..max_len {
-                if let Some(item) = base.get(i) {
-                    let k = number(&item["id"]);
-                    if k > 0 && seen.insert(k) {
-                        combined_owned.push(item.clone());
-                    }
-                }
-                if let Some(item) = r18_rows.get(i) {
-                    let k = number(&item["id"]);
-                    if k > 0 && seen.insert(k) {
-                        combined_owned.push(item.clone());
+
+            if s != "pixiv" {
+                args.push(("limit", upstream_limit.to_string()));
+                if s != "safebooru" {
+                    if danbooru_cursor_eligible && is_danbooru_before_cursor(&cur_cursor) {
+                        args.push(("page", cur_cursor.clone()));
+                    } else {
+                        args.push(("page", cur_page.to_string()));
                     }
                 }
             }
-            combined_owned.as_slice()
-        } else {
-            result
-                .as_array()
-                .or_else(|| result["illusts"].as_array())
-                .or_else(|| result["contents"].as_array())
-                .or_else(|| result["post"].as_array())
-                .context("站点返回了未知列表格式")?
-                .as_slice()
-        };
-        if detail {
-            return self
-                .convert(s, list.first().context("作品不存在")?)
-                .filter(|v| number(&v["remote"]) == id)
-                .context("该作品不可用或被过滤");
-        }
-        let more = can_page
-            && if s == "pixiv" {
-                if public {
-                    result["next"] != false
-                } else {
-                    result["next_url"].is_string()
-                }
+
+            let url = if let Some(u) = explicit_url {
+                u
             } else {
-                list.len() >= limit as usize
+                let mut url = Url::parse(&url_base)?;
+                url.query_pairs_mut().extend_pairs(args);
+                url
             };
-        let next_cursor = if s == "pixiv" && !public {
-            self.cursor_handle(field(&result, "next_url"))
-        } else {
+
+            let fetch_res = self.fetch(s, url, true, 12 << 20, None).await;
+            let bytes = match fetch_res {
+                Ok(b) => b,
+                Err(_) if !collected.is_empty() => {
+                    has_more = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+
+            if s == "safebooru" && bytes.is_empty() {
+                has_more = false;
+                cur_cursor.clear();
+                break;
+            }
+
+            let result: Value = serde_json::from_slice(&bytes).context("图源没有返回 JSON 数据")?;
+            let mut combined_owned: Vec<Value> = Vec::new();
+            let list: &[Value] = if let Some(r18_mode) = blend_pixiv_r18_rank {
+                let base = result["illusts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let r18_url = Url::parse(&format!(
+                    "https://app-api.pixiv.net/v1/illust/ranking?mode={r18_mode}&filter=for_android&offset={}",
+                    (cur_page - 1) * 30
+                ))?;
+                let r18_rows: Vec<Value> =
+                    match self.fetch("pixiv", r18_url, true, 12 << 20, None).await {
+                        Ok(b) => serde_json::from_slice::<Value>(&b)
+                            .ok()
+                            .and_then(|v| v["illusts"].as_array().cloned())
+                            .unwrap_or_default(),
+                        Err(_) => vec![],
+                    };
+                let max_len = base.len().max(r18_rows.len());
+                let mut seen = HashSet::new();
+                for i in 0..max_len {
+                    if let Some(item) = base.get(i) {
+                        let k = number(&item["id"]);
+                        if k > 0 && seen.insert(k) {
+                            combined_owned.push(item.clone());
+                        }
+                    }
+                    if let Some(item) = r18_rows.get(i) {
+                        let k = number(&item["id"]);
+                        if k > 0 && seen.insert(k) {
+                            combined_owned.push(item.clone());
+                        }
+                    }
+                }
+                combined_owned.as_slice()
+            } else {
+                result
+                    .as_array()
+                    .or_else(|| result["illusts"].as_array())
+                    .or_else(|| result["contents"].as_array())
+                    .or_else(|| result["post"].as_array())
+                    .context("站点返回了未知列表格式")?
+                    .as_slice()
+            };
+
+            let page_has_more = can_page
+                && if s == "pixiv" {
+                    if pixiv_popular_preview {
+                        // Allow page 2+ to continue into standard search results after popular preview.
+                        !list.is_empty()
+                    } else if public {
+                        result["next"] != false
+                    } else {
+                        result["next_url"].is_string()
+                    }
+                } else {
+                    booru_has_more(list.len(), upstream_limit as usize)
+                };
+
+            let next_cursor_val = if s == "pixiv" && !public {
+                if pixiv_popular_preview {
+                    Value::Null
+                } else {
+                    self.cursor_handle(field(&result, "next_url"))
+                }
+            } else if danbooru_cursor_eligible && page_has_more {
+                list.iter()
+                    .map(|row| number(&row["id"]))
+                    .filter(|&id| id > 0)
+                    .min()
+                    .map(|min_id| json!(format!("b{min_id}")))
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+
+            for raw_item in list {
+                let Some(work) = self.convert(s, raw_item) else {
+                    continue;
+                };
+                if !work_matches_terms(s, &work, terms, &sent_indices) {
+                    continue;
+                }
+                let remote_key = field(&work, "remote").to_owned();
+                if !remote_key.is_empty() && seen_remotes.insert(remote_key) {
+                    collected.push(work);
+                }
+            }
+
+            cur_page += 1;
+            cur_cursor = next_cursor_val.as_str().unwrap_or("").to_owned();
+            has_more = page_has_more;
+
+            if !has_more
+                || collected.len() >= target_items
+                || scanned_pages >= max_scan_pages
+                || started_at.elapsed() >= scan_budget
+            {
+                break;
+            }
+        }
+
+        if client_sort_popular {
+            collected.sort_by_key(|w| std::cmp::Reverse(number(&w["popularity"])));
+        } else if client_shuffle && collected.len() > 1 {
+            use rand::seq::SliceRandom;
+            let mut rng = rand::rng();
+            collected.shuffle(&mut rng);
+        }
+
+        let out_cursor = if cur_cursor.is_empty() {
             Value::Null
+        } else {
+            Value::String(cur_cursor)
         };
-        let items =
-            list.iter()
-                .filter_map(|v| self.convert(s, v))
-                .filter(|v| {
-                    terms.iter().enumerate().all(|(i, (neg, key))| {
-                        if s == "pixiv" {
-                            if !*neg {
-                                return true;
-                            }
-                            let needle = norm(key);
-                            let found = field(v, "title").to_lowercase().contains(&needle)
-                                || v["tags"].as_array().unwrap().iter().any(|t| {
-                                    needle == field(t, "id")
-                                        || needle == norm(field(t, "raw"))
-                                        || needle == norm(field(t, "name"))
-                                });
-                            return !found;
-                        }
-                        if key.contains(':') {
-                            return true;
-                        }
-                        if !neg && i < take {
-                            return true;
-                        }
-                        let found = v["tags"].as_array().unwrap().iter().any(|t| {
-                            norm(key) == field(t, "id") || norm(key) == norm(field(t, "raw"))
-                        });
-                        found != *neg
-                    })
-                })
-                .collect::<Vec<_>>();
-        Ok(json!({"items":items,"more":more,"public":public,"nextCursor":next_cursor}))
+        Ok(json!({
+            "items": collected,
+            "more": has_more,
+            "public": public,
+            "nextPage": cur_page,
+            "nextCursor": out_cursor,
+            "scannedPages": scanned_pages,
+            "clientFiltered": has_overflow_terms,
+            "serverTagLimit": server_budget,
+        }))
     }
     async fn fetch_tag_page(
         &self,
@@ -1310,7 +2092,11 @@ impl Engine {
             let trends = result["trend_tags"].as_array().context("缺少 Pixiv 热门标签")?;
             let rows = trends.iter().map(|item| {
                 // A trending tag has an example illustration, no global post count.
-                let thumb = self.convert(site, &item["illust"]).map(|work| work["thumb"].clone());
+                let thumb = self.convert(site, &item["illust"]).and_then(|work| {
+                    let h = work["thumb"].as_str()?;
+                    let u = self.resolve_handle_url(h)?;
+                    Some(self.handle_cover(site, &u))
+                });
                 json!({
                     "raw": field(item, "tag"),
                     "translated": field(item, "translated_name"),
@@ -1334,6 +2120,8 @@ impl Engine {
                 3 => "作品",
                 4 => "角色",
                 5 if dan => "元数据",
+                5 => "社团",
+                6 if !dan => "元信息",
                 _ => "",
             };
             json!({
@@ -1346,9 +2134,78 @@ impl Engine {
         Ok((rows, more))
     }
 
+    async fn fetch_danbooru_related_tags(&self, context_tags: &[String]) -> Vec<Value> {
+        let seeds: Vec<String> = context_tags
+            .iter()
+            .filter_map(|raw| {
+                let (id, _, _) = translate(raw);
+                let term = if id.is_empty() { norm(raw) } else { id }.replace(' ', "_");
+                (!term.is_empty() && term.is_ascii() && !term.contains(':')).then_some(term)
+            })
+            .take(2)
+            .collect();
+        if seeds.is_empty() {
+            return Vec::new();
+        }
+        let query = seeds.join(" ");
+        if let Some(cached) = self.cache.lock().unwrap().danbooru_related.get(&query).cloned() {
+            return cached;
+        }
+        let Ok(mut url) = Url::parse("https://danbooru.donmai.us/related_tag.json?limit=36") else {
+            return Vec::new();
+        };
+        url.query_pairs_mut().append_pair("search[query]", &query);
+        let Ok(bytes) = self.fetch("danbooru", url, true, 2 << 20, None).await else {
+            return Vec::new();
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(arr) = v["related_tags"].as_array() {
+            for item in arr {
+                let tag_obj = &item["tag"];
+                let raw_name = field(tag_obj, "name");
+                if raw_name.is_empty() {
+                    continue;
+                }
+                let cat = match number(&tag_obj["category"]) {
+                    1 => "画师",
+                    3 => "作品",
+                    4 => "角色",
+                    5 => "元数据",
+                    _ => "",
+                };
+                if is_maintenance_meta_tag(cat, raw_name) {
+                    continue;
+                }
+                out.push(json!({
+                    "raw": raw_name,
+                    "translated": "",
+                    "category": cat,
+                    "count": number(&tag_obj["post_count"]),
+                    "thumb": Value::Null,
+                    "site": "danbooru",
+                }));
+            }
+        }
+        if !out.is_empty() {
+            let mut c = self.cache.lock().unwrap();
+            if c.danbooru_related.len() > 128 {
+                c.danbooru_related.clear();
+            }
+            c.danbooru_related.insert(query, out.clone());
+        }
+        out
+    }
+
     pub(crate) async fn tags_catalog(&self, data: &Value) -> Result<Value> {
+        if data["forceRefresh"] == true {
+            self.clear_session_tag_cache();
+        }
         let settings = self.settings();
         let req_site = field(data, "site");
+        let req_category = field(data, "category").trim();
         let q = field(data, "q").trim();
         let sort = match field(data, "sort") {
             "name" => "name",
@@ -1358,6 +2215,13 @@ impl Engine {
         if page > TAG_CATALOG_PAGES || (page > 1 && !q.is_empty()) {
             return Ok(json!({"items": [], "more": false, "errors": []}));
         }
+        let context_tags: Vec<String> = data["contextTags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+            .take(4)
+            .collect();
         let matcher = ExcludedMatcher::from_list(&settings.excluded_tags);
         let bookmarked_keys: HashSet<String> = settings
             .bookmarked_tags
@@ -1412,22 +2276,34 @@ impl Engine {
                 return;
             }
             let (mut id, mut name, mut category) = translate(raw_t);
+            let raw_was_untranslated = norm(&name) == norm(raw_t);
             if !translated.is_empty() {
-                if id == raw_t || !id.is_ascii() {
-                    let (tr_id, tr_zh, tr_cat) = translate(translated);
+                let (tr_id, tr_zh, tr_cat) = translate(translated);
+                if !tr_zh.is_empty() && !tr_zh.is_ascii() {
+                    if raw_was_untranslated || name.is_ascii() {
+                        if tr_id.is_ascii() && (id == raw_t || !id.is_ascii()) {
+                            id = tr_id;
+                        }
+                        name = tr_zh;
+                        if category == "其他" && !tr_cat.is_empty() {
+                            category = tr_cat;
+                        }
+                    }
+                } else if !translated.is_ascii() && raw_was_untranslated {
+                    name = translated.to_owned();
+                } else if raw_was_untranslated {
                     if tr_id != translated && tr_id.is_ascii() {
                         id = tr_id;
-                        name = tr_zh;
-                        category = tr_cat;
-                    } else {
-                        name = translated.to_owned();
                     }
-                } else {
                     name = translated.to_owned();
                 }
             }
             if !cat_override.is_empty() {
                 category = cat_override.to_owned();
+            }
+            let flat_cat = normalize_flat_category(&category);
+            if flat_cat != "其他" || category.is_empty() {
+                category = flat_cat.to_owned();
             }
             let key = norm(&id);
             if key.is_empty() {
@@ -1459,7 +2335,12 @@ impl Engine {
                 entry.thumb = thumb;
             }
             if !translated.is_empty() && entry.name == entry.raw {
-                entry.name = translated.to_owned();
+                let (_, tr_zh, _) = translate(translated);
+                entry.name = if !tr_zh.is_empty() && !tr_zh.is_ascii() {
+                    tr_zh
+                } else {
+                    translated.to_owned()
+                };
             }
             if !src.is_empty() && !entry.sites.iter().any(|x| x == src) {
                 entry.sites.push(src.to_owned());
@@ -1468,15 +2349,26 @@ impl Engine {
 
         let mut more = false;
         if q.is_empty() {
+            // If caller provides already-selected tags (e.g. Search Drawer picking tag #2/#3),
+            // inject real Danbooru co-occurring related tags at highest rank (cached per session).
+            if page == 1 && !context_tags.is_empty() && active_sites.contains(&"danbooru") {
+                let related = self.fetch_danbooru_related_tags(&context_tags).await;
+                for row in related {
+                    upsert(
+                        field(&row, "raw"),
+                        field(&row, "translated"),
+                        field(&row, "category"),
+                        number(&row["count"]),
+                        Value::Null,
+                        "danbooru",
+                        0,
+                    );
+                }
+            }
+            // Session-lifetime tag catalog cache: fetched once per app startup and reused
+            // until next restart, config change, or explicit user refresh.
             let cache_key = format!("pop:{}:{}:{}:{}", active_sites.join(","), page, rating_mode, ai_mode);
-            let cached = self
-                .cache
-                .lock()
-                .unwrap()
-                .tags_cache
-                .get(&cache_key)
-                .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(300))
-                .map(|(_, v)| v.clone());
+            let cached = self.cache.lock().unwrap().tags_cache.get(&cache_key).cloned();
             let raw_rows: Vec<Value> = if let Some(val) = cached {
                 more = val["more"] == true;
                 val["rows"].as_array().cloned().unwrap_or_default()
@@ -1517,14 +2409,15 @@ impl Engine {
                 }
                 if !collected.is_empty() && errors.is_empty() {
                     let mut c = self.cache.lock().unwrap();
-                    if c.tags_cache.len() > 64 {
+                    if c.tags_cache.len() > 128 {
                         c.tags_cache.clear();
                     }
                     c.tags_cache
-                        .insert(cache_key, (Instant::now(), json!({"rows": collected, "more": more})));
+                        .insert(cache_key, json!({"rows": collected, "more": more}));
                 }
                 collected
             };
+            let base_rank = if !context_tags.is_empty() && page == 1 { 1 } else { 0 };
             for row in raw_rows {
                 upsert(
                     field(&row, "raw"),
@@ -1533,8 +2426,25 @@ impl Engine {
                     number(&row["count"]),
                     row["thumb"].clone(),
                     field(&row, "site"),
-                    if field(&row, "site") == "pixiv" { 0 } else { 1 },
+                    if field(&row, "site") == "pixiv" { base_rank } else { base_rank + 1 },
                 );
+            }
+            // Include bookmarked online tags in catalog so they can always be pinned first.
+            if page == 1 {
+                for bm in &settings.bookmarked_tags {
+                    if !req_site.is_empty() && !bm.site.is_empty() && bm.site != req_site {
+                        continue;
+                    }
+                    upsert(
+                        if bm.raw.is_empty() { &bm.id } else { &bm.raw },
+                        &bm.name,
+                        &bm.category,
+                        0,
+                        Value::Null,
+                        &bm.site,
+                        0,
+                    );
+                }
             }
         } else {
             // Local lexicon lookup supports Chinese and English.
@@ -1582,9 +2492,43 @@ impl Engine {
                         }
                     }
                     "danbooru" => {
+                        // Prefer Danbooru's alias-aware /autocomplete.json endpoint, falling back to /tags.json.
+                        let mut got_dan = false;
                         if let Ok(mut url) = Url::parse(
-                            "https://danbooru.donmai.us/tags.json?search[order]=count&search[hide_empty]=yes&limit=30",
+                            "https://danbooru.donmai.us/autocomplete.json?search[type]=tag_query&limit=30",
                         ) {
+                            url.query_pairs_mut().append_pair("search[query]", &booru_term);
+                            if let Ok(b) = self.fetch("danbooru", url, true, 2 << 20, None).await
+                                && let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&b)
+                                && !arr.is_empty()
+                            {
+                                got_dan = true;
+                                for item in arr {
+                                    let raw_name = first(&item, &["value", "name"]);
+                                    let cat = match number(&item["category"]) {
+                                        1 => "画师",
+                                        3 => "作品",
+                                        4 => "角色",
+                                        5 => "元数据",
+                                        _ => "",
+                                    };
+                                    upsert(
+                                        raw_name,
+                                        "",
+                                        cat,
+                                        number(&item["post_count"]),
+                                        Value::Null,
+                                        "danbooru",
+                                        1,
+                                    );
+                                }
+                            }
+                        }
+                        if !got_dan
+                            && let Ok(mut url) = Url::parse(
+                                "https://danbooru.donmai.us/tags.json?search[order]=count&search[hide_empty]=yes&limit=30",
+                            )
+                        {
                             url.query_pairs_mut()
                                 .append_pair("search[name_matches]", &format!("*{booru_term}*"));
                             if let Ok(b) = self.fetch("danbooru", url, true, 2 << 20, None).await
@@ -1624,6 +2568,8 @@ impl Engine {
                                         1 => "画师",
                                         3 => "作品",
                                         4 => "角色",
+                                        5 => "社团",
+                                        6 => "元信息",
                                         _ => "",
                                     };
                                     upsert(
@@ -1666,7 +2612,62 @@ impl Engine {
             }
         }
 
+        drop(upsert);
+        // When browsing a specific flat category on page 1 with empty query, supplement from the
+        // embedded lexicon if trending site tags have fewer than 36 matches for that category.
+        if q.is_empty() && page == 1 && !req_category.is_empty() {
+            let target_cat = normalize_flat_category(req_category);
+            let matching_count = merged
+                .values()
+                .filter(|e| normalize_flat_category(&e.category) == target_cat)
+                .count();
+            if matching_count < 36 {
+                let mut needed = 36 - matching_count;
+                for (id, zh, cat) in &lexicon().entries {
+                    if needed == 0 {
+                        break;
+                    }
+                    if normalize_flat_category(cat) != target_cat {
+                        continue;
+                    }
+                    if id.is_empty()
+                        || zh.is_empty()
+                        || id.len() > 48
+                        || is_maintenance_meta_tag(cat, id)
+                    {
+                        continue;
+                    }
+                    let key = norm(id);
+                    if merged.contains_key(&key) || matcher.matches_tag_fields(id, id, zh) {
+                        continue;
+                    }
+                    let raw_tag = id.replace(' ', "_");
+                    merged.insert(
+                        key,
+                        TagEntry {
+                            id: raw_tag.clone(),
+                            raw: raw_tag,
+                            name: zh.clone(),
+                            category: target_cat.to_owned(),
+                            count: 0,
+                            thumb: Value::Null,
+                            thumb_fallback: Value::Null,
+                            sites: vec![],
+                            rank: 4,
+                        },
+                    );
+                    needed -= 1;
+                }
+            }
+        }
         let mut list: Vec<TagEntry> = merged.into_values().collect();
+        if !req_category.is_empty() {
+            let target_cat = normalize_flat_category(req_category);
+            list.retain(|e| normalize_flat_category(&e.category) == target_cat);
+        }
+        let is_bm = |e: &TagEntry| {
+            bookmarked_keys.contains(&norm(&e.id)) || bookmarked_keys.contains(&norm(&e.raw))
+        };
         if sort == "name" {
             list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| b.count.cmp(&a.count)));
         } else if !q.is_empty() {
@@ -1687,13 +2688,15 @@ impl Engine {
                 };
                 score(a)
                     .cmp(&score(b))
+                    .then_with(|| (!is_bm(a)).cmp(&(!is_bm(b))))
                     .then_with(|| b.count.cmp(&a.count))
                     .then_with(|| a.name.cmp(&b.name))
             });
         } else {
             list.sort_by(|a, b| {
-                a.rank
-                    .cmp(&b.rank)
+                (!is_bm(a))
+                    .cmp(&(!is_bm(b)))
+                    .then_with(|| a.rank.cmp(&b.rank))
                     .then_with(|| b.count.cmp(&a.count))
                     .then_with(|| a.name.cmp(&b.name))
             });
@@ -1747,10 +2750,10 @@ impl Engine {
                     None
                 }).or(repeated)
             } {
-                entry.thumb = self.handle(&hit_site, &url, false);
+                entry.thumb = self.handle_cover(&hit_site, &url);
                 used.insert(url);
                 if !fb.is_empty() {
-                    entry.thumb_fallback = self.handle(&hit_site, &fb, false);
+                    entry.thumb_fallback = self.handle_cover(&hit_site, &fb);
                 }
             }
         }
@@ -1890,12 +2893,12 @@ impl Engine {
                 })
             };
             if let Some((hit_site, url, fb)) = cached {
-                let thumb = self.handle(&hit_site, &url, false);
+                let thumb = self.handle_cover(&hit_site, &url);
                 if !thumb.is_null() {
                     let fallback = if fb.is_empty() {
                         Value::Null
                     } else {
-                        self.handle(&hit_site, &fb, false)
+                        self.handle_cover(&hit_site, &fb)
                     };
                     covers_out.insert(req_key, json!({"thumb": thumb, "fallback": fallback}));
                     continue;
@@ -1953,12 +2956,12 @@ impl Engine {
                                 .or_else(|| store.get(target_site, &r_mode, &a_mode, &id_term))
                         };
                         if let Some((u, fb)) = fresh_hit {
-                            let thumb_h = eng.handle(target_site, &u, false);
+                            let thumb_h = eng.handle_cover(target_site, &u);
                             if !thumb_h.is_null() {
                                 let fb_h = if fb.is_empty() {
                                     Value::Null
                                 } else {
-                                    eng.handle(target_site, &fb, false)
+                                    eng.handle_cover(target_site, &fb)
                                 };
                                 return (req_key, Some((thumb_h, fb_h)), false);
                             }
@@ -1972,6 +2975,12 @@ impl Engine {
                                 let fb_str = fb_h.as_str().unwrap_or("");
                                 if let Some(u) = eng.resolve_handle_url(thumb_str) {
                                     let fb_u = eng.resolve_handle_url(fb_str).unwrap_or_default();
+                                    let thumb_cover = eng.handle_cover(target_site, &u);
+                                    let fb_cover = if fb_u.is_empty() {
+                                        Value::Null
+                                    } else {
+                                        eng.handle_cover(target_site, &fb_u)
+                                    };
                                     let mut store = eng.tag_covers.lock().unwrap();
                                     store.record(target_site, &r_mode, &a_mode, query_term, &u, &fb_u, pop);
                                     if norm(&raw_term) != norm(query_term) {
@@ -1980,6 +2989,7 @@ impl Engine {
                                     if !id_term.is_empty() && norm(&id_term) != norm(query_term) {
                                         store.record(target_site, &r_mode, &a_mode, &id_term, &u, &fb_u, pop);
                                     }
+                                    return (req_key, Some((thumb_cover, fb_cover)), false);
                                 }
                                 return (req_key, Some((thumb_h, fb_h)), false);
                             }
@@ -2219,6 +3229,246 @@ fn parse_safebooru_tags(bytes: &[u8]) -> Vec<Value> {
     }
     out
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedTerm {
+    neg: bool,
+    raw: String,
+    booru: String,
+    norm_key: String,
+    zh: String,
+    category: String,
+    is_meta: bool,
+}
+
+fn parse_search_terms(query: &str) -> Vec<ParsedTerm> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(bool, String)> = HashSet::new();
+    for raw_tok in query.split_whitespace().take(32) {
+        let neg = raw_tok.starts_with('-') && raw_tok.len() > 1;
+        let body = if neg {
+            raw_tok.trim_start_matches('-')
+        } else {
+            raw_tok
+        };
+        if body.is_empty() {
+            continue;
+        }
+        let is_meta = body.contains(':') || body.contains('*') || body.starts_with('~');
+        let (booru, norm_key, zh, category) = if is_meta {
+            let b = body.to_lowercase();
+            (b.clone(), norm(body), String::new(), String::new())
+        } else {
+            let (id, zh_name, cat) = translate(body);
+            let n = norm(&id);
+            let b = n.replace(' ', "_");
+            (b, n, zh_name, cat)
+        };
+        if norm_key.is_empty() {
+            continue;
+        }
+        if seen.insert((neg, norm_key.clone())) {
+            out.push(ParsedTerm {
+                neg,
+                raw: body.to_owned(),
+                booru,
+                norm_key,
+                zh,
+                category,
+                is_meta,
+            });
+        }
+    }
+    out
+}
+
+fn booru_term_specificity_tier(term: &ParsedTerm) -> u8 {
+    if term.is_meta {
+        0
+    } else if matches!(
+        term.category.as_str(),
+        "画师" | "角色" | "作品" | "角色与作品" | "角色作品"
+    ) {
+        1
+    } else if !recommend::is_stop_tag(&term.norm_key) {
+        2
+    } else {
+        3
+    }
+}
+
+/// Choose up to `budget` tags to push to the upstream Booru server query.
+/// When real Danbooru post counts are available (`counts`), selects the mathematically rarest
+/// positive tags (> 0 posts) first so 3+ tag queries achieve maximum server hit density.
+fn select_booru_server_terms_with_counts(
+    terms: &[ParsedTerm],
+    budget: usize,
+    counts: &HashMap<String, i64>,
+) -> (Vec<String>, HashSet<usize>) {
+    if budget == 0 || terms.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+    let mut ranked: Vec<usize> = (0..terms.len()).collect();
+    ranked.sort_by_key(|&idx| {
+        let t = &terms[idx];
+        let known_cnt = counts.get(&t.booru).copied().filter(|&c| c > 0);
+        // Priority order:
+        // 1. Positive terms before negative terms
+        // 2. Meta terms (e.g. score:>=50, parent:123) first
+        // 3. When real positive post_count is known, smallest post_count wins!
+        // 4. Otherwise fall back to category specificity tier + tag length
+        (
+            t.neg,
+            !t.is_meta,
+            known_cnt.is_none(),
+            known_cnt.unwrap_or(i64::MAX),
+            booru_term_specificity_tier(t),
+            std::cmp::Reverse(t.booru.len()),
+            idx,
+        )
+    });
+    let mut chosen: Vec<usize> = ranked.into_iter().take(budget).collect();
+    chosen.sort_unstable();
+    let sent: HashSet<usize> = chosen.iter().copied().collect();
+    let tokens = chosen
+        .into_iter()
+        .map(|idx| {
+            let t = &terms[idx];
+            if t.neg {
+                format!("-{}", t.booru)
+            } else {
+                t.booru.clone()
+            }
+        })
+        .collect();
+    (tokens, sent)
+}
+
+#[cfg(test)]
+fn select_booru_server_terms(terms: &[ParsedTerm], budget: usize) -> (Vec<String>, HashSet<usize>) {
+    select_booru_server_terms_with_counts(terms, budget, &HashMap::new())
+}
+
+fn is_clean_pixiv_zh(zh: &str) -> bool {
+    !zh.is_empty()
+        && !zh.is_ascii()
+        && !zh.starts_with(|c: char| c.is_ascii_digit())
+        && !zh
+            .chars()
+            .any(|c| matches!(c, '/' | '(' | ')' | '（' | '）' | ' ' | '、' | ','))
+}
+
+/// Convert parsed search terms into a Pixiv `word` query string.
+/// Preserves native Japanese/Chinese tags, translates snake_case Booru tags cleanly,
+/// and relies on Pixiv's `include_translated_tag_results=true`.
+fn build_pixiv_search_word(terms: &[ParsedTerm], rating_set: config::RatingSet) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    for t in terms {
+        if t.neg || t.is_meta {
+            continue;
+        }
+        let mapped = if !t.raw.is_ascii() {
+            t.raw.clone()
+        } else {
+            match t.norm_key.as_str() {
+                "1girl" | "2girls" | "multiple girls" => "女の子".to_owned(),
+                "1boy" | "2boys" | "multiple boys" => "男の子".to_owned(),
+                _ if is_clean_pixiv_zh(&t.zh) => t.zh.clone(),
+                _ => t.raw.replace('_', " "),
+            }
+        };
+        if !mapped.is_empty() && !tokens.iter().any(|x| x.eq_ignore_ascii_case(&mapped)) {
+            tokens.push(mapped);
+        }
+    }
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let joined_lower = tokens.join(" ").to_lowercase();
+    if rating_set.only_gore()
+        && !joined_lower.contains("r-18g")
+        && !joined_lower.contains("r18g")
+    {
+        tokens.push("R-18G".to_owned());
+    } else if rating_set.adult_only()
+        && !joined_lower.contains("r-18")
+        && !joined_lower.contains("r18")
+    {
+        tokens.push("R-18".to_owned());
+    }
+    tokens.join(" ")
+}
+
+fn is_danbooru_before_cursor(cursor: &str) -> bool {
+    cursor
+        .strip_prefix('b')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn booru_has_more(raw_count: usize, requested_limit: usize) -> bool {
+    if raw_count == 0 {
+        return false;
+    }
+    // Boorus occasionally omit 1-5 deleted/restricted posts from a full page slice;
+    // avoid falsely terminating pagination when e.g. 29/30 or 96/100 posts return.
+    let threshold = (requested_limit / 2).max(1);
+    raw_count >= threshold
+}
+
+fn work_matches_terms(
+    site: &str,
+    work: &Value,
+    terms: &[ParsedTerm],
+    sent_indices: &HashSet<usize>,
+) -> bool {
+    let tag_arr = work["tags"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let title_lower = if site == "pixiv" {
+        field(work, "title").to_lowercase()
+    } else {
+        String::new()
+    };
+    terms.iter().enumerate().all(|(i, term)| {
+        if term.is_meta {
+            return true;
+        }
+        if site == "pixiv" {
+            if !term.neg {
+                return true;
+            }
+            let raw_n = norm(&term.raw);
+            let zh_n = norm(&term.zh);
+            let found = title_lower.contains(&term.norm_key)
+                || (!raw_n.is_empty() && title_lower.contains(&raw_n))
+                || (!zh_n.is_empty() && title_lower.contains(&zh_n))
+                || tag_arr.iter().any(|t| {
+                    let tid = field(t, "id");
+                    let traw = norm(field(t, "raw"));
+                    let tname = norm(field(t, "name"));
+                    tid == term.norm_key
+                        || traw == term.norm_key
+                        || tname == term.norm_key
+                        || (!raw_n.is_empty() && (tid == raw_n || traw == raw_n || tname == raw_n))
+                        || (!zh_n.is_empty() && (tid == zh_n || traw == zh_n || tname == zh_n))
+                });
+            return !found;
+        }
+        if !term.neg && sent_indices.contains(&i) {
+            return true;
+        }
+        let raw_n = norm(&term.raw);
+        let zh_n = norm(&term.zh);
+        let found = tag_arr.iter().any(|t| {
+            let tid = field(t, "id");
+            let traw = norm(field(t, "raw"));
+            let tname = norm(field(t, "name"));
+            tid == term.norm_key
+                || traw == term.norm_key
+                || (!raw_n.is_empty() && (tid == raw_n || traw == raw_n || tname == raw_n))
+                || (!zh_n.is_empty() && tname == zh_n)
+        });
+        found != term.neg
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2242,7 +3492,7 @@ mod tests {
             }).collect();
             engine.cache.lock().unwrap().tags_cache.insert(
                 format!("pop:pixiv,danbooru,yandere,safebooru:{page}:{scope}:"),
-                (Instant::now(), json!({"rows": rows, "more":true})),
+                json!({"rows": rows, "more":true}),
             );
         };
         cache(1);
@@ -2626,5 +3876,144 @@ mod tests {
         );
         assert!(reloaded.get("danbooru", "general", "", "ribbon").is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_tag_planning_prioritizes_specific_positive_tags_and_respects_site_limits() {
+        // Danbooru 2-tag cap: when given generic stop tags + negative tags + rare positive tags,
+        // select the most selective positive tags for the upstream server query.
+        let terms = parse_search_terms("-monochrome 1girl long_hair hatsune_miku starry_sky");
+        let (dan_tokens, dan_sent) = select_booru_server_terms(&terms, 2);
+        assert_eq!(dan_tokens.len(), 2);
+        assert!(dan_tokens.contains(&"hatsune_miku".to_owned()), "got {dan_tokens:?}");
+        assert!(dan_tokens.contains(&"starry_sky".to_owned()), "got {dan_tokens:?}");
+        assert_eq!(dan_sent.len(), 2);
+
+        // Yande.re 6-tag cap strictly limits server tags to 6.
+        let many = parse_search_terms("1girl long_hair blue_eyes smile blush dress ribbon starry_sky");
+        let (yan_tokens, yan_sent) = select_booru_server_terms(&many, 6);
+        assert_eq!(yan_tokens.len(), 6);
+        assert_eq!(yan_sent.len(), 6);
+
+        // Safebooru supports up to 16 server tags.
+        let (safe_tokens, _) = select_booru_server_terms(&many, 16);
+        assert_eq!(safe_tokens.len(), 8);
+
+        // Client-side post-filtering enforces overflow positive and negative tags accurately.
+        let work_match = json!({
+            "title": "test",
+            "tags": [
+                {"id": "1girl", "raw": "1girl", "name": "1女孩"},
+                {"id": "long hair", "raw": "long_hair", "name": "长发"},
+                {"id": "hatsune miku", "raw": "hatsune_miku", "name": "初音未来"},
+                {"id": "starry sky", "raw": "starry_sky", "name": "星空"}
+            ]
+        });
+        assert!(work_matches_terms("danbooru", &work_match, &terms, &dan_sent));
+
+        let work_excluded = json!({
+            "title": "test",
+            "tags": [
+                {"id": "1girl", "raw": "1girl", "name": "1女孩"},
+                {"id": "long hair", "raw": "long_hair", "name": "长发"},
+                {"id": "hatsune miku", "raw": "hatsune_miku", "name": "初音未来"},
+                {"id": "starry sky", "raw": "starry_sky", "name": "星空"},
+                {"id": "monochrome", "raw": "monochrome", "name": "单色"}
+            ]
+        });
+        assert!(!work_matches_terms("danbooru", &work_excluded, &terms, &dan_sent));
+
+        let work_missing_overflow = json!({
+            "title": "test",
+            "tags": [
+                {"id": "hatsune miku", "raw": "hatsune_miku", "name": "初音未来"},
+                {"id": "starry sky", "raw": "starry_sky", "name": "星空"}
+            ]
+        });
+        assert!(!work_matches_terms("danbooru", &work_missing_overflow, &terms, &dan_sent));
+    }
+
+    #[test]
+    fn pixiv_search_word_and_booru_pagination_helpers() {
+        let terms = parse_search_terms("starry_sky 1girl -monochrome");
+        let word = build_pixiv_search_word(&terms, config::RatingSet::all());
+        assert!(word.contains("女の子"), "word={word}");
+        assert!(!word.contains("starry_sky"), "underscores should not leak into Pixiv word: {word}");
+        assert!(!word.contains("monochrome"), "negatives should be filtered client-side: {word}");
+
+        // Pure negative query yields empty Pixiv word so feed falls back cleanly.
+        let only_neg = parse_search_terms("-monochrome -comic");
+        assert!(build_pixiv_search_word(&only_neg, config::RatingSet::all()).is_empty());
+
+        // Booru pagination must NOT die early when a page drops 1-5 omitted posts (29/30 or 96/100).
+        assert!(booru_has_more(29, 30));
+        assert!(booru_has_more(95, 100));
+        assert!(!booru_has_more(0, 30));
+        assert!(!booru_has_more(4, 30));
+        assert!(is_danbooru_before_cursor("b123456"));
+        assert!(!is_danbooru_before_cursor("123456"));
+        assert!(!is_danbooru_before_cursor("b"));
+    }
+
+    #[test]
+    fn extended_online_tag_dictionary_and_pixiv_rules() {
+        assert_eq!(translate("qipao").1, "旗袍");
+        assert_eq!(translate("duo").1, "双人");
+        assert_eq!(translate("pantsu").1, "内裤");
+        assert_eq!(translate("seifuku").1, "制服");
+        assert_eq!(translate("see_through").1, "透视");
+        assert_eq!(translate("hand_on_hip").1, "叉腰");
+        assert_eq!(translate("akagi_(kantai_collection)").1, "赤城（舰队Collection）");
+        assert_eq!(translate("ganyu").1, "甘雨（原神）");
+        assert_eq!(translate("女の子").1, "女孩");
+        assert_eq!(translate("中出し").1, "内射");
+        assert_eq!(translate("bluearchive").1, "蔚蓝档案");
+        assert_eq!(translate("5000users入り").1, "5000+收藏");
+        assert_eq!(translate("オリジナル1000users入り").1, "原创 · 1000+收藏");
+    }
+
+    #[test]
+    fn real_count_selection_picks_rarest_tags_for_three_plus_danbooru_search() {
+        let terms = parse_search_terms("blue_hair starry_sky long_dress");
+        let mut counts = HashMap::new();
+        counts.insert("blue_hair".to_owned(), 480_000);
+        counts.insert("starry_sky".to_owned(), 32_000);
+        counts.insert("long_dress".to_owned(), 15_000);
+        let (chosen, sent) = select_booru_server_terms_with_counts(&terms, 2, &counts);
+        assert_eq!(chosen, vec!["starry_sky", "long_dress"]);
+        assert_eq!(sent.len(), 2);
+
+        // Wildcard and OR syntax are preserved as server-side meta terms.
+        let power = parse_search_terms("score:>=50 *_hair 1girl");
+        let (power_tokens, _) = select_booru_server_terms_with_counts(&power, 2, &HashMap::new());
+        assert!(power_tokens.contains(&"score:>=50".to_owned()));
+        assert!(power_tokens.contains(&"*_hair".to_owned()));
+    }
+
+    #[test]
+    fn session_tag_cover_cache_resets_on_startup_and_explicit_refresh() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("imtage-session-covers-{:x}", rand::random::<u128>()));
+        fs::create_dir_all(dir.join("session-tag-covers"))?;
+        fs::write(dir.join("session-tag-covers").join("stale.bin"), b"stale")?;
+
+        let engine = Engine::open(
+            dir.clone(),
+            Settings { consent: true, ..Default::default() },
+            Arc::new(|_| unreachable!()),
+        )?;
+        // Previous run's session cover blobs are wiped cleanly on app startup.
+        assert!(!dir.join("session-tag-covers").join("stale.bin").exists());
+        assert!(dir.join("session-tag-covers").is_dir());
+
+        let h = engine.handle_cover("danbooru", "https://cdn.donmai.us/cover.jpg");
+        let key = h.as_str().unwrap().to_owned();
+        fs::write(dir.join("session-tag-covers").join(format!("{key}.bin")), b"fake")?;
+        engine.cache.lock().unwrap().tags_cache.insert("k".into(), json!({"rows": []}));
+
+        engine.clear_session_tag_cache();
+        assert!(engine.cache.lock().unwrap().tags_cache.is_empty());
+        assert!(!dir.join("session-tag-covers").join(format!("{key}.bin")).exists());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

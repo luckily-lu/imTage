@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   applyLocalAction,
   fetchLocalPhotoCount,
   fetchLocalPhotos,
   type LocalPhotoQueryParams,
 } from '@/lib/api/local'
-import type { LocalPhoto } from '@/lib/api/types'
+import type { LocalPhoto, TagChip } from '@/lib/api/types'
 import { useAppStore } from '@/store/appStore'
 
 // Track whether an online save/favorite occurred while away from Local mode so
@@ -69,6 +69,7 @@ export function useLocalGallery(enabled: boolean) {
   const localScopeFolder = useAppStore((s) => s.localScopeFolder)
   const localInclude = useAppStore((s) => s.localInclude)
   const localExclude = useAppStore((s) => s.localExclude)
+  const localGlobalExclude = useAppStore((s) => s.localGlobalExclude)
   const localRandomSeed = useAppStore((s) => s.localRandomSeed)
   const localRefreshTick = useAppStore((s) => s.localRefreshTick)
   const showToast = useAppStore((s) => s.showToast)
@@ -89,10 +90,20 @@ export function useLocalGallery(enabled: boolean) {
   const generation = useRef(0)
   const queryParamsRef = useRef<LocalPhotoQueryParams | null>(null)
 
-  const hasSelectedTags = localInclude.length > 0 || localExclude.length > 0
-  const effectiveLocalQuery = hasSelectedTags ? '' : localQuery
+  // Free-text query searches photo filenames only (`nameOnly: true`), separated cleanly from tag filtering.
+  const effectiveLocalQuery = localQuery.trim()
 
-  const requestScopeKey = `${localPage}|${localSort}|${effectiveLocalQuery}|${localScopeFolder}|${localInclude.map((t) => t.id).join(',')}|${localExclude.map((t) => t.id).join(',')}`
+  const effectiveExclude = useMemo<TagChip[]>(() => {
+    if (localPage === 'trash' || localGlobalExclude.length === 0) return localExclude
+    const map = new Map<string, TagChip>()
+    for (const t of localExclude) map.set(t.id, t)
+    for (const t of localGlobalExclude) {
+      if (!map.has(t.id)) map.set(t.id, t)
+    }
+    return Array.from(map.values())
+  }, [localPage, localExclude, localGlobalExclude])
+
+  const requestScopeKey = `${localPage}|${localSort}|${effectiveLocalQuery}|${localScopeFolder}|${localInclude.map((t) => t.id).join(',')}|${effectiveExclude.map((t) => t.id).join(',')}`
   const [settledScopeKey, setSettledScopeKey] = useState<string>('')
   const [itemsScopeKey, setItemsScopeKey] = useState<string>(requestScopeKey)
 
@@ -100,9 +111,10 @@ export function useLocalGallery(enabled: boolean) {
     page: localPage,
     sort: localSort,
     query: effectiveLocalQuery,
+    nameOnly: true,
     scopeFolder: localScopeFolder,
     include: localInclude,
-    exclude: localExclude,
+    exclude: effectiveExclude,
     randomSeed: localRandomSeed,
   }
   queryParamsRef.current = currentQuery
@@ -119,9 +131,10 @@ export function useLocalGallery(enabled: boolean) {
       page: localPage,
       sort: localSort,
       query: effectiveLocalQuery,
+      nameOnly: true,
       scopeFolder: localScopeFolder,
       include: localInclude,
-      exclude: localExclude,
+      exclude: effectiveExclude,
       randomSeed: localRandomSeed,
       limit: 192,
     }
@@ -172,7 +185,7 @@ export function useLocalGallery(enabled: boolean) {
     effectiveLocalQuery,
     localScopeFolder,
     localInclude,
-    localExclude,
+    effectiveExclude,
     localRandomSeed,
     localRefreshTick,
   ])
@@ -361,6 +374,50 @@ export function useLocalGallery(enabled: boolean) {
     [showToast]
   )
 
+  const batchTagPhotos = useCallback(
+    async (
+      targets: LocalPhoto[],
+      tagId: string,
+      tagName: string,
+      op: 'tag_add' | 'tag_block' = 'tag_add'
+    ) => {
+      const cleanTag = tagId.trim()
+      if (targets.length === 0 || !cleanTag) return
+      try {
+        const res = await applyLocalAction(op, targets, { tag: cleanTag })
+        if (res.failed.length) showToast(res.failed[0])
+        if (res.succeeded.length > 0) {
+          const updatedMap = new Map(res.succeeded.map((r) => [r.id, r]))
+          setItems((prev) =>
+            prev.map((p) => {
+              const s = updatedMap.get(p.id)
+              return s ? { ...p, version: s.version, detailsVersion: undefined } : p
+            })
+          )
+          notifyLocalTagsDirty()
+          const label = tagName || cleanTag
+          const undoOp = op === 'tag_add' ? 'tag_clear' : 'tag_add'
+          showToast(
+            op === 'tag_add'
+              ? `已为 ${res.succeeded.length} 张照片添加标签「${label}」`
+              : `已从 ${res.succeeded.length} 张照片移除标签「${label}」`,
+            {
+              onUndo: () => {
+                void applyLocalAction(undoOp, res.succeeded, { tag: cleanTag }).then(() => {
+                  notifyLocalTagsDirty()
+                  bumpLocalRefresh()
+                })
+              },
+            }
+          )
+        }
+      } catch (err) {
+        showToast((err as Error).message || '批量标签操作失败')
+      }
+    },
+    [showToast, bumpLocalRefresh]
+  )
+
   const reentryDirty = enabled && isGridPage && onlineSaveDirty
   const effectiveLoading =
     loading || reentryDirty || (enabled && isGridPage && settledScopeKey !== requestScopeKey)
@@ -376,6 +433,7 @@ export function useLocalGallery(enabled: boolean) {
     loadMore,
     updateLocalPhotoInList,
     toggleFavorite,
+    batchTagPhotos,
     trashPhotos,
     restorePhotos,
     systemRecyclePhoto,

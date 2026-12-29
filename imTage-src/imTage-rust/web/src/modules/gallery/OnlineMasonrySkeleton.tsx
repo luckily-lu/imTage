@@ -9,6 +9,7 @@ export interface OnlineMasonrySkeletonProps {
   customColumns: number | null
   gutter?: number
   insetX?: number
+  insetRight?: number
   paddingTop?: number
   paddingBottom?: number
 }
@@ -42,6 +43,7 @@ export function OnlineMasonrySkeleton({
   customColumns,
   gutter = 6,
   insetX = 12,
+  insetRight,
   paddingTop = 58,
   paddingBottom = 76,
 }: OnlineMasonrySkeletonProps) {
@@ -77,7 +79,8 @@ export function OnlineMasonrySkeleton({
     }
   }, [scrollerRef])
 
-  const innerWidth = Math.max(200, dims.width - insetX * 2)
+  const effectiveInsetRight = insetRight ?? insetX
+  const innerWidth = Math.max(200, dims.width - insetX - effectiveInsetRight)
   const colCount = useMemo(
     () => computeMasonryColumns(innerWidth, density, customColumns, gutter),
     [innerWidth, density, customColumns, gutter]

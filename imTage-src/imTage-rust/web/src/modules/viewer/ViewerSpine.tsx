@@ -340,6 +340,7 @@ export function ViewerSpine({
             <>
               <SpineButton
                 label={item.saved ? '已保存到本地（点击可重存）' : '保存到本地'}
+                shortcut="S"
                 showTooltip={visible}
                 accent={!item.saved}
                 disabled={savingOnline}
@@ -354,6 +355,7 @@ export function ViewerSpine({
               {(item.pageCount || 1) > 1 && (
                 <SpineButton
                   label="保存当前页"
+                  shortcut="Shift+S"
                   showTooltip={visible}
                   onClick={() => onDownloadOnline([activePage])}
                 >

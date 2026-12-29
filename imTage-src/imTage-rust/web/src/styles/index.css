@@ -125,10 +125,28 @@
   }
 }
 
-/* Subtle custom scrollbars for secondary drawers & settings (light gallery + dark viewer) */
+/* Global whisper-thin unobtrusive scrollbars across light gallery & dark viewer */
+*::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgb(15 23 42 / 0.08);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(15 23 42 / 0.20);
+}
+
 .im-scroll::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 4px;
+  height: 4px;
 }
 
 .im-scroll::-webkit-scrollbar-track {
@@ -136,20 +154,22 @@
 }
 
 .im-scroll::-webkit-scrollbar-thumb {
-  background: rgb(15 23 42 / 0.16);
+  background: rgb(15 23 42 / 0.09);
   border-radius: 999px;
 }
 
 .im-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgb(15 23 42 / 0.28);
+  background: rgb(15 23 42 / 0.22);
 }
 
+[data-viewer-root] *::-webkit-scrollbar-thumb,
 [data-viewer-root] .im-scroll::-webkit-scrollbar-thumb {
-  background: rgb(255 255 255 / 0.18);
+  background: rgb(255 255 255 / 0.09);
 }
 
+[data-viewer-root] *::-webkit-scrollbar-thumb:hover,
 [data-viewer-root] .im-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgb(255 255 255 / 0.32);
+  background: rgb(255 255 255 / 0.24);
 }
 
 /* Viewer photo-derived accent border helper (clean uniform 1px edge, zero top double-line) */

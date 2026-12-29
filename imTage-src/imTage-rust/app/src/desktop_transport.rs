@@ -428,7 +428,7 @@ fn mime_for_dev_asset(name: &str) -> Option<&'static str> {
     }
 }
 
-fn reply_with_cache(
+pub(crate) fn reply_with_cache(
     status: StatusCode,
     content_type: &str,
     body: Vec<u8>,

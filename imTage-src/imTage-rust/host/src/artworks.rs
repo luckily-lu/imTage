@@ -507,12 +507,49 @@ pub fn api(host: &Host, data: &Value) -> Result<Value> {
                 let title = meta["title"].as_str().unwrap_or("").to_lowercase();
                 let author = meta["author"].as_str().unwrap_or("").to_lowercase();
                 let remote = meta["remote"].as_str().unwrap_or("");
-                let tags_str = meta["siteTags"].to_string().to_lowercase();
-                if !title.contains(&query)
-                    && !author.contains(&query)
-                    && !remote.contains(&query)
-                    && !tags_str.contains(&query)
-                {
+                let site_tags_norm: Vec<String> = meta["siteTags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().to_lowercase().replace('_', " "))
+                    .collect();
+                let local_tags: Vec<(String, String, String)> = db
+                    .prepare_cached(
+                        "select distinct lower(t.id), lower(t.name), lower(t.aliases)
+                         from art_pages ap
+                         join assignments a on a.photo=ap.photo and a.weight_q is not null
+                         join tags t on t.tid=a.tid and t.hidden=0
+                         where ap.work=?",
+                    )?
+                    .query_map([w], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
+                let matched = query.split_whitespace().all(|raw_tok| {
+                    let neg = raw_tok.starts_with('-') && raw_tok.len() > 1;
+                    let needle = if neg {
+                        raw_tok.trim_start_matches('-')
+                    } else {
+                        raw_tok
+                    };
+                    let needle_space = needle.replace('_', " ");
+                    let hit = title.contains(needle)
+                        || title.contains(&needle_space)
+                        || author.contains(needle)
+                        || remote.contains(needle)
+                        || site_tags_norm
+                            .iter()
+                            .any(|t| t == &needle_space || t.contains(&needle_space))
+                        || local_tags.iter().any(|(tid, tname, tali)| {
+                            tid == &needle_space
+                                || tname == needle
+                                || tid.contains(&needle_space)
+                                || tname.contains(needle)
+                                || tali.contains(needle)
+                        });
+                    hit != neg
+                });
+                if !matched {
                     continue;
                 }
             }
@@ -1024,6 +1061,89 @@ mod tests {
         assert!(item.get("gore").is_none());
         assert!(item.get("ai").is_none());
         assert!(item.get("siteTags").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn manual_tag_resolution_and_favorites_multi_tag_filter() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "imtage_art_fav_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let ol_root = dir.join("imTageOL");
+        std::fs::create_dir_all(ol_root.join(".imtage"))?;
+        std::fs::create_dir_all(ol_root.join("danbooru"))?;
+        let ol_canon = ol_root.canonicalize()?;
+
+        let lock = Host::lock_data_dir(&dir)?;
+        let host = Host::open_with_lock(
+            lock,
+            dir.clone(),
+            dir.join("worker.exe"),
+            dir.join("model"),
+            dir.join("runtime"),
+            crate::store::TagBackend::DirectMl,
+            0,
+            0,
+        )?;
+        {
+            let db = host.db()?;
+            db.execute(
+                "insert into sources(id,path,label,auto_tag,auto_vector) values(1,?,'imTageOL',0,0)",
+                [ol_canon.to_str().unwrap()],
+            )?;
+            db.execute("insert into folders(id,source,rel) values(1,1,'danbooru')", [])?;
+            db.execute(
+                "insert into tags(tid,id,name) values(1,'long hair','长发'),(2,'starry sky','星空'),(3,'monochrome','单色')",
+                [],
+            )?;
+            // resolve_manual_tag_id maps Chinese display name and underscore key to canonical ID.
+            assert_eq!(host.resolve_manual_tag_id(&db, "长发")?, "long hair");
+            assert_eq!(host.resolve_manual_tag_id(&db, "long_hair")?, "long hair");
+            assert_eq!(host.resolve_manual_tag_id(&db, "自定义标签")?, "自定义标签");
+
+            db.execute(
+                "insert into photos(id,folder,path,name,width,height,bytes,format,mtime,imported,favorite,version)
+                 values(10,1,'/ol/10.jpg','10.jpg',100,100,1000,'jpeg',1,10,1,1),
+                       (11,1,'/ol/11.jpg','11.jpg',100,100,1000,'jpeg',1,11,1,1)",
+                [],
+            )?;
+            db.execute(
+                "insert into artworks(id,source,site,remote,total,title,author,tags,last,heart,dirty)
+                 values(1,1,'danbooru','1001',1,'Night Train','Alice','[\"starry_sky\",\"long_hair\"]',0,1,0),
+                       (2,1,'danbooru','1002',1,'Sketch','Bob','[\"starry_sky\",\"monochrome\"]',0,1,0)",
+                [],
+            )?;
+            db.execute(
+                "insert into art_pages(photo,work,page,sha,fav,hidden) values(10,1,0,'a',1,0),(11,2,0,'b',1,0)",
+                [],
+            )?;
+            db.execute(
+                "insert into assignments(photo,tid,score_q,manual,weight_q)
+                 values(10,1,null,1,10001),(10,2,null,1,10001),(11,2,null,1,10001),(11,3,null,1,10001)",
+                [],
+            )?;
+        }
+
+        // Multi-tag positive + negative filter on saved online favorites
+        let res = api(
+            &host,
+            &json!({"op": "favorites", "site": "danbooru", "q": "星空 -monochrome"}),
+        )?;
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["remote"], "1001");
+
+        let res_both = api(
+            &host,
+            &json!({"op": "favorites", "site": "danbooru", "q": "starry_sky 长发"}),
+        )?;
+        assert_eq!(res_both["items"].as_array().unwrap().len(), 1);
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

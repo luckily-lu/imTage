@@ -332,14 +332,13 @@ impl Taxonomy {
     ) -> Vec<(String, String)> {
         if let Some(entry) = lookup_dict(dict, tag_id)
             && !entry.category.is_empty()
-            && !entry.subcategory.is_empty()
         {
             return vec![(entry.category.clone(), entry.subcategory.clone())];
         }
         if let Some((a, b)) = self.model_categories.get(model_category) {
             return vec![(a.clone(), b.clone())];
         }
-        vec![("其他".into(), "未分类".into())]
+        vec![("其他".into(), String::new())]
     }
 }
 
@@ -369,12 +368,12 @@ pub fn sync_tag_categories_if_needed(
             let cat: String = r.get(1)?;
             let sub: String = r.get(2)?;
             let mapped = match (cat.as_str(), sub.as_str()) {
-                ("角色与作品", "角色") => Some("Character"),
+                ("角色与作品", "角色") | ("角色作品", _) => Some("Character"),
                 ("角色与作品", "作品") => Some("Copyright"),
                 ("构图与画面属性", "质量") | ("元信息", "画质") => Some("Quality"),
                 ("构图与画面属性", "元信息")
                 | ("画面与画风", "元信息与审查")
-                | ("元信息", "来源与修订") => Some("Meta"),
+                | ("元信息", _) => Some("Meta"),
                 _ => None,
             };
             if let Some(mc) = mapped {
@@ -493,6 +492,7 @@ pub struct Host {
     pub folder_subtrees: Mutex<FolderSubtreesCache>,
     pub tag_catalogs: Mutex<[Option<Arc<crate::browse::TagCatalog>>; 2]>,
     pub tag_meta_cache: Mutex<Option<Arc<crate::browse::TagIndex>>>,
+    pub session_cover_seed: u64,
     pub queries: crate::query_cancel::Registry,
     pub random_ranks: Mutex<RandomRanksCache>,
     pub tags_page_cache: PageCache<Arc<str>, 24>,
@@ -1043,6 +1043,7 @@ impl Host {
             folder_subtrees: Mutex::new((0, HashMap::new())),
             tag_catalogs: Mutex::new([None, None]),
             tag_meta_cache: Mutex::new(None),
+            session_cover_seed: rand::random::<u64>(),
             queries: Default::default(),
             random_ranks: Mutex::new(None),
             tags_page_cache: PageCache::default(),
@@ -1072,6 +1073,72 @@ impl Host {
             self.tid_cats.write().unwrap().insert(tid, rows.clone());
         }
         Ok(rows)
+    }
+
+    /// Resolves a user-entered manual tag (Chinese display name, underscore form, or alias)
+    /// to an existing canonical tag ID before creating a brand-new custom tag.
+    pub fn resolve_manual_tag_id(&self, db: &Connection, raw: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        if self.tag_cache.read().unwrap().contains_key(trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+        if let Some(exact) = db
+            .prepare_cached("select id from tags where id=? and hidden=0 limit 1")?
+            .query_row([trimmed], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            return Ok(exact);
+        }
+        let norm = normalize_tag_key(trimmed);
+        if norm != trimmed {
+            if self.tag_cache.read().unwrap().contains_key(&norm) {
+                return Ok(norm);
+            }
+            if let Some(found) = db
+                .prepare_cached("select id from tags where id=? and hidden=0 limit 1")?
+                .query_row([&norm], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                return Ok(found);
+            }
+        }
+        // Match existing tags by exact Chinese display name (preferring the most-used tag).
+        if let Some(by_name) = db
+            .prepare_cached(
+                "select t.id from tags t left join tag_stats ts on ts.tid=t.tid
+                 where lower(t.name)=lower(?) and t.hidden=0
+                 order by coalesce(ts.photo_count, 0) desc, t.tid asc limit 1",
+            )?
+            .query_row([trimmed], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            return Ok(by_name);
+        }
+        // Check dictionary by normalized English key or exact Chinese display name.
+        let dict = self.dict();
+        if dict.contains_key(&norm) {
+            return Ok(norm);
+        }
+        let lower = trimmed.to_lowercase();
+        let mut dict_zh_hit: Option<&str> = None;
+        for (key, entry) in dict {
+            if !entry.zh.is_empty() && entry.zh.to_lowercase() == lower {
+                if dict_zh_hit.is_none_or(|prev| key.len() < prev.len() || (key.len() == prev.len() && key.as_str() < prev)) {
+                    dict_zh_hit = Some(key.as_str());
+                }
+            }
+        }
+        if let Some(canon) = dict_zh_hit {
+            return Ok(canon.to_owned());
+        }
+        Ok(if trimmed.is_ascii() && trimmed.contains('_') {
+            norm
+        } else {
+            trimmed.to_owned()
+        })
     }
 
     /// Registers a tag inside `db`, returning `(tid, inserted_new)`.
@@ -1274,20 +1341,20 @@ mod tests {
     fn taxonomy_handles_normalization_nsfw_and_guards() {
         let tax = load_taxonomy();
         let (dict, _) = load_dict();
-        assert_eq!(tax.classify("long_hair", "General", &dict), vec![("外貌与神态".into(), "发型".into())]);
-        assert_eq!(tax.classify("long hair", "General", &dict), vec![("外貌与神态".into(), "发型".into())]);
-        assert_eq!(tax.classify("cum", "General", &dict), vec![("性行为".into(), "精液".into())]);
-        assert_eq!(tax.classify("fellatio", "General", &dict), vec![("性行为".into(), "口交".into())]);
-        assert_eq!(tax.classify("bondage", "General", &dict), vec![("调教与束缚".into(), "绳缚与拘束".into())]);
-        assert_eq!(tax.classify("bar censor", "General", &dict), vec![("构图与画面".into(), "打码与审查".into())]);
-        assert_eq!(tax.classify("nude", "General", &dict), vec![("裸露".into(), "全裸".into())]);
-        assert_eq!(tax.classify("bikini", "General", &dict), vec![("贴身与制服".into(), "泳装与比基尼".into())]);
-        assert_eq!(tax.classify("thighhighs", "General", &dict), vec![("贴身与制服".into(), "过膝与吊带袜".into())]);
-        assert_eq!(tax.classify("feet", "General", &dict), vec![("身体部位".into(), "足部".into())]);
-        assert_eq!(tax.classify("0109 (artist)", "General", &dict), vec![("角色与作品".into(), "画师".into())]);
-        assert_eq!(tax.classify("masterpiece", "Quality", &dict), vec![("元信息".into(), "画质".into())]);
-        assert_eq!(tax.classify("highres", "Meta", &dict), vec![("元信息".into(), "画质".into())]);
-        assert_eq!(tax.classify("custom_user_tag_not_in_vocab", "General", &dict), vec![("其他".into(), "未分类".into())]);
+        assert_eq!(tax.classify("long_hair", "General", &dict), vec![("人物属性".into(), "".into())]);
+        assert_eq!(tax.classify("long hair", "General", &dict), vec![("人物属性".into(), "".into())]);
+        assert_eq!(tax.classify("cum", "General", &dict), vec![("性癖题材".into(), "".into())]);
+        assert_eq!(tax.classify("fellatio", "General", &dict), vec![("性癖题材".into(), "".into())]);
+        assert_eq!(tax.classify("bondage", "General", &dict), vec![("性癖题材".into(), "".into())]);
+        assert_eq!(tax.classify("bar censor", "General", &dict), vec![("画面构图".into(), "".into())]);
+        assert_eq!(tax.classify("nude", "General", &dict), vec![("性癖题材".into(), "".into())]);
+        assert_eq!(tax.classify("bikini", "General", &dict), vec![("服装服饰".into(), "".into())]);
+        assert_eq!(tax.classify("thighhighs", "General", &dict), vec![("服装服饰".into(), "".into())]);
+        assert_eq!(tax.classify("feet", "General", &dict), vec![("身体部位".into(), "".into())]);
+        assert_eq!(tax.classify("0109 (artist)", "General", &dict), vec![("角色作品".into(), "".into())]);
+        assert_eq!(tax.classify("masterpiece", "Quality", &dict), vec![("元信息".into(), "".into())]);
+        assert_eq!(tax.classify("highres", "Meta", &dict), vec![("元信息".into(), "".into())]);
+        assert_eq!(tax.classify("custom_user_tag_not_in_vocab", "General", &dict), vec![("其他".into(), "".into())]);
     }
 
     #[test]
@@ -1309,9 +1376,9 @@ mod tests {
 
         let tax = load_taxonomy();
         let mut dict = HashMap::new();
-        dict.insert("cum".into(), TagDictEntry { zh: "精液".into(), model_category: "General".into(), category: "性行为".into(), subcategory: "精液".into() });
-        dict.insert("miku".into(), TagDictEntry { zh: "初音未来".into(), model_category: "Character".into(), category: "角色与作品".into(), subcategory: "角色".into() });
-        dict.insert("highres".into(), TagDictEntry { zh: "高分辨率".into(), model_category: "Meta".into(), category: "元信息".into(), subcategory: "画质".into() });
+        dict.insert("cum".into(), TagDictEntry { zh: "精液".into(), model_category: "General".into(), category: "性癖题材".into(), subcategory: "".into() });
+        dict.insert("miku".into(), TagDictEntry { zh: "初音未来".into(), model_category: "Character".into(), category: "角色作品".into(), subcategory: "".into() });
+        dict.insert("highres".into(), TagDictEntry { zh: "高分辨率".into(), model_category: "Meta".into(), category: "元信息".into(), subcategory: "".into() });
 
         assert!(sync_tag_categories_if_needed(&mut db, &dict, &tax, "testhash123")?);
         assert!(!sync_tag_categories_if_needed(&mut db, &dict, &tax, "testhash123")?);
@@ -1319,12 +1386,12 @@ mod tests {
         let cum_name: String = db.query_row("select name from tags where tid=1", [], |r| r.get(0))?;
         assert_eq!(cum_name, "精液");
         let cum_cat: (String, String) = db.query_row("select cat, sub from categories where tid=1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        assert_eq!(cum_cat, ("性行为".into(), "精液".into()));
+        assert_eq!(cum_cat, ("性癖题材".into(), "".into()));
         let miku_cat: (String, String) = db.query_row("select cat, sub from categories where tid=2", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        assert_eq!(miku_cat, ("角色与作品".into(), "角色".into()));
+        assert_eq!(miku_cat, ("角色作品".into(), "".into()));
         let meta_cat: (String, String) = db.query_row("select cat, sub from categories where tid=3", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        assert_eq!(meta_cat, ("元信息".into(), "画质".into()));
-        let stat_cnt: i64 = db.query_row("select photo_count from category_stats where cat='性行为' and sub='精液'", [], |r| r.get(0))?;
+        assert_eq!(meta_cat, ("元信息".into(), "".into()));
+        let stat_cnt: i64 = db.query_row("select photo_count from category_stats where cat='性癖题材' and sub=''", [], |r| r.get(0))?;
         assert_eq!(stat_cnt, 1);
         assert_eq!(setting(&db, "category_rules_version")?, format!("{}:testhash123", tax.version));
         Ok(())

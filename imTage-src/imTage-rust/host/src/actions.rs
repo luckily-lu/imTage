@@ -58,8 +58,13 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
     }
 
     let previous_revision = revision(&tx)?;
+    let resolved_tag = if op == "tag_add" {
+        host.resolve_manual_tag_id(&tx, tag)?
+    } else {
+        tag.to_owned()
+    };
     let (tid, inserted_new_tag) = if op.starts_with("tag_") || op == "bookmark" {
-        let (t, ins) = host.register_tag_tracked(&tx, tag, "")?;
+        let (t, ins) = host.register_tag_tracked(&tx, &resolved_tag, "")?;
         (Some(t), ins)
     } else {
         (None, false)
@@ -177,7 +182,7 @@ pub fn apply(host: &Host, client: &str, local: bool, key: &str, body: &Value) ->
         if let Err(e)=crate::artworks::export(&db,work){eprintln!("作品索引写入待重试 {e}");}
     }
     if tid.is_some() {
-        let _ = host.cache_tags_from_db(&db, &[tag.to_owned()]);
+        let _ = host.cache_tags_from_db(&db, &[resolved_tag]);
     }
     Ok(out)
 }

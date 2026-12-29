@@ -3,6 +3,12 @@ import { ImageOff, RotateCw } from 'lucide-react'
 import { onlineApi, onlineMediaUrl } from '@/lib/api/online'
 import type { OnlineTagItem, TagCover } from '@/lib/api/types'
 import { RetryThumbnail } from '@/modules/gallery/RetryThumbnail'
+import {
+  getCachedOnlineTagCover,
+  getOnlineTagSessionEpoch,
+  setCachedOnlineTagCover,
+  subscribeOnlineTagSessionReset,
+} from './onlineTagSessionCache'
 
 type Result = TagCover | 'missing' | 'failed'
 
@@ -11,12 +17,28 @@ interface Request {
   complete: (result: Result) => void
 }
 
+interface CoverQueue {
+  getCached: (tagId: string, tagSite?: string) => TagCover | 'missing' | undefined
+  observe: (el: Element, request: Request) => () => void
+  dispose: () => void
+}
+
+// Persistent session-level cover queues keyed by (contentScopeKey, siteFilter).
+// Reused across TagFilterPanel opens/closes and category switches so covers resolved
+// once in this app session stay instant without re-fetching; cleared only on explicit
+// user refresh or content config change.
+const sharedQueues = new Map<string, CoverQueue>()
+
+subscribeOnlineTagSessionReset(() => {
+  for (const q of sharedQueues.values()) q.dispose()
+  sharedQueues.clear()
+})
+
 // Resolve just the rows near the viewport. Four requests fit the engine's
 // parallel slots and let the first images paint before the next batch.
-function createCoverQueue(site: string) {
+function createCoverQueue(site: string, scopeKey: string): CoverQueue {
   const requests = new Map<Element, Request>()
   const visible = new Set<Element>()
-  const resolved = new Map<string, TagCover | 'missing'>()
   let observer: IntersectionObserver | undefined
   let active: AbortController | undefined
 
@@ -28,10 +50,19 @@ function createCoverQueue(site: string) {
       observer?.unobserve(el)
       const request = requests.get(el)
       requests.delete(el)
-      if (request) batch.push(request)
+      if (!request) continue
+      const cached = getCachedOnlineTagCover(scopeKey, request.tag.site, request.tag.id)
+      if (cached) {
+        request.complete(cached)
+        continue
+      }
+      batch.push(request)
       if (batch.length === 4) break
     }
-    if (!batch.length) return
+    if (!batch.length) {
+      if (visible.size) void drain()
+      return
+    }
     const ac = new AbortController()
     active = ac
     try {
@@ -45,7 +76,7 @@ function createCoverQueue(site: string) {
               ? 'missing'
               : 'failed'
           if (next !== 'failed') {
-            resolved.set(`${tag.site || ''}|${tag.id}`, next)
+            setCachedOnlineTagCover(scopeKey, tag.site, tag.id, next)
           }
           complete(next)
         }
@@ -62,7 +93,7 @@ function createCoverQueue(site: string) {
 
   return {
     getCached(tagId: string, tagSite?: string) {
-      return resolved.get(`${tagSite || ''}|${tagId}`)
+      return getCachedOnlineTagCover(scopeKey, tagSite, tagId)
     },
     observe(el: Element, request: Request) {
       observer ??= new IntersectionObserver((entries) => {
@@ -90,10 +121,31 @@ function createCoverQueue(site: string) {
   }
 }
 
-export function useTagCoverQueue(site: string, scope: string) {
-  const queue = useMemo(() => createCoverQueue(site), [site, scope])
-  useEffect(() => () => queue.dispose(), [queue])
-  return queue
+export function useTagCoverQueue(site: string, contentScopeKey: string) {
+  const [epoch, setEpoch] = useState(getOnlineTagSessionEpoch)
+
+  useEffect(() => {
+    return subscribeOnlineTagSessionReset(() => {
+      setEpoch(getOnlineTagSessionEpoch())
+    })
+  }, [])
+
+  return useMemo(() => {
+    const key = `${epoch}|${contentScopeKey}|${site}`
+    let queue = sharedQueues.get(key)
+    if (!queue) {
+      queue = createCoverQueue(site, contentScopeKey)
+      sharedQueues.set(key, queue)
+      if (sharedQueues.size > 16) {
+        const oldestKey = sharedQueues.keys().next().value
+        if (oldestKey && oldestKey !== key) {
+          sharedQueues.get(oldestKey)?.dispose()
+          sharedQueues.delete(oldestKey)
+        }
+      }
+    }
+    return queue
+  }, [site, contentScopeKey, epoch])
 }
 
 export const OnlineTagCover = memo(function OnlineTagCover({
@@ -103,7 +155,7 @@ export const OnlineTagCover = memo(function OnlineTagCover({
   compact,
 }: {
   tag: OnlineTagItem
-  queue: ReturnType<typeof createCoverQueue>
+  queue: CoverQueue
   excluded?: boolean
   compact?: boolean
 }) {
@@ -158,7 +210,7 @@ export const OnlineTagCover = memo(function OnlineTagCover({
   const fallback = tagThumbFallback || cover?.fallback
 
   return (
-    <div ref={ref} style={{ contain: 'layout style paint' }} className="absolute inset-0 bg-slate-700">
+    <div ref={ref} className="absolute inset-0 bg-slate-700">
       {thumb ? (
         <RetryThumbnail
           src={onlineMediaUrl(thumb)}
@@ -166,7 +218,7 @@ export const OnlineTagCover = memo(function OnlineTagCover({
           alt={`${tagName}封面`}
           lazy
           compact={compact}
-          className="size-full object-cover transition-transform duration-300 group-hover:scale-105"
+          className="size-full object-cover"
         />
       ) : isExcluded && !hasResolvedThumb ? null : result === undefined ? (
         <div className="size-full bg-gradient-to-br from-slate-700/95 via-slate-600/75 to-slate-800/95" />

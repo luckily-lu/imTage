@@ -1,8 +1,10 @@
 import { apiPost } from './client'
+import { invalidateOnlineTagSessionCache } from '@/modules/search/onlineTagSessionCache'
 import type {
   DownloadTask,
   OnlineConfig,
   OnlineSite,
+  OnlineSort,
   OnlineTagItem,
   OnlineWork,
   RankPeriod,
@@ -207,6 +209,9 @@ export function mergeOnlineWorkDetail(
     author: mergedAuthor || undefined,
     artist: mergedAuthor || undefined,
     artistId: mergedArtistId > 0 ? String(mergedArtistId) : prev.artistId,
+    artistTag: full.artistTag || prev.artistTag,
+    parentId: full.parentId || prev.parentId,
+    hasChildren: Boolean(full.hasChildren || prev.hasChildren),
     width: full.width > 0 ? full.width : prev.width,
     height: full.height > 0 ? full.height : prev.height,
     thumb: full.thumb || prev.thumb,
@@ -438,6 +443,7 @@ export const onlineApi = {
     if (Object.keys(patch).some((key) => !light.includes(key))) {
       onlineDetailCache.clear()
       inflightDetailMap.clear()
+      invalidateOnlineTagSessionCache()
     }
     return next
   },
@@ -447,10 +453,16 @@ export const onlineApi = {
   feed: (params: {
     site: string
     mode: string
+    sort?: OnlineSort
     page?: number
     period?: RankPeriod
     q?: string
     artistId?: number
+    artistTag?: string
+    relatedRemote?: string
+    parentId?: number
+    hasChildren?: boolean
+    relatedTags?: string[]
     cursor?: string | number | null
     seed?: string
     limit?: number
@@ -460,7 +472,11 @@ export const onlineApi = {
       more?: boolean
       public?: boolean
       unsupported?: boolean
+      nextPage?: number
       nextCursor?: string | number | null
+      scannedPages?: number
+      clientFiltered?: boolean
+      serverTagLimit?: number
       done?: boolean
       error?: string
     }>('feed', params as Record<string, unknown>, signal),
@@ -474,16 +490,20 @@ export const onlineApi = {
     ),
   tags: (params: {
     site?: string
+    category?: string
     q?: string
     sort?: 'count' | 'name'
     page?: number
     limit?: number
+    forceRefresh?: boolean
+    contextTags?: string[]
   }, signal?: AbortSignal) =>
     onlineCall<{
       items?: OnlineTagItem[]
       more?: boolean
       errors?: Array<{ site: string; error: string }>
     }>('tags', params as Record<string, unknown>, signal),
+  refreshTags: () => onlineCall<{ ok: boolean }>('tags/refresh', {}),
   tagCovers: (items: Array<OnlineTagItem & { key: string }>, site: string, signal?: AbortSignal) =>
     onlineCall<{ covers: Record<string, TagCover>; misses?: string[] }>('tags/covers', { items, site }, signal),
   tasteEvent: (payload: Record<string, unknown>) =>

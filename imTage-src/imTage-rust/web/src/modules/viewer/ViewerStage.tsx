@@ -37,6 +37,7 @@ export interface EntryFlipLock {
 export interface ViewerStageHandle {
   selectPreset: (preset: ZoomPreset) => void
   zoomStep: (factor: number) => void
+  panStep: (dx: number, dy: number) => boolean
   resetZoomPan: (immediate?: boolean) => void
   getZoomScale: () => number
   captureExitSnapshot: () => ExitSnapshot | null
@@ -352,6 +353,21 @@ export const ViewerStage = forwardRef<ViewerStageHandle, ViewerStageProps>(funct
     () => ({
       selectPreset: (preset) => camera.selectPreset(preset),
       zoomStep: (factor) => camera.zoomStep(factor),
+      panStep: (dx, dy) => {
+        const curZoom = camera.getZoom()
+        if (curZoom <= 1.01) return false
+        const curPan = camera.getPan()
+        const clamped = clampPanToStage(
+          { x: curPan.x + dx, y: curPan.y + dy },
+          camera.getFrame(),
+          curZoom
+        )
+        if (Math.abs(clamped.x - curPan.x) < 0.5 && Math.abs(clamped.y - curPan.y) < 0.5) {
+          return false
+        }
+        camera.setZoomPan(curZoom, clamped, true)
+        return true
+      },
       resetZoomPan: (immediate = true) => camera.resetZoomPan(immediate),
       getZoomScale: () => camera.getZoom(),
       captureExitSnapshot: () => {

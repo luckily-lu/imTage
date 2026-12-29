@@ -324,8 +324,15 @@ fn category_weights(
     let mut weights: HashMap<_, i64> = HashMap::with_capacity(tags.len().min(64));
     let mut observe = |cats: &[(String, String)], weight: i64| {
         for (cat, sub) in cats {
-            for key in [(cat.clone(), String::new()), (cat.clone(), sub.clone())] {
-                weights.entry(key).and_modify(|w| *w = (*w).max(weight)).or_insert(weight);
+            weights
+                .entry((cat.clone(), String::new()))
+                .and_modify(|w| *w = (*w).max(weight))
+                .or_insert(weight);
+            if !sub.is_empty() {
+                weights
+                    .entry((cat.clone(), sub.clone()))
+                    .and_modify(|w| *w = (*w).max(weight))
+                    .or_insert(weight);
             }
         }
     };
@@ -370,7 +377,8 @@ impl StatsBatch {
                and c.cat=?3 and (?4='' or c.sub=?4)",
         )?;
         for (cat, sub) in cats.iter() {
-            for branch in ["", sub.as_str()] {
+            let branches: &[&str] = if sub.is_empty() { &[""] } else { &["", sub.as_str()] };
+            for &branch in branches {
                 if let std::collections::hash_map::Entry::Vacant(e) = others.entry((cat.as_str(), branch)) {
                     let weight: Option<i64> = stmt.query_row(params![photo.id, tid, cat, branch], |r| r.get(0))?;
                     e.insert(weight);
@@ -487,7 +495,7 @@ pub fn apply_source_remove_stats(tx: &Connection, source_id: i64) -> Result<()> 
         .prepare(
             "select c.cat, c.sub, count(distinct a.photo)
              from photos p join folders f on f.id=p.folder join assignments a on a.photo=p.id join tags t on t.tid=a.tid join categories c on c.tid=t.tid
-             where f.source=? and p.archived=0 and p.missing=0 and p.recycled=0 and a.weight_q is not null and t.hidden=0
+             where f.source=? and p.archived=0 and p.missing=0 and p.recycled=0 and a.weight_q is not null and t.hidden=0 and c.sub!=''
              group by c.cat, c.sub",
         )?
         .query_map([source_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -553,7 +561,7 @@ pub fn rebuild_category_stats(tx: &Connection) -> Result<()> {
         "insert into category_stats(cat, sub, photo_count)
          select c.cat, c.sub, count(distinct a.photo)
          from categories c join tags t on t.tid=c.tid join assignments a on a.tid=c.tid join photos p on p.id=a.photo
-         where t.hidden=0 and a.weight_q is not null and p.archived=0 and p.missing=0 and p.recycled=0
+         where t.hidden=0 and a.weight_q is not null and p.archived=0 and p.missing=0 and p.recycled=0 and c.sub!=''
          group by c.cat, c.sub",
         [],
     )?;
