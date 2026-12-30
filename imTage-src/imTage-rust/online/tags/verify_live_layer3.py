@@ -26,7 +26,7 @@ from pathlib import Path
 
 socket.setdefaulttimeout(12)
 
-UA_BOORU = "imTage/2.1.1 (Windows; desktop gallery; stage6-live-verify)"
+UA_BOORU = "imTage/2.2.1 (Windows; desktop gallery; stage6-live-verify)"
 UA_WEB = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 

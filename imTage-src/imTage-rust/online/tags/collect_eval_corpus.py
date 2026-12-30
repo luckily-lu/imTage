@@ -31,7 +31,7 @@ OUT_DIR = Path(r"D:\Ai\imTage\imTage-docs\20261231-unified-tags\eval-corpus")
 PROOF_DIR = Path(r"D:\Ai\imTage\imTage-docs\20261230-online-tags\proof-799b-20261230")
 YANDERE_ALL = Path(r"D:\Ai\imTage\imTage-docs\20261230-online-tags\community-20261230\evidence\yandere-all.json")
 
-UA_BOORU = "imTage/2.1.1 (Windows; desktop gallery; eval-collector)"
+UA_BOORU = "imTage/2.2.1 (Windows; desktop gallery; eval-collector)"
 UA_WEB = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 

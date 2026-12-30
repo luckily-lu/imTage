@@ -43,7 +43,7 @@ PROOF_DIR = Path(r"D:\Ai\imTage\imTage-docs\20261230-online-tags\proof-799b-2026
 BUILD_DIR = Path(r"D:\Ai\imTage\imTage-temp\20261231-unified-tags\build")
 WAREHOUSE_DB = BUILD_DIR / "evidence_warehouse.sqlite3"
 
-UA_BOORU = "imTage/2.1.1 (Windows; desktop gallery; tag-warehouse)"
+UA_BOORU = "imTage/2.2.1 (Windows; desktop gallery; tag-warehouse)"
 UA_WEB = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")

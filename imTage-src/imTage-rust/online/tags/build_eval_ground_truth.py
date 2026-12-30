@@ -49,7 +49,7 @@ FFDKJ_PIXIV = COMM_DIR / "sources" / "ffdkj-Pixiv" / "tag.sqlite"
 FFDKJ_DAN = COMM_DIR / "sources" / "ffdkj-Danbooru" / "tag.sqlite"
 CL_ZH_CSV = Path(r"D:\Ai\imTage\imTage-assets\imTage-tag-zh\imTage-cl-tagger-v2-zh.csv")
 
-UA_BOORU = "imTage/2.1.1 (Windows; desktop gallery; gt-oracle)"
+UA_BOORU = "imTage/2.2.1 (Windows; desktop gallery; gt-oracle)"
 UA_WEB = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 SITES = ("pixiv", "danbooru", "yandere", "safebooru")
