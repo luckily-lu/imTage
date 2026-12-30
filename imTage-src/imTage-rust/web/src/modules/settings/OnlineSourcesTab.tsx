@@ -36,6 +36,8 @@ export function OnlineSourcesTab({
 
   const disabledSet = new Set(cfg.disabled || [])
   const excludedTags = cfg.excludedTags || []
+  const excludedRules = cfg.excludedTagRules || []
+  const totalExcludedCount = excludedTags.length + excludedRules.length
 
   const toggleSite = (site: OnlineSite, enabled: boolean) => {
     const nextDisabled = enabled
@@ -182,7 +184,7 @@ export function OnlineSourcesTab({
         />
       </SettingsGroup>
 
-      <SettingsGroup title={`全局排除标签 (${excludedTags.length})`}>
+      <SettingsGroup title={`全局排除标签 (${totalExcludedCount})`}>
         <div className="space-y-3 p-4">
           <form onSubmit={addExcluded} className="flex gap-2">
             <InputGlass
@@ -198,10 +200,86 @@ export function OnlineSourcesTab({
             </ButtonGlass>
           </form>
 
-          {excludedTags.length === 0 ? (
+          {totalExcludedCount === 0 ? (
             <div className="text-xs text-slate-500">暂无全局排除标签</div>
           ) : (
             <div className="flex flex-wrap gap-1.5">
+              {excludedRules.map((rule) => {
+                const ruleKey = `${rule.cid || rule.raw}|${rule.siteScope || 'all'}`
+                const scopeLabel = rule.siteScope
+                  ? `仅 ${ONLINE_SITES[rule.siteScope as OnlineSite] || rule.siteScope}`
+                  : '全站'
+                return (
+                  <span
+                    key={ruleKey}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 text-xs text-rose-700"
+                  >
+                    <span>{rule.name || rule.raw}</span>
+                    <span className="rounded bg-rose-500/15 px-1 text-[10px] text-rose-800/80">
+                      {scopeLabel}
+                    </span>
+                    {rule.includeHyponyms && (
+                      <span className="rounded bg-amber-500/15 px-1 text-[10px] text-amber-800">
+                        含下位
+                      </span>
+                    )}
+                    {rule.siteScope && (
+                      <TooltipGlass side="top" content="扩展到全部已选图源">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextRules = excludedRules.map((r) =>
+                              r === rule ? { ...r, siteScope: null } : r
+                            )
+                            void patch(
+                              { excludedTagRules: nextRules },
+                              `已将「${rule.name || rule.raw}」扩展到全部图源`
+                            )
+                          }}
+                          className="rounded px-1 text-[10px] text-slate-600 underline hover:text-slate-900"
+                        >
+                          扩全站
+                        </button>
+                      </TooltipGlass>
+                    )}
+                    <TooltipGlass
+                      side="top"
+                      content={rule.includeHyponyms ? '关闭下位标签屏蔽' : '同时屏蔽下位标签'}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextRules = excludedRules.map((r) =>
+                            r === rule ? { ...r, includeHyponyms: !r.includeHyponyms } : r
+                          )
+                          void patch(
+                            { excludedTagRules: nextRules },
+                            `已${rule.includeHyponyms ? '关闭' : '开启'}「${rule.name || rule.raw}」下位屏蔽`
+                          )
+                        }}
+                        className="rounded px-1 text-[10px] text-slate-600 hover:bg-rose-500/15 hover:text-slate-900"
+                      >
+                        {rule.includeHyponyms ? '仅同义' : '+下位'}
+                      </button>
+                    </TooltipGlass>
+                    <TooltipGlass side="top" content={`移除全局排除「${rule.name || rule.raw}」`}>
+                      <button
+                        type="button"
+                        aria-label={`移除 ${rule.name || rule.raw}`}
+                        onClick={() =>
+                          void patch(
+                            { removeExcludedRule: rule },
+                            `已移除排除「${rule.name || rule.raw}」`
+                          )
+                        }
+                        className="text-rose-500 hover:text-rose-800"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </TooltipGlass>
+                  </span>
+                )
+              })}
               {excludedTags.map((tag) => (
                 <span
                   key={tag}

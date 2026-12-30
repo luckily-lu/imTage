@@ -14,7 +14,10 @@ import {
   Bookmark,
   Check,
   Clock,
+  GitBranch,
+  Layers,
   Minus,
+  Sparkles,
   Tags,
   X,
 } from 'lucide-react'
@@ -29,12 +32,14 @@ import { applyBookmarkTag, fetchLocalTags, thumbUrl } from '@/lib/api/local'
 import { ONLINE_SITES, onlineApi } from '@/lib/api/online'
 import type {
   OnlineBookmarkedTag,
+  OnlineRelatedTagItem,
   OnlineSite,
   OnlineTagItem,
   TagCatalogItem,
   TagCategoryNode,
   TagChip,
 } from '@/lib/api/types'
+import type { OnlineRelatedIndex } from './onlineRelatedTags'
 import {
   LOCAL_TAG_RAIL_CATEGORIES,
   normalizeFlatCategory,
@@ -43,7 +48,7 @@ import {
   type FlatTagCategory,
 } from '@/lib/tagTaxonomy'
 import { cn, fmtTagNum, normTagKey } from '@/lib/utils'
-import { notifyLocalTagsDirty } from '@/modules/gallery/useLocalGallery'
+import { notifyLocalTagBookmarkChanged } from '@/modules/gallery/useLocalGallery'
 import { OnlineTagCover, useTagCoverQueue } from './OnlineTagCover'
 import {
   getCachedOnlineTagCatalog,
@@ -87,6 +92,13 @@ export interface TagFilterPanelProps {
   onlineScope: string
   onlineBookmarked?: OnlineBookmarkedTag[]
   onlineActions?: OnlineTagActions
+  onlinePanelTab?: 'related' | 'catalog'
+  onSelectOnlinePanelTab?: (tab: 'related' | 'catalog') => void
+  onlineRelatedIndex?: OnlineRelatedIndex | null
+  onlineLoadedCount?: number
+  onlineHasMoreWorks?: boolean
+  onLoadMoreOnlineWorks?: () => void
+  onAddOnlineOrBranch?: (tag: TagChip) => void
   include: TagChip[]
   exclude: TagChip[]
   recentTags: TagChip[]
@@ -102,15 +114,69 @@ export interface TagFilterPanelProps {
 
 interface VisualTagRow {
   id: string
+  cid?: string
   name: string
   raw?: string
+  qualifier?: string
+  kind?: string
   site?: string
+  sites?: string[]
+  siteTerms?: Record<string, string[]>
+  hyponymCount?: number
+  resultSites?: OnlineSite[]
+  narrowing?: boolean
   count?: number
   category?: string
   bookmarked?: boolean
   version?: number
   coverSrc?: string
   onlineTag?: OnlineTagItem
+  isRelated?: boolean
+}
+
+const SITE_SHORT: Record<string, string> = {
+  pixiv: 'P',
+  danbooru: 'D',
+  yandere: 'Y',
+  safebooru: 'S',
+}
+
+function toUnifiedTagChip(tag: VisualTagRow): TagChip {
+  return {
+    id: tag.cid || tag.id,
+    cid: tag.cid,
+    name: tag.name,
+    raw: tag.raw || tag.id,
+    qualifier: tag.qualifier,
+    kind: tag.kind,
+    site: tag.site,
+    // Provenance only — NEVER locks `siteScope`!
+    siteScope: null,
+    originSite: tag.site,
+    originRaw: tag.raw || tag.id,
+    sites: tag.sites || tag.onlineTag?.sites,
+    siteTerms: tag.siteTerms || tag.onlineTag?.siteTerms,
+    hyponymCount: tag.hyponymCount ?? tag.onlineTag?.hyponymCount,
+  }
+}
+
+function formatOnlineTagTooltip(tag: VisualTagRow): string {
+  const parts: string[] = []
+  if (tag.qualifier) parts.push(`限定：${tag.qualifier}`)
+  const terms = tag.siteTerms || tag.onlineTag?.siteTerms
+  if (terms && Object.keys(terms).length > 0) {
+    const entries = Object.entries(terms)
+      .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
+      .map(([s, arr]) => `${ONLINE_SITES[s as OnlineSite] || s}: ${arr.slice(0, 2).join(' / ')}`)
+    if (entries.length > 0) parts.push(entries.join(' · '))
+  }
+  if (tag.resultSites && tag.resultSites.length > 0) {
+    parts.push(`当前结果命中：${tag.resultSites.map((s) => ONLINE_SITES[s] || s).join('、')}`)
+  }
+  if (tag.hyponymCount && tag.hyponymCount > 0) {
+    parts.push(`含 ${tag.hyponymCount} 个已核准下位标签（可在已选条件中展开）`)
+  }
+  return parts.join('\n') || tag.raw || tag.name
 }
 
 /** Smooth horizontal wheel scroll + dynamic dual-edge fade mask hook (scrollbar-free!) */
@@ -197,22 +263,34 @@ const VisualTagCard = memo(function VisualTagCard({
     setResolvedCoverSite(undefined)
   }, [tag.id])
 
-  const cachedCover = tag.onlineTag ? queue.getCached(tag.id, tag.site) : undefined
+  const cachedCover = tag.onlineTag && !tag.isRelated ? queue.getCached(tag.id, tag.site) : undefined
   const cachedCoverSite = typeof cachedCover === 'object' ? cachedCover.site : undefined
-  const confirmedSite = tag.onlineTag?.sites?.find(Boolean)
+  const verifiedSites = tag.sites?.length
+    ? tag.sites
+    : tag.onlineTag?.sites?.length
+      ? tag.onlineTag.sites
+      : []
+  const confirmedSite = verifiedSites.find(Boolean)
   const displaySiteKey =
     mode === 'online'
       ? confirmedSite || resolvedCoverSite || cachedCoverSite || tag.site || onlineSite || undefined
       : undefined
-  const displaySiteLabel = displaySiteKey
-    ? ONLINE_SITES[displaySiteKey as OnlineSite] || displaySiteKey
-    : ''
-  const hasCount = tag.count !== undefined && tag.count > 0
+  const displaySiteLabel =
+    mode === 'online'
+      ? verifiedSites.length > 1
+        ? verifiedSites.map((s) => SITE_SHORT[s] || s).join('·')
+        : displaySiteKey
+          ? ONLINE_SITES[displaySiteKey as OnlineSite] || displaySiteKey
+          : ''
+      : ''
+  // Never display fabricated online total artwork counts (§1.4 / §6.2); keep local photo counts!
+  const hasCount = mode === 'local' && tag.count !== undefined && tag.count > 0
 
   const heightCls = compact ? 'h-[64px]' : 'h-[70px]'
-  return (
+  const cardEl = (
     <div
-      data-visual-tag-card={tag.id}
+      data-visual-tag-card={tag.cid || tag.id}
+      data-tag-sites={verifiedSites.join(',')}
       onClick={() => onClickCard(tag, isExc)}
       onContextMenu={(e) => onOpenContextMenu(e, tag)}
       role="button"
@@ -239,7 +317,20 @@ const VisualTagCard = memo(function VisualTagCard({
           globallyExcluded && 'opacity-50 grayscale-[40%]'
         )}
       >
-        {tag.onlineTag ? (
+        {tag.isRelated ? (
+          tag.coverSrc ? (
+            <img
+              src={tag.coverSrc}
+              alt=""
+              loading="lazy"
+              decoding="sync"
+              draggable={false}
+              className="absolute inset-0 size-full object-cover"
+            />
+          ) : (
+            <div className="absolute inset-0 bg-gradient-to-br from-slate-700/85 via-slate-800/80 to-slate-900/85" />
+          )
+        ) : tag.onlineTag ? (
           <OnlineTagCover
             tag={tag.onlineTag}
             queue={queue}
@@ -291,7 +382,27 @@ const VisualTagCard = memo(function VisualTagCard({
         </span>
       )}
 
-      {/* Bottom: Tag Name + Count / Site (integer line heights + native text-shadow for razor-sharp rendering) */}
+      {/* Top-Right: Verified Multi-Site Indicator Dots (Online mode) */}
+      {mode === 'online' && verifiedSites.length > 0 && (
+        <div className="pointer-events-none absolute top-1.5 right-1.5 z-10 flex items-center gap-[3px] rounded bg-black/38 px-1 py-[2px] backdrop-blur-[2px]">
+          {verifiedSites.map((s) => {
+            const hitInResults = tag.resultSites?.includes(s as OnlineSite)
+            return (
+              <span
+                key={s}
+                className={cn(
+                  'text-[8.5px] leading-none font-bold tracking-tight',
+                  hitInResults ? 'text-emerald-300' : 'text-white/80'
+                )}
+              >
+                {SITE_SHORT[s] || s[0]?.toUpperCase()}
+              </span>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Bottom: Tag Name + Qualifier + Count / Site */}
       <div className="pointer-events-none absolute inset-x-0 bottom-0 px-2 pb-1.5">
         <div
           className={cn(
@@ -303,15 +414,32 @@ const VisualTagCard = memo(function VisualTagCard({
         >
           {tag.name}
         </div>
-        {(hasCount || displaySiteLabel) && (
+        {(hasCount || tag.qualifier || (mode === 'online' && verifiedSites.length <= 1 && displaySiteLabel)) && (
           <div className="mt-0.5 flex items-center gap-1.5 text-[10px] leading-[12px] tabular-nums text-white/75 [text-shadow:0_1px_2px_rgba(0,0,0,0.72)]">
             {hasCount && <span>{fmtTagNum(tag.count!)} 张</span>}
-            {displaySiteLabel && <span className="truncate">{displaySiteLabel}</span>}
+            {tag.qualifier && <span className="truncate text-amber-200/90">{tag.qualifier}</span>}
+            {mode === 'online' && verifiedSites.length <= 1 && displaySiteLabel && (
+              <span className="truncate">{displaySiteLabel}</span>
+            )}
           </div>
         )}
       </div>
     </div>
   )
+
+  if (mode === 'online') {
+    return (
+      <TooltipGlass
+        side="left"
+        delayDuration={520}
+        content={tag.name}
+        hint={formatOnlineTagTooltip(tag)}
+      >
+        {cardEl}
+      </TooltipGlass>
+    )
+  }
+  return cardEl
 })
 
 const CategoryRailTile = memo(function CategoryRailTile({
@@ -540,6 +668,13 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       onlineScope,
       onlineBookmarked = EMPTY_ONLINE_BOOKMARKS,
       onlineActions,
+      onlinePanelTab = 'catalog',
+      onSelectOnlinePanelTab,
+      onlineRelatedIndex = null,
+      onlineLoadedCount = 0,
+      onlineHasMoreWorks = false,
+      onLoadMoreOnlineWorks,
+      onAddOnlineOrBranch,
       include,
       exclude,
       recentTags,
@@ -595,6 +730,8 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     onlinePageRef.current = onlinePage
     const tagsRef = useRef<VisualTagRow[]>([])
     tagsRef.current = tags
+    const streamScrollMapRef = useRef<Map<string, number>>(new Map())
+    const prevStructuralScopeRef = useRef<string>('')
 
     const queue = useTagCoverQueue(onlineSite, onlineScope)
 
@@ -699,25 +836,34 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
         localCoverLockRef.current.clear()
         setDirtyNonce((n) => n + 1)
       }
+      const onBookmarkChanged = (e: Event) => {
+        const detail = (e as CustomEvent<{ id?: string; bookmarked?: boolean; version?: number }>).detail
+        if (!detail?.id) return
+        const targetKey = normTagKey(detail.id)
+        const patchRow = (row: VisualTagRow) =>
+          normTagKey(row.id) === targetKey
+            ? {
+                ...row,
+                bookmarked: Boolean(detail.bookmarked),
+                version: typeof detail.version === 'number' ? detail.version : row.version,
+              }
+            : row
+        setTags((prev) => prev.map(patchRow))
+        for (const [k, snap] of localCacheRef.current.entries()) {
+          localCacheRef.current.set(k, {
+            ...snap,
+            items: snap.items.map(patchRow),
+          })
+        }
+      }
       window.addEventListener('imtage-local-tags-dirty', onDirty)
-      return () => window.removeEventListener('imtage-local-tags-dirty', onDirty)
+      window.addEventListener('imtage-local-tag-bookmark-changed', onBookmarkChanged)
+      return () => {
+        window.removeEventListener('imtage-local-tags-dirty', onDirty)
+        window.removeEventListener('imtage-local-tag-bookmark-changed', onBookmarkChanged)
+      }
     }, [])
 
-    const effectiveLocalExclude = useMemo(() => {
-      if (mode !== 'local') return exclude
-      const map = new Map<string, TagChip>()
-      for (const t of exclude) map.set(t.id, t)
-      for (const t of localGlobalExclude) {
-        if (!map.has(t.id)) map.set(t.id, t)
-      }
-      return Array.from(map.values())
-    }, [mode, exclude, localGlobalExclude])
-
-    const includeIdsKey = useMemo(() => include.map((t) => t.id).join(','), [include])
-    const excludeIdsKey = useMemo(
-      () => effectiveLocalExclude.map((t) => t.id).join(','),
-      [effectiveLocalExclude]
-    )
     const onlineBookmarkKey = useMemo(
       () =>
         (Array.isArray(onlineBookmarked) ? onlineBookmarked : EMPTY_ONLINE_BOOKMARKS)
@@ -732,21 +878,48 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     const searchNeedle = isNegDraft ? rawDraft.slice(1).trim() : rawDraft
 
     // Structural scope key (ONLY changes on mode/search/folder/category/site/session change).
-    // Toggling include/exclude tags NEVER resets scroll position, wipes renderedCount, or
-    // re-orders the tag grid!
+    // Toggling include/exclude/global-exclude/bookmark NEVER resets scroll position, wipes
+    // renderedCount, refreshes the tag list, or re-orders the tag grid!
     const structuralScopeKey = `${mode}|${searchNeedle}|${scopeFolder}|${activeCategory}|${onlineSite}|${onlineScope}|${onlineEpoch}`
 
+    // Persist scroll position per structuralScopeKey so closing & reopening the Tag Panel
+    // returns to the exact tag scroll offset instead of jumping back to top.
     useEffect(() => {
-      scopeGenRef.current += 1
-      loadMoreAbortRef.current?.abort()
-      loadMoreAbortRef.current = null
-      loadingMoreRef.current = false
-      setLoadingMore(false)
-      // Keep first viewport rendered immediately (no 1-frame blank white flash on category switch!)
-      setRenderedCount(INITIAL_RENDER_CHUNK)
-      setOnlinePage(1)
-      onlinePageRef.current = 1
-      if (listScrollRef.current) listScrollRef.current.scrollTop = 0
+      if (!open) return
+      const el = listScrollRef.current
+      if (!el) return
+      const onScroll = () => {
+        streamScrollMapRef.current.set(structuralScopeKey, el.scrollTop)
+      }
+      el.addEventListener('scroll', onScroll, { passive: true })
+      return () => el.removeEventListener('scroll', onScroll)
+    }, [open, structuralScopeKey])
+
+    useEffect(() => {
+      if (!open) return
+      const scopeChanged = prevStructuralScopeRef.current !== structuralScopeKey
+      prevStructuralScopeRef.current = structuralScopeKey
+      if (scopeChanged) {
+        scopeGenRef.current += 1
+        loadMoreAbortRef.current?.abort()
+        loadMoreAbortRef.current = null
+        loadingMoreRef.current = false
+        setLoadingMore(false)
+        // Keep first viewport rendered immediately (no 1-frame blank white flash on category switch!)
+        setRenderedCount(INITIAL_RENDER_CHUNK)
+        setOnlinePage(1)
+        onlinePageRef.current = 1
+      }
+      const savedTop = scopeChanged ? 0 : (streamScrollMapRef.current.get(structuralScopeKey) ?? 0)
+      if (scopeChanged) {
+        streamScrollMapRef.current.set(structuralScopeKey, 0)
+      }
+      const raf = requestAnimationFrame(() => {
+        if (listScrollRef.current) {
+          listScrollRef.current.scrollTop = savedTop
+        }
+      })
+      return () => cancelAnimationFrame(raf)
     }, [structuralScopeKey, open])
 
     useEffect(() => {
@@ -781,14 +954,43 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
 
     const mapOnlineTag = useCallback(
       (tag: OnlineTagItem): VisualTagRow => ({
-        id: tag.id,
+        id: tag.cid || tag.id,
+        cid: tag.cid,
         name: tag.name,
         raw: tag.raw,
+        qualifier: tag.qualifier,
+        kind: tag.kind,
         site: tag.site,
+        sites: tag.sites,
+        siteTerms: tag.siteTerms,
+        hyponymCount: tag.hyponymCount,
         count: tag.count,
         category: normalizeFlatCategory(tag.category),
-        bookmarked: onlineActions ? onlineActions.isBookmarked(tag) : false,
+        bookmarked: onlineActions ? onlineActions.isBookmarked(tag) : Boolean(tag.bookmarked),
         onlineTag: tag,
+      }),
+      [onlineActions]
+    )
+
+    const mapRelatedTag = useCallback(
+      (item: OnlineRelatedTagItem): VisualTagRow => ({
+        id: item.cid,
+        cid: item.cid,
+        name: item.name,
+        raw: item.raw,
+        qualifier: item.qualifier,
+        kind: item.kind,
+        site: item.coverSite || item.site,
+        sites: item.sites,
+        siteTerms: item.siteTerms,
+        hyponymCount: item.hyponymCount,
+        resultSites: item.resultSites,
+        narrowing: item.narrowing,
+        category: normalizeFlatCategory(item.category),
+        bookmarked: onlineActions ? onlineActions.isBookmarked(item) : false,
+        coverSrc: item.thumb || undefined,
+        onlineTag: item,
+        isRelated: true,
       }),
       [onlineActions]
     )
@@ -797,29 +999,38 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     mapLocalTagRef.current = mapLocalTag
     const mapOnlineTagRef = useRef(mapOnlineTag)
     mapOnlineTagRef.current = mapOnlineTag
-    const includeRef = useRef(include)
-    includeRef.current = include
-    const effectiveLocalExcludeRef = useRef(effectiveLocalExclude)
-    effectiveLocalExcludeRef.current = effectiveLocalExclude
 
     const onlineCacheKey = `panel|${onlineScope}|${onlineSite}|${activeCategory}|${searchNeedle}`
     const onlineCacheKeyRef = useRef(onlineCacheKey)
     onlineCacheKeyRef.current = onlineCacheKey
 
-    // Load visual tags + categories + live TopBar autocomplete suggestions.
-    // Critical: Online catalog NEVER re-fetches or re-orders when clicking/unclicking tags
-    // (include/exclude) or when unrelated App state re-renders!
+    // Load visual tags + categories.
+    // Critical: Neither Local nor Online tag catalog ever re-fetches or re-orders when clicking,
+    // excluding, globally excluding, or bookmarking tags! Only true structural changes (search
+    // text, category selection, folder/site switch, or explicit refresh) reload the list.
     useEffect(() => {
       if (!open) return
       const ac = new AbortController()
       const term = searchNeedle
       const curOnlineCacheKey = `panel|${onlineScope}|${onlineSite}|${activeCategory}|${term}`
 
-      if (mode === 'online' && activeCategory === '收藏标签' && !term) {
+      if (mode === 'online' && activeCategory === '收藏标签') {
+        const needleNorm = term ? normTagKey(term) : ''
+        const needleLower = term.toLowerCase()
         const bmRows: VisualTagRow[] = (
           Array.isArray(onlineBookmarkedRef.current) ? onlineBookmarkedRef.current : []
         )
-          .filter((b) => Boolean(b && (b.id || b.raw || b.name)))
+          .filter((b) => {
+            if (!b || !(b.id || b.raw || b.name)) return false
+            if (!term) return true
+            return [b.name, b.id, b.raw].some((field) => {
+              if (!field) return false
+              return (
+                field.toLowerCase().includes(needleLower) ||
+                normTagKey(field).includes(needleNorm)
+              )
+            })
+          })
           .map((b) => {
             const id = b.id || b.raw || b.name
             const onlineTag: OnlineTagItem = {
@@ -849,7 +1060,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
         return () => ac.abort()
       }
 
-      const localCacheKey = `${scopeFolder}|${activeCategory}|${includeIdsKey}|${excludeIdsKey}`
+      const localCacheKey = `${scopeFolder}|${activeCategory}`
 
       if (mode === 'local' && !term && localCacheRef.current.has(localCacheKey)) {
         const hit = localCacheRef.current.get(localCacheKey)!
@@ -902,9 +1113,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               {
                 q: term || undefined,
                 folder: scopeFolder || undefined,
-                category: !term && activeCategory ? activeCategory : undefined,
-                include: includeRef.current,
-                exclude: effectiveLocalExcludeRef.current,
+                category: activeCategory || undefined,
                 sort: 'count',
                 limit: LOCAL_PAGE_SIZE,
                 offset: 0,
@@ -930,22 +1139,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
             if (cats.length > 0 || !activeCategory) {
               setLocalCategories(cats)
             }
-            setTags((prev) => {
-              if (!term && prev.length > 0 && rows.length > 1) {
-                const prevRank = new Map<string, number>()
-                prev.forEach((p, idx) => prevRank.set(p.id, idx))
-                return [...rows].sort((a, b) => {
-                  const ca = a.count ?? 0
-                  const cb = b.count ?? 0
-                  if (ca !== cb) return cb - ca
-                  const ra = prevRank.get(a.id)
-                  const rb = prevRank.get(b.id)
-                  if (ra !== undefined && rb !== undefined) return ra - rb
-                  return 0
-                })
-              }
-              return rows
-            })
+            setTags(rows)
             setRenderedCount((prev) => Math.max(prev, Math.min(rows.length, INITIAL_RENDER_CHUNK)))
             setHasMore(Boolean(catalog.hasMore))
           } else {
@@ -953,7 +1147,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               {
                 site: onlineSite || undefined,
                 category:
-                  !term && activeCategory && activeCategory !== '收藏标签'
+                  activeCategory && activeCategory !== '收藏标签'
                     ? activeCategory
                     : undefined,
                 q: term || undefined,
@@ -1021,9 +1215,6 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       onlineScope,
       // Only re-run bookmarks list when viewing 收藏标签
       activeCategory === '收藏标签' ? onlineBookmarkKey : '',
-      // Only re-run local tag counts when local include/exclude changes (NEVER online!)
-      mode === 'local' ? includeIdsKey : '',
-      mode === 'local' ? excludeIdsKey : '',
       localRefreshTick,
       dirtyNonce,
       onlineEpoch,
@@ -1042,9 +1233,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
             {
               q: searchNeedle || undefined,
               folder: scopeFolder || undefined,
-              category: !searchNeedle && activeCategory ? activeCategory : undefined,
-              include: includeRef.current,
-              exclude: effectiveLocalExcludeRef.current,
+              category: activeCategory || undefined,
               sort: 'count',
               limit: LOCAL_PAGE_SIZE,
               offset: tagsRef.current.length,
@@ -1059,7 +1248,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
             const fresh = added.filter((x) => !seen.has(x.id))
             const next = fresh.length > 0 ? [...prev, ...fresh] : prev
             if (!searchNeedle) {
-              const localCacheKey = `${scopeFolder}|${activeCategory}|${includeIdsKey}|${excludeIdsKey}`
+              const localCacheKey = `${scopeFolder}|${activeCategory}`
               const prevCache = localCacheRef.current.get(localCacheKey)
               if (prevCache) {
                 localCacheRef.current.set(localCacheKey, {
@@ -1144,8 +1333,6 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       searchNeedle,
       scopeFolder,
       activeCategory,
-      includeIdsKey,
-      excludeIdsKey,
       onlineSite,
     ])
 
@@ -1183,28 +1370,72 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       }
     }, [open, hasMore, loading, allLoadedRendered, loadMoreTags, tags.length])
 
-    const includeSet = useMemo(() => new Set(include.map((t) => t.id)), [include])
-    const excludeSet = useMemo(() => new Set(exclude.map((t) => t.id)), [exclude])
+    const includeSet = useMemo(() => new Set(include.map((t) => t.cid || t.id)), [include])
+    const excludeSet = useMemo(() => new Set(exclude.map((t) => t.cid || t.id)), [exclude])
     const localGlobalExSet = useMemo(
       () => new Set(localGlobalExclude.map((t) => normTagKey(t.id))),
       [localGlobalExclude]
     )
 
+    // Hover-freeze order lock for Dynamic Related Tags (§6.2 #4)
+    const [relatedHovered, setRelatedHovered] = useState(false)
+    const frozenRelatedOrderRef = useRef<string[] | null>(null)
+    const isOnlineRelatedView =
+      mode === 'online' && onlinePanelTab === 'related' && !searchNeedle && activeCategory !== '收藏标签'
+
+    const relatedRows = useMemo<VisualTagRow[]>(() => {
+      if (!isOnlineRelatedView || !onlineRelatedIndex) return []
+      const excludeKeys = new Set<string>()
+      for (const t of [...include, ...exclude]) {
+        if (t.cid) excludeKeys.add(t.cid)
+        if (t.id) excludeKeys.add(normTagKey(t.id))
+        if (t.raw) excludeKeys.add(normTagKey(t.raw))
+      }
+      if (onlineActions) {
+        for (const r of onlineActions.excludedRules) {
+          if (r.cid) excludeKeys.add(r.cid)
+          if (r.raw) excludeKeys.add(normTagKey(r.raw))
+        }
+      }
+      const ranked = onlineRelatedIndex.rank({
+        excludeKeys,
+        category: activeCategory || undefined,
+        limit: 96,
+        frozenOrder: relatedHovered ? frozenRelatedOrderRef.current : null,
+      })
+      if (!relatedHovered) {
+        frozenRelatedOrderRef.current = ranked.map((x) => x.cid)
+      }
+      return ranked.map(mapRelatedTag)
+    }, [
+      isOnlineRelatedView,
+      onlineRelatedIndex,
+      onlineLoadedCount,
+      include,
+      exclude,
+      onlineActions,
+      activeCategory,
+      relatedHovered,
+      mapRelatedTag,
+    ])
+
+    // Keep search results intact on card click / context exclude so users can toggle
+    // multiple matching tags consecutively without the list vanishing or refreshing!
     const handleSelectTag = useCallback(
       (chip: TagChip, filterMode: 'include' | 'exclude') => {
-        onClearSearchDraft()
         onToggleTag(chip, filterMode)
       },
-      [onClearSearchDraft, onToggleTag]
+      [onToggleTag]
     )
 
     const handleClickCard = useCallback(
       (tag: VisualTagRow, currentlyExcluded: boolean) => {
+        const key = tag.cid || tag.id
         if (currentlyExcluded) {
-          onRemoveTag(tag.id)
+          onRemoveTag(key)
           return
         }
-        handleSelectTag({ id: tag.id, name: tag.name, raw: tag.raw, site: tag.site }, 'include')
+        handleSelectTag(toUnifiedTagChip(tag), 'include')
       },
       [handleSelectTag, onRemoveTag]
     )
@@ -1233,25 +1464,22 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
           (t.raw && t.raw.toLowerCase() === needleLower)
       )
       if (exact) {
-        handleSelectTag(
-          { id: exact.id, name: exact.name, raw: exact.raw, site: exact.site },
-          targetMode
-        )
+        onClearSearchDraft()
+        handleSelectTag(toUnifiedTagChip(exact), targetMode)
         return
       }
       if (tags.length > 0) {
         const first = tags[0]
-        handleSelectTag(
-          { id: first.id, name: first.name, raw: first.raw, site: first.site },
-          targetMode
-        )
+        onClearSearchDraft()
+        handleSelectTag(toUnifiedTagChip(first), targetMode)
         return
       }
       if (searchNeedle) {
         const cleanId = searchNeedle.replace(/\s+/g, '_')
+        onClearSearchDraft()
         handleSelectTag({ id: cleanId, raw: cleanId, name: searchNeedle }, targetMode)
       }
-    }, [searchDraft, isNegDraft, searchNeedle, tags, handleSelectTag])
+    }, [searchDraft, isNegDraft, searchNeedle, tags, handleSelectTag, onClearSearchDraft])
 
     useImperativeHandle(ref, () => ({ commitSearch }), [commitSearch])
 
@@ -1259,12 +1487,16 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
       async (tag: VisualTagRow) => {
         if (mode === 'local') {
           try {
-            await applyBookmarkTag({
+            const nextVersion = await applyBookmarkTag({
               id: tag.id,
               version: tag.version,
               bookmarked: tag.bookmarked,
             })
-            notifyLocalTagsDirty()
+            notifyLocalTagBookmarkChanged({
+              id: tag.id,
+              bookmarked: !tag.bookmarked,
+              version: nextVersion ?? (typeof tag.version === 'number' ? tag.version + 1 : undefined),
+            })
             onNotify(
               tag.bookmarked
                 ? `已取消收藏标签「${tag.name}」`
@@ -1415,9 +1647,15 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
 
     const recentRail = useHorizontalWheelRail(`${mode}-${recentTags.length}-${open}`)
 
+    const activeDisplayTags = isOnlineRelatedView ? relatedRows : tags
     const visibleTags = useMemo(
-      () => (renderedCount >= tags.length ? tags : tags.slice(0, renderedCount)),
-      [tags, renderedCount]
+      () =>
+        isOnlineRelatedView
+          ? relatedRows
+          : renderedCount >= tags.length
+            ? tags
+            : tags.slice(0, renderedCount),
+      [isOnlineRelatedView, relatedRows, tags, renderedCount]
     )
 
     const isCompactCards = tagGridWidth < 258
@@ -1503,6 +1741,53 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               style={{ width: tagGridWidth }}
               className="scrollbar-hide h-full shrink-0 overflow-x-hidden overflow-y-auto overscroll-contain pt-[58px] pb-[76px]"
             >
+              {/* Dual Reachable Online Entries (§6.1): 「当前结果关联」 + 「全部标签」 */}
+              {mode === 'online' && onSelectOnlinePanelTab && (
+                <div
+                  data-online-tag-panel-tabs="true"
+                  className="mb-[7px] flex items-center justify-between gap-1.5"
+                >
+                  <div className="flex items-center rounded-[7px] bg-slate-900/[0.06] p-[2px]">
+                    <button
+                      type="button"
+                      data-tag-panel-tab="related"
+                      onClick={() => onSelectOnlinePanelTab('related')}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-[5px] px-2 py-[3px] text-[11px] font-medium transition-colors',
+                        onlinePanelTab === 'related' && !searchNeedle
+                          ? 'bg-white text-slate-950 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-950'
+                      )}
+                    >
+                      <Sparkles className="size-3" />
+                      <span>当前结果关联</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-tag-panel-tab="catalog"
+                      onClick={() => onSelectOnlinePanelTab('catalog')}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-[5px] px-2 py-[3px] text-[11px] font-medium transition-colors',
+                        onlinePanelTab === 'catalog' || Boolean(searchNeedle)
+                          ? 'bg-white text-slate-950 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-950'
+                      )}
+                    >
+                      <Layers className="size-3" />
+                      <span>全部标签</span>
+                    </button>
+                  </div>
+                  {isOnlineRelatedView && (
+                    <span
+                      data-related-works-caption="true"
+                      className="truncate text-[10px] text-slate-500 tabular-nums"
+                    >
+                      已核验 {onlineLoadedCount} 件
+                    </span>
+                  )}
+                </div>
+              )}
+
               {/* Fixed-Height 24px Top Whisper Slot — zero vertical shift when first tag is clicked! */}
               {showTopWhisperSlot && (
                 <div className="group/recent mb-[6px] flex h-[24px] items-center gap-1.5">
@@ -1570,7 +1855,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               )}
 
               {/* Compact Visual Tag Grid — smooth opacity transition during category switches (zero white flash!) */}
-              {loading && tags.length === 0 ? (
+              {!isOnlineRelatedView && loading && activeDisplayTags.length === 0 ? (
                 <div className={cn('grid gap-[6px]', gridColsClass)}>
                   {Array.from({ length: 16 }).map((_, i) => (
                     <div
@@ -1582,35 +1867,80 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                     />
                   ))}
                 </div>
-              ) : tags.length === 0 ? (
-                <div className="flex h-52 flex-col items-center justify-center gap-1.5 text-center text-xs text-slate-500">
+              ) : activeDisplayTags.length === 0 ? (
+                <div className="flex h-52 flex-col items-center justify-center gap-2 px-3 text-center text-xs text-slate-500">
                   <Tags className="size-5 text-slate-400" />
                   <span>
-                    {activeCategory === '人工标签'
-                      ? '还没有添加过人工标签'
-                      : activeCategory === '收藏标签'
-                        ? '还没有收藏过在线标签'
-                        : '没有匹配的标签'}
+                    {isOnlineRelatedView
+                      ? onlineLoadedCount === 0
+                        ? '当前筛选下尚无已核验作品，关联标签将在加载后出现'
+                        : activeCategory
+                          ? `当前结果在「${activeCategory}」下暂无可继续细分的关联标签`
+                          : '当前已加载作品暂无可进一步收窄的关联标签'
+                      : searchNeedle && activeCategory
+                        ? `「${activeCategory}」分类下没有匹配「${searchNeedle}」的标签`
+                        : activeCategory === '人工标签'
+                          ? '还没有添加过人工标签'
+                          : activeCategory === '收藏标签'
+                            ? '还没有收藏过在线标签'
+                            : '没有匹配的标签'}
                   </span>
+                  {isOnlineRelatedView && (
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
+                      {onlineHasMoreWorks && onLoadMoreOnlineWorks && (
+                        <button
+                          type="button"
+                          onClick={onLoadMoreOnlineWorks}
+                          className="rounded-md bg-slate-900/[0.08] px-2.5 py-1 text-[11px] font-medium text-slate-800 transition-colors hover:bg-slate-900/[0.14]"
+                        >
+                          继续加载更多
+                        </button>
+                      )}
+                      {onSelectOnlinePanelTab && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectOnlinePanelTab('catalog')}
+                          className="rounded-md bg-slate-900/[0.07] px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-900/[0.13] hover:text-slate-950"
+                        >
+                          切换到全部标签
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {!isOnlineRelatedView && searchNeedle && activeCategory && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectCategory('')}
+                      className="rounded-md bg-slate-900/[0.07] px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-900/[0.13] hover:text-slate-950"
+                    >
+                      在全部分类中搜索
+                    </button>
+                  )}
                 </div>
               ) : (
                 <>
                   <div
+                    onMouseEnter={() => {
+                      if (isOnlineRelatedView) setRelatedHovered(true)
+                    }}
+                    onMouseLeave={() => {
+                      if (relatedHovered) setRelatedHovered(false)
+                    }}
                     className={cn(
                       'grid gap-[6px] transition-opacity duration-150 ease-out',
                       gridColsClass,
-                      loading && 'opacity-70'
+                      !isOnlineRelatedView && loading && 'opacity-70'
                     )}
                   >
                     {visibleTags.map((tag) => (
                       <VisualTagCard
-                        key={`${mode}-${tag.id}`}
+                        key={`${mode}-${isOnlineRelatedView ? 'rel' : 'cat'}-${tag.cid || tag.id}`}
                         tag={tag}
                         mode={mode}
                         onlineSite={onlineSite}
                         compact={isCompactCards}
-                        isInc={includeSet.has(tag.id)}
-                        isExc={excludeSet.has(tag.id)}
+                        isInc={includeSet.has(tag.cid || tag.id)}
+                        isExc={excludeSet.has(tag.cid || tag.id)}
                         globallyExcluded={isTagGloballyExcluded(tag)}
                         queue={queue}
                         onClickCard={handleClickCard}
@@ -1618,7 +1948,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                       />
                     ))}
                   </div>
-                  {hasMore && allLoadedRendered && (
+                  {!isOnlineRelatedView && hasMore && allLoadedRendered && (
                     <div ref={loadMoreRef} className="flex h-9 items-center justify-center">
                       <span className="text-[11px] text-slate-400">
                         {loadingMore ? '加载更多标签…' : ''}
@@ -1694,17 +2024,17 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                     />
                     <span>{menuIsBookmarked ? '取消收藏标签' : '收藏标签'}</span>
                   </DropdownMenuGlassItem>
+                  {mode === 'online' && onAddOnlineOrBranch && (
+                    <DropdownMenuGlassItem
+                      onSelect={() => onAddOnlineOrBranch(toUnifiedTagChip(tagMenu.tag))}
+                    >
+                      <GitBranch className="size-3.5 text-sky-600" />
+                      <span>加入任选组（或）</span>
+                    </DropdownMenuGlassItem>
+                  )}
                   <DropdownMenuGlassItem
                     onSelect={() =>
-                      handleSelectTag(
-                        {
-                          id: tagMenu.tag.id,
-                          name: tagMenu.tag.name,
-                          raw: tagMenu.tag.raw,
-                          site: tagMenu.tag.site,
-                        },
-                        'exclude'
-                      )
+                      handleSelectTag(toUnifiedTagChip(tagMenu.tag), 'exclude')
                     }
                   >
                     <Minus className={cn('size-3.5', menuIsExcluded && 'text-rose-600')} />

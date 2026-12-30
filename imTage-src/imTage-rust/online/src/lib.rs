@@ -2,8 +2,11 @@
 
 //! The renderer only receives random media handles. Credentials, URLs and the
 //! local library sink never cross the same-origin protocol boundary.
+pub mod catalog;
+mod completion;
 pub mod config;
 mod downloads;
+pub mod filter;
 mod login;
 mod nosni;
 pub use login::{LoginAsset, LoginHost};
@@ -28,6 +31,9 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 
 pub type Sink = Arc<dyn Fn(Value) -> Result<Value> + Send + Sync>;
 pub type HostCall = Arc<dyn Fn(&str, &str, Option<Value>) -> Result<Value> + Send + Sync>;
+#[cfg(test)]
+pub(crate) type TestTransport =
+    Arc<dyn Fn(&str, &Url) -> Result<Vec<u8>> + Send + Sync>;
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
@@ -266,6 +272,12 @@ pub struct Engine {
     sync: Arc<pixiv_sync::SyncCoordinator>,
     sync_loop_started: AtomicBool,
     danbooru_tag_cap: AtomicU8,
+    pub(crate) catalog: Arc<catalog::UnifiedCatalog>,
+    pub(crate) completion: completion::CompletionCoordinator,
+    query_sessions: Mutex<HashMap<String, filter::SitePaginationState>>,
+    query_session_order: Mutex<VecDeque<String>>,
+    #[cfg(test)]
+    pub(crate) test_transport: Mutex<Option<TestTransport>>,
 }
 impl Engine {
     fn network_for(&self, site: &str, route: &str) -> Result<Network> {
@@ -295,6 +307,10 @@ impl Engine {
             let _ = fs::create_dir_all(cdir);
         }
         let sync = Arc::new(pixiv_sync::SyncCoordinator::open(&dir));
+        let catalog = Arc::new(
+            catalog::UnifiedCatalog::open(&dir)
+                .unwrap_or_else(|_| catalog::UnifiedCatalog::open_with_paths(&dir, None).unwrap()),
+        );
         let mut network = clients(&s)?;
         network.warm(&s);
         Ok(Arc::new(Self {
@@ -315,7 +331,58 @@ impl Engine {
             sync,
             sync_loop_started: AtomicBool::new(false),
             danbooru_tag_cap: AtomicU8::new(0),
+            catalog,
+            completion: Default::default(),
+            query_sessions: Default::default(),
+            query_session_order: Default::default(),
+            #[cfg(test)]
+            test_transport: Mutex::new(None),
         }))
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_transport(&self, handler: TestTransport) {
+        *self.test_transport.lock().unwrap() = Some(handler);
+    }
+    pub(crate) fn cool_remaining_secs(&self, site: &str) -> Option<u64> {
+        let host = match site {
+            "danbooru" => "danbooru.donmai.us",
+            "yandere" => "yande.re",
+            "safebooru" => "safebooru.org",
+            "pixiv" => "app-api.pixiv.net",
+            _ => return None,
+        };
+        let key = format!("{host}:api");
+        let now = Instant::now();
+        let cool = self.cool.lock().unwrap();
+        let rem = cool.get(&key).filter(|&&t| t > now).map(|&t| (t - now).as_secs().max(1));
+        if rem.is_some() || site != "pixiv" {
+            return rem;
+        }
+        cool.get("www.pixiv.net:api")
+            .filter(|&&t| t > now)
+            .map(|&t| (t - now).as_secs().max(1))
+    }
+    pub fn catalog(&self) -> &Arc<catalog::UnifiedCatalog> {
+        &self.catalog
+    }
+    pub(crate) fn store_query_session(&self, state: filter::SitePaginationState) -> String {
+        let key = format!("qs:{:024x}", rand::random::<u128>() & ((1u128 << 96) - 1));
+        let mut map = self.query_sessions.lock().unwrap();
+        let mut order = self.query_session_order.lock().unwrap();
+        if order.len() >= 256
+            && let Some(old) = order.pop_front()
+        {
+            map.remove(&old);
+        }
+        order.push_back(key.clone());
+        map.insert(key.clone(), state);
+        key
+    }
+    pub(crate) fn load_query_session(&self, key: &str) -> Option<filter::SitePaginationState> {
+        if !key.starts_with("qs:") {
+            return None;
+        }
+        self.query_sessions.lock().unwrap().get(key).cloned()
     }
     pub fn settings(&self) -> Settings {
         self.settings.read().unwrap().clone()
@@ -331,10 +398,17 @@ impl Engine {
                 matches!(
                     k.as_str(),
                     "hoverMotion"
+                        | "pixivPremium"
+                        | "pixivPopularOrder"
+                        | "pixivMinBookmarks"
+                        | "pixivSearchDuration"
                         | "save"
                         | "excludedTags"
+                        | "excludedTagRules"
                         | "addExcludedTag"
                         | "removeExcludedTag"
+                        | "addExcludedRule"
+                        | "removeExcludedRule"
                         | "toggleBookmarkedTag"
                 )
             })
@@ -377,6 +451,9 @@ impl Engine {
             if let Some(tag) = data["addExcludedTag"].as_str() {
                 self.taste.lock().unwrap().record_negative(tag);
             }
+            if data.get("pixivPremium").is_some() {
+                self.clear_session_tag_cache();
+            }
             return config::public(&s);
         }
         let pixiv_cleared = data["clearPixiv"] == true;
@@ -393,8 +470,15 @@ impl Engine {
         drop(s);
         drop(token);
         if pixiv_cleared {
+            let _ = self.catalog.set_visibility("public");
             self.sync.reset_account();
         } else if pixiv_updated {
+            if let Ok(a) = config::accounts(&self.settings()) {
+                let uid = field(&a, "userId").trim().to_owned();
+                if !uid.is_empty() {
+                    let _ = self.catalog.set_visibility(&format!("account:pixiv:{uid}"));
+                }
+            }
             self.spawn_pixiv_sync();
         }
         Ok(pub_cfg)
@@ -493,6 +577,9 @@ impl Engine {
         }
         if !uname.is_empty() {
             patch.insert("userName".into(), json!(uname));
+        }
+        if let Some(is_premium) = user["is_premium"].as_bool() {
+            patch.insert("isPremium".into(), json!(is_premium));
         }
         if !patch.is_empty() {
             config::save(
@@ -728,6 +815,32 @@ impl Engine {
         max: usize,
         stage: Option<&Path>,
     ) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(handler) = self.test_transport.lock().unwrap().clone() {
+            let settings = self.settings();
+            ensure!(!settings.disabled.iter().any(|v| v == site), "已停用该图源");
+            let host = url.host_str().context("缺少主机名")?.to_owned();
+            let cool_key = format!("{host}:{}", if api { "api" } else { "media" });
+            ensure!(
+                self.cool
+                    .lock()
+                    .unwrap()
+                    .get(&cool_key)
+                    .is_none_or(|t| *t <= Instant::now()),
+                "图源冷却中，请稍后重试"
+            );
+            let res = handler(site, &url);
+            if let Err(ref e) = res {
+                let msg = format!("{e:#}");
+                if msg.contains("HTTP 429") || msg.contains("HTTP 503") {
+                    self.cool
+                        .lock()
+                        .unwrap()
+                        .insert(cool_key, Instant::now() + Duration::from_secs(8));
+                }
+            }
+            return res;
+        }
         let download = stage.is_some();
         let settings = self.settings();
         ensure!(!settings.disabled.iter().any(|v| v == site), "已停用该图源");
@@ -1190,10 +1303,17 @@ impl Engine {
                 self.cancel();
                 Ok(json!({}))
             }
-            "suggest" => Ok(sources::suggest(field(&data, "q"))),
+            "suggest" => Ok(self.unified_suggest(&data)),
+            "tags/resolve" => Ok(self.resolve_tags_api(&data)),
+            "tags/verify" => {
+                tokio::select! {r=self.verify_tag_gap_api(&data)=>r,_=rx.changed()=>bail!("已取消")}
+            }
+            "tags/status" => Ok(self.tags_status_api()),
+            "tags/related" => Ok(self.related_tags_api(&data)),
             "tags/refresh" => {
                 self.clear_session_tag_cache();
-                Ok(json!({"ok": true}))
+                self.catalog.invalidate_negative_cache(None);
+                Ok(json!({"ok": true, "catalogRevision": self.catalog.revision()}))
             }
             "tags" => {
                 tokio::select! {r=self.tags_catalog(&data)=>r,_=rx.changed()=>bail!("已取消")}
@@ -1204,6 +1324,18 @@ impl Engine {
             "taste/event" => {
                 self.record_taste_event(&data);
                 Ok(json!({"ok": true}))
+            }
+            "pixiv/refresh-profile" => {
+                let a = config::accounts(&self.settings())?;
+                ensure!(
+                    !field(&a, "token").is_empty() || !field(&a, "refresh").is_empty(),
+                    "请先登录 Pixiv"
+                );
+                if !field(&a, "refresh").is_empty() {
+                    self.invalidate_pixiv_token().await;
+                    let _ = self.pixiv_token(None).await?;
+                }
+                config::public(&self.settings())
             }
             "pixiv/bookmark" => {
                 let remote = field(&data, "remote");
@@ -1217,8 +1349,13 @@ impl Engine {
                 Ok(json!({"ok": true}))
             }
             "feed" | "detail" => {
+                let has_expr = data
+                    .get("expr")
+                    .and_then(|v| serde_json::from_value::<filter::QueryExpr>(v.clone()).ok())
+                    .is_some_and(|e| !e.is_empty());
                 let is_discover = op == "feed"
                     && field(&data, "mode") == "discover"
+                    && !has_expr
                     && field(&data, "q").trim().is_empty()
                     && number(&data["artistId"]) <= 0
                     && field(&data, "artistTag").trim().is_empty()

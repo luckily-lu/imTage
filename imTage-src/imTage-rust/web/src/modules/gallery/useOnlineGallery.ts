@@ -10,7 +10,16 @@ import {
   onlineApi,
   resolveOnlineWorkDetail,
 } from '@/lib/api/online'
-import type { OnlineConfig, OnlineSite, OnlineWork } from '@/lib/api/types'
+import type {
+  OnlineConfig,
+  OnlineQueryExpr,
+  OnlineSite,
+  OnlineSiteFeedStatusKind,
+  OnlineSiteStatusEntry,
+  OnlineWork,
+  TagChip,
+} from '@/lib/api/types'
+import { OnlineRelatedIndex } from '@/modules/search/onlineRelatedTags'
 import { normTagKey, randomKey } from '@/lib/utils'
 import { resolveOnlineBadges } from '@/lib/onlineMotion'
 import { useAppStore } from '@/store/appStore'
@@ -25,9 +34,63 @@ interface SiteFeedBucket {
   page: number
   cursor: string | number | null
   done: boolean
+  status: OnlineSiteFeedStatusKind
+  reason?: string
+  missingCids?: string[]
+  executedBranches?: string[]
+  incompletePending?: number
   failStreak?: number
   nextRetryAt?: number
   error?: string
+}
+
+function buildOnlineQueryExpr(
+  groups: Array<{ items: TagChip[] }>,
+  excluded: TagChip[],
+  rawQuery: string,
+  applyTagFilters: boolean
+): OnlineQueryExpr | undefined {
+  const toRef = (t: TagChip) => ({
+    cid: t.cid || (t.id?.startsWith('c_') ? t.id : undefined),
+    id: t.id,
+    raw: t.raw || t.id,
+    name: t.name,
+    siteScope: t.siteScope ?? null,
+    originSite: t.originSite || t.site || null,
+    originRaw: t.originRaw || t.raw || null,
+    includeHyponyms: Boolean(t.includeHyponyms),
+  })
+  const requiredGroups = applyTagFilters
+    ? groups
+        .filter((g) => g.items.length > 0)
+        .map((g) => ({ items: g.items.map(toRef) }))
+    : []
+  const excludedRefs = applyTagFilters ? excluded.map(toRef) : []
+  const freeTerms = rawQuery
+    .trim()
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (requiredGroups.length === 0 && excludedRefs.length === 0 && freeTerms.length === 0) {
+    return undefined
+  }
+  return {
+    requiredGroups,
+    excluded: excludedRefs,
+    freeTerms,
+  }
+}
+
+function toSiteStatusEntries(buckets: SiteFeedBucket[]): OnlineSiteStatusEntry[] {
+  return buckets.map((b) => ({
+    site: b.site,
+    status: b.status,
+    reason: b.reason || b.error,
+    missingCids: b.missingCids,
+    executedBranches: b.executedBranches,
+    incompletePending: b.incompletePending,
+    nextRetryAt: b.nextRetryAt ?? null,
+  }))
 }
 
 interface OnlineScopeCacheEntry {
@@ -42,7 +105,7 @@ interface OnlineScopeCacheEntry {
   configKey: string
 }
 
-const MAX_ONLINE_SCOPE_CACHE = 6
+const MAX_ONLINE_SCOPE_CACHE = 16
 
 interface BatchBucket {
   site: OnlineSite
@@ -192,6 +255,7 @@ export function useOnlineGallery(enabled: boolean) {
   const onlineArtistSite = useAppStore((s) => s.onlineArtistSite)
   const onlineRelated = useAppStore((s) => s.onlineRelated)
   const onlineInclude = useAppStore((s) => s.onlineInclude)
+  const onlineIncludeGroups = useAppStore((s) => s.onlineIncludeGroups)
   const onlineExclude = useAppStore((s) => s.onlineExclude)
   const onlineHistory = useAppStore((s) => s.onlineHistory)
   const patchOnlineHistory = useAppStore((s) => s.patchOnlineHistory)
@@ -210,6 +274,9 @@ export function useOnlineGallery(enabled: boolean) {
   const [error, setError] = useState('')
   const [submitting, setDownloadingKeys] = useState<Set<string>>(new Set())
   const [clientFilteredSites, setClientFilteredSites] = useState<OnlineSite[]>([])
+  const [siteStatuses, setSiteStatuses] = useState<OnlineSiteStatusEntry[]>([])
+  const [exprFingerprint, setExprFingerprint] = useState('')
+  const [catalogRevision, setCatalogRevision] = useState(0)
   const [canDeepScanMore, setCanDeepScanMore] = useState(false)
   const [settledScopeKey, setSettledScopeKey] = useState<string>('')
   const [itemsScopeKey, setItemsScopeKey] = useState<string>('')
@@ -276,14 +343,27 @@ export function useOnlineGallery(enabled: boolean) {
     }
   }, [showToast])
 
-  // Compose effective online query string: free-text keywords and selected tags coexist cleanly.
+  // Compose structured OnlineQueryExpr + backward-compatible query string strictly for Discover wall
+  // (never silently hijacking Rank, Favorites, History, Artist, or Related views, and NEVER reading tagSearchQuery draft!).
+  const isDiscoverFilterWall =
+    onlineTab === 'discover' && onlineArtistId <= 0 && !onlineArtistTag && !onlineRelated
+  const activeQueryExpr = useMemo(
+    () => buildOnlineQueryExpr(onlineIncludeGroups, onlineExclude, onlineQuery, isDiscoverFilterWall),
+    [onlineIncludeGroups, onlineExclude, onlineQuery, isDiscoverFilterWall]
+  )
+  const exprScopeKey = useMemo(
+    () => (activeQueryExpr ? JSON.stringify(activeQueryExpr) : ''),
+    [activeQueryExpr]
+  )
   const effectiveQuery = useMemo(() => {
     const parts: string[] = []
     if (onlineQuery.trim()) parts.push(onlineQuery.trim())
-    for (const inc of onlineInclude) parts.push(inc.raw || inc.id || inc.name)
-    for (const exc of onlineExclude) parts.push(`-${exc.raw || exc.id || exc.name}`)
+    if (isDiscoverFilterWall) {
+      for (const inc of onlineInclude) parts.push(inc.raw || inc.id || inc.name)
+      for (const exc of onlineExclude) parts.push(`-${exc.raw || exc.id || exc.name}`)
+    }
     return parts.join(' ').trim()
-  }, [onlineQuery, onlineInclude, onlineExclude])
+  }, [onlineQuery, isDiscoverFilterWall, onlineInclude, onlineExclude])
 
   const disabledKey = useMemo(
     () => [...(cfg.disabled || [])].sort().join(','),
@@ -335,19 +415,24 @@ export function useOnlineGallery(enabled: boolean) {
     }
   }, [cfg.disabled, onlineSiteFilter, setOnlineSiteFilter])
 
-  const excludedKey = useMemo(
-    () =>
-      [...(cfg.excludedTags || [])]
-        .map(normTagKey)
-        .filter(Boolean)
-        .sort()
-        .join('\0'),
-    [cfg.excludedTags]
-  )
+  const excludedKey = useMemo(() => {
+    const legacy = [...(cfg.excludedTags || [])].map(normTagKey).filter(Boolean).sort()
+    const rules = [...(cfg.excludedTagRules || [])]
+      .map((r) => `${r.cid || ''}:${normTagKey(r.raw || '')}:${r.siteScope || ''}:${r.includeHyponyms ? 1 : 0}`)
+      .sort()
+    return [...legacy, ...rules].join('\0')
+  }, [cfg.excludedTags, cfg.excludedTagRules])
 
   const excludedSet = useMemo(() => {
-    return new Set(excludedKey ? excludedKey.split('\0') : [])
-  }, [excludedKey])
+    const s = new Set<string>()
+    for (const raw of cfg.excludedTags || []) {
+      const k = normTagKey(raw)
+      if (k) s.add(k)
+    }
+    return s
+  }, [cfg.excludedTags])
+
+  const excludedRules = useMemo(() => cfg.excludedTagRules || [], [cfg.excludedTagRules])
 
   const ratingsFilterKey = useMemo(
     () =>
@@ -365,13 +450,21 @@ export function useOnlineGallery(enabled: boolean) {
     () =>
       [
         onlineTab,
-        effectiveQuery,
+        exprScopeKey || effectiveQuery,
         onlineArtistId,
         onlineArtistTag,
         relatedKey,
         activeSitesKey,
       ].join('|'),
-    [onlineTab, effectiveQuery, onlineArtistId, onlineArtistTag, relatedKey, activeSitesKey]
+    [onlineTab, exprScopeKey, effectiveQuery, onlineArtistId, onlineArtistTag, relatedKey, activeSitesKey]
+  )
+
+  const pixivPremiumScopeKey = useMemo(
+    () =>
+      cfg.pixiv && cfg.pixivPremium
+        ? `1:${cfg.pixivPopularOrder || 'popular_desc'}:${cfg.pixivMinBookmarks || 0}:${cfg.pixivSearchDuration || ''}`
+        : '0',
+    [cfg.pixiv, cfg.pixivPremium, cfg.pixivPopularOrder, cfg.pixivMinBookmarks, cfg.pixivSearchDuration]
   )
 
   const feedScopeKey = useMemo(
@@ -380,7 +473,7 @@ export function useOnlineGallery(enabled: boolean) {
         onlineTab,
         onlineTab === 'rank' ? onlinePeriod : '',
         onlineSort,
-        effectiveQuery,
+        exprScopeKey || effectiveQuery,
         onlineSiteFilter,
         onlineArtistId,
         onlineArtistTag,
@@ -393,12 +486,14 @@ export function useOnlineGallery(enabled: boolean) {
         cfg.thumbQuality || '',
         cfg.route || '',
         cfg.pixiv ? '1' : '0',
+        pixivPremiumScopeKey,
         excludedKey,
       ].join('|'),
     [
       onlineTab,
       onlinePeriod,
       onlineSort,
+      exprScopeKey,
       effectiveQuery,
       onlineSiteFilter,
       onlineArtistId,
@@ -412,26 +507,38 @@ export function useOnlineGallery(enabled: boolean) {
       cfg.thumbQuality,
       cfg.route,
       cfg.pixiv,
+      pixivPremiumScopeKey,
       excludedKey,
     ]
   )
 
   const isExcluded = useCallback((work: OnlineWork) => {
-    if (!excludedSet.size) return false
+    if (!excludedSet.size && excludedRules.length === 0) return false
     const matches = (row: OnlineWork) => {
       const tags = row.tags?.length ? row.tags : row.siteTags || []
       return tags.some((t) => {
-        const keys = typeof t === 'string' ? [t] : [t.raw, t.id, t.name]
-        return keys.some((key) => key && excludedSet.has(normTagKey(key)))
+        const obj = typeof t === 'string' ? { raw: t, id: t, name: t } : t
+        const keys = [obj.raw, obj.id, obj.name]
+        if (excludedSet.size > 0 && keys.some((key) => key && excludedSet.has(normTagKey(key)))) {
+          return true
+        }
+        for (const rule of excludedRules) {
+          if (rule.siteScope && rule.siteScope !== row.site) continue
+          if (rule.cid && obj.cid && rule.cid === obj.cid) return true
+          if (rule.raw && keys.some((key) => key && normTagKey(key) === normTagKey(rule.raw))) {
+            return true
+          }
+        }
+        return false
       })
     }
     const detail = getCachedOnlineDetail(work.site, work.remote)
     return matches(work) || (!!detail && detail !== work && matches(detail))
-  }, [excludedSet])
+  }, [excludedSet, excludedRules])
 
   const filterExcluded = useCallback(
-    (list: OnlineWork[]) => excludedSet.size ? list.filter((w) => !isExcluded(w)) : list,
-    [excludedSet, isExcluded]
+    (list: OnlineWork[]) => (excludedSet.size || excludedRules.length > 0 ? list.filter((w) => !isExcluded(w)) : list),
+    [excludedSet, excludedRules, isExcluded]
   )
 
   const overlayLocalStatus = useCallback(async (works: OnlineWork[]): Promise<OnlineWork[]> => {
@@ -466,7 +573,10 @@ export function useOnlineGallery(enabled: boolean) {
       const patch = changes.get(workUid(work))
       return patch ? { ...work, ...patch } : work
     })
-    for (const scope of scopeCacheRef.current.values()) scope.items = update(scope.items)
+    for (const [k, scope] of scopeCacheRef.current.entries()) {
+      const nextItems = update(scope.items)
+      scope.items = k.startsWith('favorites|') ? nextItems.filter((w) => w.favorite) : nextItems
+    }
     setItems((prev) => {
       const next = update(prev)
       return committedScope.current.startsWith('favorites|')
@@ -490,6 +600,9 @@ export function useOnlineGallery(enabled: boolean) {
 
   const archiveChanged = useCallback(() => {
     markLocalDirtyFromOnline()
+    for (const key of Array.from(scopeCacheRef.current.keys())) {
+      if (key.startsWith('favorites|')) scopeCacheRef.current.delete(key)
+    }
     const state = useAppStore.getState()
     if (state.mode === 'local') state.bumpLocalRefresh()
     else if (state.onlineTab === 'favorites') state.bumpOnlineRefresh()
@@ -569,9 +682,20 @@ export function useOnlineGallery(enabled: boolean) {
         cfg.thumbQuality || '',
         cfg.route || '',
         cfg.pixiv ? '1' : '0',
+        pixivPremiumScopeKey,
         excludedKey,
       ].join('|'),
-    [disabledKey, mediaRevision, ratingsFilterKey, cfg.ai, cfg.thumbQuality, cfg.route, cfg.pixiv, excludedKey]
+    [
+      disabledKey,
+      mediaRevision,
+      ratingsFilterKey,
+      cfg.ai,
+      cfg.thumbQuality,
+      cfg.route,
+      cfg.pixiv,
+      pixivPremiumScopeKey,
+      excludedKey,
+    ]
   )
 
   useEffect(() => {
@@ -651,6 +775,7 @@ export function useOnlineGallery(enabled: boolean) {
         setHasMore(cached.hasMore)
         setCanDeepScanMore(cached.canDeepScanMore)
         setClientFilteredSites(cached.clientFilteredSites)
+        setSiteStatuses(toSiteStatusEntries(cached.buckets))
         setError('')
         setLoading(false)
         setRefreshing(false)
@@ -671,6 +796,16 @@ export function useOnlineGallery(enabled: boolean) {
     seedRef.current = randomKey()
 
     if (onlineTab === 'favorites') {
+      const cachedFav = !isManualRefresh ? scopeCacheRef.current.get(feedScopeKey) : undefined
+      if (cachedFav && cachedFav.configKey === contentConfigKey && cachedFav.items.length > 0) {
+        committedScope.current = feedScopeKey
+        setItems(filterExcluded(cachedFav.items))
+        setItemsScopeKey(feedScopeKey)
+        setItemsViewGroupKey(viewGroupKey)
+        setSettledScopeKey(feedScopeKey)
+        setHasMore(false)
+        setLoading(false)
+      }
       onlineApi
         .localOnlineFavorites(onlineSiteFilter, effectiveQuery)
         .then((res) => {
@@ -716,12 +851,23 @@ export function useOnlineGallery(enabled: boolean) {
               localPhotoId: savedObj?.id ? String(savedObj.id) : coverId || undefined,
             }
           })
+          const filteredRows = filterExcluded(rows)
           committedScope.current = feedScopeKey
-          setItems(filterExcluded(rows))
+          setItems(filteredRows)
           setItemsScopeKey(feedScopeKey)
           setItemsViewGroupKey(viewGroupKey)
           setSettledScopeKey(feedScopeKey)
           setHasMore(false)
+          saveCurrentScopeSnapshot(
+            feedScopeKey,
+            filteredRows,
+            [],
+            false,
+            false,
+            [],
+            viewGroupKey,
+            onlinePeriod
+          )
         })
         .catch((err) => {
           if (!ac.signal.aborted) {
@@ -757,6 +903,7 @@ export function useOnlineGallery(enabled: boolean) {
         page: 1,
         cursor: null,
         done: false,
+        status: 'active',
       }))
 
       const filteredSitesSet = new Set<OnlineSite>()
@@ -812,6 +959,7 @@ export function useOnlineGallery(enabled: boolean) {
                 limit: ONLINE_FEED_LIMIT,
                 period: onlineTab === 'rank' ? onlinePeriod : undefined,
                 q: effectiveQuery || undefined,
+                expr: activeQueryExpr,
                 artistId: onlineArtistId || undefined,
                 artistTag: onlineArtistTag || undefined,
                 relatedRemote: onlineRelated?.remote || undefined,
@@ -827,11 +975,33 @@ export function useOnlineGallery(enabled: boolean) {
               typeof res.nextPage === 'number' && res.nextPage > 1 ? res.nextPage : 2
             bucket.cursor = res.nextCursor ?? null
             if (res.clientFiltered) filteredSitesSet.add(bucket.site)
+            if (res.exprFingerprint) setExprFingerprint(res.exprFingerprint)
+            if (typeof res.catalogRevision === 'number' && res.catalogRevision > 0) {
+              setCatalogRevision((prev) => Math.max(prev, res.catalogRevision!))
+            }
             const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
-            bucket.done = Boolean(res.done || res.unsupported || !canMore)
-            bucket.error = res.error || (res.unsupported && bucket.site === 'pixiv' && !cfg.pixiv
-              ? '此功能需要登录 Pixiv。未登录时可浏览公开日榜、周榜和月榜。'
-              : undefined)
+            bucket.status =
+              res.siteStatus ||
+              (res.unsupported ? 'restricted' : !canMore ? 'exhausted' : 'active')
+            bucket.reason = res.siteReason || undefined
+            bucket.missingCids = res.missingCids
+            bucket.executedBranches = res.executedBranches
+            bucket.incompletePending = res.incompletePending
+            bucket.nextRetryAt = res.nextRetryAt ? res.nextRetryAt * 1000 : undefined
+            bucket.done = Boolean(
+              res.done ||
+                res.unsupported ||
+                bucket.status === 'conflict' ||
+                bucket.status === 'verifying_missing_tag' ||
+                bucket.status === 'duplicate_cursor_paused' ||
+                (!canMore && bucket.status !== 'cooling')
+            )
+            bucket.error =
+              res.error ||
+              res.siteReason ||
+              (res.unsupported && bucket.site === 'pixiv' && !cfg.pixiv
+                ? '此功能需要登录 Pixiv。未登录时可浏览公开日榜、周榜和月榜，以及全年龄标签搜索。'
+                : undefined)
             const result = { site: bucket.site, items: filtered }
             if (!isManualRefresh && freshBuckets.length > 1 && filtered.length > 0 && !earlyCommitted) {
               partialReady.push(result)
@@ -842,8 +1012,13 @@ export function useOnlineGallery(enabled: boolean) {
             return result
           } catch (err) {
             if (!ac.signal.aborted) {
-              bucket.done = true
-              bucket.error = (err as Error).message
+              const msg = (err as Error).message || '请求失败'
+              const isCooling = /冷却|429|503/.test(msg)
+              bucket.status = isCooling ? 'cooling' : 'error'
+              bucket.done = !isCooling
+              bucket.nextRetryAt = isCooling ? Date.now() + 8000 : undefined
+              bucket.reason = msg
+              bucket.error = msg
             }
             return { site: bucket.site, items: [] }
           }
@@ -854,6 +1029,7 @@ export function useOnlineGallery(enabled: boolean) {
       if (earlyCommitted) loadingMoreRef.current = false
       if (ac.signal.aborted) return
       setClientFilteredSites(Array.from(filteredSitesSet))
+      setSiteStatuses(toSiteStatusEntries(freshBuckets))
 
       const freshBatch = await overlayLocalStatus(mergeFeedBatch(batchResults, mode))
       if (ac.signal.aborted) return
@@ -973,6 +1149,7 @@ export function useOnlineGallery(enabled: boolean) {
     onlinePeriod,
     onlineSort,
     effectiveQuery,
+    activeQueryExpr,
     onlineSiteFilter,
     onlineArtistId,
     onlineArtistTag,
@@ -1041,6 +1218,7 @@ export function useOnlineGallery(enabled: boolean) {
               limit: ONLINE_FEED_LIMIT,
               period: onlineTab === 'rank' ? onlinePeriod : undefined,
               q: effectiveQuery || undefined,
+              expr: activeQueryExpr,
               artistId: onlineArtistId || undefined,
               artistTag: onlineArtistTag || undefined,
               relatedRemote: onlineRelated?.remote || undefined,
@@ -1058,10 +1236,20 @@ export function useOnlineGallery(enabled: boolean) {
             bucket.cursor = res.nextCursor ?? null
             const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
             bucket.failStreak = 0
-            bucket.nextRetryAt = undefined
+            bucket.status =
+              res.siteStatus ||
+              (res.unsupported ? 'restricted' : !canMore ? 'exhausted' : 'active')
+            bucket.reason = res.siteReason || undefined
+            bucket.incompletePending = res.incompletePending
+            bucket.nextRetryAt = res.nextRetryAt ? res.nextRetryAt * 1000 : undefined
             // Never mark a bucket done purely because client-side filters dropped all items on one page;
             // only stop when the upstream source genuinely reports no more pages.
-            bucket.done = Boolean(res.done || res.unsupported || !canMore)
+            bucket.done = Boolean(
+              res.done ||
+                res.unsupported ||
+                bucket.status === 'duplicate_cursor_paused' ||
+                (!canMore && bucket.status !== 'cooling')
+            )
             return { site: bucket.site, items: nextItems }
           } catch (err) {
             const msg = String((err as Error)?.message || '')
@@ -1076,6 +1264,7 @@ export function useOnlineGallery(enabled: boolean) {
         })
       )
       if (requestScope.current !== reqScope || bucketsRef.current !== reqBuckets) return
+      setSiteStatuses(toSiteStatusEntries(bucketsRef.current))
 
       // Merge & sort ONLY the newly fetched batch, then append strictly to the tail
       const newBatch = mergeFeedBatch(batchResults, mode)
@@ -1083,6 +1272,7 @@ export function useOnlineGallery(enabled: boolean) {
       const unseenOnly = newBatch.filter((w) => !existingKeys.has(workUid(w)))
       const overlaid = await overlayLocalStatus(unseenOnly)
       if (requestScope.current !== reqScope || bucketsRef.current !== reqBuckets) return
+      setSiteStatuses(toSiteStatusEntries(bucketsRef.current))
 
       if (overlaid.length > 0) {
         emptyMoreStreakRef.current = 0
@@ -1121,6 +1311,7 @@ export function useOnlineGallery(enabled: boolean) {
     onlinePeriod,
     onlineSort,
     effectiveQuery,
+    activeQueryExpr,
     onlineArtistId,
     onlineArtistTag,
     onlineRelated,
@@ -1232,15 +1423,28 @@ export function useOnlineGallery(enabled: boolean) {
 
   const isHistoryTab = onlineTab === 'history'
   const isPendingSession = !started && !needsConsent && !error
+  // Synchronous in-memory scope cache hit prevents 1-frame skeleton flash and VirtualMasonry unmount on Back / tab switches!
+  const cachedScopeHit =
+    !isHistoryTab && enabled && started && lastRefreshTickRef.current === onlineRefreshTick
+      ? scopeCacheRef.current.get(feedScopeKey)
+      : undefined
+  const warmScopeHit =
+    cachedScopeHit && cachedScopeHit.configKey === contentConfigKey && cachedScopeHit.items.length > 0
+      ? cachedScopeHit
+      : null
+  const useWarmScope = Boolean(warmScopeHit && itemsScopeKey !== feedScopeKey)
+
   const isCrossTabLoading =
-    !isHistoryTab && enabled && started && itemsViewGroupKey !== viewGroupKey
+    !isHistoryTab && enabled && started && !useWarmScope && itemsViewGroupKey !== viewGroupKey
   const isScopeTransitioning = isCrossTabLoading
   const effectiveLoading = isHistoryTab
     ? false
-    : loading ||
-      (enabled && isPendingSession) ||
-      isCrossTabLoading ||
-      (enabled && started && settledScopeKey !== feedScopeKey)
+    : useWarmScope
+      ? false
+      : loading ||
+        (enabled && isPendingSession) ||
+        isCrossTabLoading ||
+        (enabled && started && settledScopeKey !== feedScopeKey)
 
   const loadingKind: OnlineLoadingKind = !enabled || isHistoryTab
     ? 'idle'
@@ -1254,7 +1458,133 @@ export function useOnlineGallery(enabled: boolean) {
             : 'filter'
         : 'idle'
 
-  const effectiveItems = isHistoryTab ? historyItems : isCrossTabLoading ? [] : items
+  // Recover a single cooling / error / missing-tag site without disturbing normal sites' scroll or items (§5.3 / §8.2 #8)
+  const retrySite = useCallback(
+    async (targetSite: OnlineSite) => {
+      const reqScope = requestScope.current
+      const bucket = bucketsRef.current.find((b) => b.site === targetSite)
+      if (!bucket) return
+      const mode = onlineRelated
+        ? 'related'
+        : effectiveQuery || onlineArtistId > 0 || onlineArtistTag
+          ? 'search'
+          : onlineTab
+      const effectiveSort = mode === 'search' ? onlineSort || undefined : undefined
+      try {
+        const res = await onlineApi.feed({
+          site: targetSite,
+          mode,
+          sort: effectiveSort,
+          page: bucket.status === 'verifying_missing_tag' ? 1 : bucket.page,
+          limit: ONLINE_FEED_LIMIT,
+          period: onlineTab === 'rank' ? onlinePeriod : undefined,
+          q: effectiveQuery || undefined,
+          expr: activeQueryExpr,
+          artistId: onlineArtistId || undefined,
+          artistTag: onlineArtistTag || undefined,
+          cursor: bucket.status === 'verifying_missing_tag' ? undefined : bucket.cursor ?? undefined,
+          seed: seedRef.current,
+        })
+        if (requestScope.current !== reqScope) return
+        const filtered = filterExcluded(res.items || [])
+        const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
+        bucket.page = typeof res.nextPage === 'number' ? res.nextPage : bucket.page + 1
+        bucket.cursor = res.nextCursor ?? null
+        bucket.status = res.siteStatus || (canMore ? 'active' : 'exhausted')
+        bucket.reason = res.siteReason || undefined
+        bucket.missingCids = res.missingCids
+        bucket.nextRetryAt = res.nextRetryAt ? res.nextRetryAt * 1000 : undefined
+        bucket.done = Boolean(res.done || res.unsupported || (!canMore && bucket.status !== 'cooling'))
+        bucket.error = res.error
+        if (typeof res.catalogRevision === 'number') {
+          setCatalogRevision((prev) => Math.max(prev, res.catalogRevision!))
+        }
+        setSiteStatuses(toSiteStatusEntries(bucketsRef.current))
+        setHasMore(bucketsRef.current.some((b) => !b.done))
+        if (filtered.length > 0) {
+          const existing = new Set(itemsRef.current.map(workUid))
+          const fresh = filtered.filter((w) => !existing.has(workUid(w)))
+          const overlaid = await overlayLocalStatus(fresh)
+          if (requestScope.current !== reqScope) return
+          if (overlaid.length > 0) {
+            setItems((prev) => {
+              const seen = new Set(prev.map(workUid))
+              const add = overlaid.filter((w) => !seen.has(workUid(w)))
+              return add.length > 0 ? [...prev, ...add] : prev
+            })
+          }
+        }
+      } catch (err) {
+        bucket.reason = (err as Error).message || '重试失败'
+        setSiteStatuses(toSiteStatusEntries(bucketsRef.current))
+      }
+    },
+    [
+      onlineRelated,
+      effectiveQuery,
+      activeQueryExpr,
+      onlineArtistId,
+      onlineArtistTag,
+      onlineTab,
+      onlineSort,
+      onlinePeriod,
+      filterExcluded,
+      overlayLocalStatus,
+    ]
+  )
+
+  // Reactive Stage 3 watcher: when any site is `verifying_missing_tag`, watch `catalogRevision`
+  // and automatically re-query ONLY the resolved site without disturbing other sites!
+  const verifyingSitesKey = useMemo(
+    () =>
+      siteStatuses
+        .filter((s) => s.status === 'verifying_missing_tag')
+        .map((s) => s.site)
+        .join(','),
+    [siteStatuses]
+  )
+  useEffect(() => {
+    if (!enabled || !started || !verifyingSitesKey) return
+    const sitesToWatch = verifyingSitesKey.split(',').filter(Boolean) as OnlineSite[]
+    let polls = 0
+    const timer = window.setInterval(async () => {
+      polls += 1
+      if (polls > 8) {
+        window.clearInterval(timer)
+        return
+      }
+      try {
+        const st = await onlineApi.tagsStatus()
+        if (st.catalogRevision > catalogRevision) {
+          setCatalogRevision(st.catalogRevision)
+          for (const s of sitesToWatch) {
+            void retrySite(s)
+          }
+          window.clearInterval(timer)
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 1800)
+    return () => window.clearInterval(timer)
+  }, [enabled, started, verifyingSitesKey, catalogRevision, retrySite])
+
+  const relatedIndexRef = useRef<OnlineRelatedIndex | null>(null)
+  if (!relatedIndexRef.current) {
+    relatedIndexRef.current = new OnlineRelatedIndex()
+  }
+
+  const effectiveItems = isHistoryTab
+    ? historyItems
+    : useWarmScope
+      ? filterExcluded(warmScopeHit!.items)
+      : isCrossTabLoading
+        ? []
+        : items
+
+  useEffect(() => {
+    relatedIndexRef.current?.syncWorks(effectiveItems)
+  }, [effectiveItems])
 
   return {
     cfg,
@@ -1265,16 +1595,21 @@ export function useOnlineGallery(enabled: boolean) {
     noRankingSource: activeSites.length === 0,
     confirmConsent,
     items: effectiveItems,
-    itemsScopeKey: `online|${isHistoryTab ? feedScopeKey : isCrossTabLoading ? feedScopeKey : itemsScopeKey || feedScopeKey}`,
+    itemsScopeKey: `online|${isHistoryTab || useWarmScope || isCrossTabLoading ? feedScopeKey : itemsScopeKey || feedScopeKey}`,
     isCrossTabLoading,
     isScopeTransitioning,
     loading: effectiveLoading,
     loadingKind,
     refreshing: isHistoryTab ? false : refreshing,
     loadingMore: isHistoryTab ? false : loadingMore,
-    hasMore: isHistoryTab || isCrossTabLoading ? false : hasMore,
-    canDeepScanMore: isHistoryTab || isCrossTabLoading ? false : canDeepScanMore,
-    clientFilteredSites,
+    hasMore: isHistoryTab || isCrossTabLoading ? false : useWarmScope ? warmScopeHit!.hasMore : hasMore,
+    canDeepScanMore: isHistoryTab || isCrossTabLoading ? false : useWarmScope ? warmScopeHit!.canDeepScanMore : canDeepScanMore,
+    clientFilteredSites: useWarmScope ? warmScopeHit!.clientFilteredSites : clientFilteredSites,
+    siteStatuses: isHistoryTab ? [] : siteStatuses,
+    retrySite,
+    exprFingerprint,
+    activeQueryExpr,
+    relatedIndex: relatedIndexRef.current,
     error: isHistoryTab ? '' : error,
     downloads,
     recoverHistoryMedia,

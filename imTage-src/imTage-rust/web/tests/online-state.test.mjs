@@ -13,6 +13,9 @@ globalThis.document = { documentElement: { dataset: {} } }
 after(() => { delete globalThis.document })
 const { useAppStore } = await vite.ssrLoadModule('/src/store/appStore.ts')
 const { mergeOnlineWorkDetail } = await vite.ssrLoadModule('/src/lib/api/online.ts')
+const { OnlineRelatedIndex, buildRelatedTagsSnapshot } = await vite.ssrLoadModule(
+  '/src/modules/search/onlineRelatedTags.ts'
+)
 const { createThumbnailQueue } = await vite.ssrLoadModule('/src/modules/gallery/thumbnailQueue.ts')
 const { layoutMasonry, visibleMasonryBoxes, masonryTransition, anchoredScrollTop } =
   await vite.ssrLoadModule('/src/modules/gallery/masonryLayout.ts')
@@ -144,4 +147,191 @@ test('masonry pins surviving photos across panel changes, zoom and prepend, and 
   assert.equal(prepend.anchor.key, first.item.key)
   const reset = masonryTransition(prev, next, 'favorites', 1304, 4, 12, 12, top, 900, pointer)
   assert.equal(anchoredScrollTop(reset, next, top, 900, 58, 76), 0)
+})
+
+
+test('anchoredScrollTop restores saved scroll position on scope transition when provided', () => {
+  const layout = layoutMasonry(photos, 1280, 5, 6, 12)
+  const prev = { layout, colCount: 5, containerWidth: 1304, insetRight: 12, scopeKey: 'photos', topOffset: 58 }
+  const next = layoutMasonry(photos, 1280, 5, 6, 12)
+  const reset = masonryTransition(prev, next, 'favorites', 1280, 5, 12, 12, 0, 900, null)
+  assert.equal(anchoredScrollTop(reset, next, 0, 900, 58, 76, 2400), 2400)
+})
+
+test('local folder enter -> tag jump -> nested back returns to folder then folders grid with scroll positions', () => {
+  state().setLocalPage('folders')
+  state().setLocalQuery('2026')
+  state().enterLocalFolder('f-42', '旅行', { scrollTop: 640 })
+  assert.equal(state().localPage, 'photos')
+  assert.equal(state().localScopeFolder, 'f-42')
+  assert.equal(state().localQuery, '')
+  state().browseLocalWithTag({ id: 'sky', name: '天空' }, 'include', { openPanel: true, scrollTop: 1280 })
+  assert.equal(state().localInclude.length, 1)
+  assert.equal(state().localTagPanelOpen, true)
+
+  const pop1 = state().backLocal()
+  assert.equal(pop1.scrollTop, 1280)
+  assert.equal(state().localScopeFolder, 'f-42')
+  assert.equal(state().localInclude.length, 0)
+  assert.equal(state().localTagPanelOpen, false)
+
+  const pop2 = state().backLocal()
+  assert.equal(pop2.scrollTop, 640)
+  assert.equal(state().localPage, 'folders')
+  assert.equal(state().localScopeFolder, '')
+  assert.equal(state().localQuery, '2026')
+})
+
+test('opening tag browse from non-home tab returns cleanly on close if unfiltered, or via back if filtered', () => {
+  state().setLocalPage('favorites')
+  state().openLocalTagBrowse({ scrollTop: 520, fromDock: true })
+  assert.equal(state().localPage, 'photos')
+  assert.equal(state().localTagPanelOpen, true)
+  const localRestored = state().setLocalTagPanelOpen(false)
+  assert.equal(localRestored.scrollTop, 520)
+  assert.equal(state().localPage, 'favorites')
+
+  state().setOnlineTab('rank')
+  state().setOnlinePeriod('week')
+  state().openOnlineTagBrowse({ scrollTop: 980, fromDock: true })
+  assert.equal(state().onlineTab, 'discover')
+  state().toggleOnlineTagFilter({ id: 'starry_sky', name: '星空' }, 'include')
+  const kept = state().setOnlineTagPanelOpen(false)
+  assert.equal(kept, null)
+  assert.equal(state().onlineTab, 'discover')
+  assert.equal(state().onlineInclude.length, 1)
+  const backRank = state().backOnline()
+  assert.equal(backRank.scrollTop, 980)
+  assert.equal(state().onlineTab, 'rank')
+  assert.equal(state().onlinePeriod, 'week')
+  assert.equal(state().onlineInclude.length, 0)
+})
+
+test('online viewer tag jump and stayInPage tag staging preserve parent context and full trail', () => {
+  state().setOnlineTab('rank')
+  state().setOnlinePeriod('month')
+  state().enterOnlineArtist(99, 'mika', { scrollTop: 310 })
+  state().enterOnlineRelated({ ...b, title: 'rel' }, { scrollTop: 420 })
+  state().toggleOnlineTagFilter({ id: 'sky', name: '天空' }, 'include', { stayInPage: true })
+  assert.equal(state().onlineRelated.remote, b.remote)
+
+  state().browseOnlineWithTag({ id: 'night', name: '夜晚' }, 'include', { openPanel: true, scrollTop: 777 })
+  assert.equal(state().onlineRelated, null)
+  assert.equal(state().onlineInclude[0].id, 'night')
+
+  const p1 = state().backOnline()
+  assert.equal(p1.scrollTop, 777)
+  assert.equal(state().onlineRelated.remote, b.remote)
+  const p2 = state().backOnline()
+  assert.equal(p2.scrollTop, 420)
+  assert.equal(state().onlineArtistId, 99)
+  const p3 = state().backOnline()
+  assert.equal(p3.scrollTop, 310)
+  assert.equal(state().onlineTab, 'rank')
+  assert.equal(state().onlinePeriod, 'month')
+})
+
+test('unified online tags preserve provenance without locking siteScope, support OR groups, hyponyms, and clean clear', () => {
+  state().toggleOnlineTagFilter(
+    { id: 'c_headphones', cid: 'c_headphones', raw: 'headphones', name: '耳机', site: 'yandere' },
+    'include'
+  )
+  state().toggleOnlineTagFilter(
+    { id: 'c_kimono', cid: 'c_kimono', raw: '着物', name: '和服', site: 'pixiv' },
+    'include'
+  )
+  assert.equal(state().onlineSiteFilter, '')
+  assert.equal(state().onlineIncludeGroups.length, 2)
+  assert.equal(state().onlineInclude[0].siteScope, null)
+  assert.equal(state().onlineInclude[0].originSite, 'yandere')
+  assert.equal(state().onlineInclude[1].siteScope, null)
+  assert.equal(state().onlineInclude[1].originSite, 'pixiv')
+
+  // Add OR branch onto second group -> (headphones) AND (kimono OR yukata)
+  state().addOnlineOrBranch({ id: 'c_yukata', cid: 'c_yukata', raw: 'yukata', name: '浴衣', site: 'danbooru' })
+  assert.equal(state().onlineIncludeGroups.length, 2)
+  assert.equal(state().onlineIncludeGroups[1].items.length, 2)
+
+  // Per-item hyponym toggle flips ONLY the target tag
+  state().toggleOnlineTagHyponyms('c_kimono')
+  assert.equal(state().onlineIncludeGroups[1].items[0].includeHyponyms, true)
+  assert.equal(state().onlineIncludeGroups[1].items[1].includeHyponyms, false)
+  assert.equal(state().onlineIncludeGroups[0].items[0].includeHyponyms, false)
+
+  // Switching siteFilter keeps all active filter groups & hyponym flags intact!
+  state().setOnlineSiteFilter('danbooru')
+  assert.equal(state().onlineIncludeGroups.length, 2)
+  assert.equal(state().onlineIncludeGroups[1].items[0].includeHyponyms, true)
+
+  // Clear filters leaves ZERO stale query, tagSearchQuery, groups, or excludes
+  state().setOnlineQuery('sky')
+  state().setTagSearchQuery('cat')
+  state().clearOnlineFilters()
+  assert.equal(state().onlineQuery, '')
+  assert.equal(state().tagSearchQuery, '')
+  assert.equal(state().onlineInclude.length, 0)
+  assert.equal(state().onlineIncludeGroups.length, 0)
+  assert.equal(state().onlineExclude.length, 0)
+  assert.equal(state().onlineTagPanelTab, 'catalog')
+})
+
+test('OnlineRelatedIndex is arrival-order invariant, includes post-#40 slow-site works, and keeps hover-freeze & intersection covers', () => {
+  const works = []
+  // 45 Danbooru works with long_hair + kimono
+  for (let i = 1; i <= 45; i++) {
+    works.push({
+      site: 'danbooru',
+      remote: String(1000 + i),
+      width: 800,
+      height: 1000,
+      thumb: `dan_thumb_${i}`,
+      tagsComplete: true,
+      tags: [
+        { cid: 'c_long_hair', raw: 'long_hair', name: '长发', category: '人物属性', sites: ['danbooru', 'pixiv'] },
+        { cid: 'c_kimono', raw: 'kimono', name: '和服', category: '服装服饰', sites: ['danbooru', 'pixiv'] },
+        { cid: 'c_highres', raw: 'highres', name: '高分辨率', category: '元信息', kind: 'meta' },
+      ],
+    })
+  }
+  // 5 slow Pixiv works arriving AFTER #40 carrying headphones (must appear!)
+  for (let i = 1; i <= 5; i++) {
+    works.push({
+      site: 'pixiv',
+      remote: String(5000 + i),
+      width: 800,
+      height: 1000,
+      thumb: `pix_thumb_${i}`,
+      tagsComplete: true,
+      tags: [
+        { cid: 'c_long_hair', raw: 'ロングヘア', name: '长发', category: '人物属性', sites: ['danbooru', 'pixiv'] },
+        { cid: 'c_headphones', raw: 'ヘッドホン', name: '耳机', category: '物品道具', sites: ['danbooru', 'pixiv'] },
+      ],
+    })
+  }
+
+  const excludeKeys = new Set(['c_long_hair'])
+  const fwd = buildRelatedTagsSnapshot(works, { excludeKeys })
+  const rev = buildRelatedTagsSnapshot([...works].reverse(), { excludeKeys })
+
+  // 100% arrival-order invariant!
+  assert.deepEqual(fwd.map((x) => x.cid), rev.map((x) => x.cid))
+  assert.deepEqual(fwd.map((x) => x.score), rev.map((x) => x.score))
+  // Slow-site post-#40 tag c_headphones MUST appear, and selected c_long_hair + meta c_highres MUST NOT!
+  assert.ok(fwd.some((x) => x.cid === 'c_headphones'))
+  assert.ok(!fwd.some((x) => x.cid === 'c_long_hair'))
+  assert.ok(!fwd.some((x) => x.cid === 'c_highres'))
+
+  // Cover for c_headphones MUST come strictly from intersection Pixiv works (`pix_thumb_...`), NOT Danbooru!
+  const hp = fwd.find((x) => x.cid === 'c_headphones')
+  assert.equal(hp.coverSite, 'pixiv')
+  assert.ok(hp.thumb.includes('pix_thumb_'))
+  assert.deepEqual(hp.resultSites, ['pixiv'])
+
+  // Hover-freeze keeps card order locked even when new works arrive!
+  const idx = new OnlineRelatedIndex()
+  idx.syncWorks(works)
+  const initialOrder = idx.rank({ excludeKeys }).map((x) => x.cid)
+  const reversedFreeze = [...initialOrder].reverse()
+  const frozen = idx.rank({ excludeKeys, frozenOrder: reversedFreeze }).map((x) => x.cid)
+  assert.deepEqual(frozen, reversedFreeze)
 })

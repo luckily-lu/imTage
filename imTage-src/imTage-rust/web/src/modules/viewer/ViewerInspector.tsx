@@ -32,7 +32,7 @@ import {
   WinRestoreIcon,
 } from '@/components/chrome/WindowControlIcons'
 import type { OnlineTagActions } from '@/modules/search/useOnlineTags'
-import { notifyLocalTagsDirty } from '@/modules/gallery/useLocalGallery'
+import { notifyLocalTagBookmarkChanged, notifyLocalTagsDirty } from '@/modules/gallery/useLocalGallery'
 import { RetryThumbnail } from '@/modules/gallery/RetryThumbnail'
 import {
   applyBookmarkTag,
@@ -518,12 +518,23 @@ export function ViewerInspector({
     for (const record of source) {
       const tag = typeof record === 'string' ? { raw: record } : record
       const raw = tag.raw || tag.id || tag.name || ''
-      const id = (tag.id || raw).trim().replace(/ /g, '_')
+      const cid = tag.cid?.trim() || undefined
+      const id = cid || (tag.id || raw).trim().replace(/ /g, '_')
       if (!id || unique.has(id)) continue
       unique.set(id, {
         id,
+        cid,
         raw,
+        qualifier: tag.qualifier,
+        kind: tag.kind,
         site: item.site,
+        // Provenance only — NEVER restricts target siteScope!
+        siteScope: null,
+        originSite: item.site,
+        originRaw: raw,
+        sites: tag.sites,
+        siteTerms: tag.siteTerms,
+        hyponymCount: tag.hyponymCount,
         name: tag.name || raw,
         rawCategory: tag.category,
         category: normalizeFlatCategory(tag.category),
@@ -535,6 +546,7 @@ export function ViewerInspector({
   const activeIncludeKeySet = useMemo(() => {
     const s = new Set<string>()
     for (const t of activeInclude) {
+      if (t.cid) s.add(t.cid)
       if (t.id) s.add(normTagKey(t.id))
       if (t.raw) s.add(normTagKey(t.raw))
     }
@@ -544,6 +556,7 @@ export function ViewerInspector({
   const activeExcludeKeySet = useMemo(() => {
     const s = new Set<string>()
     for (const t of activeExclude) {
+      if (t.cid) s.add(t.cid)
       if (t.id) s.add(normTagKey(t.id))
       if (t.raw) s.add(normTagKey(t.raw))
     }
@@ -556,14 +569,16 @@ export function ViewerInspector({
   )
 
   const isTagFiltered = useCallback(
-    (tag: { id: string; raw?: string }) =>
+    (tag: { id: string; cid?: string; raw?: string }) =>
+      Boolean(tag.cid && activeIncludeKeySet.has(tag.cid)) ||
       activeIncludeKeySet.has(normTagKey(tag.id)) ||
       Boolean(tag.raw && activeIncludeKeySet.has(normTagKey(tag.raw))),
     [activeIncludeKeySet]
   )
 
   const isTagSessionExcluded = useCallback(
-    (tag: { id: string; raw?: string }) =>
+    (tag: { id: string; cid?: string; raw?: string }) =>
+      Boolean(tag.cid && activeExcludeKeySet.has(tag.cid)) ||
       activeExcludeKeySet.has(normTagKey(tag.id)) ||
       Boolean(tag.raw && activeExcludeKeySet.has(normTagKey(tag.raw))),
     [activeExcludeKeySet]
@@ -650,10 +665,16 @@ export function ViewerInspector({
     setSavingTag(true)
     try {
       if (typeof action !== 'string') {
-        await applyBookmarkTag(action)
+        const nextVersion = await applyBookmarkTag(action)
+        notifyLocalTagBookmarkChanged({
+          id: action.id,
+          bookmarked: !action.bookmarked,
+          version: nextVersion ?? (typeof action.version === 'number' ? action.version + 1 : undefined),
+        })
       } else {
         const result = await applyLocalAction(action, [detailPhoto], { tag })
         if (!result.succeeded.length) throw new Error(result.failed[0] || '主机未确认标签修改')
+        notifyLocalTagsDirty()
       }
       if (action === 'tag_add' && editGeneration.current === generation) {
         setNewTagInput('')
@@ -673,6 +694,7 @@ export function ViewerInspector({
                 undoLabel: '撤销',
                 onUndo: () => {
                   void applyLocalAction('tag_add', [photoSnap], { tag }).then(async () => {
+                    notifyLocalTagsDirty()
                     const restored = await fetchLocalPhotoDetail(photoSnap.id)
                     onLocalPhotoUpdated(restored)
                     if (editGeneration.current === generation) setDetailPhoto(restored)
@@ -715,8 +737,12 @@ export function ViewerInspector({
         onNotify(`未找到标签「${tag.name}」的本地记录`)
         return
       }
-      await applyBookmarkTag(meta)
-      notifyLocalTagsDirty()
+      const nextVersion = await applyBookmarkTag(meta)
+      notifyLocalTagBookmarkChanged({
+        id: meta.id,
+        bookmarked: !meta.bookmarked,
+        version: nextVersion ?? meta.version + 1,
+      })
       onNotify(meta.bookmarked ? `已取消收藏标签「${tag.name}」` : `已收藏标签「${tag.name}」`)
     } catch (err) {
       onNotify((err as Error).message || '更新收藏状态失败')

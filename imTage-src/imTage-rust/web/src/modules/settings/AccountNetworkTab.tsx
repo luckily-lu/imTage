@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown } from 'lucide-react'
+import { ChevronDown, RefreshCw } from 'lucide-react'
 import {
   BadgeGlass,
   ButtonGlass,
@@ -8,8 +8,14 @@ import {
   DropdownMenuGlassItem,
   DropdownMenuGlassTrigger,
   InputGlass,
+  SwitchGlass,
 } from '@/components/glass'
-import { onlineApi } from '@/lib/api/online'
+import {
+  onlineApi,
+  PIXIV_MIN_BOOKMARKS_CHOICES,
+  PIXIV_POPULAR_ORDER_CHOICES,
+  PIXIV_SEARCH_DURATION_CHOICES,
+} from '@/lib/api/online'
 import type { OnlineConfig } from '@/lib/api/types'
 import { desktopWindow } from '@/lib/ipc'
 import { SettingsGroup, SettingsRow } from './SettingsPrimitives'
@@ -33,6 +39,8 @@ export function AccountNetworkTab({
   onSay: (msg: string) => void
 }) {
   const [busy, setBusy] = useState(false)
+  const [checkingPremium, setCheckingPremium] = useState(false)
+  const autoCheckedPremiumRef = useRef(false)
   const [danUser, setDanUser] = useState(cfg.danbooruUser || '')
   const [danKey, setDanKey] = useState('')
   const [draftRoute, setDraftRoute] = useState<RouteValue>(cfg.route || '')
@@ -80,6 +88,52 @@ export function AccountNetworkTab({
     window.addEventListener('imtage-online-auth', onAuth)
     return () => window.removeEventListener('imtage-online-auth', onAuth)
   }, [onCfgChange, onSay])
+
+  // Auto-detect Pixiv Premium membership once for already-logged-in accounts whose status hasn't been synced yet.
+  useEffect(() => {
+    if (!cfg.pixiv || cfg.pixivAccountPremium !== null && cfg.pixivAccountPremium !== undefined) {
+      return
+    }
+    if (autoCheckedPremiumRef.current) return
+    autoCheckedPremiumRef.current = true
+    let active = true
+    onlineApi
+      .refreshPixivProfile()
+      .then((next) => {
+        if (active) onCfgChange(next)
+      })
+      .catch(() => {
+        // Engine may not be started yet (e.g. opened Settings in Local mode before online consent).
+      })
+    return () => {
+      active = false
+    }
+  }, [cfg.pixiv, cfg.pixivAccountPremium, onCfgChange])
+
+  const handleRefreshPixivStatus = async () => {
+    if (checkingPremium || busy) return
+    setCheckingPremium(true)
+    try {
+      try {
+        await onlineApi.startSession(true)
+      } catch {
+        // continue if already started
+      }
+      const next = await onlineApi.refreshPixivProfile()
+      onCfgChange(next)
+      onSay(
+        next.pixivAccountPremium === true
+          ? '已检测到 Pixiv 会员账号'
+          : next.pixivAccountPremium === false
+            ? '当前 Pixiv 账号为普通账号'
+            : '已刷新 Pixiv 账号状态'
+      )
+    } catch (err) {
+      onSay((err as Error).message || '刷新 Pixiv 账号状态失败')
+    } finally {
+      setCheckingPremium(false)
+    }
+  }
 
   const save = async (patch: Record<string, unknown>, msg: string): Promise<boolean> => {
     setBusy(true)
@@ -143,12 +197,18 @@ export function AccountNetworkTab({
       <SettingsGroup title="Pixiv 账号">
         <SettingsRow
           label={
-            <span className="inline-flex items-center gap-2">
+            <span className="inline-flex flex-wrap items-center gap-1.5">
               <span>Pixiv 登录状态</span>
               {cfg.pixiv ? (
                 <BadgeGlass variant="success">{cfg.pixivUser || '已登录'}</BadgeGlass>
               ) : (
                 <BadgeGlass variant="secondary">未登录</BadgeGlass>
+              )}
+              {cfg.pixiv && cfg.pixivAccountPremium === true && (
+                <BadgeGlass variant="warning">Pixiv 会员</BadgeGlass>
+              )}
+              {cfg.pixiv && cfg.pixivAccountPremium === false && (
+                <BadgeGlass variant="secondary">普通账号</BadgeGlass>
               )}
               {cfg.pixivWeb && <BadgeGlass variant="info">网页会话有效</BadgeGlass>}
             </span>
@@ -156,6 +216,17 @@ export function AccountNetworkTab({
           detail="登录后可使用推荐、最新、搜索、画师作品及收藏双向同步"
           control={
             <div className="flex items-center gap-1.5">
+              {cfg.pixiv && (
+                <ButtonGlass
+                  variant="ghost"
+                  size="xs"
+                  disabled={busy || checkingPremium}
+                  onClick={() => void handleRefreshPixivStatus()}
+                >
+                  <RefreshCw className={`size-3 ${checkingPremium ? 'animate-spin' : ''}`} />
+                  <span>检测状态</span>
+                </ButtonGlass>
+              )}
               {cfg.pixiv && (
                 <ButtonGlass
                   variant="destructive"
@@ -185,6 +256,148 @@ export function AccountNetworkTab({
             </div>
           }
         />
+
+        <SettingsRow
+          label={
+            <span className="inline-flex items-center gap-2">
+              <span>Pixiv 会员功能释放</span>
+              {cfg.pixiv && cfg.pixivPremium && (
+                <BadgeGlass variant="warning">已开启</BadgeGlass>
+              )}
+            </span>
+          }
+          detail={
+            !cfg.pixiv
+              ? '登录 Pixiv 账号后可独立开关；开启后释放全量人气排序搜索、收藏数门槛、时间范围、服务端多标签排除、热门标签封面与推荐流增强'
+              : cfg.pixivAccountPremium === false && cfg.pixivPremium
+                ? '已手动开启会员功能释放，但当前账号暂未检测到会员；受限接口将自动回退至普通模式，刚开通会员可点上方「检测状态」'
+                : '开启后解锁全量人气排序分页搜索、按收藏数门槛与时间范围筛选、服务端多标签排除、热门标签封面及推荐流高质增强；关闭则按普通账号模式运行'
+          }
+          control={
+            <SwitchGlass
+              disabled={busy || !cfg.pixiv}
+              checked={Boolean(cfg.pixiv && cfg.pixivPremium)}
+              onCheckedChange={(v) =>
+                void save(
+                  { pixivPremium: v },
+                  v ? '已开启 Pixiv 会员功能释放' : '已关闭 Pixiv 会员功能释放'
+                )
+              }
+            />
+          }
+        />
+
+        {cfg.pixiv && cfg.pixivPremium && (
+          <>
+            <SettingsRow
+              label="热门搜索人气排序偏向"
+              detail="在在线搜索选择「高分热门」排序时使用的 Pixiv 全量人气排序维度"
+              control={
+                <DropdownMenuGlass>
+                  <DropdownMenuGlassTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="flex h-8 items-center gap-1.5 rounded-lg border border-slate-900/[0.12] bg-white/75 px-3 text-xs text-slate-800 hover:bg-white"
+                    >
+                      <span>
+                        {PIXIV_POPULAR_ORDER_CHOICES.find(
+                          ([k]) => k === (cfg.pixivPopularOrder || 'popular_desc')
+                        )?.[1] || '综合人气'}
+                      </span>
+                      <ChevronDown className="size-3.5 text-slate-500" />
+                    </button>
+                  </DropdownMenuGlassTrigger>
+                  <DropdownMenuGlassContent align="end">
+                    {PIXIV_POPULAR_ORDER_CHOICES.map(([val, label]) => (
+                      <DropdownMenuGlassItem
+                        key={val}
+                        checked={(cfg.pixivPopularOrder || 'popular_desc') === val}
+                        onSelect={() =>
+                          void save({ pixivPopularOrder: val }, `Pixiv 人气排序：${label}`)
+                        }
+                      >
+                        {label}
+                      </DropdownMenuGlassItem>
+                    ))}
+                  </DropdownMenuGlassContent>
+                </DropdownMenuGlass>
+              }
+            />
+
+            <SettingsRow
+              label="搜索最低收藏数门槛"
+              detail="使用 Pixiv 搜索或标签筛选时，只展示达到指定收藏数的作品"
+              control={
+                <DropdownMenuGlass>
+                  <DropdownMenuGlassTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="flex h-8 items-center gap-1.5 rounded-lg border border-slate-900/[0.12] bg-white/75 px-3 text-xs text-slate-800 hover:bg-white"
+                    >
+                      <span>
+                        {PIXIV_MIN_BOOKMARKS_CHOICES.find(
+                          ([k]) => k === (cfg.pixivMinBookmarks || 0)
+                        )?.[1] || `${cfg.pixivMinBookmarks}+ 收藏`}
+                      </span>
+                      <ChevronDown className="size-3.5 text-slate-500" />
+                    </button>
+                  </DropdownMenuGlassTrigger>
+                  <DropdownMenuGlassContent align="end">
+                    {PIXIV_MIN_BOOKMARKS_CHOICES.map(([val, label]) => (
+                      <DropdownMenuGlassItem
+                        key={val}
+                        checked={(cfg.pixivMinBookmarks || 0) === val}
+                        onSelect={() =>
+                          void save({ pixivMinBookmarks: val }, `Pixiv 收藏门槛：${label}`)
+                        }
+                      >
+                        {label}
+                      </DropdownMenuGlassItem>
+                    ))}
+                  </DropdownMenuGlassContent>
+                </DropdownMenuGlass>
+              }
+            />
+
+            <SettingsRow
+              label="搜索发布时间范围"
+              detail="限定 Pixiv 关键词与标签搜索结果的作品发布时间范围"
+              control={
+                <DropdownMenuGlass>
+                  <DropdownMenuGlassTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="flex h-8 items-center gap-1.5 rounded-lg border border-slate-900/[0.12] bg-white/75 px-3 text-xs text-slate-800 hover:bg-white"
+                    >
+                      <span>
+                        {PIXIV_SEARCH_DURATION_CHOICES.find(
+                          ([k]) => k === (cfg.pixivSearchDuration || '')
+                        )?.[1] || '全部时间'}
+                      </span>
+                      <ChevronDown className="size-3.5 text-slate-500" />
+                    </button>
+                  </DropdownMenuGlassTrigger>
+                  <DropdownMenuGlassContent align="end">
+                    {PIXIV_SEARCH_DURATION_CHOICES.map(([val, label]) => (
+                      <DropdownMenuGlassItem
+                        key={val || 'all'}
+                        checked={(cfg.pixivSearchDuration || '') === val}
+                        onSelect={() =>
+                          void save({ pixivSearchDuration: val }, `Pixiv 时间范围：${label}`)
+                        }
+                      >
+                        {label}
+                      </DropdownMenuGlassItem>
+                    ))}
+                  </DropdownMenuGlassContent>
+                </DropdownMenuGlass>
+              }
+            />
+          </>
+        )}
       </SettingsGroup>
 
       <SettingsGroup title="Danbooru 凭据（可选）">

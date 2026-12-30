@@ -3,6 +3,7 @@ import type {
   DensityPreset,
   LocalPage,
   LocalSort,
+  OnlineFilterGroup,
   OnlineRelatedTarget,
   OnlineSite,
   OnlineSort,
@@ -44,14 +45,48 @@ function saveTagChipList(key: string, tags: TagChip[], max: number) {
   }
 }
 
+function tagChipKey(t: Pick<TagChip, 'id' | 'cid'>): string {
+  const c = t.cid?.trim()
+  return c ? c : normTagKey(t.id)
+}
+
+function normalizeOnlineChip(tag: TagChip): TagChip {
+  const cid = tag.cid?.trim() || (tag.id?.startsWith('c_') ? tag.id.trim() : undefined)
+  return {
+    ...tag,
+    id: cid || tag.id,
+    cid,
+    // Provenance (`originSite`/`originRaw`) NEVER forces `siteScope`!
+    siteScope: tag.siteScope ?? null,
+    originSite: tag.originSite || tag.site,
+    originRaw: tag.originRaw || tag.raw,
+    includeHyponyms: Boolean(tag.includeHyponyms),
+  }
+}
+
+function flattenGroups(groups: OnlineFilterGroup[]): TagChip[] {
+  return groups.flatMap((g) => g.items)
+}
+
 function mergeRecentTags(prev: TagChip[], added: TagChip[], storageKey: string): TagChip[] {
   if (!added.length) return prev
   const next: TagChip[] = []
   const seen = new Set<string>()
   for (const tag of [...added, ...prev]) {
-    if (!tag.id || seen.has(tag.id)) continue
-    seen.add(tag.id)
-    next.push({ id: tag.id, name: tag.name, raw: tag.raw, site: tag.site })
+    const k = tagChipKey(tag)
+    if (!k || seen.has(k)) continue
+    seen.add(k)
+    next.push({
+      id: tag.cid || tag.id,
+      cid: tag.cid,
+      name: tag.name,
+      raw: tag.raw,
+      qualifier: tag.qualifier,
+      site: tag.site,
+      sites: tag.sites,
+      siteTerms: tag.siteTerms,
+      hyponymCount: tag.hyponymCount,
+    })
     if (next.length >= MAX_RECENT_TAGS) break
   }
   saveTagChipList(storageKey, next, MAX_RECENT_TAGS)
@@ -126,24 +161,115 @@ export interface SettingsOpenRequest {
   initialTab?: string
 }
 
-type OnlineLocation = Pick<AppStoreState,
-  'onlineTab' | 'onlineTagPanelOpen' | 'onlineArtistId' | 'onlineArtistTag' |
-  'onlineArtistSite' | 'onlineArtistName' | 'onlineRelated'>
+export interface LocalLocation {
+  localPage: LocalPage
+  localSort: LocalSort
+  localQuery: string
+  localScopeFolder: string
+  localFolderTitle: string
+  localInclude: TagChip[]
+  localExclude: TagChip[]
+  localTagPanelOpen: boolean
+  localTagCategory: string
+  searchBarOpen: boolean
+  scrollTop: number
+  autoReturnOnPanelClose?: boolean
+}
 
-function rememberOnlineLocation(s: AppStoreState): OnlineLocation[] {
-  const trail = s.onlineArtistName || s.onlineRelated ? s.onlineTrail : []
-  const { onlineTab, onlineTagPanelOpen, onlineArtistId, onlineArtistTag,
-    onlineArtistSite, onlineArtistName, onlineRelated } = s
-  // Always retain the original wall, even after many related-work hops.
+export interface OnlineLocation {
+  onlineTab: OnlineTab
+  onlinePeriod: RankPeriod
+  onlineSort: OnlineSort
+  onlineQuery: string
+  onlineSiteFilter: string
+  onlineInclude: TagChip[]
+  onlineIncludeGroups: OnlineFilterGroup[]
+  onlineExclude: TagChip[]
+  onlineTagPanelOpen: boolean
+  onlineTagPanelTab: 'related' | 'catalog'
+  onlineTagCategory: string
+  onlineArtistId: number
+  onlineArtistTag: string
+  onlineArtistSite: OnlineSite | ''
+  onlineArtistName: string
+  onlineRelated: OnlineRelatedTarget | null
+  searchBarOpen: boolean
+  scrollTop: number
+  autoReturnOnPanelClose?: boolean
+}
+
+function sameTagChipList(a: TagChip[], b: TagChip[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (normTagKey(a[i].id) !== normTagKey(b[i].id)) return false
+  }
+  return true
+}
+
+function pushLocalLocation(
+  s: AppStoreState,
+  scrollTop = 0,
+  autoReturnOnPanelClose = false
+): LocalLocation[] {
+  const trail = s.localTrail
   const parents = trail.length < 20 ? trail : [trail[0], ...trail.slice(-18)]
-  return [...parents, { onlineTab, onlineTagPanelOpen, onlineArtistId,
-    onlineArtistTag, onlineArtistSite, onlineArtistName, onlineRelated }]
+  return [
+    ...parents,
+    {
+      localPage: s.localPage,
+      localSort: s.localSort,
+      localQuery: s.localQuery,
+      localScopeFolder: s.localScopeFolder,
+      localFolderTitle: s.localFolderTitle,
+      localInclude: s.localInclude.slice(),
+      localExclude: s.localExclude.slice(),
+      localTagPanelOpen: s.localTagPanelOpen,
+      localTagCategory: s.localTagCategory,
+      searchBarOpen: s.searchBarOpen,
+      scrollTop: Math.max(0, scrollTop),
+      autoReturnOnPanelClose,
+    },
+  ]
+}
+
+function pushOnlineLocation(
+  s: AppStoreState,
+  scrollTop = 0,
+  autoReturnOnPanelClose = false
+): OnlineLocation[] {
+  const trail = s.onlineTrail
+  const parents = trail.length < 20 ? trail : [trail[0], ...trail.slice(-18)]
+  return [
+    ...parents,
+    {
+      onlineTab: s.onlineTab,
+      onlinePeriod: s.onlinePeriod,
+      onlineSort: s.onlineSort,
+      onlineQuery: s.onlineQuery,
+      onlineSiteFilter: s.onlineSiteFilter,
+      onlineInclude: s.onlineInclude.slice(),
+      onlineIncludeGroups: s.onlineIncludeGroups.map((g) => ({ items: g.items.slice() })),
+      onlineExclude: s.onlineExclude.slice(),
+      onlineTagPanelOpen: s.onlineTagPanelOpen,
+      onlineTagPanelTab: s.onlineTagPanelTab,
+      onlineTagCategory: s.onlineTagCategory,
+      onlineArtistId: s.onlineArtistId,
+      onlineArtistTag: s.onlineArtistTag,
+      onlineArtistSite: s.onlineArtistSite,
+      onlineArtistName: s.onlineArtistName,
+      onlineRelated: s.onlineRelated,
+      searchBarOpen: s.searchBarOpen,
+      scrollTop: Math.max(0, scrollTop),
+      autoReturnOnPanelClose,
+    },
+  ]
 }
 
 interface AppStoreState {
   mode: 'local' | 'online'
   // Local browsing state
   localPage: LocalPage
+  localTrail: LocalLocation[]
   localSort: LocalSort
   localQuery: string
   localScopeFolder: string
@@ -172,9 +298,11 @@ interface AppStoreState {
   onlineArtistName: string
   onlineRelated: OnlineRelatedTarget | null
   onlineInclude: TagChip[]
+  onlineIncludeGroups: OnlineFilterGroup[]
   onlineExclude: TagChip[]
   onlineRecentTags: TagChip[]
   onlineTagPanelOpen: boolean
+  onlineTagPanelTab: 'related' | 'catalog'
   onlineTagCategory: string
   onlineHistory: OnlineWork[]
   onlineRefreshTick: number
@@ -196,26 +324,31 @@ interface AppStoreState {
   // Actions
   setMode: (mode: 'local' | 'online') => void
   setLocalPage: (page: LocalPage) => void
-  openLocalTagBrowse: () => void
-  setLocalTagPanelOpen: (open: boolean) => void
+  openLocalTagBrowse: (opts?: { scrollTop?: number; fromDock?: boolean }) => void
+  setLocalTagPanelOpen: (open: boolean) => LocalLocation | null
   setLocalTagCategory: (cat: string) => void
   setLocalSort: (sort: LocalSort, reshuffle?: boolean) => void
   setLocalQuery: (q: string) => void
-  enterLocalFolder: (folderId: string, folderTitle: string) => void
+  enterLocalFolder: (folderId: string, folderTitle: string, opts?: { scrollTop?: number }) => void
   clearLocalFolder: () => void
+  backLocal: () => LocalLocation | null
   applyViewerTags: (
     includeTags: TagChip[],
     excludeTags: TagChip[],
     mode: 'local' | 'online',
     strategy?: 'replace' | 'append',
-    opts?: { openPanel?: boolean }
+    opts?: { openPanel?: boolean; scrollTop?: number }
   ) => void
   toggleLocalTagFilter: (
     tag: TagChip,
     mode: 'include' | 'exclude',
     opts?: { stayInPage?: boolean }
   ) => void
-  browseLocalWithTag: (tag: TagChip, mode?: 'include' | 'exclude', opts?: { openPanel?: boolean }) => void
+  browseLocalWithTag: (
+    tag: TagChip,
+    mode?: 'include' | 'exclude',
+    opts?: { openPanel?: boolean; scrollTop?: number }
+  ) => void
   flipLocalTagFilter: (tag: TagChip, currentlyExcluded: boolean) => void
   removeLocalTagFilter: (tagId: string) => void
   removeLastLocalTagFilter: () => void
@@ -230,8 +363,9 @@ interface AppStoreState {
   bumpLocalRefresh: () => void
 
   setOnlineTab: (tab: OnlineTab) => void
-  openOnlineTagBrowse: () => void
-  setOnlineTagPanelOpen: (open: boolean) => void
+  openOnlineTagBrowse: (opts?: { scrollTop?: number; fromDock?: boolean }) => void
+  setOnlineTagPanelOpen: (open: boolean) => OnlineLocation | null
+  setOnlineTagPanelTab: (tab: 'related' | 'catalog') => void
   setOnlineTagCategory: (cat: string) => void
   setOnlinePeriod: (period: RankPeriod) => void
   setOnlineSort: (sort: OnlineSort) => void
@@ -240,16 +374,22 @@ interface AppStoreState {
   enterOnlineArtist: (
     artistId: number,
     artistName: string,
-    opts?: { artistTag?: string; site?: OnlineSite }
+    opts?: { artistTag?: string; site?: OnlineSite; scrollTop?: number }
   ) => void
-  backOnline: () => void
-  enterOnlineRelated: (target: OnlineRelatedTarget) => void
+  backOnline: () => OnlineLocation | null
+  enterOnlineRelated: (target: OnlineRelatedTarget, opts?: { scrollTop?: number }) => void
   toggleOnlineTagFilter: (
     tag: TagChip,
     mode: 'include' | 'exclude',
     opts?: { stayInPage?: boolean }
   ) => void
-  browseOnlineWithTag: (tag: TagChip, mode?: 'include' | 'exclude', opts?: { openPanel?: boolean }) => void
+  addOnlineOrBranch: (tag: TagChip, groupIdx?: number) => void
+  toggleOnlineTagHyponyms: (tagId: string) => void
+  browseOnlineWithTag: (
+    tag: TagChip,
+    mode?: 'include' | 'exclude',
+    opts?: { openPanel?: boolean; scrollTop?: number }
+  ) => void
   flipOnlineTagFilter: (tag: TagChip, currentlyExcluded: boolean) => void
   removeOnlineTagFilter: (tagId: string) => void
   removeLastOnlineTagFilter: () => void
@@ -292,6 +432,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   return {
     mode: 'local',
     localPage: 'photos',
+    localTrail: [],
     localSort: 'latest',
     localQuery: '',
     localScopeFolder: '',
@@ -319,9 +460,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     onlineArtistName: '',
     onlineRelated: null,
     onlineInclude: [],
+    onlineIncludeGroups: [],
     onlineExclude: [],
     onlineRecentTags: loadTagChipList(RECENT_ONLINE_TAGS_KEY, MAX_RECENT_TAGS),
     onlineTagPanelOpen: false,
+    onlineTagPanelTab: 'catalog',
     onlineTagCategory: '',
     onlineHistory: [],
     onlineRefreshTick: 0,
@@ -351,29 +494,70 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     setLocalPage: (localPage) =>
       set((s) => ({
         localPage,
-        localTagPanelOpen: localPage === 'photos' ? s.localTagPanelOpen : false,
-        tagSearchQuery: localPage === 'photos' ? s.tagSearchQuery : '',
+        localTrail: [],
+        localScopeFolder: '',
+        localFolderTitle: '',
+        localTagPanelOpen: false,
+        tagSearchQuery: '',
         localSelectMode: false,
         localSelectedIds: [],
         localSort: localPage === 'trash' ? 'latest' : s.localSort,
       })),
 
-    openLocalTagBrowse: () =>
-      set({
-        localPage: 'photos',
-        localTagPanelOpen: true,
-        localSelectMode: false,
-        localSelectedIds: [],
+    openLocalTagBrowse: (opts) =>
+      set((s) => {
+        if (s.localPage === 'photos') {
+          return {
+            localTagPanelOpen: true,
+            localSelectMode: false,
+            localSelectedIds: [],
+          }
+        }
+        return {
+          localTrail: pushLocalLocation(s, opts?.scrollTop ?? 0, Boolean(opts?.fromDock)),
+          localPage: 'photos',
+          localTagPanelOpen: true,
+          localSelectMode: false,
+          localSelectedIds: [],
+        }
       }),
 
-    setLocalTagPanelOpen: (localTagPanelOpen) =>
+    setLocalTagPanelOpen: (localTagPanelOpen) => {
+      if (!localTagPanelOpen) {
+        const s = get()
+        const top = s.localTrail.at(-1)
+        if (
+          top?.autoReturnOnPanelClose &&
+          sameTagChipList(s.localInclude, top.localInclude) &&
+          sameTagChipList(s.localExclude, top.localExclude)
+        ) {
+          const { autoReturnOnPanelClose: _, scrollTop: _scroll, ...rest } = top
+          set({
+            ...rest,
+            localTrail: s.localTrail.slice(0, -1),
+            tagSearchQuery: '',
+            localSelectMode: false,
+            localSelectedIds: [],
+          })
+          return top
+        }
+      }
       set((s) => ({
         localTagPanelOpen,
         localPage: localTagPanelOpen ? 'photos' : s.localPage,
         tagSearchQuery: localTagPanelOpen ? s.tagSearchQuery : '',
         localSelectMode: localTagPanelOpen ? false : s.localSelectMode,
         localSelectedIds: localTagPanelOpen ? [] : s.localSelectedIds,
-      })),
+        localTrail:
+          !localTagPanelOpen && s.localTrail.at(-1)?.autoReturnOnPanelClose
+            ? [
+                ...s.localTrail.slice(0, -1),
+                { ...s.localTrail[s.localTrail.length - 1], autoReturnOnPanelClose: false },
+              ]
+            : s.localTrail,
+      }))
+      return null
+    },
 
     setLocalTagCategory: (localTagCategory) => set({ localTagCategory }),
 
@@ -388,22 +572,59 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     setLocalQuery: (localQuery) => set({ localQuery, localSelectedIds: [] }),
 
-    enterLocalFolder: (folderId, folderTitle) =>
-      set({
+    enterLocalFolder: (folderId, folderTitle, opts) =>
+      set((s) => ({
+        localTrail: pushLocalLocation(s, opts?.scrollTop ?? 0, false),
         localPage: 'photos',
         localScopeFolder: folderId,
         localFolderTitle: folderTitle,
+        localQuery: '',
+        searchBarOpen: false,
+        localTagPanelOpen: false,
+        tagSearchQuery: '',
         localSelectMode: false,
         localSelectedIds: [],
-      }),
+      })),
 
-    clearLocalFolder: () =>
+    clearLocalFolder: () => {
+      const popped = get().backLocal()
+      if (!popped) {
+        set({
+          localScopeFolder: '',
+          localFolderTitle: '',
+          localSelectMode: false,
+          localSelectedIds: [],
+        })
+      }
+    },
+
+    backLocal: () => {
+      const s = get()
+      const parent = s.localTrail.at(-1)
+      if (!parent) {
+        if (s.localScopeFolder) {
+          set({
+            localPage: 'folders',
+            localScopeFolder: '',
+            localFolderTitle: '',
+            localTagPanelOpen: false,
+            tagSearchQuery: '',
+            localSelectMode: false,
+            localSelectedIds: [],
+          })
+        }
+        return null
+      }
+      const { autoReturnOnPanelClose: _, scrollTop: _scroll, ...rest } = parent
       set({
-        localScopeFolder: '',
-        localFolderTitle: '',
+        ...rest,
+        localTrail: s.localTrail.slice(0, -1),
+        tagSearchQuery: '',
         localSelectMode: false,
         localSelectedIds: [],
-      }),
+      })
+      return parent
+    },
 
     applyViewerTags: (includeTags, excludeTags, mode, strategy = 'replace', opts) =>
       set((s) => {
@@ -424,6 +645,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         const nextInc = [...incMap.values()]
         const nextExc = [...excMap.values()]
         if (online) {
+          const normInc = nextInc.map(normalizeOnlineChip)
+          const normExc = nextExc.map(normalizeOnlineChip)
+          const groups: OnlineFilterGroup[] = normInc.map((t) => ({ items: [t] }))
           return {
             onlineQuery: strategy === 'replace' ? '' : s.onlineQuery,
             onlineArtistId: strategy === 'replace' ? 0 : s.onlineArtistId,
@@ -431,11 +655,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             onlineArtistSite: strategy === 'replace' ? '' : s.onlineArtistSite,
             onlineArtistName: strategy === 'replace' ? '' : s.onlineArtistName,
             onlineRelated: strategy === 'replace' ? null : s.onlineRelated,
-            onlineInclude: nextInc,
-            onlineExclude: nextExc,
-            onlineRecentTags: mergeRecentTags(s.onlineRecentTags, allAdded, RECENT_ONLINE_TAGS_KEY),
+            onlineInclude: normInc,
+            onlineIncludeGroups: groups,
+            onlineExclude: normExc,
+            onlineRecentTags: mergeRecentTags(s.onlineRecentTags, allAdded.map(normalizeOnlineChip), RECENT_ONLINE_TAGS_KEY),
             onlineTab: 'discover',
             onlineTagPanelOpen: opts?.openPanel ?? s.onlineTagPanelOpen,
+            onlineTagPanelTab: normInc.length > 0 ? 'related' : s.onlineTagPanelTab,
           }
         }
         const nextSort =
@@ -489,7 +715,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     browseLocalWithTag: (tag, filterMode = 'include', opts) =>
       set((s) => ({
+        localTrail: pushLocalLocation(s, opts?.scrollTop ?? 0, false),
         localQuery: '',
+        searchBarOpen: false,
         localInclude: filterMode === 'include' ? [tag] : [],
         localExclude: filterMode === 'exclude' ? [tag] : [],
         localRecentTags: mergeRecentTags(s.localRecentTags, [tag], RECENT_LOCAL_TAGS_KEY),
@@ -611,23 +839,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     bumpLocalRefresh: () => set((s) => ({ localRefreshTick: s.localRefreshTick + 1 })),
 
     setOnlineTab: (onlineTab) =>
-      set((s) => ({
+      set({
         onlineTab,
         onlineTrail: [],
-        onlineTagPanelOpen: onlineTab === 'discover' ? s.onlineTagPanelOpen : false,
-        tagSearchQuery: onlineTab === 'discover' ? s.tagSearchQuery : '',
-        onlineArtistId: 0,
-        onlineArtistTag: '',
-        onlineArtistSite: '',
-        onlineArtistName: '',
-        onlineRelated: null,
-      })),
-
-    openOnlineTagBrowse: () =>
-      set({
-        onlineTrail: [],
-        onlineTab: 'discover',
-        onlineTagPanelOpen: true,
+        onlineTagPanelOpen: false,
+        tagSearchQuery: '',
         onlineArtistId: 0,
         onlineArtistTag: '',
         onlineArtistSite: '',
@@ -635,13 +851,59 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         onlineRelated: null,
       }),
 
-    setOnlineTagPanelOpen: (onlineTagPanelOpen) =>
+    openOnlineTagBrowse: (opts) =>
+      set((s) => {
+        const alreadyHomeDiscover =
+          s.onlineTab === 'discover' && !s.onlineArtistName && !s.onlineRelated
+        if (alreadyHomeDiscover) {
+          return { onlineTagPanelOpen: true }
+        }
+        return {
+          onlineTrail: pushOnlineLocation(s, opts?.scrollTop ?? 0, Boolean(opts?.fromDock)),
+          onlineTab: 'discover',
+          onlineTagPanelOpen: true,
+          onlineArtistId: 0,
+          onlineArtistTag: '',
+          onlineArtistSite: '',
+          onlineArtistName: '',
+          onlineRelated: null,
+        }
+      }),
+
+    setOnlineTagPanelOpen: (onlineTagPanelOpen) => {
+      if (!onlineTagPanelOpen) {
+        const s = get()
+        const top = s.onlineTrail.at(-1)
+        if (
+          top?.autoReturnOnPanelClose &&
+          sameTagChipList(s.onlineInclude, top.onlineInclude) &&
+          sameTagChipList(s.onlineExclude, top.onlineExclude)
+        ) {
+          const { autoReturnOnPanelClose: _, scrollTop: _scroll, ...rest } = top
+          set({
+            ...rest,
+            onlineTrail: s.onlineTrail.slice(0, -1),
+            tagSearchQuery: '',
+          })
+          return top
+        }
+      }
       set((s) => ({
         onlineTagPanelOpen,
         onlineTab: onlineTagPanelOpen ? 'discover' : s.onlineTab,
         tagSearchQuery: onlineTagPanelOpen ? s.tagSearchQuery : '',
-      })),
+        onlineTrail:
+          !onlineTagPanelOpen && s.onlineTrail.at(-1)?.autoReturnOnPanelClose
+            ? [
+                ...s.onlineTrail.slice(0, -1),
+                { ...s.onlineTrail[s.onlineTrail.length - 1], autoReturnOnPanelClose: false },
+              ]
+            : s.onlineTrail,
+      }))
+      return null
+    },
 
+    setOnlineTagPanelTab: (onlineTagPanelTab) => set({ onlineTagPanelTab }),
     setOnlineTagCategory: (onlineTagCategory) => set({ onlineTagCategory }),
     setOnlinePeriod: (onlinePeriod) => set({ onlinePeriod }),
     setOnlineSort: (onlineSort) => set({ onlineSort }),
@@ -649,117 +911,240 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     setOnlineSiteFilter: (onlineSiteFilter) => set({ onlineSiteFilter }),
 
     enterOnlineArtist: (artistId, artistName, opts) =>
-      set({
-        onlineTrail: rememberOnlineLocation(get()),
+      set((s) => ({
+        onlineTrail: pushOnlineLocation(s, opts?.scrollTop ?? 0, false),
         mode: 'online',
         onlineTab: 'discover',
         onlineTagPanelOpen: false,
+        tagSearchQuery: '',
+        onlineQuery: '',
+        searchBarOpen: false,
+        onlineInclude: [],
+        onlineIncludeGroups: [],
+        onlineExclude: [],
+        onlineSort: '',
         onlineArtistId: artistId,
         onlineArtistTag: opts?.artistTag || '',
         onlineArtistSite: opts?.site || (artistId > 0 ? 'pixiv' : ''),
         onlineArtistName: artistName,
         onlineRelated: null,
-      }),
+      })),
 
-    backOnline: () =>
-      set((s) => {
-        const parent = s.onlineTrail.at(-1)
-        if (!parent) return s
-        return { ...parent, onlineTrail: s.onlineTrail.slice(0, -1) }
-      }),
-
-    enterOnlineRelated: (target) =>
+    backOnline: () => {
+      const s = get()
+      const parent = s.onlineTrail.at(-1)
+      if (!parent) return null
+      const { autoReturnOnPanelClose: _, scrollTop: _scroll, ...rest } = parent
       set({
-        onlineTrail: rememberOnlineLocation(get()),
+        ...rest,
+        onlineTrail: s.onlineTrail.slice(0, -1),
+        tagSearchQuery: '',
+      })
+      return parent
+    },
+
+    enterOnlineRelated: (target, opts) =>
+      set((s) => ({
+        onlineTrail: pushOnlineLocation(s, opts?.scrollTop ?? 0, false),
         mode: 'online',
         onlineTab: 'discover',
         onlineTagPanelOpen: false,
+        tagSearchQuery: '',
+        onlineQuery: '',
+        searchBarOpen: false,
+        onlineInclude: [],
+        onlineIncludeGroups: [],
+        onlineExclude: [],
+        onlineSort: '',
         onlineRelated: target,
         onlineArtistId: 0,
         onlineArtistTag: '',
         onlineArtistSite: '',
         onlineArtistName: '',
-      }),
+      })),
 
-    toggleOnlineTagFilter: (tag, filterMode, opts) =>
+    toggleOnlineTagFilter: (rawTag, filterMode, opts) =>
       set((s) => {
-        const key = normTagKey(tag.id)
-        const inInc = s.onlineInclude.some((t) => normTagKey(t.id) === key)
-        const inExc = s.onlineExclude.some((t) => normTagKey(t.id) === key)
-        let include = s.onlineInclude.filter((t) => normTagKey(t.id) !== key)
-        let exclude = s.onlineExclude.filter((t) => normTagKey(t.id) !== key)
+        const tag = normalizeOnlineChip(rawTag)
+        const key = tagChipKey(tag)
+        const inInc = s.onlineIncludeGroups.some((g) => g.items.some((t) => tagChipKey(t) === key))
+        const inExc = s.onlineExclude.some((t) => tagChipKey(t) === key)
+        let groups = s.onlineIncludeGroups
+          .map((g) => ({ items: g.items.filter((t) => tagChipKey(t) !== key) }))
+          .filter((g) => g.items.length > 0)
+        let exclude = s.onlineExclude.filter((t) => tagChipKey(t) !== key)
         let added = false
         if (filterMode === 'include' && !inInc) {
-          include = [...include, tag]
+          groups = [...groups, { items: [tag] }]
           added = true
         } else if (filterMode === 'exclude' && !inExc) {
           exclude = [...exclude, tag]
           added = true
         }
+        const include = flattenGroups(groups)
+        const hasFilters = include.length > 0 || exclude.length > 0
         return {
+          onlineIncludeGroups: groups,
           onlineInclude: include,
           onlineExclude: exclude,
-          onlineRelated: null,
+          onlineRelated: opts?.stayInPage ? s.onlineRelated : null,
           onlineRecentTags: added
             ? mergeRecentTags(s.onlineRecentTags, [tag], RECENT_ONLINE_TAGS_KEY)
             : s.onlineRecentTags,
           onlineTab: !opts?.stayInPage && s.onlineTab === 'history' ? 'discover' : s.onlineTab,
+          onlineTagPanelTab: !hasFilters ? 'catalog' : s.onlineTagPanelTab,
         }
       }),
 
-    browseOnlineWithTag: (tag, filterMode = 'include', opts) =>
-      set((s) => ({
-        onlineQuery: '',
-        onlineArtistId: 0,
-        onlineArtistTag: '',
-        onlineArtistSite: '',
-        onlineArtistName: '',
-        onlineRelated: null,
-        onlineInclude: filterMode === 'include' ? [tag] : [],
-        onlineExclude: filterMode === 'exclude' ? [tag] : [],
-        onlineRecentTags: mergeRecentTags(s.onlineRecentTags, [tag], RECENT_ONLINE_TAGS_KEY),
-        onlineTab: 'discover',
-        onlineTagPanelOpen: opts?.openPanel ?? true,
-      })),
-
-    flipOnlineTagFilter: (tag, currentlyExcluded) =>
+    addOnlineOrBranch: (rawTag, groupIdx) =>
       set((s) => {
-        if (currentlyExcluded) {
-          return {
-            onlineExclude: s.onlineExclude.filter((t) => t.id !== tag.id),
-            onlineInclude: [...s.onlineInclude.filter((t) => t.id !== tag.id), tag],
-          }
+        const tag = normalizeOnlineChip(rawTag)
+        const key = tagChipKey(tag)
+        // Remove from exclude if previously excluded
+        const exclude = s.onlineExclude.filter((t) => tagChipKey(t) !== key)
+        // If already in some include group, leave deduplicated
+        if (s.onlineIncludeGroups.some((g) => g.items.some((t) => tagChipKey(t) === key))) {
+          return { onlineExclude: exclude }
+        }
+        const groups = s.onlineIncludeGroups.map((g) => ({ items: [...g.items] }))
+        if (groups.length === 0) {
+          groups.push({ items: [tag] })
+        } else {
+          const idx =
+            typeof groupIdx === 'number' && groupIdx >= 0 && groupIdx < groups.length
+              ? groupIdx
+              : groups.length - 1
+          groups[idx].items.push(tag)
         }
         return {
-          onlineInclude: s.onlineInclude.filter((t) => t.id !== tag.id),
-          onlineExclude: [...s.onlineExclude.filter((t) => t.id !== tag.id), tag],
+          onlineIncludeGroups: groups,
+          onlineInclude: flattenGroups(groups),
+          onlineExclude: exclude,
+          onlineRecentTags: mergeRecentTags(s.onlineRecentTags, [tag], RECENT_ONLINE_TAGS_KEY),
+          onlineTab: s.onlineTab === 'history' ? 'discover' : s.onlineTab,
+        }
+      }),
+
+    toggleOnlineTagHyponyms: (tagId) =>
+      set((s) => {
+        const key = tagId.startsWith('c_') ? tagId : normTagKey(tagId)
+        const flip = (t: TagChip): TagChip =>
+          tagChipKey(t) === key ? { ...t, includeHyponyms: !t.includeHyponyms } : t
+        const groups = s.onlineIncludeGroups.map((g) => ({ items: g.items.map(flip) }))
+        const exclude = s.onlineExclude.map(flip)
+        return {
+          onlineIncludeGroups: groups,
+          onlineInclude: flattenGroups(groups),
+          onlineExclude: exclude,
+        }
+      }),
+
+    browseOnlineWithTag: (rawTag, filterMode = 'include', opts) =>
+      set((s) => {
+        const tag = normalizeOnlineChip(rawTag)
+        const groups = filterMode === 'include' ? [{ items: [tag] }] : []
+        return {
+          onlineTrail: pushOnlineLocation(s, opts?.scrollTop ?? 0, false),
+          onlineQuery: '',
+          searchBarOpen: false,
+          onlineArtistId: 0,
+          onlineArtistTag: '',
+          onlineArtistSite: '',
+          onlineArtistName: '',
+          onlineRelated: null,
+          onlineIncludeGroups: groups,
+          onlineInclude: flattenGroups(groups),
+          onlineExclude: filterMode === 'exclude' ? [tag] : [],
+          onlineRecentTags: mergeRecentTags(s.onlineRecentTags, [tag], RECENT_ONLINE_TAGS_KEY),
+          onlineTab: 'discover',
+          onlineTagPanelOpen: opts?.openPanel ?? true,
+          onlineTagPanelTab: filterMode === 'include' ? 'related' : 'catalog',
+        }
+      }),
+
+    flipOnlineTagFilter: (rawTag, currentlyExcluded) =>
+      set((s) => {
+        const tag = normalizeOnlineChip(rawTag)
+        const key = tagChipKey(tag)
+        if (currentlyExcluded) {
+          const exclude = s.onlineExclude.filter((t) => tagChipKey(t) !== key)
+          const groups = [
+            ...s.onlineIncludeGroups
+              .map((g) => ({ items: g.items.filter((t) => tagChipKey(t) !== key) }))
+              .filter((g) => g.items.length > 0),
+            { items: [tag] },
+          ]
+          return {
+            onlineExclude: exclude,
+            onlineIncludeGroups: groups,
+            onlineInclude: flattenGroups(groups),
+          }
+        }
+        const groups = s.onlineIncludeGroups
+          .map((g) => ({ items: g.items.filter((t) => tagChipKey(t) !== key) }))
+          .filter((g) => g.items.length > 0)
+        return {
+          onlineIncludeGroups: groups,
+          onlineInclude: flattenGroups(groups),
+          onlineExclude: [...s.onlineExclude.filter((t) => tagChipKey(t) !== key), tag],
         }
       }),
 
     removeOnlineTagFilter: (tagId) =>
       set((s) => {
-        const key = normTagKey(tagId)
+        const key = tagId.startsWith('c_') ? tagId : normTagKey(tagId)
+        const groups = s.onlineIncludeGroups
+          .map((g) => ({ items: g.items.filter((t) => tagChipKey(t) !== key) }))
+          .filter((g) => g.items.length > 0)
+        const exclude = s.onlineExclude.filter((t) => tagChipKey(t) !== key)
+        const include = flattenGroups(groups)
         return {
-          onlineInclude: s.onlineInclude.filter((t) => normTagKey(t.id) !== key),
-          onlineExclude: s.onlineExclude.filter((t) => normTagKey(t.id) !== key),
+          onlineIncludeGroups: groups,
+          onlineInclude: include,
+          onlineExclude: exclude,
+          onlineTagPanelTab:
+            include.length === 0 && exclude.length === 0 ? 'catalog' : s.onlineTagPanelTab,
         }
       }),
 
     removeLastOnlineTagFilter: () =>
       set((s) => {
         if (s.onlineExclude.length > 0) {
-          return { onlineExclude: s.onlineExclude.slice(0, -1) }
+          const exclude = s.onlineExclude.slice(0, -1)
+          return {
+            onlineExclude: exclude,
+            onlineTagPanelTab:
+              s.onlineInclude.length === 0 && exclude.length === 0
+                ? 'catalog'
+                : s.onlineTagPanelTab,
+          }
         }
-        if (s.onlineInclude.length > 0) {
-          return { onlineInclude: s.onlineInclude.slice(0, -1) }
+        if (s.onlineIncludeGroups.length > 0) {
+          const groups = s.onlineIncludeGroups.map((g) => ({ items: [...g.items] }))
+          const last = groups[groups.length - 1]
+          last.items.pop()
+          if (last.items.length === 0) groups.pop()
+          const include = flattenGroups(groups)
+          return {
+            onlineIncludeGroups: groups,
+            onlineInclude: include,
+            onlineTagPanelTab:
+              include.length === 0 && s.onlineExclude.length === 0
+                ? 'catalog'
+                : s.onlineTagPanelTab,
+          }
         }
         return s
       }),
 
     clearOnlineFilters: () =>
       set({
+        onlineQuery: '',
+        tagSearchQuery: '',
         onlineInclude: [],
+        onlineIncludeGroups: [],
         onlineExclude: [],
+        onlineTagPanelTab: 'catalog',
         onlineArtistId: 0,
         onlineArtistTag: '',
         onlineArtistSite: '',

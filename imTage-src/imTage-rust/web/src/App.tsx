@@ -4,6 +4,7 @@ import {
   ArrowDownWideNarrow,
   CheckSquare,
   Clock,
+  Crown,
   Download,
   FolderOpen,
   Globe,
@@ -45,6 +46,9 @@ import {
   getWorkPageUrls,
   ONLINE_SITES,
   onlineApi,
+  PIXIV_MIN_BOOKMARKS_CHOICES,
+  PIXIV_POPULAR_ORDER_CHOICES,
+  PIXIV_SEARCH_DURATION_CHOICES,
   RATING_TIERS,
 } from '@/lib/api/online'
 import type {
@@ -69,7 +73,7 @@ import { DensityHud } from '@/modules/gallery/DensityHud'
 import { LocalPhotoCard } from '@/modules/gallery/LocalPhotoCard'
 import { OnlineMasonrySkeleton } from '@/modules/gallery/OnlineMasonrySkeleton'
 import { OnlineWorkCard } from '@/modules/gallery/OnlineWorkCard'
-import { notifyLocalTagsDirty, useLocalGallery } from '@/modules/gallery/useLocalGallery'
+import { notifyLocalTagBookmarkChanged, useLocalGallery } from '@/modules/gallery/useLocalGallery'
 import { useOnlineGallery, type OnlineLoadingKind } from '@/modules/gallery/useOnlineGallery'
 import {
   VirtualMasonry,
@@ -108,6 +112,21 @@ const ONLINE_LOADING_LABELS: Record<Exclude<OnlineLoadingKind, 'idle'>, string> 
   period: '切榜中',
   filter: '筛选中',
   refresh: '刷新中',
+}
+
+function buildLocalScrollKey(page: LocalPage, folder: string): string {
+  return `local:${page}:${folder}`
+}
+
+function buildOnlineScrollKey(
+  tab: OnlineTab,
+  period: RankPeriod,
+  artistSite: string,
+  artistIdOrTag: string | number,
+  relatedSite: string,
+  relatedRemote: string
+): string {
+  return `online:${tab}:${tab === 'rank' ? period : ''}:${artistSite}:${artistIdOrTag || ''}:${relatedSite}:${relatedRemote}`
 }
 
 function localPhotoToViewerItem(p: LocalPhoto): ViewerItem {
@@ -173,6 +192,7 @@ export function App() {
   const mode = useAppStore((s) => s.mode)
   const setMode = useAppStore((s) => s.setMode)
   const localPage = useAppStore((s) => s.localPage)
+  const localTrail = useAppStore((s) => s.localTrail)
   const setLocalPage = useAppStore((s) => s.setLocalPage)
   const openLocalTagBrowse = useAppStore((s) => s.openLocalTagBrowse)
   const localTagPanelOpen = useAppStore((s) => s.localTagPanelOpen)
@@ -186,7 +206,7 @@ export function App() {
   const localScopeFolder = useAppStore((s) => s.localScopeFolder)
   const localFolderTitle = useAppStore((s) => s.localFolderTitle)
   const enterLocalFolder = useAppStore((s) => s.enterLocalFolder)
-  const clearLocalFolder = useAppStore((s) => s.clearLocalFolder)
+  const backLocal = useAppStore((s) => s.backLocal)
   const localInclude = useAppStore((s) => s.localInclude)
   const localExclude = useAppStore((s) => s.localExclude)
   const localGlobalExclude = useAppStore((s) => s.localGlobalExclude)
@@ -208,10 +228,13 @@ export function App() {
   const bumpLocalRefresh = useAppStore((s) => s.bumpLocalRefresh)
 
   const onlineTab = useAppStore((s) => s.onlineTab)
+  const onlineTrail = useAppStore((s) => s.onlineTrail)
   const setOnlineTab = useAppStore((s) => s.setOnlineTab)
   const openOnlineTagBrowse = useAppStore((s) => s.openOnlineTagBrowse)
   const onlineTagPanelOpen = useAppStore((s) => s.onlineTagPanelOpen)
   const setOnlineTagPanelOpen = useAppStore((s) => s.setOnlineTagPanelOpen)
+  const onlineTagPanelTab = useAppStore((s) => s.onlineTagPanelTab)
+  const setOnlineTagPanelTab = useAppStore((s) => s.setOnlineTagPanelTab)
   const onlineTagCategory = useAppStore((s) => s.onlineTagCategory)
   const setOnlineTagCategory = useAppStore((s) => s.setOnlineTagCategory)
   const onlinePeriod = useAppStore((s) => s.onlinePeriod)
@@ -224,6 +247,7 @@ export function App() {
   const setOnlineSiteFilter = useAppStore((s) => s.setOnlineSiteFilter)
   const onlineArtistId = useAppStore((s) => s.onlineArtistId)
   const onlineArtistTag = useAppStore((s) => s.onlineArtistTag)
+  const onlineArtistSite = useAppStore((s) => s.onlineArtistSite)
   const onlineArtistName = useAppStore((s) => s.onlineArtistName)
   const enterOnlineArtist = useAppStore((s) => s.enterOnlineArtist)
   const backOnline = useAppStore((s) => s.backOnline)
@@ -237,6 +261,8 @@ export function App() {
   const clearOnlineHistory = useAppStore((s) => s.clearOnlineHistory)
   const browseOnlineWithTag = useAppStore((s) => s.browseOnlineWithTag)
   const toggleOnlineTagFilter = useAppStore((s) => s.toggleOnlineTagFilter)
+  const addOnlineOrBranch = useAppStore((s) => s.addOnlineOrBranch)
+  const toggleOnlineTagHyponyms = useAppStore((s) => s.toggleOnlineTagHyponyms)
   const flipOnlineTagFilter = useAppStore((s) => s.flipOnlineTagFilter)
   const removeOnlineTagFilter = useAppStore((s) => s.removeOnlineTagFilter)
   const removeLastOnlineTagFilter = useAppStore((s) => s.removeLastOnlineTagFilter)
@@ -316,6 +342,7 @@ export function App() {
   const onlineTagContentScope = JSON.stringify([
     onlineGallery.cfg.disabled,
     onlineGallery.cfg.pixiv,
+    onlineGallery.cfg.pixivPremium,
     onlineGallery.cfg.route,
     onlineSettings.currentRatings,
     onlineGallery.cfg.ai,
@@ -341,20 +368,26 @@ export function App() {
   // Per-mode / per-tab #scroller scrollTop isolation & restoration (Tag panel toggle does NOT change viewScrollKey!)
   const viewScrollKey =
     mode === 'local'
-      ? `local:${localPage}:${localScopeFolder}`
-      : `online:${onlineTab}:${onlineArtistId || onlineArtistTag}:${onlineRelated?.remote || ''}`
+      ? buildLocalScrollKey(localPage, localScopeFolder)
+      : buildOnlineScrollKey(
+          onlineTab,
+          onlinePeriod,
+          onlineArtistSite,
+          onlineArtistId || onlineArtistTag,
+          onlineRelated?.site || '',
+          onlineRelated?.remote || ''
+        )
   const viewFilterKey = useMemo(
     () =>
       mode === 'local'
         ? `${localSort}|${localQuery}|${localInclude.map((t) => t.id).join(',')}|${localExclude.map((t) => t.id).join(',')}`
-        : `${onlinePeriod}|${onlineSort}|${onlineQuery}|${onlineSiteFilter}|${onlineInclude.map((t) => t.id).join(',')}|${onlineExclude.map((t) => t.id).join(',')}`,
+        : `${onlineSort}|${onlineQuery}|${onlineSiteFilter}|${onlineInclude.map((t) => t.id).join(',')}|${onlineExclude.map((t) => t.id).join(',')}`,
     [
       mode,
       localSort,
       localQuery,
       localInclude,
       localExclude,
-      onlinePeriod,
       onlineSort,
       onlineQuery,
       onlineSiteFilter,
@@ -367,6 +400,7 @@ export function App() {
   const lastCommittedViewKeyRef = useRef(viewScrollKey)
   const prevFilterKeyRef = useRef(viewFilterKey)
   const pendingRestoreRef = useRef<{ key: string; top: number } | null>(null)
+  const explicitRestoreRef = useRef(false)
   const suppressScrollSaveRef = useRef(false)
   const suppressRafRef = useRef(0)
 
@@ -381,19 +415,105 @@ export function App() {
   const prepareScrollSwitch = useCallback(
     (nextKey: string) => {
       const scroller = scrollerRef.current
-      if (!scroller) return
       const curKey = activeScrollKeyRef.current
-      if (!suppressScrollSaveRef.current) {
+      if (scroller && !suppressScrollSaveRef.current) {
         scrollPositionsRef.current.set(curKey, scroller.scrollTop)
       }
       const targetTop = scrollPositionsRef.current.get(nextKey) ?? 0
       activeScrollKeyRef.current = nextKey
       pendingRestoreRef.current = { key: nextKey, top: targetTop }
-      armSuppressScrollSave()
-      scroller.scrollTop = targetTop
+      if (scroller) {
+        armSuppressScrollSave()
+        scroller.scrollTop = targetTop
+      }
     },
     [armSuppressScrollSave]
   )
+
+  const restoreScrollPosition = useCallback(
+    (nextKey: string, targetTop: number) => {
+      const scroller = scrollerRef.current
+      const safeTop = Math.max(0, targetTop)
+      const curKey = activeScrollKeyRef.current
+      if (scroller && !suppressScrollSaveRef.current) {
+        scrollPositionsRef.current.set(curKey, scroller.scrollTop)
+      }
+      scrollPositionsRef.current.set(nextKey, safeTop)
+      activeScrollKeyRef.current = nextKey
+      pendingRestoreRef.current = { key: nextKey, top: safeTop }
+      explicitRestoreRef.current = true
+      if (scroller) {
+        armSuppressScrollSave()
+        scroller.scrollTop = safeTop
+      }
+    },
+    [armSuppressScrollSave]
+  )
+
+  const canGoBack = Boolean(
+    mode === 'local'
+      ? localTrail.length > 0 || Boolean(localScopeFolder)
+      : onlineTrail.length > 0 ||
+        onlineArtistId > 0 ||
+        Boolean(onlineArtistTag) ||
+        Boolean(onlineRelated)
+  )
+
+  const handleBack = useCallback(() => {
+    if (mode === 'local') {
+      const popped = backLocal()
+      if (popped) {
+        restoreScrollPosition(
+          buildLocalScrollKey(popped.localPage, popped.localScopeFolder),
+          popped.scrollTop
+        )
+      } else {
+        prepareScrollSwitch(buildLocalScrollKey('folders', ''))
+      }
+    } else {
+      const popped = backOnline()
+      if (popped) {
+        restoreScrollPosition(
+          buildOnlineScrollKey(
+            popped.onlineTab,
+            popped.onlinePeriod,
+            popped.onlineArtistSite,
+            popped.onlineArtistId || popped.onlineArtistTag,
+            popped.onlineRelated?.site || '',
+            popped.onlineRelated?.remote || ''
+          ),
+          popped.scrollTop
+        )
+      }
+    }
+  }, [mode, backLocal, backOnline, restoreScrollPosition, prepareScrollSwitch])
+
+  const handleCloseTagPanel = useCallback(() => {
+    if (mode === 'local') {
+      const restored = setLocalTagPanelOpen(false)
+      if (restored) {
+        restoreScrollPosition(
+          buildLocalScrollKey(restored.localPage, restored.localScopeFolder),
+          restored.scrollTop
+        )
+      }
+    } else {
+      const restored = setOnlineTagPanelOpen(false)
+      if (restored) {
+        restoreScrollPosition(
+          buildOnlineScrollKey(
+            restored.onlineTab,
+            restored.onlinePeriod,
+            restored.onlineArtistSite,
+            restored.onlineArtistId || restored.onlineArtistTag,
+            restored.onlineRelated?.site || '',
+            restored.onlineRelated?.remote || ''
+          ),
+          restored.scrollTop
+        )
+      }
+    }
+  }, [mode, setLocalTagPanelOpen, setOnlineTagPanelOpen, restoreScrollPosition])
 
   // After a save, keep the online wall in place for the first local query.
   // Commit scroll restoration and the new wall together, even on a fast host.
@@ -402,7 +522,7 @@ export function App() {
     const finish = () => {
       setReturningToLocal(false)
       if (mode !== 'online' || viewer) return
-      prepareScrollSwitch(`local:${localPage}:${localScopeFolder}`)
+      prepareScrollSwitch(buildLocalScrollKey(localPage, localScopeFolder))
       setMode('local')
     }
     if (!localGallery.needsReload || mode !== 'online' || viewer) {
@@ -642,10 +762,13 @@ export function App() {
           setLocalSelectMode(false)
         } else if (mode === 'local' && localTagPanelOpen) {
           e.preventDefault()
-          setLocalTagPanelOpen(false)
+          handleCloseTagPanel()
         } else if (mode === 'online' && onlineTagPanelOpen) {
           e.preventDefault()
-          setOnlineTagPanelOpen(false)
+          handleCloseTagPanel()
+        } else if (canGoBack) {
+          e.preventDefault()
+          handleBack()
         }
         return
       }
@@ -656,6 +779,12 @@ export function App() {
         return
       }
       if (inInput) return
+
+      if (e.altKey && e.key === 'ArrowLeft' && canGoBack) {
+        e.preventDefault()
+        handleBack()
+        return
+      }
 
       if (e.key === '/' && !cmd && !e.altKey && !e.shiftKey) {
         e.preventDefault()
@@ -705,8 +834,17 @@ export function App() {
         startSlideshow()
       }
     }
+    const onMouseBack = (e: MouseEvent) => {
+      if (viewer || settingsOpen || e.button !== 3 || !canGoBack) return
+      e.preventDefault()
+      handleBack()
+    }
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('mouseup', onMouseBack)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('mouseup', onMouseBack)
+    }
   }, [
     viewer,
     settingsOpen,
@@ -718,9 +856,10 @@ export function App() {
     localSelectMode,
     setLocalSelectMode,
     localTagPanelOpen,
-    setLocalTagPanelOpen,
     onlineTagPanelOpen,
-    setOnlineTagPanelOpen,
+    handleCloseTagPanel,
+    canGoBack,
+    handleBack,
     mode,
     localSort,
     localPage,
@@ -770,14 +909,16 @@ export function App() {
       const next = val as RankPeriod
       if (next === onlinePeriod) {
         bumpOnlineRefresh()
+        scrollPositionsRef.current.set(viewScrollKey, 0)
+        pendingRestoreRef.current = { key: viewScrollKey, top: 0 }
+        scrollerRef.current?.scrollTo({ top: 0, behavior: 'auto' })
       } else {
+        const nextKey = buildOnlineScrollKey('rank', next, '', '', '', '')
+        prepareScrollSwitch(nextKey)
         setOnlinePeriod(next)
       }
-      scrollPositionsRef.current.set(viewScrollKey, 0)
-      pendingRestoreRef.current = { key: viewScrollKey, top: 0 }
-      scrollerRef.current?.scrollTo({ top: 0, behavior: 'auto' })
     },
-    [onlinePeriod, bumpOnlineRefresh, setOnlinePeriod, viewScrollKey]
+    [onlinePeriod, bumpOnlineRefresh, setOnlinePeriod, viewScrollKey, prepareScrollSwitch]
   )
 
   const isLocalGrid =
@@ -1008,11 +1149,17 @@ export function App() {
       : onlineInclude.length + onlineExclude.length
 
   const activeItemCount = mode === 'local' ? localGallery.items.length : onlineGallery.items.length
+  const targetScopeScrollTop =
+    pendingRestoreRef.current?.key === viewScrollKey ? pendingRestoreRef.current.top : 0
   useLayoutEffect(() => {
     const scroller = scrollerRef.current
     if (!scroller) return
 
-    if (lastCommittedViewKeyRef.current !== viewScrollKey) {
+    if (explicitRestoreRef.current) {
+      explicitRestoreRef.current = false
+      lastCommittedViewKeyRef.current = viewScrollKey
+      prevFilterKeyRef.current = viewFilterKey
+    } else if (lastCommittedViewKeyRef.current !== viewScrollKey) {
       if (activeScrollKeyRef.current !== viewScrollKey) {
         if (!suppressScrollSaveRef.current) {
           scrollPositionsRef.current.set(lastCommittedViewKeyRef.current, scroller.scrollTop)
@@ -1175,11 +1322,72 @@ export function App() {
                 checked={onlineSort === val}
                 onSelect={() => setOnlineSort(val)}
               >
-                {label}
+                {val === 'popular' && onlineGallery.cfg.pixiv && onlineGallery.cfg.pixivPremium
+                  ? '高分热门（含 Pixiv 全量人气）'
+                  : label}
               </DropdownMenuGlassItem>
             ))}
           </DropdownMenuGlassSubContent>
         </DropdownMenuGlassSub>
+        {onlineGallery.cfg.pixiv &&
+          onlineGallery.cfg.pixivPremium &&
+          !onlineGallery.cfg.disabled?.includes('pixiv') && (
+            <DropdownMenuGlassSub>
+              <DropdownMenuGlassSubTrigger>
+                <Crown className="size-3.5 text-amber-500" />
+                <span>Pixiv 会员筛选</span>
+              </DropdownMenuGlassSubTrigger>
+              <DropdownMenuGlassSubContent>
+                <DropdownMenuGlassLabel>人气排序偏向</DropdownMenuGlassLabel>
+                {PIXIV_POPULAR_ORDER_CHOICES.map(([val, label]) => (
+                  <DropdownMenuGlassItem
+                    key={val}
+                    checked={(onlineGallery.cfg.pixivPopularOrder || 'popular_desc') === val}
+                    disabled={onlineSettings.busy}
+                    onSelect={() => {
+                      if ((onlineGallery.cfg.pixivPopularOrder || 'popular_desc') !== val) {
+                        void onlineSettings.patch({ pixivPopularOrder: val }, `Pixiv 人气排序：${label}`)
+                      }
+                    }}
+                  >
+                    {label}
+                  </DropdownMenuGlassItem>
+                ))}
+                <DropdownMenuGlassSeparator />
+                <DropdownMenuGlassLabel>最低收藏数</DropdownMenuGlassLabel>
+                {PIXIV_MIN_BOOKMARKS_CHOICES.map(([val, label]) => (
+                  <DropdownMenuGlassItem
+                    key={`bm-${val}`}
+                    checked={(onlineGallery.cfg.pixivMinBookmarks || 0) === val}
+                    disabled={onlineSettings.busy}
+                    onSelect={() => {
+                      if ((onlineGallery.cfg.pixivMinBookmarks || 0) !== val) {
+                        void onlineSettings.patch({ pixivMinBookmarks: val }, `Pixiv 收藏门槛：${label}`)
+                      }
+                    }}
+                  >
+                    {label}
+                  </DropdownMenuGlassItem>
+                ))}
+                <DropdownMenuGlassSeparator />
+                <DropdownMenuGlassLabel>发布时间范围</DropdownMenuGlassLabel>
+                {PIXIV_SEARCH_DURATION_CHOICES.map(([val, label]) => (
+                  <DropdownMenuGlassItem
+                    key={`dur-${val || 'all'}`}
+                    checked={(onlineGallery.cfg.pixivSearchDuration || '') === val}
+                    disabled={onlineSettings.busy}
+                    onSelect={() => {
+                      if ((onlineGallery.cfg.pixivSearchDuration || '') !== val) {
+                        void onlineSettings.patch({ pixivSearchDuration: val }, `Pixiv 时间范围：${label}`)
+                      }
+                    }}
+                  >
+                    {label}
+                  </DropdownMenuGlassItem>
+                ))}
+              </DropdownMenuGlassSubContent>
+            </DropdownMenuGlassSub>
+          )}
         <DropdownMenuGlassSub>
           <DropdownMenuGlassSubTrigger>
             <Sparkles className="size-3.5 text-slate-500" />
@@ -1266,6 +1474,37 @@ export function App() {
       </>
     )
 
+  const handleClearTagSearchDraft = useCallback(() => setTagSearchQuery(''), [setTagSearchQuery])
+  const handleSelectTagCategory = useCallback(
+    (cat: string) => {
+      if (mode === 'local') setLocalTagCategory(cat)
+      else setOnlineTagCategory(cat)
+    },
+    [mode, setLocalTagCategory, setOnlineTagCategory]
+  )
+  const handleToggleTagFromPanel = useCallback(
+    (tag: import('@/lib/api/types').TagChip, fMode: 'include' | 'exclude') => {
+      if (mode === 'local') toggleLocalTagFilter(tag, fMode)
+      else toggleOnlineTagFilter(tag, fMode)
+    },
+    [mode, toggleLocalTagFilter, toggleOnlineTagFilter]
+  )
+  const handleRemoveTagFromPanel = useCallback(
+    (id: string) => {
+      if (mode === 'local') removeLocalTagFilter(id)
+      else removeOnlineTagFilter(id)
+    },
+    [mode, removeLocalTagFilter, removeOnlineTagFilter]
+  )
+  const handleClearRecentTagsFromPanel = useCallback(() => {
+    if (mode === 'local') clearLocalRecentTags()
+    else clearOnlineRecentTags()
+  }, [mode, clearLocalRecentTags, clearOnlineRecentTags])
+  const handleNotifyFromPanel = useCallback(
+    (msg: string, opts?: { undoLabel?: string; onUndo?: () => void }) => showToast(msg, opts),
+    [showToast]
+  )
+
   return (
     <div id="app" className="relative size-full overflow-hidden bg-[var(--im-bg)]">
       {/* Frameless Top Resize Strips */}
@@ -1276,14 +1515,8 @@ export function App() {
         mode={mode}
         title={headerTitle}
         countText={headerCount}
-        showBack={Boolean(
-          (mode === 'local' && localScopeFolder) ||
-            (mode === 'online' && (onlineArtistId > 0 || Boolean(onlineArtistTag) || Boolean(onlineRelated)))
-        )}
-        onBack={() => {
-          if (mode === 'local') clearLocalFolder()
-          else backOnline()
-        }}
+        showBack={canGoBack}
+        onBack={handleBack}
         onScrollTop={scrollToTop}
         activeIncludeTags={
           showTopBarActiveFilters ? (mode === 'local' ? localInclude : onlineInclude) : undefined
@@ -1297,6 +1530,9 @@ export function App() {
         onFlipActiveTag={(tag, isExc) =>
           mode === 'local' ? flipLocalTagFilter(tag, isExc) : flipOnlineTagFilter(tag, isExc)
         }
+        onToggleActiveTagHyponyms={mode === 'online' ? toggleOnlineTagHyponyms : undefined}
+        siteStatuses={mode === 'online' ? onlineGallery.siteStatuses : undefined}
+        onRetrySite={mode === 'online' ? (site) => void onlineGallery.retrySite(site) : undefined}
         onBookmarkActiveTag={async (tag, resolvedMeta) => {
           if (mode === 'local') {
             try {
@@ -1305,8 +1541,12 @@ export function App() {
                 showToast(`未找到标签「${tag.name}」的本地记录`)
                 return
               }
-              await applyBookmarkTag(meta)
-              notifyLocalTagsDirty()
+              const nextVersion = await applyBookmarkTag(meta)
+              notifyLocalTagBookmarkChanged({
+                id: meta.id,
+                bookmarked: !meta.bookmarked,
+                version: nextVersion ?? meta.version + 1,
+              })
               showToast(
                 meta.bookmarked
                   ? `已取消收藏标签「${tag.name}」`
@@ -1357,6 +1597,7 @@ export function App() {
         tagSearchMode={tagPanelActive}
         tagSearchTargetWidth={tagGridWidth}
         tagSearchQuery={tagSearchQuery}
+        activeTagCategory={mode === 'local' ? localTagCategory : onlineTagCategory}
         onTagSearchQueryChange={setTagSearchQuery}
         onCommitTagSearch={() => tagPanelRef.current?.commitSearch()}
         onBackspaceEmptyTagSearch={() =>
@@ -1452,6 +1693,7 @@ export function App() {
                 loadingMore={localGallery.loading || localGallery.loadingMore}
                 onEndReached={() => void localGallery.loadMore()}
                 scopeKey={localGallery.itemsScopeKey}
+                scopeScrollTop={targetScopeScrollTop}
                 animateScopeSwap={!tagPanelActive}
                 paddingTop={58}
                 gutter={6}
@@ -1478,8 +1720,10 @@ export function App() {
             query={localQuery}
             refreshTick={localRefreshTick}
             onOpenFolder={(id, title) => {
+              const curTop = scrollerRef.current?.scrollTop ?? 0
               setOpeningFolder(id)
-              enterLocalFolder(id, title)
+              prepareScrollSwitch(buildLocalScrollKey('photos', id))
+              enterLocalFolder(id, title, { scrollTop: curTop })
             }}
             onOpenSettingsImport={() => openSettings('library')}
           />
@@ -1582,6 +1826,7 @@ export function App() {
                 loadingMore={onlineGallery.loading || onlineGallery.refreshing || onlineGallery.loadingMore}
                 onEndReached={() => void onlineGallery.loadMore()}
                 scopeKey={onlineGallery.itemsScopeKey}
+                scopeScrollTop={targetScopeScrollTop}
                 revealOnMount={onlineRevealFromSkeleton}
                 animateScopeSwap={!tagPanelActive}
                 paddingTop={58}
@@ -1664,27 +1909,33 @@ export function App() {
         onlineScope={mode === 'online' ? onlineTagContentScope : ''}
         onlineBookmarked={mode === 'online' ? onlineGallery.cfg.bookmarkedTags : undefined}
         onlineActions={mode === 'online' ? onlineTags : undefined}
+        onlinePanelTab={mode === 'online' ? onlineTagPanelTab : 'catalog'}
+        onSelectOnlinePanelTab={mode === 'online' ? setOnlineTagPanelTab : undefined}
+        onlineRelatedIndex={mode === 'online' ? onlineGallery.relatedIndex : null}
+        onlineLoadedCount={mode === 'online' ? onlineGallery.items.length : 0}
+        onlineHasMoreWorks={mode === 'online' ? onlineGallery.hasMore : false}
+        onLoadMoreOnlineWorks={
+          mode === 'online' ? () => void onlineGallery.loadMore({ force: true }) : undefined
+        }
+        onAddOnlineOrBranch={
+          mode === 'online'
+            ? (tag) => {
+                addOnlineOrBranch(tag)
+                showToast(`已将「${tag.name}」加入任选组`)
+              }
+            : undefined
+        }
         include={mode === 'local' ? localInclude : onlineInclude}
         exclude={mode === 'local' ? localExclude : onlineExclude}
         recentTags={mode === 'local' ? localRecentTags : onlineRecentTags}
         activeCategory={mode === 'local' ? localTagCategory : onlineTagCategory}
         searchDraft={tagSearchQuery}
-        onClearSearchDraft={() => setTagSearchQuery('')}
-        onSelectCategory={(cat) =>
-          mode === 'local' ? setLocalTagCategory(cat) : setOnlineTagCategory(cat)
-        }
-        onToggleTag={(tag, fMode) =>
-          mode === 'local'
-            ? toggleLocalTagFilter(tag, fMode)
-            : toggleOnlineTagFilter(tag, fMode)
-        }
-        onRemoveTag={(id) =>
-          mode === 'local' ? removeLocalTagFilter(id) : removeOnlineTagFilter(id)
-        }
-        onClearRecentTags={() =>
-          mode === 'local' ? clearLocalRecentTags() : clearOnlineRecentTags()
-        }
-        onNotify={(msg, opts) => showToast(msg, opts)}
+        onClearSearchDraft={handleClearTagSearchDraft}
+        onSelectCategory={handleSelectTagCategory}
+        onToggleTag={handleToggleTagFromPanel}
+        onRemoveTag={handleRemoveTagFromPanel}
+        onClearRecentTags={handleClearRecentTagsFromPanel}
+        onNotify={handleNotifyFromPanel}
       />
 
       {/* Symmetric Bottom Navigation Dock with Liquid-Glass "标签浏览" Merge Morph */}
@@ -1698,8 +1949,15 @@ export function App() {
           }
           const nextKey =
             nextMode === 'local'
-              ? `local:${localPage}:${localScopeFolder}`
-              : `online:${onlineTab}:${onlineArtistId || onlineArtistTag}:${onlineRelated?.remote || ''}`
+              ? buildLocalScrollKey(localPage, localScopeFolder)
+              : buildOnlineScrollKey(
+                  onlineTab,
+                  onlinePeriod,
+                  onlineArtistSite,
+                  onlineArtistId || onlineArtistTag,
+                  onlineRelated?.site || '',
+                  onlineRelated?.remote || ''
+                )
           prepareScrollSwitch(nextKey)
           setMode(nextMode)
         }}
@@ -1709,35 +1967,50 @@ export function App() {
         tagBrowseActive={mode === 'local' ? localTagBrowseActive : onlineTagBrowseActive}
         activeTagFilterCount={activeTagFilterCount}
         onSelectTab={(id) => {
-          const currentTab = mode === 'local' ? localPage : onlineTab
-          if (id === currentTab) {
-            scrollToTop()
-            return
+          if (mode === 'local') {
+            const atRoot =
+              id === localPage && !localScopeFolder && localTrail.length === 0 && !localTagBrowseActive
+            if (atRoot) {
+              scrollToTop()
+              return
+            }
+            prepareScrollSwitch(buildLocalScrollKey(id as LocalPage, ''))
+            setLocalPage(id as LocalPage)
+          } else {
+            const atRoot =
+              id === onlineTab &&
+              !onlineArtistName &&
+              !onlineRelated &&
+              onlineTrail.length === 0 &&
+              !onlineTagBrowseActive
+            if (atRoot) {
+              scrollToTop()
+              return
+            }
+            const nextTab = id as OnlineTab
+            prepareScrollSwitch(buildOnlineScrollKey(nextTab, onlinePeriod, '', '', '', ''))
+            setOnlineTab(nextTab)
           }
-          const nextKey =
-            mode === 'local' ? `local:${id}:${localScopeFolder}` : `online:${id}::`
-          prepareScrollSwitch(nextKey)
-          if (mode === 'local') setLocalPage(id as LocalPage)
-          else setOnlineTab(id as OnlineTab)
         }}
         onToggleTagBrowse={() => {
+          const curTop = scrollerRef.current?.scrollTop ?? 0
           if (mode === 'local') {
             if (localTagBrowseActive) {
-              setLocalTagPanelOpen(false)
+              handleCloseTagPanel()
             } else {
               if (localPage !== 'photos') {
-                prepareScrollSwitch(`local:photos:${localScopeFolder}`)
+                prepareScrollSwitch(buildLocalScrollKey('photos', localScopeFolder))
               }
-              openLocalTagBrowse()
+              openLocalTagBrowse({ scrollTop: curTop, fromDock: true })
             }
           } else {
             if (onlineTagBrowseActive) {
-              setOnlineTagPanelOpen(false)
+              handleCloseTagPanel()
             } else {
               if (onlineTab !== 'discover' || onlineArtistName || onlineRelated) {
-                prepareScrollSwitch('online:discover::')
+                prepareScrollSwitch(buildOnlineScrollKey('discover', onlinePeriod, '', '', '', ''))
               }
-              openOnlineTagBrowse()
+              openOnlineTagBrowse({ scrollTop: curTop, fromDock: true })
             }
           }
         }}
@@ -1799,10 +2072,13 @@ export function App() {
           if (item.onlineWork) await onlineGallery.saveWork(item.onlineWork, pages)
         }}
         onJumpFilterTag={(tag, targetMode) => {
+          const curTop = scrollerRef.current?.scrollTop ?? 0
           if (targetMode === 'online') {
-            browseOnlineWithTag(tag, 'include', { openPanel: true })
+            prepareScrollSwitch(buildOnlineScrollKey('discover', onlinePeriod, '', '', '', ''))
+            browseOnlineWithTag(tag, 'include', { openPanel: true, scrollTop: curTop })
           } else {
-            browseLocalWithTag(tag, 'include', { openPanel: true })
+            prepareScrollSwitch(buildLocalScrollKey('photos', localScopeFolder))
+            browseLocalWithTag(tag, 'include', { openPanel: true, scrollTop: curTop })
           }
         }}
         onToggleFilterTag={(tag, targetMode, currentlyFiltered) => {
@@ -1815,19 +2091,33 @@ export function App() {
           }
         }}
         onOpenActiveFilteredWall={(targetMode) => {
+          const curTop = scrollerRef.current?.scrollTop ?? 0
           if (targetMode === 'online') {
-            openOnlineTagBrowse()
+            if (onlineTab !== 'discover' || onlineArtistName || onlineRelated) {
+              prepareScrollSwitch(buildOnlineScrollKey('discover', onlinePeriod, '', '', '', ''))
+            }
+            openOnlineTagBrowse({ scrollTop: curTop, fromDock: false })
           } else {
-            openLocalTagBrowse()
+            if (localPage !== 'photos') {
+              prepareScrollSwitch(buildLocalScrollKey('photos', localScopeFolder))
+            }
+            openLocalTagBrowse({ scrollTop: curTop, fromDock: false })
           }
         }}
         onOpenArtist={(artistId, artistName, opts) => {
-          prepareScrollSwitch(`online:discover:${artistId || opts?.artistTag || ''}:`)
-          enterOnlineArtist(artistId, artistName, opts)
+          const curTop = scrollerRef.current?.scrollTop ?? 0
+          const artistSite = opts?.site || (artistId > 0 ? 'pixiv' : '')
+          prepareScrollSwitch(
+            buildOnlineScrollKey('discover', onlinePeriod, artistSite, artistId || opts?.artistTag || '', '', '')
+          )
+          enterOnlineArtist(artistId, artistName, { ...opts, scrollTop: curTop })
         }}
         onOpenRelated={(target) => {
-          prepareScrollSwitch(`online:discover::${target.remote}`)
-          enterOnlineRelated(target)
+          const curTop = scrollerRef.current?.scrollTop ?? 0
+          prepareScrollSwitch(
+            buildOnlineScrollKey('discover', onlinePeriod, '', '', target.site, target.remote)
+          )
+          enterOnlineRelated(target, { scrollTop: curTop })
         }}
         onLocalPhotoUpdated={(updated) => localGallery.updateLocalPhotoInList(updated)}
         onScrollWallToKey={(key, opts) =>
@@ -1848,7 +2138,7 @@ export function App() {
         open={onlineAwaitingConsent}
         onOpenChange={(open) => {
           if (!open) {
-            prepareScrollSwitch(`local:${localPage}:${localScopeFolder}`)
+            prepareScrollSwitch(buildLocalScrollKey(localPage, localScopeFolder))
             setMode('local')
           }
         }}
@@ -1870,7 +2160,7 @@ export function App() {
               variant="ghost"
               size="sm"
               onClick={() => {
-                prepareScrollSwitch(`local:${localPage}:${localScopeFolder}`)
+                prepareScrollSwitch(buildLocalScrollKey(localPage, localScopeFolder))
                 setMode('local')
               }}
             >

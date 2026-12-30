@@ -12,10 +12,17 @@ const TAG_PAGE_SIZE: usize = 100;
 fn cover_scope(settings: &Settings) -> String {
     use sha2::{Digest, Sha256};
     let rating = config::RatingSet::from_settings(settings).cache_key();
-    if settings.excluded_tags.is_empty() {
+    if settings.excluded_tags.is_empty() && settings.excluded_tag_rules.is_empty() {
         return format!("v2:{rating}");
     }
-    let digest = Sha256::digest(settings.excluded_tags.join("\0"));
+    let mut parts: Vec<String> = settings.excluded_tags.clone();
+    for r in &settings.excluded_tag_rules {
+        parts.push(format!(
+            "r:{}:{}:{:?}:{}",
+            r.cid, r.raw, r.site_scope, r.include_hyponyms
+        ));
+    }
+    let digest = Sha256::digest(parts.join("\0"));
     format!("v2:{rating}:{}", hex::encode(&digest[..16]))
 }
 
@@ -552,11 +559,19 @@ impl ExcludedMatcher {
         })
     }
 }
-pub(crate) fn suggest_many(q: &str, limit: usize) -> Vec<Value> {
+pub(crate) fn suggest_many_in_category(
+    q: &str,
+    category: Option<&str>,
+    limit: usize,
+) -> Vec<Value> {
     let k = norm(q);
     if k.is_empty() || limit == 0 {
         return vec![];
     }
+    let target_cat = category
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(normalize_flat_category);
     let lex = lexicon();
     let index = lex.suggestions.get_or_init(|| SuggestionIndex::new(&lex.entries));
     let candidates = SuggestionIndex::keys(&k)
@@ -564,7 +579,12 @@ pub(crate) fn suggest_many(q: &str, limit: usize) -> Vec<Value> {
         .min_by_key(|rows| rows.len());
     let mut ranked = [vec![], vec![], vec![]];
     let mut collect = |row: usize| {
-        let (id, zh, _) = &lex.entries[row];
+        let (id, zh, cat) = &lex.entries[row];
+        if let Some(tc) = target_cat
+            && normalize_flat_category(cat) != tc
+        {
+            return;
+        }
         let name = index.lowercase[row].as_deref().unwrap_or(zh);
         let rank = if id == &k || name == k {
             0
@@ -591,6 +611,10 @@ pub(crate) fn suggest_many(q: &str, limit: usize) -> Vec<Value> {
         json!({"id":raw,"raw":raw,"name":zh,"category":cat})
     }).collect()
 }
+pub(crate) fn suggest_many(q: &str, limit: usize) -> Vec<Value> {
+    suggest_many_in_category(q, None, limit)
+}
+#[allow(dead_code)]
 pub fn suggest(q: &str) -> Value {
     Value::Array(suggest_many(q, 12))
 }
@@ -735,6 +759,184 @@ fn pixiv_upgrade_thumb(raw: &str, hd: bool) -> Option<String> {
     }
     None
 }
+fn tags_complete_for_row(row: &Value, site: &str) -> bool {
+    if row["tags_incomplete"] == true || row["tagsComplete"] == false {
+        return false;
+    }
+    match site {
+        "danbooru" => {
+            row.get("tag_string").is_some()
+                || row.get("tag_string_general").is_some()
+                || row["tags"].is_array()
+        }
+        "pixiv" => {
+            row["tags"].as_array().is_some_and(|a| !a.is_empty())
+                || row["tags_complete"] == true
+        }
+        _ => row.get("tags").is_some(),
+    }
+}
+
+fn raw_kind_from_category(cat: &str) -> &'static str {
+    match cat {
+        "画师" => "artist",
+        "角色" => "character",
+        "作品" => "copyright",
+        "社团" => "circle",
+        "元数据" | "元信息" => "meta",
+        _ => "unknown",
+    }
+}
+
+fn enrich_and_observe_tags(
+    catalog: &catalog::UnifiedCatalog,
+    row: &Value,
+    site: &str,
+    remote_id: i64,
+    observe_visibility: Option<&str>,
+) -> (Vec<Value>, bool) {
+    let mut out = tags(row, site);
+    let complete = tags_complete_for_row(row, site);
+    let Some(site_id) = catalog::SiteId::parse(site) else {
+        return (out, complete);
+    };
+
+    if complete
+        && let Some(vis) = observe_visibility
+        && catalog.is_loaded()
+        && remote_id > 0
+        && !out.is_empty()
+    {
+        let observed: Vec<catalog::ObservedRawTag> = out
+            .iter()
+            .filter_map(|t| {
+                let raw = field(t, "raw").trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                let tr = field(t, "name").trim();
+                Some(catalog::ObservedRawTag {
+                    raw: raw.to_owned(),
+                    kind: raw_kind_from_category(field(t, "category")).to_owned(),
+                    translated_name: if norm(tr) != norm(raw) {
+                        tr.to_owned()
+                    } else {
+                        String::new()
+                    },
+                })
+            })
+            .collect();
+        let _ = catalog.observe_work_tags(site_id, &remote_id.to_string(), &observed, vis);
+    }
+
+    if catalog.is_loaded() {
+        for tag in &mut out {
+            let raw = field(tag, "raw").to_owned();
+            if raw.is_empty() {
+                continue;
+            }
+            if let Some(cid) = catalog.resolve_site_raw(site_id, &raw)
+                && let Some(view) = catalog.tag_view(&cid, Some(site_id))
+            {
+                if let Some(obj) = tag.as_object_mut() {
+                    obj.insert("cid".into(), json!(view.cid));
+                    if !view.name.is_empty() {
+                        obj.insert("name".into(), json!(view.name));
+                    }
+                    if !view.qualifier.is_empty() {
+                        obj.insert("qualifier".into(), json!(view.qualifier));
+                    }
+                    obj.insert("kind".into(), json!(view.kind));
+                    let cur_cat = obj
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !view.category.is_empty() && cur_cat == "其他" {
+                        obj.insert("category".into(), json!(view.category));
+                    }
+                    obj.insert("sites".into(), json!(view.sites));
+                    obj.insert("siteTerms".into(), json!(view.site_terms));
+                    obj.insert("hyponymCount".into(), json!(view.hyponym_count));
+                }
+            }
+        }
+    }
+    (out, complete)
+}
+
+fn matches_global_exclusions(
+    catalog: &catalog::UnifiedCatalog,
+    settings: &Settings,
+    site: &str,
+    work_tags: &[Value],
+) -> bool {
+    let legacy = ExcludedMatcher::from_list(&settings.excluded_tags);
+    if legacy.matches_tags(work_tags) {
+        return true;
+    }
+    let Some(site_id) = catalog::SiteId::parse(site) else {
+        return false;
+    };
+    let work_cids: HashSet<&str> = work_tags
+        .iter()
+        .filter_map(|t| t["cid"].as_str().filter(|c| !c.is_empty()))
+        .collect();
+    let work_raws_lower: HashSet<String> = work_tags
+        .iter()
+        .filter_map(|t| {
+            let r = field(t, "raw").trim();
+            (!r.is_empty()).then(|| r.to_lowercase())
+        })
+        .collect();
+
+    // Check legacy excluded_tags through unified concept IDs too (e.g. excluding "长发" catches Pixiv "ロングヘア"!)
+    if catalog.is_loaded() && !settings.excluded_tags.is_empty() {
+        for raw_ex in &settings.excluded_tags {
+            let hits = catalog.resolve_input(raw_ex, None);
+            if let Some(first) = hits.first()
+                && work_cids.contains(first.cid.as_str())
+            {
+                return true;
+            }
+        }
+    }
+
+    // Check structured global exclusion rules (preserving legacy single-site scope & hyponym flag!)
+    for rule in &settings.excluded_tag_rules {
+        if let Some(ref sc) = rule.site_scope
+            && !sc.is_empty()
+            && !sc.eq_ignore_ascii_case(site)
+        {
+            continue;
+        }
+        if !rule.raw.is_empty() && work_raws_lower.contains(&rule.raw.trim().to_lowercase()) {
+            return true;
+        }
+        let cid = if !rule.cid.is_empty() {
+            Some(catalog.resolve_cid(&rule.cid))
+        } else if !rule.raw.is_empty() {
+            catalog
+                .resolve_site_raw(site_id, &rule.raw)
+                .or_else(|| catalog.resolve_input(&rule.raw, Some(site_id)).into_iter().next().map(|v| v.cid))
+        } else {
+            None
+        };
+        if let Some(ref c) = cid {
+            if work_cids.contains(c.as_str()) {
+                return true;
+            }
+            if rule.include_hyponyms {
+                for hyp in catalog.hyponym_views(c) {
+                    if work_cids.contains(hyp.cid.as_str()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 impl Engine {
     pub(crate) fn convert(&self, s: &str, v: &Value) -> Option<Value> {
         self.convert_inner(s, v, true)
@@ -749,14 +951,24 @@ impl Engine {
         if id <= 0 {
             return None;
         }
-        let tags = tags(v, s);
+        let xr = number(&v["x_restrict"])
+            .max(number(&v["xRestrict"]))
+            .max(number(&v["restrict"]));
+        let observe_vis = if apply_filters {
+            if pix && xr >= 1 {
+                Some(self.catalog.active_visibility())
+            } else {
+                Some("public".to_owned())
+            }
+        } else {
+            None
+        };
+        let (tags, tags_complete) =
+            enrich_and_observe_tags(&self.catalog, v, s, id, observe_vis.as_deref());
         let ai = number(&v["illust_ai_type"]) == 2
             || number(&v["aiType"]) == 2
             || number(&v["ai_type"]) == 2
             || has_ai_tag(&tags);
-        let xr = number(&v["x_restrict"])
-            .max(number(&v["xRestrict"]))
-            .max(number(&v["restrict"]));
         let sanity = number(&v["sanity_level"]);
         let is_gore = is_gore_work(s, v, &tags);
         let r18_tag = has_r18_tag(&tags);
@@ -802,8 +1014,7 @@ impl Engine {
             {
                 return None;
             }
-            let matcher = ExcludedMatcher::from_list(&settings.excluded_tags);
-            if matcher.matches_tags(&tags) {
+            if matches_global_exclusions(&self.catalog, &settings, s, &tags) {
                 return None;
             }
         }
@@ -997,11 +1208,15 @@ impl Engine {
             for t in tags.iter().take(64) {
                 let raw_t = field(t, "raw");
                 let id_t = field(t, "id");
+                let cid_t = field(t, "cid");
                 if !raw_t.is_empty() {
                     covers.record(s, &rating_key, ai_mode, raw_t, &cover);
                 }
                 if !id_t.is_empty() && norm(id_t) != norm(raw_t) {
                     covers.record(s, &rating_key, ai_mode, id_t, &cover);
+                }
+                if !cid_t.is_empty() {
+                    covers.record(s, &rating_key, ai_mode, cid_t, &cover);
                 }
             }
         }
@@ -1029,9 +1244,190 @@ impl Engine {
         "parentId":parent_id,
         "hasChildren":has_children,
         "thumb":thumb_handle,"thumbFallback":thumb_fallback_handle,"pages":pages,"width":width,"height":height,
-        "animated":animated,"motion":motion_handle,"motionKind":motion_kind,"ai":ai,"rating":rating,"gore":is_gore,"contentBadge":content_badge,"sanity":sanity,"popularity":popularity,"tags":tags,
+        "animated":animated,"motion":motion_handle,"motionKind":motion_kind,"ai":ai,"rating":rating,"gore":is_gore,"contentBadge":content_badge,"sanity":sanity,"popularity":popularity,"tags":tags,"tagsComplete":tags_complete,
         "time":(["created_at","change","create_date","createDate","date_timestamp"]).iter().map(|k|timestamp(&v[*k])).max().unwrap_or(0)}),
         )
+    }
+
+    pub(crate) fn unified_suggest(&self, data: &Value) -> Value {
+        let q = field(data, "q").trim();
+        if q.is_empty() {
+            return Value::Array(Vec::new());
+        }
+        let category = {
+            let c = field(data, "category").trim();
+            (!c.is_empty()).then_some(c)
+        };
+        let limit = (number(&data["limit"]) as usize).clamp(1, 60);
+        let limit = if data["limit"].is_null() { 16 } else { limit };
+
+        if !self.catalog.is_loaded() {
+            return Value::Array(suggest_many_in_category(q, category, limit));
+        }
+
+        let settings = self.settings();
+        let rating_set = config::RatingSet::from_settings(&settings);
+        let req_site = field(data, "site").trim();
+        let mut active_sites: Vec<catalog::SiteId> = Vec::new();
+        if let Some(arr) = data["sites"].as_array() {
+            for s in arr.iter().filter_map(Value::as_str) {
+                if let Some(sid) = catalog::SiteId::parse(s)
+                    && !settings.disabled.iter().any(|d| d == sid.as_str())
+                    && !(sid == catalog::SiteId::Safebooru && !rating_set.general)
+                {
+                    active_sites.push(sid);
+                }
+            }
+        }
+        if active_sites.is_empty() {
+            for sid in catalog::ALL_SITES {
+                if !settings.disabled.iter().any(|d| d == sid.as_str())
+                    && (req_site.is_empty() || req_site == sid.as_str())
+                    && !(sid == catalog::SiteId::Safebooru && !rating_set.general)
+                {
+                    active_sites.push(sid);
+                }
+            }
+        }
+        let hits = self.catalog.suggest(q, category, &active_sites, limit);
+        Value::Array(
+            hits.into_iter()
+                .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn resolve_tags_api(&self, data: &Value) -> Value {
+        let include_hyponyms = data["includeHyponyms"] == true;
+        let items = data["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let mut out = Vec::with_capacity(items.len());
+        for item in items.iter().take(64) {
+            let site_opt = catalog::SiteId::parse(field(item, "site"));
+            let query_key = [
+                field(item, "cid").trim(),
+                field(item, "raw").trim(),
+                field(item, "id").trim(),
+                field(item, "name").trim(),
+            ]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+            let matches = if self.catalog.is_loaded() {
+                self.catalog.resolve_input(query_key, site_opt)
+            } else {
+                Vec::new()
+            };
+            let hyponyms = if include_hyponyms
+                && let Some(first) = matches.first()
+            {
+                self.catalog.hyponym_views(&first.cid)
+            } else {
+                Vec::new()
+            };
+            out.push(json!({
+                "input": item,
+                "matches": matches,
+                "hyponyms": hyponyms,
+            }));
+        }
+        json!({
+            "resolved": out,
+            "catalogRevision": self.catalog.revision(),
+            "baseRevision": self.catalog.base_revision(),
+        })
+    }
+
+    pub(crate) async fn verify_tag_gap_api(self: &Arc<Self>, data: &Value) -> Result<Value> {
+        let cid = field(data, "cid").trim();
+        ensure!(!cid.is_empty(), "缺少概念编号");
+        let site_id = catalog::SiteId::parse(field(data, "site")).context("无效图源")?;
+        if data["forceRefresh"] == true {
+            self.catalog.invalidate_negative_cache(Some(site_id));
+        }
+        let cands: Vec<String> = if let Some(arr) = data["candidates"].as_array() {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect()
+        } else {
+            self.catalog.completion_candidates_for(cid, site_id)
+        };
+        if cands.is_empty() {
+            return Ok(json!({
+                "cid": self.catalog.resolve_cid(cid),
+                "site": site_id.as_str(),
+                "checked": 0,
+                "verifiedTerms": [],
+                "catalogRevision": self.catalog.revision(),
+                "errors": [],
+            }));
+        }
+        self.run_single_completion(cid, site_id, &cands, "public")
+            .await
+    }
+
+    pub(crate) fn tags_status_api(&self) -> Value {
+        let mut cooling = serde_json::Map::new();
+        for sid in catalog::ALL_SITES {
+            if let Some(secs) = self.cool_remaining_secs(sid.as_str()) {
+                cooling.insert(sid.as_str().to_owned(), json!(secs));
+            }
+        }
+        json!({
+            "loaded": self.catalog.is_loaded(),
+            "catalogRevision": self.catalog.revision(),
+            "baseRevision": self.catalog.base_revision(),
+            "visibility": self.catalog.active_visibility(),
+            "integrity": self.catalog.verify_integrity(),
+            "completionQueue": self.catalog.completion_queue_summary(),
+            "siteCooling": cooling,
+        })
+    }
+
+    pub(crate) fn related_tags_api(&self, data: &Value) -> Value {
+        let works = data["works"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let exclude_cids: HashSet<String> = data["excludeCids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(|s| self.catalog.resolve_cid(s)))
+            .collect();
+        let category = {
+            let c = field(data, "category").trim();
+            (!c.is_empty()).then_some(c)
+        };
+        let limit = (number(&data["limit"]) as usize).clamp(1, 200);
+        let limit = if data["limit"].is_null() { 60 } else { limit };
+
+        let mut acc = filter::RelatedTagAccumulator::default();
+        for w in works {
+            let Some(sid) = catalog::SiteId::parse(field(w, "site")) else {
+                continue;
+            };
+            let remote = field(w, "remote");
+            if remote.is_empty() {
+                continue;
+            }
+            let mut cids = Vec::new();
+            if let Some(tarr) = w["tags"].as_array() {
+                for t in tarr {
+                    if let Some(c) = t["cid"].as_str().filter(|s| !s.is_empty()) {
+                        cids.push(self.catalog.resolve_cid(c));
+                    } else {
+                        let raw = t.as_str().unwrap_or_else(|| field(t, "raw"));
+                        if let Some(c) = self.catalog.resolve_site_raw(sid, raw) {
+                            cids.push(c);
+                        }
+                    }
+                }
+            }
+            acc.add_work(sid, remote, cids);
+        }
+        let items = acc.rank_related(&self.catalog, &exclude_cids, category, limit);
+        json!({
+            "items": items,
+            "totalWorks": acc.total_works(),
+            "catalogRevision": self.catalog.revision(),
+        })
     }
     async fn resolve_danbooru_tag_cap(&self, danbooru_has_auth: bool) -> usize {
         if !danbooru_has_auth {
@@ -1326,6 +1722,7 @@ impl Engine {
                 &seed_terms,
                 limit,
                 false,
+                false,
                 server_budget,
                 &counts,
             )
@@ -1352,7 +1749,7 @@ impl Engine {
         Ok(res)
     }
 
-    pub(crate) async fn source(&self, data: &Value, detail: bool) -> Result<Value> {
+    pub(crate) async fn source(self: &Arc<Self>, data: &Value, detail: bool) -> Result<Value> {
         let s = site(data)?;
         let mode = field(data, "mode");
         let sort = match field(data, "sort") {
@@ -1392,9 +1789,42 @@ impl Engine {
         let danbooru_has_auth = !field(&accounts, "key").is_empty();
         let pixiv_public =
             s == "pixiv" && field(&accounts, "token").is_empty() && field(&accounts, "refresh").is_empty();
+        let pixiv_premium =
+            s == "pixiv" && !pixiv_public && config::pixiv_premium_enabled(&settings, &accounts);
 
         if detail {
             return self.source_detail(s, id, pixiv_public).await;
+        }
+
+        // Route structured `expr` queries (or catalog-backed search queries) through the unified
+        // 4-site multi-branch planner & strict tri-state verifier (§5.1–§5.3).
+        let has_structured_expr = data
+            .get("expr")
+            .and_then(|v| serde_json::from_value::<filter::QueryExpr>(v.clone()).ok())
+            .is_some_and(|e| !e.is_empty());
+        let use_unified_feed = has_structured_expr
+            || (self.catalog.is_loaded()
+                && !query.is_empty()
+                && artist <= 0
+                && artist_tag.is_empty()
+                && !matches!(mode, "rank" | "follow" | "related"));
+        if use_unified_feed {
+            return self
+                .source_feed_unified(
+                    s,
+                    mode,
+                    sort,
+                    start_page,
+                    field(data, "cursor"),
+                    data,
+                    &settings,
+                    rating_set,
+                    limit,
+                    pixiv_public,
+                    pixiv_premium,
+                    danbooru_has_auth,
+                )
+                .await;
         }
 
         if mode == "related" {
@@ -1492,6 +1922,7 @@ impl Engine {
                 &terms,
                 limit,
                 pixiv_public,
+                pixiv_premium,
                 initial_budget,
                 &danbooru_counts,
             )
@@ -1518,6 +1949,7 @@ impl Engine {
                     &terms,
                     limit,
                     pixiv_public,
+                    pixiv_premium,
                     2,
                     &danbooru_counts,
                 )
@@ -1597,6 +2029,717 @@ impl Engine {
             .context("该作品不可用或被过滤")
     }
 
+    /// Unified 4-site multi-branch planner, round-robin paginator, strict tri-state verifier,
+    /// incomplete-tag detail hydrator, and missing-tag completion coordinator (§5.1–§5.3).
+    #[allow(clippy::too_many_arguments)]
+    async fn source_feed_unified(
+        self: &Arc<Self>,
+        s: &str,
+        mode: &str,
+        sort: &str,
+        start_page: i64,
+        initial_cursor: &str,
+        data: &Value,
+        settings: &Settings,
+        rating_set: config::RatingSet,
+        limit: i64,
+        pixiv_public: bool,
+        pixiv_premium: bool,
+        danbooru_has_auth: bool,
+    ) -> Result<Value> {
+        let site_id = catalog::SiteId::parse(s).context("无效图源")?;
+        let mut expr = filter::QueryExpr::from_request_value(data, &self.catalog);
+        // Inject global exclusions (structured rules + legacy strings) so planner and verifier share one truth!
+        for rule in &settings.excluded_tag_rules {
+            if !expr.global_excluded.iter().any(|x| {
+                x.cid == rule.cid
+                    && x.raw == rule.raw
+                    && x.site_scope == rule.site_scope
+                    && x.include_hyponyms == rule.include_hyponyms
+            }) {
+                expr.global_excluded.push(rule.clone());
+            }
+        }
+        for legacy_ex in &settings.excluded_tags {
+            let trimmed = legacy_ex.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !expr.global_excluded.iter().any(|x| x.raw.eq_ignore_ascii_case(trimmed)) {
+                expr.global_excluded.push(filter::GlobalExclusionRule {
+                    cid: String::new(),
+                    raw: trimmed.to_owned(),
+                    name: trimmed.to_owned(),
+                    site_scope: None,
+                    include_hyponyms: false,
+                });
+            }
+        }
+
+        let cq = expr.canonicalize(&self.catalog);
+        let catalog_rev = cq.catalog_revision;
+
+        // Explicit site restrictions (§5.3)
+        let restricted_reason = if s == "safebooru" && !rating_set.general {
+            Some("Safebooru 仅包含全年龄作品，当前分级已排除全年龄".to_owned())
+        } else if s == "pixiv" && pixiv_public && rating_set.adult_only() {
+            Some("Pixiv 成人分级标签检索需要登录账号".to_owned())
+        } else if s == "pixiv" && pixiv_public && cq.required_groups.is_empty() && !cq.free_terms.is_empty() {
+            Some("Pixiv 自由词检索需要登录账号".to_owned())
+        } else {
+            None
+        };
+
+        let mut server_budget = match s {
+            "danbooru" => self.resolve_danbooru_tag_cap(danbooru_has_auth).await,
+            "yandere" => 6,
+            "safebooru" => 16,
+            // Pixiv supports multi-word exact tag AND queries; keep 2-tag budget per branch (exact tags)
+            "pixiv" => if pixiv_public { 1 } else { 2 },
+            _ => 2,
+        };
+
+        let mut plan = cq.plan_for_site(&self.catalog, site_id, server_budget, restricted_reason);
+
+        // Schedule non-blocking Stage 3 completion for any missing positive or exclusion mappings!
+        if !plan.missing_cids.is_empty() {
+            self.schedule_missing_completions(&plan.missing_cids, site_id, "user_query");
+        }
+        if !plan.missing_exclusion_cids.is_empty() {
+            self.schedule_missing_completions(&plan.missing_exclusion_cids, site_id, "exclusion_gap");
+        }
+
+        match plan.status {
+            filter::SitePlanStatus::Conflict => {
+                return Ok(json!({
+                    "items": [],
+                    "more": false,
+                    "public": pixiv_public,
+                    "nextPage": start_page,
+                    "nextCursor": Value::Null,
+                    "siteStatus": "conflict",
+                    "siteReason": plan.reason,
+                    "conflicts": cq.conflicts,
+                    "missingCids": [],
+                    "executedBranches": [],
+                    "incompletePending": 0,
+                    "catalogRevision": catalog_rev,
+                    "exprFingerprint": cq.fingerprint,
+                    "nextRetryAt": Value::Null,
+                    "serverTagLimit": server_budget,
+                }));
+            }
+            filter::SitePlanStatus::Restricted => {
+                return Ok(json!({
+                    "items": [],
+                    "more": false,
+                    "unsupported": true,
+                    "public": pixiv_public,
+                    "nextPage": start_page,
+                    "nextCursor": Value::Null,
+                    "siteStatus": "restricted",
+                    "siteReason": plan.reason,
+                    "missingCids": [],
+                    "executedBranches": [],
+                    "incompletePending": 0,
+                    "catalogRevision": catalog_rev,
+                    "exprFingerprint": cq.fingerprint,
+                    "nextRetryAt": Value::Null,
+                    "serverTagLimit": server_budget,
+                }));
+            }
+            filter::SitePlanStatus::MissingMapping => {
+                return Ok(json!({
+                    "items": [],
+                    "more": false,
+                    "public": pixiv_public,
+                    "nextPage": start_page,
+                    "nextCursor": Value::Null,
+                    "siteStatus": "verifying_missing_tag",
+                    "siteReason": plan.reason,
+                    "missingCids": plan.missing_cids,
+                    "executedBranches": [],
+                    "incompletePending": 0,
+                    "catalogRevision": catalog_rev,
+                    "exprFingerprint": cq.fingerprint,
+                    "nextRetryAt": Value::Null,
+                    "serverTagLimit": server_budget,
+                }));
+            }
+            filter::SitePlanStatus::Executable | filter::SitePlanStatus::PartialOrCoverage => {}
+        }
+
+        // Check site cooling BEFORE dispatching requests so normal sites continue undisturbed (§5.3).
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        if let Some(cool_secs) = self.cool_remaining_secs(s) {
+            return Ok(json!({
+                "items": [],
+                "more": true,
+                "public": pixiv_public,
+                "nextPage": start_page,
+                "nextCursor": if initial_cursor.is_empty() { Value::Null } else { json!(initial_cursor) },
+                "siteStatus": "cooling",
+                "siteReason": format!("{} 速率冷却中，约 {} 秒后可重试", s, cool_secs),
+                "missingCids": plan.missing_cids,
+                "executedBranches": [],
+                "incompletePending": 0,
+                "catalogRevision": catalog_rev,
+                "exprFingerprint": cq.fingerprint,
+                "nextRetryAt": now_unix + cool_secs as i64,
+                "serverTagLimit": server_budget,
+            }));
+        }
+
+        // Plan fingerprint depends on query semantics + this site's actual executable branch tokens,
+        // so unrelated passive tag discovery on other works never resets an active page cursor,
+        // while newly verified mappings for THIS query cleanly replan from page 1!
+        let plan_sig = {
+            use sha2::{Digest, Sha256};
+            let b_str: Vec<String> = plan
+                .branches
+                .iter()
+                .map(|b| format!("{}={}", b.branch_id, b.server_tokens.join(",")))
+                .collect();
+            let raw_sig = format!("{}|{}", cq.fingerprint, b_str.join(";"));
+            hex::encode(&Sha256::digest(raw_sig)[..12])
+        };
+
+        // Restore or initialize per-site multi-branch pagination state
+        let mut state = self
+            .load_query_session(initial_cursor)
+            .filter(|st| st.site == site_id && st.expr_fingerprint == plan_sig)
+            .unwrap_or_else(|| filter::SitePaginationState::from_plan(&plan, &plan_sig, catalog_rev));
+
+        let site_max_limit: i64 = match s {
+            "danbooru" => 200,
+            "yandere" | "safebooru" => 100,
+            _ => limit,
+        };
+        let needs_heavy_scan = plan.branches.iter().any(|b| b.needs_client_filter)
+            || !rating_set.general
+            || !rating_set.r18
+            || !rating_set.r18g
+            || !settings.ai.is_empty();
+        let upstream_limit: i64 = if s == "pixiv" {
+            limit
+        } else if needs_heavy_scan {
+            site_max_limit.min(100)
+        } else {
+            limit.min(site_max_limit)
+        };
+
+        let target_items: usize = (limit as usize).clamp(16, 40);
+        let max_branch_steps: usize = state.branches.len().clamp(3, 6).max(if needs_heavy_scan { 4 } else { 2 });
+        let scan_budget = Duration::from_secs(if start_page <= 1 { 6 } else { 8 });
+        let started_at = Instant::now();
+
+        let mut collected: Vec<Value> = Vec::new();
+        let mut executed_branches: Vec<String> = Vec::new();
+        let mut scanned_pages: usize = 0;
+        let mut cooling_retry_at: Option<i64> = None;
+        let mut downgraded_danbooru = false;
+
+        let pixiv_min_bookmarks = if s == "pixiv" && !pixiv_public && pixiv_premium {
+            i64::from(settings.pixiv_min_bookmarks)
+        } else {
+            0
+        };
+        let pixiv_duration = if s == "pixiv" && !pixiv_public && pixiv_premium {
+            config::normalize_pixiv_search_duration(&settings.pixiv_search_duration)
+        } else {
+            ""
+        };
+        let has_resolved_concepts = cq
+            .required_groups
+            .iter()
+            .any(|g| g.iter().any(|rc| rc.primary_cid.is_some()));
+
+        // Helper: hydrate pending incomplete-tag works up to per-page detail budget (§5.2 #3).
+        const DETAIL_BUDGET_PER_PAGE: usize = 4;
+        let mut detail_used = 0usize;
+        while detail_used < DETAIL_BUDGET_PER_PAGE
+            && collected.len() < target_items
+            && let Some(pending_remote) = state.pending_detail_ids.pop_front()
+        {
+            if state.seen_remotes.contains(&pending_remote) {
+                continue;
+            }
+            detail_used += 1;
+            let Ok(pid) = pending_remote.parse::<i64>() else {
+                continue;
+            };
+            match self.source_detail(s, pid, pixiv_public).await {
+                Ok(work) => {
+                    let raw_tags = extract_work_raw_tags(&work);
+                    let tags_complete = work["tagsComplete"] == true;
+                    match cq.verify_work(&self.catalog, site_id, &raw_tags, tags_complete) {
+                        filter::MatchVerdict::Satisfied => {
+                            if pixiv_min_bookmarks <= 0 || number(&work["popularity"]) >= pixiv_min_bookmarks {
+                                if state.seen_remotes.insert(pending_remote) {
+                                    collected.push(work);
+                                }
+                            } else {
+                                state.seen_remotes.insert(pending_remote);
+                            }
+                        }
+                        filter::MatchVerdict::Violated(_) => {
+                            state.seen_remotes.insert(pending_remote);
+                        }
+                        filter::MatchVerdict::InsufficientInfo(_) => {
+                            // Still incomplete after detail fetch — do NOT emit unverified work!
+                            state.seen_remotes.insert(pending_remote);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if msg.contains("冷却") || msg.contains("429") || msg.contains("超时") {
+                        state.pending_detail_ids.push_front(pending_remote);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Round-robin branch execution loop
+        while collected.len() < target_items
+            && scanned_pages < max_branch_steps
+            && started_at.elapsed() < scan_budget
+        {
+            let Some(b_idx) = state.pick_next_branch() else {
+                break;
+            };
+            scanned_pages += 1;
+            let branch_snapshot = state.branches[b_idx].clone();
+            if !executed_branches.contains(&branch_snapshot.branch_id) {
+                executed_branches.push(branch_snapshot.branch_id.clone());
+            }
+
+            let mut search_tokens = branch_snapshot.server_tokens.clone();
+            let has_rating_term = search_tokens
+                .iter()
+                .any(|t| t.contains("rating:") || t.contains("r-18") || t.contains("r18"));
+            let has_order_term = search_tokens
+                .iter()
+                .any(|t| t.starts_with("order:") || t.starts_with("sort:"));
+            let mut args: Vec<(&str, String)> = Vec::new();
+            let mut explicit_url: Option<Url> = None;
+            let mut danbooru_cursor_eligible = false;
+            let mut pixiv_popular_preview = false;
+            let mut pixiv_public_ajax = false;
+
+            let url_base: String = match s {
+                "danbooru" => {
+                    if !has_order_term {
+                        if sort == "popular" && search_tokens.len() < server_budget {
+                            search_tokens.push("order:score".into());
+                        } else if sort == "random" && search_tokens.len() < server_budget {
+                            search_tokens.push("order:random".into());
+                        }
+                    }
+                    if !has_rating_term && search_tokens.len() < server_budget {
+                        if rating_set.only_gore() {
+                            search_tokens.push("guro".into());
+                        } else if rating_set.adult_only() {
+                            search_tokens.push("-rating:g".into());
+                        } else if !rating_set.allows_adult() {
+                            search_tokens.push("rating:g".into());
+                        } else if rating_set.excludes_gore() {
+                            search_tokens.push("-guro".into());
+                        }
+                    }
+                    let search = search_tokens.join(" ");
+                    danbooru_cursor_eligible = !search.contains("order:");
+                    args.push(("tags", search));
+                    "https://danbooru.donmai.us/posts.json".into()
+                }
+                "yandere" => {
+                    if !has_order_term && search_tokens.len() < server_budget {
+                        if sort == "popular" {
+                            search_tokens.push("order:score".into());
+                        } else if sort == "random" {
+                            search_tokens.push("order:random".into());
+                        }
+                    }
+                    if !has_rating_term && search_tokens.len() < server_budget {
+                        if rating_set.only_gore() {
+                            search_tokens.push("guro".into());
+                        } else if rating_set.adult_only() {
+                            search_tokens.push("-rating:s".into());
+                        } else if !rating_set.allows_adult() {
+                            search_tokens.push("rating:s".into());
+                        }
+                    }
+                    if rating_set.excludes_gore() && search_tokens.len() < server_budget {
+                        search_tokens.push("-guro".into());
+                    }
+                    args.push(("tags", search_tokens.join(" ")));
+                    "https://yande.re/post.json".into()
+                }
+                "safebooru" => {
+                    if !has_order_term && settings.route != "nosni" && search_tokens.len() < server_budget {
+                        if sort == "popular" {
+                            search_tokens.push("sort:score:desc".into());
+                        } else if sort == "random" {
+                            search_tokens.push("sort:random".into());
+                        }
+                    }
+                    if !has_rating_term && !rating_set.allows_adult() && search_tokens.len() < server_budget {
+                        search_tokens.push("rating:safe".into());
+                    }
+                    args.push(("tags", search_tokens.join(" ")));
+                    args.push(("pid", (branch_snapshot.page - 1).max(0).to_string()));
+                    "https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1".into()
+                }
+                _ => {
+                    // Pixiv unified search branch
+                    let mut pix_tokens = search_tokens.clone();
+                    let joined_low = pix_tokens.join(" ").to_lowercase();
+                    if rating_set.only_gore() && !joined_low.contains("r-18g") && !joined_low.contains("r18g") {
+                        pix_tokens.push("R-18G".into());
+                    } else if rating_set.adult_only() && !joined_low.contains("r-18") && !joined_low.contains("r18") {
+                        pix_tokens.push("R-18".into());
+                    }
+                    let word = pix_tokens.join(" ");
+                    if pixiv_public {
+                        pixiv_public_ajax = true;
+                        let mut u = Url::parse("https://www.pixiv.net/ajax/search/artworks/")?;
+                        {
+                            let mut segs = u.path_segments_mut().map_err(|_| anyhow!("无效 URL"))?;
+                            segs.push(&word);
+                        }
+                        u.query_pairs_mut().extend_pairs([
+                            ("word", word.as_str()),
+                            ("order", "date_d"),
+                            ("mode", "safe"),
+                            ("p", &branch_snapshot.page.to_string()),
+                            ("s_mode", "s_tag_full"),
+                            ("type", "all"),
+                        ]);
+                        explicit_url = Some(u);
+                        String::new()
+                    } else if let Some(next_url) = self.resolve_cursor(&branch_snapshot.upstream_cursor) {
+                        explicit_url = Some(next_url);
+                        String::new()
+                    } else {
+                        let search_target = if has_resolved_concepts {
+                            "exact_match_for_tags"
+                        } else {
+                            "partial_match_for_tags"
+                        };
+                        let offset = ((branch_snapshot.page - 1).max(0)) * 30;
+                        args.push(("filter", "for_android".into()));
+                        if sort == "popular" && pixiv_premium {
+                            let pop_sort = config::normalize_pixiv_popular_order(&settings.pixiv_popular_order);
+                            args.extend([
+                                ("offset", offset.to_string()),
+                                ("word", word),
+                                ("search_target", search_target.into()),
+                                ("sort", pop_sort.into()),
+                            ]);
+                            if pixiv_min_bookmarks > 0 {
+                                args.push(("bookmark_num_min", pixiv_min_bookmarks.to_string()));
+                            }
+                            if !pixiv_duration.is_empty() {
+                                args.push(("duration", pixiv_duration.into()));
+                            }
+                            if settings.ai == "exclude" {
+                                args.push(("search_ai_type", "1".into()));
+                            }
+                            "https://app-api.pixiv.net/v1/search/illust".into()
+                        } else if sort == "popular" && branch_snapshot.page == 1 && !pixiv_premium {
+                            // Popular preview on page 1 -> page 2 starts cleanly at regular search offset=0!
+                            pixiv_popular_preview = true;
+                            args.extend([
+                                ("word", word),
+                                ("search_target", search_target.into()),
+                            ]);
+                            if settings.ai == "exclude" {
+                                args.push(("search_ai_type", "1".into()));
+                            }
+                            "https://app-api.pixiv.net/v1/search/popular-preview/illust".into()
+                        } else {
+                            let adj_offset = if sort == "popular" && !pixiv_premium && branch_snapshot.page >= 2 {
+                                ((branch_snapshot.page - 2).max(0)) * 30
+                            } else {
+                                offset
+                            };
+                            args.extend([
+                                ("offset", adj_offset.to_string()),
+                                ("word", word),
+                                ("search_target", search_target.into()),
+                                ("sort", "date_desc".into()),
+                            ]);
+                            if pixiv_premium {
+                                if pixiv_min_bookmarks > 0 {
+                                    args.push(("bookmark_num_min", pixiv_min_bookmarks.to_string()));
+                                }
+                                if !pixiv_duration.is_empty() {
+                                    args.push(("duration", pixiv_duration.into()));
+                                }
+                            }
+                            if settings.ai == "exclude" {
+                                args.push(("search_ai_type", "1".into()));
+                            }
+                            "https://app-api.pixiv.net/v1/search/illust".into()
+                        }
+                    }
+                }
+            };
+
+            if s != "pixiv" {
+                args.push(("limit", upstream_limit.to_string()));
+                if s != "safebooru" {
+                    if danbooru_cursor_eligible && is_danbooru_before_cursor(&branch_snapshot.upstream_cursor) {
+                        args.push(("page", branch_snapshot.upstream_cursor.clone()));
+                    } else {
+                        args.push(("page", branch_snapshot.page.to_string()));
+                    }
+                }
+            }
+
+            let url = if let Some(u) = explicit_url {
+                u
+            } else {
+                let mut u = Url::parse(&url_base)?;
+                u.query_pairs_mut().extend_pairs(args);
+                u
+            };
+
+            let bytes = match self.fetch(s, url, true, 12 << 20, None).await {
+                Ok(b) => b,
+                Err(err)
+                    if s == "danbooru"
+                        && server_budget > 2
+                        && !downgraded_danbooru
+                        && err.to_string().contains("HTTP 422") =>
+                {
+                    // Account tag cap downgraded: store cap=2, replan from safe state without losing candidates!
+                    downgraded_danbooru = true;
+                    server_budget = 2;
+                    self.danbooru_tag_cap.store(2, Ordering::Release);
+                    plan = cq.plan_for_site(&self.catalog, site_id, 2, None);
+                    state = filter::SitePaginationState::from_plan(&plan, &cq.fingerprint, catalog_rev);
+                    scanned_pages = scanned_pages.saturating_sub(1);
+                    continue;
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if let Some(cool_secs) = self.cool_remaining_secs(s) {
+                        state.status = "cooling".into();
+                        state.reason = format!("{} 速率冷却中，约 {} 秒后可重试", s, cool_secs);
+                        cooling_retry_at = Some(now_unix + cool_secs as i64);
+                        state.next_retry_at = cooling_retry_at;
+                        break;
+                    }
+                    if msg.contains("冷却") || msg.contains("HTTP 429") || msg.contains("HTTP 503") {
+                        state.status = "cooling".into();
+                        state.reason = format!("{} 速率受限，请稍后重试", s);
+                        cooling_retry_at = Some(now_unix + 8);
+                        state.next_retry_at = cooling_retry_at;
+                        break;
+                    }
+                    if !collected.is_empty() {
+                        break;
+                    }
+                    return Err(err);
+                }
+            };
+
+            if s == "safebooru" && bytes.is_empty() {
+                state.branches[b_idx].exhausted = true;
+                continue;
+            }
+
+            let result: Value = serde_json::from_slice(&bytes).context("图源没有返回 JSON 数据")?;
+            let list: &[Value] = if pixiv_public_ajax {
+                result["body"]["illustManga"]["data"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                result
+                    .as_array()
+                    .or_else(|| result["illusts"].as_array())
+                    .or_else(|| result["contents"].as_array())
+                    .or_else(|| result["post"].as_array())
+                    .context("站点返回了未知列表格式")?
+                    .as_slice()
+            };
+
+            // Duplicate-cursor loop guard (§5.3)
+            let page_ids: Vec<String> = list
+                .iter()
+                .map(|row| number(&row["id"]).max(number(&row["illust_id"])))
+                .filter(|&id| id > 0)
+                .map(|id| id.to_string())
+                .collect();
+            if state.note_page_signature(b_idx, &page_ids) {
+                break;
+            }
+
+            let branch_has_more = if s == "pixiv" {
+                if pixiv_public_ajax {
+                    let total_pix = number(&result["body"]["illustManga"]["total"]);
+                    !list.is_empty() && (branch_snapshot.page * 60) < total_pix
+                } else if pixiv_popular_preview {
+                    !list.is_empty()
+                } else {
+                    result["next_url"].is_string()
+                }
+            } else {
+                booru_has_more(list.len(), upstream_limit as usize)
+            };
+
+            let next_branch_cursor = if s == "pixiv" && !pixiv_public_ajax {
+                if pixiv_popular_preview {
+                    String::new()
+                } else {
+                    self.cursor_handle(field(&result, "next_url"))
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned()
+                }
+            } else if danbooru_cursor_eligible && branch_has_more {
+                list.iter()
+                    .map(|row| number(&row["id"]))
+                    .filter(|&id| id > 0)
+                    .min()
+                    .map(|min_id| format!("b{min_id}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            // Strict tri-state verification on EVERY returned candidate (§5.2)
+            for raw_item in list {
+                let Some(work) = self.convert(s, raw_item) else {
+                    continue;
+                };
+                if pixiv_min_bookmarks > 0 && number(&work["popularity"]) < pixiv_min_bookmarks {
+                    continue;
+                }
+                let remote_key = field(&work, "remote").to_owned();
+                if remote_key.is_empty() || state.seen_remotes.contains(&remote_key) {
+                    continue;
+                }
+                let raw_tags = extract_work_raw_tags(&work);
+                let tags_complete = work["tagsComplete"] == true;
+                match cq.verify_work(&self.catalog, site_id, &raw_tags, tags_complete) {
+                    filter::MatchVerdict::Satisfied => {
+                        if state.seen_remotes.insert(remote_key) {
+                            collected.push(work);
+                        }
+                    }
+                    filter::MatchVerdict::Violated(_) => {}
+                    filter::MatchVerdict::InsufficientInfo(_) => {
+                        if !state.pending_detail_ids.contains(&remote_key)
+                            && state.pending_detail_ids.len() < 120
+                        {
+                            state.pending_detail_ids.push_back(remote_key);
+                        }
+                    }
+                }
+            }
+
+            // Advance branch cursor
+            if let Some(b) = state.branches.get_mut(b_idx) {
+                b.page += 1;
+                b.upstream_cursor = next_branch_cursor;
+                if !branch_has_more {
+                    b.exhausted = true;
+                }
+            }
+
+            // Opportunistically hydrate newly discovered incomplete-tag works if we still have detail budget
+            while detail_used < DETAIL_BUDGET_PER_PAGE
+                && collected.len() < target_items
+                && let Some(pending_remote) = state.pending_detail_ids.pop_front()
+            {
+                if state.seen_remotes.contains(&pending_remote) {
+                    continue;
+                }
+                detail_used += 1;
+                let Ok(pid) = pending_remote.parse::<i64>() else {
+                    continue;
+                };
+                match self.source_detail(s, pid, pixiv_public).await {
+                    Ok(work) => {
+                        let raw_tags = extract_work_raw_tags(&work);
+                        let tags_complete = work["tagsComplete"] == true;
+                        match cq.verify_work(&self.catalog, site_id, &raw_tags, tags_complete) {
+                            filter::MatchVerdict::Satisfied => {
+                                if state.seen_remotes.insert(pending_remote) {
+                                    collected.push(work);
+                                }
+                            }
+                            filter::MatchVerdict::Violated(_)
+                            | filter::MatchVerdict::InsufficientInfo(_) => {
+                                state.seen_remotes.insert(pending_remote);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        if msg.contains("冷却") || msg.contains("429") || msg.contains("超时") {
+                            state.pending_detail_ids.push_front(pending_remote);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if sort == "popular" && collected.len() > 1 && state.branches.len() > 1 {
+            collected.sort_by_key(|w| std::cmp::Reverse(number(&w["popularity"])));
+        }
+
+        let has_remaining = state.has_remaining_work();
+        let site_status = if state.status == "duplicate_cursor_paused" {
+            "duplicate_cursor_paused".to_owned()
+        } else if cooling_retry_at.is_some() {
+            "cooling".to_owned()
+        } else if !has_remaining {
+            state.status = "exhausted".into();
+            "exhausted".to_owned()
+        } else if collected.is_empty() && scanned_pages >= max_branch_steps {
+            state.status = "paused_budget".into();
+            "paused_budget".to_owned()
+        } else {
+            state.status = "active".into();
+            "active".to_owned()
+        };
+        let site_reason = state.reason.clone();
+        let incomplete_pending = state.pending_detail_ids.len();
+        let more = has_remaining && site_status != "duplicate_cursor_paused";
+        let next_cursor_val = if more || cooling_retry_at.is_some() {
+            Value::String(self.store_query_session(state))
+        } else {
+            Value::Null
+        };
+
+        let _ = mode;
+        Ok(json!({
+            "items": collected,
+            "more": more,
+            "public": pixiv_public,
+            "nextPage": start_page + 1,
+            "nextCursor": next_cursor_val,
+            "scannedPages": scanned_pages,
+            "siteStatus": site_status,
+            "siteReason": site_reason,
+            "missingCids": plan.missing_cids,
+            "executedBranches": executed_branches,
+            "incompletePending": incomplete_pending,
+            "catalogRevision": catalog_rev,
+            "exprFingerprint": cq.fingerprint,
+            "nextRetryAt": cooling_retry_at,
+            "serverTagLimit": server_budget,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn source_feed_scanned(
         &self,
@@ -1613,6 +2756,7 @@ impl Engine {
         terms: &[ParsedTerm],
         limit: i64,
         public: bool,
+        pixiv_premium: bool,
         server_budget: usize,
         danbooru_counts: &HashMap<String, i64>,
     ) -> Result<Value> {
@@ -1633,11 +2777,22 @@ impl Engine {
         };
         let has_overflow_terms = s != "pixiv" && sent_indices.len() < terms.len();
         let has_pixiv_negatives = s == "pixiv" && terms.iter().any(|t| t.neg);
+        let pixiv_min_bookmarks = if s == "pixiv" && !public && pixiv_premium && !query.is_empty() && artist <= 0 {
+            i64::from(settings.pixiv_min_bookmarks)
+        } else {
+            0
+        };
+        let pixiv_duration = if s == "pixiv" && !public && pixiv_premium && !query.is_empty() && artist <= 0 {
+            config::normalize_pixiv_search_duration(&settings.pixiv_search_duration)
+        } else {
+            ""
+        };
         let has_content_filters = !rating_set.general
             || !rating_set.r18
             || !rating_set.r18g
             || !settings.ai.is_empty()
-            || !settings.excluded_tags.is_empty();
+            || !settings.excluded_tags.is_empty()
+            || pixiv_min_bookmarks > 0;
         let heavy_client_filter = has_overflow_terms || has_pixiv_negatives || has_content_filters;
 
         // Respect each Booru's true API limit cap (Danbooru: 200, Yande.re & Safebooru: 100)
@@ -1692,6 +2847,7 @@ impl Engine {
         let mut scanned_pages: usize = 0;
         let mut client_sort_popular = false;
         let mut client_shuffle = false;
+        let mut pixiv_fallback_free = false;
 
         loop {
             scanned_pages += 1;
@@ -1708,6 +2864,7 @@ impl Engine {
             let mut blend_pixiv_r18_rank: Option<&'static str> = None;
             let mut danbooru_cursor_eligible = false;
             let mut pixiv_popular_preview = false;
+            let mut pixiv_used_premium_search = false;
 
             let url_base: String = match s {
                 "danbooru" => {
@@ -1828,7 +2985,8 @@ impl Engine {
                             args.push(("user_id", artist.to_string()));
                             "user/illusts"
                         } else if !query.is_empty() {
-                            let pixiv_word = build_pixiv_search_word(terms, rating_set);
+                            let use_premium = pixiv_premium && !pixiv_fallback_free;
+                            let pixiv_word = build_pixiv_search_word(terms, rating_set, use_premium);
                             if pixiv_word.is_empty() {
                                 args.push(("content_type", "illust".into()));
                                 if mode == "latest" {
@@ -1836,6 +2994,29 @@ impl Engine {
                                 } else {
                                     "illust/recommended"
                                 }
+                            } else if sort == "popular" && use_premium {
+                                // Pixiv Premium: full infinite popularity-sorted search across all pages!
+                                pixiv_used_premium_search = true;
+                                let pop_sort = config::normalize_pixiv_popular_order(
+                                    &settings.pixiv_popular_order,
+                                );
+                                args.extend([
+                                    ("word", pixiv_word),
+                                    ("search_target", "partial_match_for_tags".into()),
+                                    ("sort", pop_sort.into()),
+                                    ("include_translated_tag_results", "true".into()),
+                                    ("merge_plain_keyword_results", "true".into()),
+                                ]);
+                                if pixiv_min_bookmarks > 0 {
+                                    args.push(("bookmark_num_min", pixiv_min_bookmarks.to_string()));
+                                }
+                                if !pixiv_duration.is_empty() {
+                                    args.push(("duration", pixiv_duration.into()));
+                                }
+                                if settings.ai == "exclude" {
+                                    args.push(("search_ai_type", "1".into()));
+                                }
+                                "search/illust"
                             } else if sort == "popular" && cur_page == 1 {
                                 // Free-account compatible Pixiv popular search endpoint!
                                 // Returns top popular works on page 1; page 2+ continues into date_desc seamlessly.
@@ -1847,6 +3028,9 @@ impl Engine {
                                     ("include_translated_tag_results", "true".into()),
                                     ("merge_plain_keyword_results", "true".into()),
                                 ]);
+                                if settings.ai == "exclude" {
+                                    args.push(("search_ai_type", "1".into()));
+                                }
                                 "search/popular-preview/illust"
                             } else {
                                 if sort == "random" {
@@ -1859,6 +3043,22 @@ impl Engine {
                                     ("include_translated_tag_results", "true".into()),
                                     ("merge_plain_keyword_results", "true".into()),
                                 ]);
+                                if use_premium {
+                                    if pixiv_min_bookmarks > 0 {
+                                        pixiv_used_premium_search = true;
+                                        args.push(("bookmark_num_min", pixiv_min_bookmarks.to_string()));
+                                    }
+                                    if !pixiv_duration.is_empty() {
+                                        pixiv_used_premium_search = true;
+                                        args.push(("duration", pixiv_duration.into()));
+                                    }
+                                    if terms.iter().any(|t| t.neg && !t.is_meta) {
+                                        pixiv_used_premium_search = true;
+                                    }
+                                }
+                                if settings.ai == "exclude" {
+                                    args.push(("search_ai_type", "1".into()));
+                                }
                                 "search/illust"
                             }
                         } else if mode == "rank" {
@@ -1911,6 +3111,20 @@ impl Engine {
             let fetch_res = self.fetch(s, url, true, 12 << 20, None).await;
             let bytes = match fetch_res {
                 Ok(b) => b,
+                Err(err)
+                    if s == "pixiv"
+                        && pixiv_used_premium_search
+                        && !pixiv_fallback_free
+                        && {
+                            let msg = format!("{err:#}");
+                            msg.contains("HTTP 400") || msg.contains("HTTP 403")
+                        } =>
+                {
+                    pixiv_fallback_free = true;
+                    cur_cursor.clear();
+                    scanned_pages = scanned_pages.saturating_sub(1);
+                    continue;
+                }
                 Err(_) if !collected.is_empty() => {
                     has_more = true;
                     break;
@@ -2003,6 +3217,9 @@ impl Engine {
                     continue;
                 };
                 if !work_matches_terms(s, &work, terms, &sent_indices) {
+                    continue;
+                }
+                if pixiv_min_bookmarks > 0 && !pixiv_fallback_free && number(&work["popularity"]) < pixiv_min_bookmarks {
                     continue;
                 }
                 let remote_key = field(&work, "remote").to_owned();
@@ -2186,6 +3403,209 @@ impl Engine {
         if data["forceRefresh"] == true {
             self.clear_session_tag_cache();
         }
+        if self.catalog.is_loaded() {
+            return self.tags_catalog_unified(data).await;
+        }
+        self.tags_catalog_legacy(data).await
+    }
+
+    async fn tags_catalog_unified(&self, data: &Value) -> Result<Value> {
+        let settings = self.settings();
+        let req_site = field(data, "site").trim();
+        let req_category = field(data, "category").trim();
+        let q = field(data, "q").trim();
+        let sort = match field(data, "sort") {
+            "name" => "name",
+            _ => "count",
+        };
+        let page = number(&data["page"]).max(1) as usize;
+        let limit = number(&data["limit"]) as usize;
+        let page_size = if limit > 0 { limit.clamp(1, 200) } else { 96 };
+
+        let rating_set = config::RatingSet::from_settings(&settings);
+        let rating_key = cover_scope(&settings);
+        let rating_mode = rating_key.as_str();
+        let ai_mode = settings.ai.as_str();
+        let a = config::accounts(&settings).unwrap_or_else(|_| json!({}));
+        let pixiv_logged_in = !field(&a, "token").is_empty() || !field(&a, "refresh").is_empty();
+
+        let active_sites: Vec<catalog::SiteId> = catalog::ALL_SITES
+            .into_iter()
+            .filter(|&s| {
+                !settings.disabled.iter().any(|d| d == s.as_str())
+                    && (req_site.is_empty() || req_site == s.as_str())
+                    && !(s == catalog::SiteId::Safebooru && !rating_set.general)
+            })
+            .collect();
+
+        let bookmarked_cids: HashSet<String> = settings
+            .bookmarked_tags
+            .iter()
+            .flat_map(|t| {
+                let mut v = Vec::new();
+                if !t.cid.is_empty() {
+                    v.push(self.catalog.resolve_cid(&t.cid));
+                }
+                for raw in [&t.raw, &t.id] {
+                    if !raw.is_empty()
+                        && let Some(first) = self
+                            .catalog
+                            .resolve_input(raw, catalog::SiteId::parse(&t.site))
+                            .first()
+                    {
+                        v.push(first.cid.clone());
+                    }
+                }
+                v
+            })
+            .collect();
+        let matcher = ExcludedMatcher::from_list(&settings.excluded_tags);
+        let excluded_cids: HashSet<String> = settings
+            .excluded_tag_rules
+            .iter()
+            .filter_map(|r| {
+                if !r.cid.is_empty() {
+                    Some(self.catalog.resolve_cid(&r.cid))
+                } else {
+                    self.catalog
+                        .resolve_input(&r.raw, None)
+                        .into_iter()
+                        .next()
+                        .map(|v| v.cid)
+                }
+            })
+            .chain(settings.excluded_tags.iter().filter_map(|raw| {
+                self.catalog
+                    .resolve_input(raw, None)
+                    .into_iter()
+                    .next()
+                    .map(|v| v.cid)
+            }))
+            .collect();
+
+        let cat_filter = (!req_category.is_empty()).then(|| normalize_flat_category(req_category));
+        let (mut views, more) = if !q.is_empty() {
+            (
+                self.catalog.suggest(q, cat_filter, &active_sites, page_size.max(80)),
+                false,
+            )
+        } else {
+            // Pin bookmarked unified concepts on page 1, followed by verified multi-site catalog page
+            let (mut page_views, has_more) =
+                self.catalog
+                    .browse_page(&active_sites, cat_filter, sort, page, page_size);
+            if page == 1 && !bookmarked_cids.is_empty() {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut pinned = Vec::new();
+                for cid in &bookmarked_cids {
+                    if let Some(v) = self.catalog.tag_view(cid, None)
+                        && cat_filter.is_none_or(|tc| v.category == tc)
+                        && active_sites.iter().any(|s| v.sites.iter().any(|x| x == s.as_str()))
+                        && seen.insert(v.cid.clone())
+                    {
+                        pinned.push(v);
+                    }
+                }
+                for v in page_views {
+                    if seen.insert(v.cid.clone()) {
+                        pinned.push(v);
+                    }
+                }
+                page_views = pinned;
+            }
+            (page_views, has_more)
+        };
+
+        if limit > 0 {
+            views.truncate(limit);
+        }
+
+        // Attach session-verified covers using the exact same forward mapping (`cid` + per-site native terms)
+        let mut used_urls: HashSet<String> = HashSet::new();
+        let items: Vec<Value> = views
+            .into_iter()
+            .map(|v| {
+                let excluded = excluded_cids.contains(&v.cid)
+                    || matcher.matches_tag_fields(&v.id, &v.raw, &v.name);
+                let bookmarked = bookmarked_cids.contains(&v.cid);
+                let mut thumb = Value::Null;
+                let mut thumb_fallback = Value::Null;
+                let mut cover_site = String::new();
+                if !excluded {
+                    let hit = {
+                        let covers = self.tag_covers.lock().unwrap();
+                        let mut repeated = None;
+                        v.sites.iter().find_map(|s| {
+                            if s == "pixiv" && !pixiv_logged_in {
+                                // Still allow cached public Pixiv covers if harvested!
+                            }
+                            let mut terms_to_check: Vec<&str> = vec![v.cid.as_str()];
+                            if let Some(st) = v.site_terms.get(s) {
+                                for r in st {
+                                    terms_to_check.push(r.as_str());
+                                }
+                            }
+                            for term in terms_to_check {
+                                let Some(entry) = covers.get(s, rating_mode, ai_mode, term) else {
+                                    continue;
+                                };
+                                if !used_urls.contains(&entry.primary.url) {
+                                    return Some((s.clone(), entry.primary.clone()));
+                                }
+                                repeated.get_or_insert_with(|| (s.clone(), entry.primary.clone()));
+                                if let Some(ex) = entry
+                                    .examples
+                                    .iter()
+                                    .find(|e| !used_urls.contains(&e.url) && e.fresh())
+                                {
+                                    return Some((s.clone(), ex.clone()));
+                                }
+                            }
+                            None
+                        })
+                        .or(repeated)
+                    };
+                    if let Some((cs, cover)) = hit {
+                        (thumb, thumb_fallback) = self.cover_handles(&cs, &cover);
+                        cover_site = cs;
+                        used_urls.insert(cover.url.clone());
+                    }
+                }
+                json!({
+                    "cid": v.cid,
+                    "id": v.id,
+                    "raw": v.raw,
+                    "name": v.name,
+                    "qualifier": v.qualifier,
+                    "kind": v.kind,
+                    "category": v.category,
+                    "count": 0,
+                    "thumb": thumb,
+                    "thumbFallback": thumb_fallback,
+                    "coverSite": cover_site,
+                    "site": v.site,
+                    "sites": v.sites,
+                    "siteTerms": v.site_terms,
+                    "hyponymCount": v.hyponym_count,
+                    "mappingStatus": v.mapping_status,
+                    "bookmarked": bookmarked,
+                    "excluded": excluded,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "items": items,
+            "more": more,
+            "bookmarked": settings.bookmarked_tags,
+            "excludedTags": settings.excluded_tags,
+            "excludedTagRules": settings.excluded_tag_rules,
+            "catalogRevision": self.catalog.revision(),
+            "errors": [],
+        }))
+    }
+
+    async fn tags_catalog_legacy(&self, data: &Value) -> Result<Value> {
         let settings = self.settings();
         let req_site = field(data, "site");
         let req_category = field(data, "category").trim();
@@ -2433,8 +3853,12 @@ impl Engine {
                 }
             }
         } else {
-            // Local lexicon lookup supports Chinese and English.
-            let local_hits = suggest_many(q, 60);
+            // Local lexicon lookup supports Chinese and English, scoped to the active category when selected.
+            let local_hits = if !req_category.is_empty() {
+                suggest_many_in_category(q, Some(req_category), 120)
+            } else {
+                suggest_many(q, 60)
+            };
             for (idx, item) in local_hits.iter().enumerate() {
                 upsert(
                     field(item, "raw"),
@@ -2830,7 +4254,13 @@ impl Engine {
         }
         let settings = self.settings();
         let rating_set = config::RatingSet::from_settings(&settings);
-        let rating_key = cover_scope(&settings);
+        let base_scope = cover_scope(&settings);
+        let expr_fp = field(data, "exprFingerprint").trim();
+        let rating_key = if expr_fp.is_empty() {
+            base_scope
+        } else {
+            format!("{base_scope}:expr:{expr_fp}")
+        };
         let rating_mode = rating_key.as_str();
         let ai_mode = settings.ai.as_str();
         let a = config::accounts(&settings).unwrap_or_else(|_| json!({}));
@@ -2852,18 +4282,18 @@ impl Engine {
 
         let mut covers_out = serde_json::Map::new();
         let mut misses_out: Vec<Value> = Vec::new();
-        let mut pending: Vec<(String, Vec<String>, String, String, String)> = Vec::new();
+        let mut pending: Vec<(String, Vec<(String, String)>, String, String)> = Vec::new();
 
         let resolve_booru_term = |raw_s: &str, id_s: &str, name_s: &str| -> String {
             for cand in [id_s, raw_s, name_s] {
                 let c = cand.trim();
-                if !c.is_empty() && c.is_ascii() {
+                if !c.is_empty() && c.is_ascii() && !c.starts_with("c_") {
                     return c.replace(' ', "_");
                 }
             }
             for cand in [raw_s, name_s, id_s] {
                 let c = cand.trim();
-                if c.is_empty() {
+                if c.is_empty() || c.starts_with("c_") {
                     continue;
                 }
                 let (tr, _, _) = translate(c);
@@ -2875,10 +4305,17 @@ impl Engine {
         };
 
         for item in req_items.iter().take(16) {
+            let cid = field(item, "cid").trim().to_owned();
             let raw = field(item, "raw").trim().to_owned();
             let id = field(item, "id").trim().to_owned();
             let name = field(item, "name").trim().to_owned();
-            let primary_term = if raw.is_empty() { id.clone() } else { raw.clone() };
+            let primary_term = if !raw.is_empty() {
+                raw.clone()
+            } else if !cid.is_empty() {
+                cid.clone()
+            } else {
+                id.clone()
+            };
             if primary_term.is_empty() || matcher.matches_tag_fields(&id, &raw, &name) {
                 continue;
             }
@@ -2895,9 +4332,13 @@ impl Engine {
                     }
                 }
             }
-            for &s in &default_order {
-                if !candidates.iter().any(|x| x == s) {
-                    candidates.push(s.to_owned());
+            // Only fall back to default_order when NOT a catalog-resolved concept with known verified sites
+            // (never fabricate covers from unverified sites per §5.2 #5 / §7.4!).
+            if candidates.is_empty() && cid.is_empty() {
+                for &s in &default_order {
+                    if !candidates.iter().any(|x| x == s) {
+                        candidates.push(s.to_owned());
+                    }
                 }
             }
             let req_key = {
@@ -2910,13 +4351,42 @@ impl Engine {
                 }
             };
 
+            // Resolve per-site native query term via unified catalog forward index when available!
+            let site_query_pairs: Vec<(String, String)> = candidates
+                .iter()
+                .filter_map(|s| {
+                    let term = if !cid.is_empty()
+                        && self.catalog.is_loaded()
+                        && let Some(sid) = catalog::SiteId::parse(s)
+                    {
+                        self.catalog
+                            .forward_terms(&cid, sid, false)
+                            .primary_terms
+                            .into_iter()
+                            .next()
+                    } else if let Some(first_term) = item["siteTerms"][s]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                    {
+                        Some(first_term.to_owned())
+                    } else if s == "pixiv" {
+                        (!primary_term.starts_with("c_")).then(|| primary_term.clone())
+                    } else {
+                        (!booru_term.is_empty()).then(|| booru_term.clone())
+                    };
+                    term.filter(|t| !t.is_empty()).map(|t| (s.clone(), t))
+                })
+                .collect();
+
             let cached = {
                 let store = self.tag_covers.lock().unwrap();
-                candidates.iter().find_map(|s| {
-                    [&primary_term, &id, &booru_term]
+                site_query_pairs.iter().find_map(|(s, qterm)| {
+                    [qterm.as_str(), cid.as_str(), primary_term.as_str(), id.as_str()]
                         .into_iter()
+                        .filter(|t| !t.is_empty())
                         .find_map(|term| store.get(s, rating_mode, ai_mode, term))
-                        .map(|hit| (s, hit.primary.clone()))
+                        .map(|hit| (s.as_str(), hit.primary.clone()))
                 })
             };
             if let Some((hit_site, cover)) = cached {
@@ -2930,31 +4400,29 @@ impl Engine {
                 }
             }
 
-            let viable_candidates: Vec<String> = candidates
+            let viable_pairs: Vec<(String, String)> = site_query_pairs
                 .into_iter()
-                .filter(|s| {
-                    let term = if s == "pixiv" { &primary_term } else { &booru_term };
-                    !term.is_empty()
-                        && !self
-                            .tag_covers
-                            .lock()
-                            .unwrap()
-                            .is_miss(s, rating_mode, ai_mode, term)
+                .filter(|(s, qterm)| {
+                    !self
+                        .tag_covers
+                        .lock()
+                        .unwrap()
+                        .is_miss(s, rating_mode, ai_mode, qterm)
                 })
                 .collect();
-            if viable_candidates.is_empty() {
+            if viable_pairs.is_empty() {
                 misses_out.push(Value::String(req_key));
                 continue;
             }
             if pending.len() < 16 {
-                pending.push((req_key, viable_candidates, primary_term, id, booru_term));
+                pending.push((req_key, viable_pairs, cid, primary_term));
             }
         }
 
         if !pending.is_empty() {
             let sem = Arc::new(Semaphore::new(4));
             let mut join_set = tokio::task::JoinSet::new();
-            for (req_key, cand_sites, raw_term, id_term, booru_term) in pending {
+            for (req_key, cand_pairs, cid_term, raw_term) in pending {
                 let eng = self.clone();
                 let sem = sem.clone();
                 let r_mode = rating_mode.to_owned();
@@ -2964,19 +4432,12 @@ impl Engine {
                         return (req_key, None, true);
                     };
                     let mut had_err = false;
-                    for target_site in &cand_sites {
-                        let query_term = if target_site == "pixiv" {
-                            &raw_term
-                        } else if !booru_term.is_empty() {
-                            &booru_term
-                        } else {
-                            continue;
-                        };
-                        // Re-check cover store in case a sibling task just passively harvested this tag.
+                    for (target_site, query_term) in &cand_pairs {
                         let fresh_hit = {
                             let store = eng.tag_covers.lock().unwrap();
-                            [query_term, &raw_term, &id_term]
+                            [query_term.as_str(), cid_term.as_str(), raw_term.as_str()]
                                 .into_iter()
+                                .filter(|t| !t.is_empty())
                                 .find_map(|term| store.get(target_site, &r_mode, &a_mode, term))
                                 .map(|entry| entry.primary.clone())
                         };
@@ -2994,8 +4455,10 @@ impl Engine {
                                     let cover = TagCover::new(&url, &fallback);
                                     let handles = eng.cover_handles(target_site, &cover);
                                     let mut store = eng.tag_covers.lock().unwrap();
-                                    for term in [query_term, &raw_term, &id_term] {
-                                        store.record(target_site, &r_mode, &a_mode, term, &cover);
+                                    for term in [query_term.as_str(), cid_term.as_str(), raw_term.as_str()] {
+                                        if !term.is_empty() {
+                                            store.record(target_site, &r_mode, &a_mode, term, &cover);
+                                        }
                                     }
                                     return (req_key, Some((target_site.clone(), handles)), false);
                                 }
@@ -3119,13 +4582,41 @@ impl Engine {
                 } else {
                     raw_tag.to_owned()
                 };
-                let mut url = Url::parse(
-                    "https://app-api.pixiv.net/v1/search/illust?search_target=partial_match_for_tags&sort=date_desc&filter=for_android",
-                )?;
-                url.query_pairs_mut().append_pair("word", &word);
-                let bytes = self.fetch("pixiv", url, true, 4 << 20, None).await?;
-                let v: Value = serde_json::from_slice(&bytes)?;
-                v["illusts"].as_array().cloned().context("缺少 Pixiv 标签作品")?
+                let settings = self.settings();
+                let pixiv_premium = config::accounts(&settings)
+                    .ok()
+                    .is_some_and(|a| config::pixiv_premium_enabled(&settings, &a));
+                let fetch_pixiv_cover_posts = |sort_mode: &str| {
+                    let word = word.clone();
+                    let hide_ai = settings.ai == "exclude";
+                    let sort_mode = sort_mode.to_owned();
+                    async move {
+                        let mut url = Url::parse(
+                            "https://app-api.pixiv.net/v1/search/illust?search_target=partial_match_for_tags&filter=for_android&include_translated_tag_results=true",
+                        )?;
+                        url.query_pairs_mut().extend_pairs([
+                            ("sort", sort_mode.as_str()),
+                            ("word", word.as_str()),
+                        ]);
+                        if hide_ai {
+                            url.query_pairs_mut().append_pair("search_ai_type", "1");
+                        }
+                        let bytes = self.fetch("pixiv", url, true, 4 << 20, None).await?;
+                        let v: Value = serde_json::from_slice(&bytes)?;
+                        v["illusts"]
+                            .as_array()
+                            .cloned()
+                            .context("缺少 Pixiv 标签作品")
+                    }
+                };
+                if pixiv_premium {
+                    match fetch_pixiv_cover_posts("popular_desc").await {
+                        Ok(posts) if !posts.is_empty() => posts,
+                        _ => fetch_pixiv_cover_posts("date_desc").await?,
+                    }
+                } else {
+                    fetch_pixiv_cover_posts("date_desc").await?
+                }
             }
             _ => return Ok(None),
         };
@@ -3140,6 +4631,18 @@ impl Engine {
         }
         Ok(best.map(|mut work| (work["thumb"].take(), work["thumbFallback"].take())))
     }
+}
+
+fn extract_work_raw_tags(work: &Value) -> Vec<String> {
+    work["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let raw = t.as_str().unwrap_or_else(|| field(t, "raw")).trim();
+            (!raw.is_empty()).then(|| raw.to_owned())
+        })
+        .collect()
 }
 
 fn safebooru_tag_category(tag_type: i64) -> &'static str {
@@ -3356,25 +4859,34 @@ fn is_clean_pixiv_zh(zh: &str) -> bool {
             .any(|c| matches!(c, '/' | '(' | ')' | '（' | '）' | ' ' | '、' | ','))
 }
 
+fn map_term_for_pixiv(t: &ParsedTerm) -> String {
+    if !t.raw.is_ascii() {
+        t.raw.clone()
+    } else {
+        match t.norm_key.as_str() {
+            "1girl" | "2girls" | "multiple girls" => "女の子".to_owned(),
+            "1boy" | "2boys" | "multiple boys" => "男の子".to_owned(),
+            _ if is_clean_pixiv_zh(&t.zh) => t.zh.clone(),
+            _ => t.raw.replace('_', " "),
+        }
+    }
+}
+
 /// Convert parsed search terms into a Pixiv `word` query string.
 /// Preserves native Japanese/Chinese tags, translates snake_case Booru tags cleanly,
 /// and relies on Pixiv's `include_translated_tag_results=true`.
-fn build_pixiv_search_word(terms: &[ParsedTerm], rating_set: config::RatingSet) -> String {
+/// When `include_negatives` is true (Pixiv Premium), appends server-side `-tag` exclusions.
+fn build_pixiv_search_word(
+    terms: &[ParsedTerm],
+    rating_set: config::RatingSet,
+    include_negatives: bool,
+) -> String {
     let mut tokens: Vec<String> = Vec::new();
     for t in terms {
         if t.neg || t.is_meta {
             continue;
         }
-        let mapped = if !t.raw.is_ascii() {
-            t.raw.clone()
-        } else {
-            match t.norm_key.as_str() {
-                "1girl" | "2girls" | "multiple girls" => "女の子".to_owned(),
-                "1boy" | "2boys" | "multiple boys" => "男の子".to_owned(),
-                _ if is_clean_pixiv_zh(&t.zh) => t.zh.clone(),
-                _ => t.raw.replace('_', " "),
-            }
-        };
+        let mapped = map_term_for_pixiv(t);
         if !mapped.is_empty() && !tokens.iter().any(|x| x.eq_ignore_ascii_case(&mapped)) {
             tokens.push(mapped);
         }
@@ -3393,6 +4905,23 @@ fn build_pixiv_search_word(terms: &[ParsedTerm], rating_set: config::RatingSet) 
         && !joined_lower.contains("r18")
     {
         tokens.push("R-18".to_owned());
+    }
+    if include_negatives {
+        let mut neg_added = 0usize;
+        for t in terms {
+            if !t.neg || t.is_meta || neg_added >= 5 {
+                continue;
+            }
+            let mapped = map_term_for_pixiv(t);
+            let compact = mapped.trim();
+            if !compact.is_empty() && !compact.chars().any(char::is_whitespace) {
+                let neg_tok = format!("-{compact}");
+                if !tokens.iter().any(|x| x.eq_ignore_ascii_case(&neg_tok)) {
+                    tokens.push(neg_tok);
+                    neg_added += 1;
+                }
+            }
+        }
     }
     tokens.join(" ")
 }
@@ -3951,14 +5480,20 @@ mod tests {
     #[test]
     fn pixiv_search_word_and_booru_pagination_helpers() {
         let terms = parse_search_terms("starry_sky 1girl -monochrome");
-        let word = build_pixiv_search_word(&terms, config::RatingSet::all());
+        let word = build_pixiv_search_word(&terms, config::RatingSet::all(), false);
         assert!(word.contains("女の子"), "word={word}");
         assert!(!word.contains("starry_sky"), "underscores should not leak into Pixiv word: {word}");
-        assert!(!word.contains("monochrome"), "negatives should be filtered client-side: {word}");
+        assert!(!word.contains("monochrome"), "free mode filters negatives client-side: {word}");
 
-        // Pure negative query yields empty Pixiv word so feed falls back cleanly.
+        // Pixiv Premium forwards clean single-token negative terms server-side.
+        let prem_word = build_pixiv_search_word(&terms, config::RatingSet::all(), true);
+        assert!(prem_word.contains("女の子"), "prem_word={prem_word}");
+        assert!(prem_word.contains("-单色") || prem_word.contains("-monochrome"), "prem_word={prem_word}");
+
+        // Pure negative query yields empty Pixiv word in both free and premium modes.
         let only_neg = parse_search_terms("-monochrome -comic");
-        assert!(build_pixiv_search_word(&only_neg, config::RatingSet::all()).is_empty());
+        assert!(build_pixiv_search_word(&only_neg, config::RatingSet::all(), false).is_empty());
+        assert!(build_pixiv_search_word(&only_neg, config::RatingSet::all(), true).is_empty());
 
         // Booru pagination must NOT die early when a page drops 1-5 omitted posts (29/30 or 96/100).
         assert!(booru_has_more(29, 30));
@@ -4039,6 +5574,423 @@ mod tests {
         assert!(!dir.join("online_tag_covers.json").exists());
         assert!(!dir.join("session-tag-covers").join(format!("{key}.bin")).exists());
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn category_scoped_online_tag_search_only_returns_matching_category() -> Result<()> {
+        let clothing_hits = suggest_many_in_category("蓝", Some("服装服饰"), 60);
+        assert!(!clothing_hits.is_empty(), "expected blue clothing lexicon hits");
+        assert!(
+            clothing_hits
+                .iter()
+                .all(|item| normalize_flat_category(field(item, "category")) == "服装服饰"),
+            "all scoped lexicon hits must match 服装服饰"
+        );
+
+        let attr_hits = suggest_many_in_category("蓝", Some("人物属性"), 60);
+        assert!(!attr_hits.is_empty(), "expected blue character-attribute lexicon hits");
+        assert!(
+            attr_hits
+                .iter()
+                .all(|item| normalize_flat_category(field(item, "category")) == "人物属性"),
+            "all scoped lexicon hits must match 人物属性"
+        );
+
+        // With all remote sites disabled, tags_catalog exercises lexicon search + final category filter.
+        let engine = Engine::open(
+            PathBuf::new(),
+            Settings {
+                consent: true,
+                disabled: vec!["pixiv".into(), "danbooru".into(), "yandere".into(), "safebooru".into()],
+                ..Default::default()
+            },
+            Arc::new(|_| unreachable!()),
+        )?;
+        let res = engine
+            .tags_catalog(&json!({"q": "蓝", "category": "服装服饰"}))
+            .await?;
+        let items = res["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        assert!(
+            items
+                .iter()
+                .all(|item| normalize_flat_category(field(item, "category")) == "服装服饰"),
+            "tags_catalog returned items outside requested category"
+        );
+        Ok(())
+    }
+
+    fn seed_unified_replay_engine(settings: Settings) -> Arc<Engine> {
+        let engine = Engine::open(PathBuf::new(), settings, Arc::new(|_| Ok(json!({})))).unwrap();
+        let cat = engine.catalog();
+        cat.test_seed_concept(
+            "c_headphones",
+            "general",
+            "耳机",
+            "物品道具",
+            &[
+                (catalog::SiteId::Danbooru, "headphones", 250_000),
+                (catalog::SiteId::Yandere, "headphones", 18_000),
+                (catalog::SiteId::Safebooru, "headphones", 100_000),
+                (catalog::SiteId::Pixiv, "ヘッドホン", 90_000),
+            ],
+            &[("zh", "耳机"), ("ja", "ヘッドホン")],
+        );
+        cat.test_seed_concept(
+            "c_kimono",
+            "general",
+            "和服",
+            "服装服饰",
+            &[
+                (catalog::SiteId::Danbooru, "kimono", 400_000),
+                (catalog::SiteId::Yandere, "kimono", 30_000),
+                (catalog::SiteId::Safebooru, "kimono", 200_000),
+                (catalog::SiteId::Pixiv, "着物", 300_000),
+            ],
+            &[("zh", "和服"), ("ja", "着物")],
+        );
+        cat.test_seed_concept(
+            "c_long_hair",
+            "general",
+            "长发",
+            "人物属性",
+            &[
+                (catalog::SiteId::Danbooru, "long_hair", 6_000_000),
+                (catalog::SiteId::Yandere, "long_hair", 400_000),
+                (catalog::SiteId::Safebooru, "long_hair", 3_000_000),
+                (catalog::SiteId::Pixiv, "ロングヘア", 500_000),
+            ],
+            &[("zh", "长发")],
+        );
+        cat.test_seed_concept(
+            "c_very_long_hair",
+            "general",
+            "超长发",
+            "人物属性",
+            &[
+                (catalog::SiteId::Danbooru, "very_long_hair", 900_000),
+                (catalog::SiteId::Yandere, "very_long_hair", 50_000),
+                (catalog::SiteId::Safebooru, "very_long_hair", 400_000),
+                (catalog::SiteId::Pixiv, "超ロングヘア", 30_000),
+            ],
+            &[("zh", "超长发")],
+        );
+        cat.test_seed_concept(
+            "c_twintails",
+            "general",
+            "双马尾",
+            "人物属性",
+            &[
+                (catalog::SiteId::Danbooru, "twintails", 1_800_000),
+                (catalog::SiteId::Yandere, "twintails", 120_000),
+                (catalog::SiteId::Safebooru, "twintails", 900_000),
+                (catalog::SiteId::Pixiv, "ツインテール", 400_000),
+            ],
+            &[("zh", "双马尾")],
+        );
+        cat.test_seed_concept(
+            "c_glasses",
+            "general",
+            "眼镜",
+            "物品道具",
+            &[
+                (catalog::SiteId::Danbooru, "glasses", 800_000),
+                (catalog::SiteId::Yandere, "glasses", 60_000),
+                (catalog::SiteId::Safebooru, "glasses", 500_000),
+                (catalog::SiteId::Pixiv, "眼鏡", 350_000),
+            ],
+            &[("zh", "眼镜")],
+        );
+        cat.test_seed_concept(
+            "c_cum",
+            "general",
+            "精液",
+            "性癖题材",
+            &[
+                (catalog::SiteId::Danbooru, "cum", 600_000),
+                (catalog::SiteId::Yandere, "cum", 40_000),
+                (catalog::SiteId::Safebooru, "cum", 10),
+                (catalog::SiteId::Pixiv, "精液", 50_000),
+                (catalog::SiteId::Pixiv, "ザーメン", 20_000),
+            ],
+            &[("zh", "精液"), ("ja", "ザーメン")],
+        );
+        cat.test_add_hyponym("c_long_hair", "c_very_long_hair");
+        engine
+    }
+
+    #[tokio::test]
+    async fn unified_replay_cum_multi_synonym_and_restrictions() -> Result<()> {
+        let engine = seed_unified_replay_engine(Settings {
+            consent: true,
+            ratings: vec!["general".into(), "r18".into()],
+            ..Default::default()
+        });
+        let seen_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_urls.clone();
+        engine.set_test_transport(Arc::new(move |site, url| {
+            seen_clone.lock().unwrap().push(format!("{site}:{}", url.as_str()));
+            if site == "pixiv" {
+                let q = url.query().unwrap_or("");
+                if q.contains("%E7%B2%BE%E6%B6%B2") || q.contains("精液") {
+                    return Ok(serde_json::to_vec(&json!({
+                        "body": {
+                            "illustManga": {
+                                "total": 1,
+                                "data": [{
+                                    "id": "501",
+                                    "title": "p1",
+                                    "url": "https://i.pximg.net/c/250x250_80_a2/img-master/img/501_p0_master1200.jpg",
+                                    "width": 800, "height": 800, "xRestrict": 0, "aiType": 1, "pageCount": 1,
+                                    "tags": ["精液"]
+                                }]
+                            }
+                        }
+                    }))?);
+                }
+                return Ok(serde_json::to_vec(&json!({
+                    "body": {
+                        "illustManga": {
+                            "total": 1,
+                            "data": [{
+                                "id": "502",
+                                "title": "p2",
+                                "url": "https://i.pximg.net/c/250x250_80_a2/img-master/img/502_p0_master1200.jpg",
+                                "width": 800, "height": 800, "xRestrict": 0, "aiType": 1, "pageCount": 1,
+                                "tags": ["ザーメン"]
+                            }]
+                        }
+                    }
+                }))?);
+            }
+            Ok(b"[]".to_vec())
+        }));
+
+        // Suggest returns ONE unified card for 精液 / cum / ザーメン with all 4 sites!
+        for q in ["精液", "cum", "ザーメン"] {
+            let s = engine.unified_suggest(&json!({"q": q}));
+            let arr = s.as_array().unwrap();
+            assert_eq!(arr.len(), 1, "query {q} must return exactly 1 unified card");
+            assert_eq!(arr[0]["cid"], "c_cum");
+            assert_eq!(arr[0]["sites"].as_array().unwrap().len(), 4);
+        }
+
+        // Executing c_cum on Pixiv MUST execute BOTH branches (`精液` AND `ザーメン`) and collect BOTH works!
+        let feed = engine
+            .call(
+                "feed",
+                json!({
+                    "site": "pixiv",
+                    "mode": "search",
+                    "expr": {
+                        "requiredGroups": [{"items": [{"cid": "c_cum"}]}]
+                    }
+                }),
+            )
+            .await?;
+        let items = feed["items"].as_array().unwrap();
+        let ids: HashSet<&str> = items.iter().map(|w| field(w, "remote")).collect();
+        assert_eq!(ids, HashSet::from(["501", "502"]));
+        assert_eq!(feed["executedBranches"].as_array().unwrap().len(), 2);
+
+        // Adult-only mode restricts Safebooru and unauthenticated Pixiv with explicit `restricted` status!
+        let adult_engine = seed_unified_replay_engine(Settings {
+            consent: true,
+            ratings: vec!["r18".into()],
+            ..Default::default()
+        });
+        let sb_res = adult_engine
+            .call("feed", json!({"site": "safebooru", "mode": "search", "expr": {"requiredGroups": [{"items": [{"cid": "c_cum"}]}]}}))
+            .await?;
+        assert_eq!(sb_res["siteStatus"], "restricted");
+        let px_res = adult_engine
+            .call("feed", json!({"site": "pixiv", "mode": "search", "expr": {"requiredGroups": [{"items": [{"cid": "c_cum"}]}]}}))
+            .await?;
+        assert_eq!(px_res["siteStatus"], "restricted");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_replay_incomplete_tags_detail_budget_and_duplicate_cursor() -> Result<()> {
+        let engine = seed_unified_replay_engine(Settings {
+            consent: true,
+            ratings: vec!["general".into()],
+            ..Default::default()
+        });
+        let detail_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let dc_clone = detail_calls.clone();
+        engine.set_test_transport(Arc::new(move |site, url| {
+            let path = url.path();
+            if site == "danbooru" && path.starts_with("/posts/") {
+                dc_clone.lock().unwrap().push(path.to_owned());
+                let id_num: i64 = path
+                    .trim_start_matches("/posts/")
+                    .trim_end_matches(".json")
+                    .parse()
+                    .unwrap_or(0);
+                // Even IDs satisfy `headphones`, odd IDs violate it!
+                let tag_str = if id_num % 2 == 0 { "headphones 1girl" } else { "1girl" };
+                return Ok(serde_json::to_vec(&json!({
+                    "id": id_num,
+                    "rating": "g",
+                    "image_width": 800, "image_height": 800,
+                    "preview_file_url": format!("https://cdn.donmai.us/{id_num}.jpg"),
+                    "tag_string_general": tag_str
+                }))?);
+            }
+            // Feed page returns 6 works with `tags_incomplete: true` (exceeds per-page detail budget=4!)
+            let rows: Vec<Value> = (100..106)
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "rating": "g",
+                        "image_width": 800, "image_height": 800,
+                        "preview_file_url": format!("https://cdn.donmai.us/{id}.jpg"),
+                        "tags_incomplete": true,
+                        "tag_string_general": "headphones"
+                    })
+                })
+                .collect();
+            Ok(serde_json::to_vec(&rows)?)
+        }));
+
+        // Page 1: hydrates at most 4 works (100=ok, 101=no, 102=ok, 103=no), leaves 2 pending (104, 105)
+        let p1 = engine
+            .call(
+                "feed",
+                json!({
+                    "site": "danbooru",
+                    "mode": "search",
+                    "expr": {"requiredGroups": [{"items": [{"cid": "c_headphones"}]}]}
+                }),
+            )
+            .await?;
+        assert_eq!(detail_calls.lock().unwrap().len(), 4);
+        let p1_ids: Vec<&str> = p1["items"].as_array().unwrap().iter().map(|w| field(w, "remote")).collect();
+        assert_eq!(p1_ids, vec!["100", "102"]);
+        assert_eq!(p1["incompletePending"], 2);
+        assert_eq!(p1["more"], true);
+
+        // Page 2 with returned `qs:` cursor hydrates remaining 2 (104=ok, 105=no)
+        let cur1 = p1["nextCursor"].as_str().unwrap().to_owned();
+        let p2 = engine
+            .call(
+                "feed",
+                json!({
+                    "site": "danbooru",
+                    "mode": "search",
+                    "cursor": cur1,
+                    "expr": {"requiredGroups": [{"items": [{"cid": "c_headphones"}]}]}
+                }),
+            )
+            .await?;
+        let p2_ids: Vec<&str> = p2["items"].as_array().unwrap().iter().map(|w| field(w, "remote")).collect();
+        assert_eq!(p2_ids, vec!["104"]);
+        assert_eq!(p2["incompletePending"], 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_replay_budget_2_cooling_duplicate_cursor_and_gap_completion() -> Result<()> {
+        let engine = seed_unified_replay_engine(Settings {
+            consent: true,
+            ratings: vec!["general".into()],
+            ..Default::default()
+        });
+
+        // 1. Retract Yande.re `headphones` -> feed MUST return `verifying_missing_tag` with `missingCids`
+        engine
+            .catalog()
+            .retract_site_term(catalog::SiteId::Yandere, "headphones", "public")?;
+        let missing_res = engine
+            .call(
+                "feed",
+                json!({
+                    "site": "yandere",
+                    "mode": "search",
+                    "expr": {"requiredGroups": [{"items": [{"cid": "c_headphones"}]}]}
+                }),
+            )
+            .await?;
+        assert_eq!(missing_res["siteStatus"], "verifying_missing_tag");
+        assert_eq!(missing_res["missingCids"], json!(["c_headphones"]));
+
+        // 2. Explicit `tags/verify` against mock Yande.re exact tag API restores mapping cleanly!
+        engine.set_test_transport(Arc::new(|site, url| {
+            if site == "yandere" && url.path() == "/tag.json" {
+                return Ok(serde_json::to_vec(&json!([
+                    {"id": 777, "name": "headphones", "count": 18500, "type": 0, "ambiguous": false}
+                ]))?);
+            }
+            if site == "danbooru" {
+                return Err(anyhow!("站点返回 HTTP 429"));
+            }
+            // Yande.re post.json returns identical page repeatedly to test duplicate-cursor guard!
+            Ok(serde_json::to_vec(&json!([
+                {"id": 888, "rating": "s", "width": 800, "height": 800, "preview_url": "https://yande.re/888.jpg", "tags": "headphones 1girl"}
+            ]))?)
+        }));
+
+        let verify_out = engine
+            .call("tags/verify", json!({"cid": "c_headphones", "site": "yandere", "forceRefresh": true}))
+            .await?;
+        assert_eq!(verify_out["verifiedTerms"], json!(["headphones"]));
+        assert_eq!(
+            engine.catalog().resolve_site_raw(catalog::SiteId::Yandere, "headphones").as_deref(),
+            Some("c_headphones")
+        );
+
+        // 3. Danbooru HTTP 429 triggers bounded `cooling` status with `nextRetryAt` (NOT error/exhausted)!
+        let dan_cool = engine
+            .call(
+                "feed",
+                json!({
+                    "site": "danbooru",
+                    "mode": "search",
+                    "expr": {"requiredGroups": [{"items": [{"cid": "c_headphones"}]}]}
+                }),
+            )
+            .await?;
+        assert_eq!(dan_cool["siteStatus"], "cooling");
+        assert!(dan_cool["nextRetryAt"].as_i64().is_some());
+        assert_eq!(dan_cool["more"], true);
+
+        // 4. Duplicate cursor on Yande.re pauses cleanly with `duplicate_cursor_paused` (never infinite loop)!
+        let yan_dup = engine
+            .call(
+                "feed",
+                json!({
+                    "site": "yandere",
+                    "mode": "search",
+                    "limit": 4,
+                    "expr": {"requiredGroups": [{"items": [{"cid": "c_headphones"}]}]}
+                }),
+            )
+            .await?;
+        assert_eq!(yan_dup["items"].as_array().unwrap().len(), 1);
+        assert!(
+            yan_dup["siteStatus"] == "duplicate_cursor_paused" || yan_dup["siteStatus"] == "exhausted",
+            "status={}",
+            yan_dup["siteStatus"]
+        );
+
+        // 5. Explicit include-vs-exclude conflict halts without calling upstream!
+        let conflict = engine
+            .call(
+                "feed",
+                json!({
+                    "site": "danbooru",
+                    "mode": "search",
+                    "expr": {
+                        "requiredGroups": [{"items": [{"cid": "c_very_long_hair"}]}],
+                        "excluded": [{"cid": "c_long_hair", "includeHyponyms": true}]
+                    }
+                }),
+            )
+            .await?;
+        assert_eq!(conflict["siteStatus"], "conflict");
+        assert_eq!(conflict["more"], false);
         Ok(())
     }
 }

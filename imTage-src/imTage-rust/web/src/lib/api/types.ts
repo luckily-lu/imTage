@@ -51,9 +51,82 @@ export interface PhotoTagRecord {
 
 export interface TagChip {
   id: string
+  cid?: string
   name: string
   raw?: string
+  qualifier?: string
+  kind?: string
   site?: string
+  /** Explicit single-site restriction (NEVER set purely from provenance!). */
+  siteScope?: OnlineSite | string | null
+  /** Provenance only: which site the user clicked this tag from. */
+  originSite?: OnlineSite | string
+  originRaw?: string
+  /** Per-condition hyponym expansion toggle (default false). */
+  includeHyponyms?: boolean
+  sites?: string[]
+  siteTerms?: Record<string, string[]>
+  hyponymCount?: number
+}
+
+export interface OnlineFilterGroup {
+  items: TagChip[]
+}
+
+export interface GlobalExclusionRule {
+  cid: string
+  raw: string
+  name: string
+  siteScope?: OnlineSite | string | null
+  includeHyponyms?: boolean
+}
+
+export interface OnlineQueryExpr {
+  requiredGroups: Array<{
+    items: Array<{
+      cid?: string
+      id?: string
+      raw?: string
+      name?: string
+      siteScope?: string | null
+      originSite?: string | null
+      originRaw?: string | null
+      includeHyponyms?: boolean
+    }>
+  }>
+  excluded: Array<{
+    cid?: string
+    id?: string
+    raw?: string
+    name?: string
+    siteScope?: string | null
+    originSite?: string | null
+    originRaw?: string | null
+    includeHyponyms?: boolean
+  }>
+  freeTerms: string[]
+  globalExcluded?: GlobalExclusionRule[]
+}
+
+export type OnlineSiteFeedStatusKind =
+  | 'active'
+  | 'verifying_missing_tag'
+  | 'restricted'
+  | 'cooling'
+  | 'paused_budget'
+  | 'duplicate_cursor_paused'
+  | 'conflict'
+  | 'exhausted'
+  | 'error'
+
+export interface OnlineSiteStatusEntry {
+  site: OnlineSite
+  status: OnlineSiteFeedStatusKind
+  reason?: string
+  missingCids?: string[]
+  executedBranches?: string[]
+  incompletePending?: number
+  nextRetryAt?: number | null
 }
 
 export interface TagCatalogItem {
@@ -125,9 +198,12 @@ export interface OnlineRelatedTarget {
 
 export interface OnlineBookmarkedTag {
   id: string
+  cid?: string
   raw: string
   name: string
   site?: string
+  siteScope?: string | null
+  qualifier?: string
   category?: string
 }
 
@@ -146,11 +222,23 @@ export interface OnlineConfig {
   proxySet?: boolean
   mirror?: string
   excludedTags?: string[]
+  excludedTagRules?: GlobalExclusionRule[]
   bookmarkedTags?: OnlineBookmarkedTag[]
   pixiv?: boolean
   pixivWeb?: boolean
   pixivUser?: string
   pixivUserId?: string
+  pixivAccountPremium?: boolean | null
+  pixivPremium?: boolean
+  pixivPopularOrder?: 'popular_desc' | 'popular_male_desc' | 'popular_female_desc'
+  pixivMinBookmarks?: number
+  pixivSearchDuration?:
+    | ''
+    | 'within_last_day'
+    | 'within_last_week'
+    | 'within_last_month'
+    | 'within_last_half_year'
+    | 'within_last_year'
   danbooru?: boolean
   danbooruUser?: string
   oauth?: boolean
@@ -200,7 +288,23 @@ export interface OnlineWork {
   total?: number
   pageCount?: number
   pages?: OnlineWorkPage[]
-  tags?: Array<string | { id?: string; raw?: string; name?: string; category?: string; source?: string }>
+  tags?: Array<
+    | string
+    | {
+        id?: string
+        cid?: string
+        raw?: string
+        name?: string
+        qualifier?: string
+        kind?: string
+        category?: string
+        source?: string
+        sites?: string[]
+        siteTerms?: Record<string, string[]>
+        hyponymCount?: number
+      }
+  >
+  tagsComplete?: boolean
   siteTags?: string[]
   categoryOrder?: string[]
   popularity?: number
@@ -220,16 +324,33 @@ export interface OnlineWork {
 }
 
 export interface OnlineTagItem {
+  cid?: string
   id: string
   raw: string
   name: string
+  qualifier?: string
+  kind?: string
   site?: string
   count?: number
   category?: string
   sites?: string[]
+  siteTerms?: Record<string, string[]>
+  hyponymCount?: number
+  mappingStatus?: 'verified' | 'partial' | 'native_only' | string
+  coverSite?: string
   thumb?: string | null
   thumbFallback?: string | null
   excluded?: boolean
+  bookmarked?: boolean
+}
+
+export interface OnlineRelatedTagItem extends OnlineTagItem {
+  cid: string
+  resultSites: OnlineSite[]
+  hitCount: number
+  score: number
+  narrowing: boolean
+  coverWorkKey?: string
 }
 
 export interface TagCover {

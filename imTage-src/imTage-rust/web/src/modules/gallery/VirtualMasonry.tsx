@@ -51,6 +51,7 @@ export interface VirtualMasonryProps<T extends MasonryMeasurable> {
   extraTopOffset?: number
   wallId?: string
   scopeKey?: string
+  scopeScrollTop?: number
   revealOnMount?: boolean
   animateScopeSwap?: boolean
   keepFirstScreen?: boolean
@@ -155,6 +156,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     extraTopOffset = 0,
     wallId = 'wall',
     scopeKey = '',
+    scopeScrollTop = 0,
     revealOnMount = false,
     animateScopeSwap = false,
     keepFirstScreen = false,
@@ -357,7 +359,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
   const topPadding = paddingTop + extraTopOffset
   const predictedScrollTop = anchoredScrollTop(
     transitionFor(viewport.scrollTop, viewport.height), layout, viewport.scrollTop,
-    viewport.height, domOffsetTop + topPadding, paddingBottom
+    viewport.height, domOffsetTop + topPadding, paddingBottom, scopeScrollTop
   )
 
   useLayoutEffect(() => {
@@ -368,9 +370,9 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
     const viewH = scroller?.clientHeight || 800
     const transition = transitionFor(oldTop, viewH)
     const { kind } = transition
-    const top = anchoredScrollTop(transition, layout, oldTop, viewH, topOffset, paddingBottom)
+    const top = anchoredScrollTop(transition, layout, oldTop, viewH, topOffset, paddingBottom, scopeScrollTop)
     if (kind === 'scope' || kind === 'panel' || kind === 'columns') pendingAnchorRef.current = null
-    if (scroller && (kind === 'scope' || Math.abs(top - oldTop) >= 1)) {
+    if (scroller && (kind === 'scope' || (kind === 'mount' && scopeScrollTop > 0) || Math.abs(top - oldTop) >= 1)) {
       scroller.scrollTop = top
       setViewport((v) => v.scrollTop === top && v.height === viewH ? v : { scrollTop: top, height: viewH })
     }
@@ -466,7 +468,7 @@ function VirtualMasonryInner<T extends MasonryMeasurable>(
       }
     }
   }, [
-    transitionFor, layout, containerWidth, effectiveInsetRight, colCount, scopeKey, items.length,
+    transitionFor, layout, containerWidth, effectiveInsetRight, colCount, scopeKey, scopeScrollTop, items.length,
     domOffsetTop, topPadding, paddingBottom, scrollerRef, cancelAllAnims, trackAnim,
     revealOnMount, animateScopeSwap,
   ])

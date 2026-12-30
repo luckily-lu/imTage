@@ -38,6 +38,16 @@ export function notifyLocalTagsDirty() {
   }
 }
 
+export function notifyLocalTagBookmarkChanged(detail: {
+  id: string
+  bookmarked: boolean
+  version?: number
+}) {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('imtage-local-tag-bookmark-changed', { detail }))
+  }
+}
+
 // Bounded idle thumbnail pre-warmer so distant scrollbar jumps & deep scrolls
 // (L-15) hit Chromium's MemoryCache synchronously with zero blank grey frames.
 const MAX_WARM_THUMBS = 240
@@ -313,9 +323,6 @@ export function useLocalGallery(enabled: boolean) {
     setItems((prev) =>
       prev.map((p) => p.id === updated.id && p.version <= updated.version ? { ...p, ...updated } : p)
     )
-    if (updated.tagRecords) {
-      notifyLocalTagsDirty()
-    }
   }, [])
 
   const toggleFavorite = useCallback(

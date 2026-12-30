@@ -320,7 +320,7 @@ export async function resolveLocalTagMeta(
 
 export async function applyBookmarkTag(
   record: { id: string; version?: number; bookmarked?: boolean }
-): Promise<void> {
+): Promise<number | undefined> {
   const { id: tag, version } = record
   if (!Number.isInteger(version)) throw new Error('标签版本缺失，请刷新后重试')
   const res = await apiPost<{ items: ActionItemOutcome[] }>(
@@ -330,6 +330,7 @@ export async function applyBookmarkTag(
   )
   const result = res.items?.find((it) => it.id === tag)
   if (!result?.ok) throw new Error(result?.error || '主机未确认收藏操作')
+  return result.version
 }
 
 export async function fetchLocalArtworkPages(workId: number | string): Promise<{

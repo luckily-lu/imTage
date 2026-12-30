@@ -90,6 +90,16 @@ try {
         foreach ($name in 'imtage','imtage-host','imtage-worker') {
             Stage (Get-Item (Join-Path $target "release/$name.exe")) $desktop
         }
+        $onlineTagsGz = Join-Path $root 'imTage-assets/imTage-online-tags.sqlite3.gz'
+        if (Test-Path -LiteralPath $onlineTagsGz) {
+            $dstGz = Join-Path $desktop 'online-tags.sqlite3.gz'
+            if (!(Test-Path -LiteralPath $dstGz) -or
+                (Get-FileHash -LiteralPath $dstGz).Hash -ne (Get-FileHash -LiteralPath $onlineTagsGz).Hash) {
+                $tmpGz = "$dstGz.$([guid]::NewGuid()).new"
+                Copy-Item -LiteralPath $onlineTagsGz -Destination $tmpGz
+                Move-Item -LiteralPath $tmpGz -Destination $dstGz -Force
+            }
+        }
         if (!$MsvcRuntime) {
             $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
             $vs = & $locator -latest -products '*' -requires 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' -property installationPath

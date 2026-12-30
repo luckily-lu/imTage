@@ -217,9 +217,14 @@ export function anchoredScrollTop(
   scrollTop: number,
   viewH: number,
   topOffset: number,
-  paddingBottom: number
+  paddingBottom: number,
+  scopeTop = 0
 ) {
-  if (kind === 'scope') return 0
+  if (kind === 'scope' || (kind === 'mount' && scopeTop > 0)) {
+    if (scopeTop <= 0) return 0
+    const maxScroll = Math.max(0, layout.totalHeight + topOffset + paddingBottom - viewH)
+    return clamp(Math.round(scopeTop), 0, maxScroll)
+  }
   if (!anchor) return scrollTop
   const box = layout.byKey.get(anchor.key)
   if (!box) return scrollTop

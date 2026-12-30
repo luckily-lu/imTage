@@ -7,8 +7,10 @@ import {
   Bookmark,
   ChevronDown,
   ChevronUp,
+  GitBranch,
   Minus,
   MoreHorizontal,
+  RefreshCw,
   Search,
   X,
 } from 'lucide-react'
@@ -28,7 +30,8 @@ import {
   WinRestoreIcon,
 } from './WindowControlIcons'
 import { resolveLocalTagMeta } from '@/lib/api/local'
-import type { TagChip } from '@/lib/api/types'
+import { ONLINE_SITES } from '@/lib/api/online'
+import type { OnlineSite, OnlineSiteStatusEntry, TagChip } from '@/lib/api/types'
 import { desktopWindow } from '@/lib/ipc'
 import { useWindowControlsCapsuleDrag, useWindowDragHandlers } from '@/lib/hooks/useWindowDrag'
 import { useWindowState } from '@/lib/hooks/useWindowState'
@@ -53,6 +56,9 @@ export interface TopBarProps {
   activeExcludeTags?: TagChip[]
   onRemoveActiveTag?: (id: string) => void
   onFlipActiveTag?: (tag: TagChip, currentlyExcluded: boolean) => void
+  onToggleActiveTagHyponyms?: (id: string) => void
+  siteStatuses?: OnlineSiteStatusEntry[]
+  onRetrySite?: (site: OnlineSite) => void
   onBookmarkActiveTag?: (tag: TagChip, resolvedMeta?: { id: string; version: number; bookmarked: boolean } | null) => Promise<void> | void
   isActiveTagBookmarked?: (tag: TagChip) => boolean
   onGlobalExcludeActiveTag?: (tag: TagChip) => void
@@ -69,6 +75,7 @@ export interface TopBarProps {
   tagSearchMode?: boolean
   tagSearchTargetWidth?: number
   tagSearchQuery?: string
+  activeTagCategory?: string
   onTagSearchQueryChange?: (q: string) => void
   onCommitTagSearch?: () => void
   onBackspaceEmptyTagSearch?: () => void
@@ -115,6 +122,9 @@ export function TopBar({
   activeExcludeTags = [],
   onRemoveActiveTag,
   onFlipActiveTag,
+  onToggleActiveTagHyponyms,
+  siteStatuses = [],
+  onRetrySite,
   onBookmarkActiveTag,
   isActiveTagBookmarked,
   onGlobalExcludeActiveTag,
@@ -130,6 +140,7 @@ export function TopBar({
   tagSearchMode = false,
   tagSearchTargetWidth,
   tagSearchQuery = '',
+  activeTagCategory = '',
   onTagSearchQueryChange,
   onCommitTagSearch,
   onBackspaceEmptyTagSearch,
@@ -592,6 +603,11 @@ export function TopBar({
                         >
                           {excluded && <Minus className="size-2.5 shrink-0" />}
                           <span className="truncate">{tag.name}</span>
+                          {tag.includeHyponyms && (
+                            <span className="shrink-0 rounded bg-sky-500/20 px-1 text-[9px] font-semibold text-sky-800">
+                              含下位
+                            </span>
+                          )}
                           <X className="size-2.5 shrink-0 opacity-60" />
                         </m.button>
                       </TooltipGlass>
@@ -666,6 +682,60 @@ export function TopBar({
                     </button>
                   </TooltipGlass>
                 )}
+
+                {mode === 'online' &&
+                  siteStatuses
+                    .filter((st) =>
+                      st.status === 'verifying_missing_tag' ||
+                      st.status === 'cooling' ||
+                      st.status === 'restricted' ||
+                      st.status === 'conflict' ||
+                      st.status === 'duplicate_cursor_paused'
+                    )
+                    .slice(0, 2)
+                    .map((st) => {
+                      const label =
+                        st.status === 'verifying_missing_tag'
+                          ? `${ONLINE_SITES[st.site]} 查证中`
+                          : st.status === 'cooling'
+                            ? `${ONLINE_SITES[st.site]} 冷却`
+                            : st.status === 'restricted'
+                              ? `${ONLINE_SITES[st.site]} 受限`
+                              : st.status === 'conflict'
+                                ? '条件冲突'
+                                : `${ONLINE_SITES[st.site]} 已暂停`
+                      const retryable =
+                        st.status === 'cooling' ||
+                        st.status === 'verifying_missing_tag' ||
+                        st.status === 'duplicate_cursor_paused'
+                      return (
+                        <TooltipGlass
+                          key={`st-${st.site}`}
+                          disabled={tipsDisabled}
+                          content={st.reason || label}
+                          hint={retryable ? '点击仅重试该图源' : undefined}
+                        >
+                          <button
+                            type="button"
+                            data-site-status-pill={st.site}
+                            data-site-status-kind={st.status}
+                            disabled={!retryable || !onRetrySite}
+                            onClick={() => retryable && onRetrySite?.(st.site)}
+                            className={cn(
+                              'inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full px-2 text-[10.5px] font-medium transition-colors',
+                              st.status === 'conflict'
+                                ? 'bg-rose-500/15 text-rose-700'
+                                : st.status === 'verifying_missing_tag'
+                                  ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/20'
+                                  : 'bg-amber-500/14 text-amber-800 hover:bg-amber-500/22'
+                            )}
+                          >
+                            <span>{label}</span>
+                            {retryable && <RefreshCw className="size-2.5 opacity-75" />}
+                          </button>
+                        </TooltipGlass>
+                      )
+                    })}
               </div>
             )}
 
@@ -791,6 +861,11 @@ export function TopBar({
                         >
                           {excluded && <Minus className="size-2.5 shrink-0" />}
                           <span className="truncate">{tag.name}</span>
+                          {tag.includeHyponyms && (
+                            <span className="shrink-0 rounded bg-sky-500/20 px-1 text-[9px] font-semibold text-sky-800">
+                              含下位
+                            </span>
+                          )}
                           <X className="size-2.5 shrink-0 opacity-60" />
                         </button>
                       </TooltipGlass>
@@ -900,7 +975,9 @@ export function TopBar({
                       disabled={tipsDisabled}
                       content={
                         tagSearchMode
-                          ? '搜索标签'
+                          ? activeTagCategory
+                            ? `在「${activeTagCategory}」中搜索标签`
+                            : '搜索标签'
                           : searchExpanded
                             ? '收起搜索框'
                             : hasActiveFileSearch
@@ -909,7 +986,13 @@ export function TopBar({
                                 ? '搜索图片名'
                                 : '搜索作品'
                       }
-                      hint={tagSearchMode ? '输入后筛选下方标签，- 开头排除' : undefined}
+                      hint={
+                        tagSearchMode
+                          ? activeTagCategory
+                            ? `仅显示「${activeTagCategory}」分类下的匹配结果，- 开头排除`
+                            : '输入后筛选下方标签，- 开头排除'
+                          : undefined
+                      }
                       shortcut={!searchExpanded ? 'Ctrl+F' : undefined}
                     >
                       <button
@@ -970,7 +1053,9 @@ export function TopBar({
                       }
                       placeholder={
                         tagSearchMode
-                          ? '搜索标签（中/英，- 排除）…'
+                          ? activeTagCategory
+                            ? `在「${activeTagCategory}」中搜索标签…`
+                            : '搜索标签（中/英，- 排除）…'
                           : mode === 'local'
                             ? '搜索图片名…'
                             : '搜索标题 / ID / 画师…'
@@ -1214,10 +1299,23 @@ export function TopBar({
               <span>{chipMenuBookmarked ? '取消收藏标签' : '收藏标签'}</span>
             </DropdownMenuGlassItem>
 
+            {mode === 'online' && onToggleActiveTagHyponyms && (
+              <DropdownMenuGlassItem
+                onSelect={() => onToggleActiveTagHyponyms(chipMenu.tag.cid || chipMenu.tag.id)}
+              >
+                <GitBranch
+                  className={cn('size-3.5', chipMenu.tag.includeHyponyms && 'text-sky-600')}
+                />
+                <span>
+                  {chipMenu.tag.includeHyponyms ? '改为仅匹配同义词' : '包含已核准下位标签'}
+                </span>
+              </DropdownMenuGlassItem>
+            )}
+
             <DropdownMenuGlassItem
               onSelect={() => {
                 if (chipMenu.excluded) {
-                  onRemoveActiveTag?.(chipMenu.tag.id)
+                  onRemoveActiveTag?.(chipMenu.tag.cid || chipMenu.tag.id)
                 } else {
                   onFlipActiveTag?.(chipMenu.tag, false)
                 }

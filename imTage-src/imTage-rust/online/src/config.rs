@@ -8,9 +8,12 @@ use std::io::Write;
 #[serde(default, rename_all = "camelCase")]
 pub struct BookmarkedTag {
     pub id: String,
+    pub cid: String,
     pub raw: String,
     pub name: String,
     pub site: String,
+    pub site_scope: Option<String>,
+    pub qualifier: String,
     pub category: String,
 }
 
@@ -25,12 +28,53 @@ pub struct Settings {
     pub ai: String,
     pub thumb_quality: String,
     pub hover_motion: Option<bool>,
+    pub pixiv_premium: Option<bool>,
+    pub pixiv_popular_order: String,
+    pub pixiv_min_bookmarks: u32,
+    pub pixiv_search_duration: String,
     pub disabled: Vec<String>,
     pub excluded_tags: Vec<String>,
+    pub excluded_tag_rules: Vec<crate::filter::GlobalExclusionRule>,
     pub bookmarked_tags: Vec<BookmarkedTag>,
     pub consent: bool,
     // Only DPAPI ciphertext is serialized here. Queue and manifest never see this field.
     pub accounts: String,
+}
+
+pub fn normalize_pixiv_popular_order(raw: &str) -> &'static str {
+    match raw.trim() {
+        "popular_male_desc" => "popular_male_desc",
+        "popular_female_desc" => "popular_female_desc",
+        _ => "popular_desc",
+    }
+}
+
+pub fn normalize_pixiv_search_duration(raw: &str) -> &'static str {
+    match raw.trim() {
+        "within_last_day" => "within_last_day",
+        "within_last_week" => "within_last_week",
+        "within_last_month" => "within_last_month",
+        "within_last_half_year" => "within_last_half_year",
+        "within_last_year" => "within_last_year",
+        _ => "",
+    }
+}
+
+pub fn account_pixiv_premium(a: &Value) -> Option<bool> {
+    a["isPremium"].as_bool().or_else(|| match field(a, "isPremium") {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    })
+}
+
+pub fn pixiv_premium_enabled(s: &Settings, a: &Value) -> bool {
+    let logged_in = !field(a, "token").is_empty() || !field(a, "refresh").is_empty();
+    if !logged_in {
+        return false;
+    }
+    s.pixiv_premium
+        .unwrap_or_else(|| account_pixiv_premium(a).unwrap_or(false))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,10 +337,19 @@ pub fn public(s: &Settings) -> Result<Value> {
         "hd"
     });
     v["hoverMotion"] = json!(s.hover_motion.unwrap_or(true));
-    v["pixiv"] = json!(!field(&a, "token").is_empty() || !field(&a, "refresh").is_empty());
+    let pixiv_logged_in = !field(&a, "token").is_empty() || !field(&a, "refresh").is_empty();
+    v["pixiv"] = json!(pixiv_logged_in);
     v["pixivWeb"] = json!(!field(&a, "webSession").is_empty());
     v["pixivUser"] = json!(field(&a, "userName"));
     v["pixivUserId"] = json!(field(&a, "userId"));
+    v["pixivAccountPremium"] = match account_pixiv_premium(&a) {
+        Some(flag) => json!(flag),
+        None => Value::Null,
+    };
+    v["pixivPremium"] = json!(pixiv_premium_enabled(s, &a));
+    v["pixivPopularOrder"] = json!(normalize_pixiv_popular_order(&s.pixiv_popular_order));
+    v["pixivMinBookmarks"] = json!(s.pixiv_min_bookmarks);
+    v["pixivSearchDuration"] = json!(normalize_pixiv_search_duration(&s.pixiv_search_duration));
     v["danbooru"] = json!(!field(&a, "key").is_empty());
     v["danbooruUser"] = json!(field(&a, "login"));
     v["oauth"] = json!(!field(&a, "clientId").is_empty());
@@ -326,6 +379,7 @@ pub fn save(dir: &Path, s: &mut Settings, changes: &Value) -> Result<()> {
 pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
     let mut next = s.clone();
     let mut a = accounts(s)?;
+    let prev_uid = field(&a, "userId").to_owned();
     for key in [
         "token",
         "refresh",
@@ -343,6 +397,9 @@ pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
             a[key] = json!(value.trim());
         }
     }
+    if let Some(is_premium) = changes["isPremium"].as_bool() {
+        a["isPremium"] = json!(is_premium);
+    }
     if changes["clearPixiv"] == true {
         for k in [
             "token",
@@ -352,8 +409,16 @@ pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
             "webSession",
             "userId",
             "userName",
+            "isPremium",
         ] {
             a[k] = Value::Null;
+        }
+        next.pixiv_premium = None;
+    }
+    if let Some(new_uid) = changes["userId"].as_str() {
+        let trimmed = new_uid.trim();
+        if !prev_uid.is_empty() && !trimmed.is_empty() && prev_uid != trimmed {
+            next.pixiv_premium = None;
         }
     }
     // An OAuth sign-in may switch accounts while a previous web session is
@@ -447,6 +512,36 @@ pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
     if let Some(v) = changes["hoverMotion"].as_bool() {
         next.hover_motion = Some(v);
     }
+    if let Some(v) = changes["pixivPremium"].as_bool() {
+        next.pixiv_premium = Some(v);
+    }
+    if let Some(v) = changes["pixivPopularOrder"].as_str() {
+        ensure!(
+            matches!(
+                v.trim(),
+                "" | "popular_desc" | "popular_male_desc" | "popular_female_desc"
+            ),
+            "无效 Pixiv 人气排序选项"
+        );
+        next.pixiv_popular_order = normalize_pixiv_popular_order(v).into();
+    }
+    if let Some(v) = changes["pixivMinBookmarks"].as_u64() {
+        next.pixiv_min_bookmarks = v.min(1_000_000) as u32;
+    }
+    if let Some(v) = changes["pixivSearchDuration"].as_str() {
+        ensure!(
+            matches!(
+                v.trim(),
+                "" | "within_last_day"
+                    | "within_last_week"
+                    | "within_last_month"
+                    | "within_last_half_year"
+                    | "within_last_year"
+            ),
+            "无效 Pixiv 搜索时间范围"
+        );
+        next.pixiv_search_duration = normalize_pixiv_search_duration(v).into();
+    }
     if let Some(v) = changes["disabled"].as_array() {
         next.disabled = serde_json::from_value(json!(v))?;
     }
@@ -462,12 +557,70 @@ pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
     if let Some(tag) = changes["addExcludedTag"].as_str() {
         push_excluded(&mut next.excluded_tags, tag)?;
     }
+    if let Some(arr) = changes["excludedTagRules"].as_array() {
+        let mut rules: Vec<crate::filter::GlobalExclusionRule> = Vec::new();
+        for item in arr.iter().take(500) {
+            if let Ok(rule) = serde_json::from_value::<crate::filter::GlobalExclusionRule>(item.clone())
+                && (!rule.cid.trim().is_empty() || !rule.raw.trim().is_empty())
+            {
+                rules.push(rule);
+            }
+        }
+        next.excluded_tag_rules = rules;
+    }
+    if let Some(obj) = changes["addExcludedRule"].as_object()
+        && let Ok(rule) = serde_json::from_value::<crate::filter::GlobalExclusionRule>(Value::Object(obj.clone()))
+        && (!rule.cid.trim().is_empty() || !rule.raw.trim().is_empty())
+    {
+        ensure!(next.excluded_tag_rules.len() < 500, "排除标签数量已达上限");
+        let dup = next.excluded_tag_rules.iter().position(|r| {
+            (!rule.cid.is_empty() && r.cid == rule.cid && r.site_scope == rule.site_scope)
+                || (rule.cid.is_empty()
+                    && r.raw.eq_ignore_ascii_case(&rule.raw)
+                    && r.site_scope == rule.site_scope)
+        });
+        if let Some(pos) = dup {
+            next.excluded_tag_rules[pos] = rule.clone();
+        } else {
+            next.excluded_tag_rules.push(rule.clone());
+        }
+        let legacy_key = if !rule.raw.is_empty() { &rule.raw } else { &rule.cid };
+        push_excluded(&mut next.excluded_tags, legacy_key)?;
+    }
+    if let Some(obj) = changes["removeExcludedRule"].as_object() {
+        let target_cid = obj.get("cid").and_then(Value::as_str).unwrap_or("").trim();
+        let target_raw = obj.get("raw").and_then(Value::as_str).unwrap_or("").trim();
+        let target_scope = obj.get("siteScope").and_then(Value::as_str).map(str::to_owned);
+        next.excluded_tag_rules.retain(|r| {
+            let matches_id = (!target_cid.is_empty() && r.cid == target_cid)
+                || (!target_raw.is_empty() && r.raw.eq_ignore_ascii_case(target_raw));
+            let matches_scope = target_scope.is_none() || r.site_scope == target_scope;
+            !(matches_id && matches_scope)
+        });
+        for needle in [target_cid, target_raw] {
+            if !needle.is_empty() {
+                let nl = needle.to_lowercase();
+                next.excluded_tags.retain(|x| {
+                    let xl = x.trim().to_lowercase();
+                    xl != nl && xl.replace('_', " ") != nl.replace('_', " ")
+                });
+            }
+        }
+    }
     if let Some(tag) = changes["removeExcludedTag"].as_str() {
         let needle = tag.trim().to_lowercase();
         let needle_space = needle.replace('_', " ");
         next.excluded_tags.retain(|x| {
             let xl = x.trim().to_lowercase();
             xl != needle && xl.replace('_', " ") != needle_space
+        });
+        next.excluded_tag_rules.retain(|r| {
+            let rl = r.raw.trim().to_lowercase();
+            let cl = r.cid.trim().to_lowercase();
+            rl != needle
+                && rl.replace('_', " ") != needle_space
+                && cl != needle
+                && r.name.trim().to_lowercase() != needle
         });
     }
     if let Some(obj) = changes["toggleBookmarkedTag"].as_object() {
@@ -477,10 +630,16 @@ pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
             .unwrap_or("")
             .trim()
             .to_owned();
+        let cid = obj
+            .get("cid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         let id = obj
             .get("id")
             .and_then(Value::as_str)
-            .unwrap_or(&raw)
+            .unwrap_or(if !cid.is_empty() { &cid } else { &raw })
             .trim()
             .to_owned();
         let name = obj
@@ -495,10 +654,23 @@ pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
             .unwrap_or("")
             .trim()
             .to_owned();
+        let site_scope = obj
+            .get("siteScope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let qualifier = obj
+            .get("qualifier")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         if !id.is_empty() && id.len() <= 256 {
             let key = id.to_lowercase().replace('_', " ");
             if let Some(pos) = next.bookmarked_tags.iter().position(|t| {
-                t.id.to_lowercase().replace('_', " ") == key
+                (!cid.is_empty() && t.cid == cid)
+                    || t.id.to_lowercase().replace('_', " ") == key
                     || (!raw.is_empty() && t.raw.eq_ignore_ascii_case(&raw))
             }) {
                 next.bookmarked_tags.remove(pos);
@@ -506,9 +678,12 @@ pub(super) fn patched(s: &Settings, changes: &Value) -> Result<Settings> {
                 ensure!(next.bookmarked_tags.len() < 300, "收藏标签数量已达上限");
                 next.bookmarked_tags.push(BookmarkedTag {
                     id,
+                    cid,
                     raw: if raw.is_empty() { name.clone() } else { raw },
                     name,
                     site,
+                    site_scope,
+                    qualifier,
                     category: field(&changes["toggleBookmarkedTag"], "category").trim().to_owned(),
                 });
             }
@@ -643,5 +818,55 @@ mod tests {
         assert_eq!(web_session_user_id("invalid"), None);
         fs::remove_file(dir.join("online.json")).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pixiv_premium_detection_toggle_and_filters() -> Result<()> {
+        let base = Settings::default();
+        // Logged out -> always false even if preference was set.
+        let out = patched(&base, &json!({"pixivPremium": true}))?;
+        assert_eq!(public(&out)?["pixivPremium"], false);
+
+        // Logged in with OAuth is_premium = true -> auto-enabled by default.
+        let prem_acc = patched(
+            &base,
+            &json!({"refresh": "rt-1", "userId": "100", "isPremium": true}),
+        )?;
+        let pub_prem = public(&prem_acc)?;
+        assert_eq!(pub_prem["pixivAccountPremium"], true);
+        assert_eq!(pub_prem["pixivPremium"], true);
+
+        // Independent toggle turns it OFF cleanly despite account being premium.
+        let disabled = patched(&prem_acc, &json!({"pixivPremium": false}))?;
+        assert_eq!(public(&disabled)?["pixivAccountPremium"], true);
+        assert_eq!(public(&disabled)?["pixivPremium"], false);
+
+        // Turning it back ON and saving premium search options persists cleanly.
+        let tuned = patched(
+            &disabled,
+            &json!({
+                "pixivPremium": true,
+                "pixivPopularOrder": "popular_male_desc",
+                "pixivMinBookmarks": 1000,
+                "pixivSearchDuration": "within_last_month"
+            }),
+        )?;
+        let pub_tuned = public(&tuned)?;
+        assert_eq!(pub_tuned["pixivPremium"], true);
+        assert_eq!(pub_tuned["pixivPopularOrder"], "popular_male_desc");
+        assert_eq!(pub_tuned["pixivMinBookmarks"], 1000);
+        assert_eq!(pub_tuned["pixivSearchDuration"], "within_last_month");
+
+        // Invalid values are rejected.
+        assert!(patched(&tuned, &json!({"pixivPopularOrder": "bad"})).is_err());
+        assert!(patched(&tuned, &json!({"pixivSearchDuration": "bad"})).is_err());
+
+        // Clearing Pixiv resets account premium status and override.
+        let cleared = patched(&tuned, &json!({"clearPixiv": true}))?;
+        let pub_cleared = public(&cleared)?;
+        assert!(pub_cleared["pixivAccountPremium"].is_null());
+        assert_eq!(pub_cleared["pixivPremium"], false);
+        Ok(())
     }
 }

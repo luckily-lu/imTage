@@ -383,8 +383,9 @@ impl TasteStore {
             if w <= 0.25 {
                 continue;
             }
-            // Only ASCII Booru-compatible tag IDs work reliably for Danbooru/Yande.re/Safebooru queries.
-            if !k.is_ascii() || k.contains(':') || k.len() > 60 {
+            // Only ASCII Booru-compatible native tag IDs work reliably for Danbooru/Yande.re/Safebooru queries.
+            // Never leak unified concept IDs (`c_...`) as upstream search seeds (§6.3)!
+            if !k.is_ascii() || k.contains(':') || k.len() > 60 || k.starts_with("c_") || k.starts_with("c ") {
                 continue;
             }
             let underscore = k.replace(' ', "_");
@@ -707,8 +708,11 @@ impl Engine {
         rating_set: config::RatingSet,
         rng: &mut StdRng,
     ) -> Result<(Vec<Value>, bool, bool, Value)> {
-        let a = config::accounts(&self.settings())?;
+        let settings = self.settings();
+        let a = config::accounts(&settings)?;
         let public = field(&a, "token").is_empty() && field(&a, "refresh").is_empty();
+        let pixiv_premium = !public && config::pixiv_premium_enabled(&settings, &a);
+        let excluded = ExcludedMatcher::from_list(&settings.excluded_tags);
         if public {
             if rating_set.adult_only() {
                 return Ok((vec![], false, true, Value::Null));
@@ -817,6 +821,57 @@ impl Engine {
                     && let Some(arr) = wv["body"]["thumbnails"]["illust"].as_array()
                 {
                     collected.extend(arr.iter().filter_map(|v| self.convert("pixiv", v)));
+                }
+            }
+        }
+
+        // Pixiv Premium boost: inject high-bookmark popularity-sorted works matching the user's taste profile.
+        if pixiv_premium && (page % 2 == 1 || collected.len() < 12) {
+            let taste_seed = self
+                .taste
+                .lock()
+                .unwrap()
+                .sample_booru_seed(&excluded, rating_set.excludes_gore(), rng, page as usize);
+            if let Some(seed_tag) = taste_seed {
+                let (_, zh, _) = translate(&seed_tag);
+                let mut word = if !zh.is_empty()
+                    && !zh.is_ascii()
+                    && !zh.chars().any(|c| matches!(c, '/' | '(' | ')' | '（' | '）' | ' ' | '、' | ','))
+                {
+                    zh
+                } else {
+                    seed_tag.replace('_', " ")
+                };
+                if rating_set.only_gore() {
+                    word.push_str(" R-18G");
+                } else if rating_set.adult_only() {
+                    word.push_str(" R-18");
+                }
+                let pop_sort = config::normalize_pixiv_popular_order(&settings.pixiv_popular_order);
+                let min_bm = settings.pixiv_min_bookmarks.max(500);
+                let offset = ((page - 1) / 2 % 4) * 30;
+                if let Ok(mut pop_url) = Url::parse(
+                    "https://app-api.pixiv.net/v1/search/illust?search_target=partial_match_for_tags&filter=for_android&include_translated_tag_results=true&merge_plain_keyword_results=true",
+                ) {
+                    pop_url.query_pairs_mut().extend_pairs([
+                        ("word", word.as_str()),
+                        ("sort", pop_sort),
+                        ("bookmark_num_min", &min_bm.to_string()),
+                        ("offset", &offset.to_string()),
+                    ]);
+                    if settings.ai == "exclude" {
+                        pop_url.query_pairs_mut().append_pair("search_ai_type", "1");
+                    }
+                    if let Ok(pb) = self.fetch("pixiv", pop_url, true, 12 << 20, None).await
+                        && let Ok(pv) = serde_json::from_slice::<Value>(&pb)
+                        && let Some(arr) = pv["illusts"].as_array()
+                    {
+                        collected.extend(
+                            arr.iter()
+                                .take(15)
+                                .filter_map(|v| self.convert("pixiv", v)),
+                        );
+                    }
                 }
             }
         }

@@ -3,7 +3,9 @@ import { invalidateOnlineTagSessionCache } from '@/modules/search/onlineTagSessi
 import type {
   DownloadTask,
   OnlineConfig,
+  OnlineQueryExpr,
   OnlineSite,
+  OnlineSiteFeedStatusKind,
   OnlineSort,
   OnlineTagItem,
   OnlineWork,
@@ -31,6 +33,30 @@ export const RATING_TIERS: Array<[RatingTier, string]> = [
   ['r18', '成人（R-18）'],
   ['r18g', '血腥（R-18G）'],
 ]
+
+export const PIXIV_POPULAR_ORDER_CHOICES = [
+  ['popular_desc', '综合人气'],
+  ['popular_male_desc', '男性向热门'],
+  ['popular_female_desc', '女性向热门'],
+] as const
+
+export const PIXIV_MIN_BOOKMARKS_CHOICES = [
+  [0, '不限收藏'],
+  [100, '100+ 收藏'],
+  [500, '500+ 收藏'],
+  [1000, '1,000+ 收藏'],
+  [5000, '5,000+ 收藏'],
+  [10000, '10,000+ 收藏'],
+] as const
+
+export const PIXIV_SEARCH_DURATION_CHOICES = [
+  ['', '全部时间'],
+  ['within_last_day', '近 1 天'],
+  ['within_last_week', '近 1 周'],
+  ['within_last_month', '近 1 个月'],
+  ['within_last_half_year', '近半年'],
+  ['within_last_year', '近 1 年'],
+] as const
 
 export const RATING_ORDER: RatingTier[] = ['general', 'r18', 'r18g']
 
@@ -442,12 +468,27 @@ export const onlineApi = {
     const next = await onlineCall<OnlineConfig>('config', { ...patch, save: true })
     // Engine::update drops media handles on changes to routing or content
     // settings. Never let cached detail overwrite fresh page URLs afterwards.
-    const light = ['hoverMotion', 'excludedTags', 'addExcludedTag', 'removeExcludedTag', 'toggleBookmarkedTag']
+    const light = [
+      'hoverMotion',
+      'pixivPremium',
+      'pixivPopularOrder',
+      'pixivMinBookmarks',
+      'pixivSearchDuration',
+      'excludedTags',
+      'excludedTagRules',
+      'addExcludedTag',
+      'removeExcludedTag',
+      'addExcludedRule',
+      'removeExcludedRule',
+      'toggleBookmarkedTag',
+    ]
     if (Object.keys(patch).some((key) => !light.includes(key))) {
       onlineDetailCache.clear()
       inflightDetailMap.clear()
       invalidateOnlineTagSessionCache()
       window.dispatchEvent(new Event('imtage-online-media-reset'))
+    } else if ('pixivPremium' in patch) {
+      invalidateOnlineTagSessionCache()
     }
     return next
   },
@@ -461,6 +502,7 @@ export const onlineApi = {
     page?: number
     period?: RankPeriod
     q?: string
+    expr?: OnlineQueryExpr
     artistId?: number
     artistTag?: string
     relatedRemote?: string
@@ -481,17 +523,68 @@ export const onlineApi = {
       scannedPages?: number
       clientFiltered?: boolean
       serverTagLimit?: number
+      siteStatus?: OnlineSiteFeedStatusKind
+      siteReason?: string
+      conflicts?: string[]
+      missingCids?: string[]
+      executedBranches?: string[]
+      incompletePending?: number
+      catalogRevision?: number
+      exprFingerprint?: string
+      nextRetryAt?: number | null
       done?: boolean
       error?: string
     }>('feed', params as Record<string, unknown>, signal),
   detail: (site: OnlineSite, remote: string, signal?: AbortSignal) =>
     onlineCall<OnlineWork>('detail', { site, remote }, signal),
-  suggest: (q: string, signal?: AbortSignal) =>
-    onlineCall<Array<{ id?: string; raw?: string; name?: string; site?: string; count?: number }>>(
+  suggest: (
+    q: string,
+    opts?: { category?: string; site?: string; sites?: string[]; limit?: number },
+    signal?: AbortSignal
+  ) =>
+    onlineCall<OnlineTagItem[]>(
       'suggest',
-      { q },
+      { q, ...(opts || {}) },
       signal
     ),
+  tagsResolve: (
+    items: Array<{ cid?: string; id?: string; raw?: string; name?: string; site?: string }>,
+    includeHyponyms = false,
+    signal?: AbortSignal
+  ) =>
+    onlineCall<{
+      resolved: Array<{
+        input: Record<string, unknown>
+        matches: OnlineTagItem[]
+        hyponyms?: OnlineTagItem[]
+      }>
+      catalogRevision: number
+      baseRevision?: string
+    }>('tags/resolve', { items, includeHyponyms }, signal),
+  tagsVerify: (
+    cid: string,
+    site: OnlineSite,
+    opts?: { candidates?: string[]; forceRefresh?: boolean },
+    signal?: AbortSignal
+  ) =>
+    onlineCall<{
+      cid: string
+      site: string
+      checked: number
+      verifiedTerms: string[]
+      catalogRevision: number
+      errors: string[]
+    }>('tags/verify', { cid, site, ...(opts || {}) }, signal),
+  tagsStatus: (signal?: AbortSignal) =>
+    onlineCall<{
+      loaded: boolean
+      catalogRevision: number
+      baseRevision: string
+      visibility: string
+      integrity: Record<string, unknown>
+      completionQueue: Record<string, unknown>
+      siteCooling: Record<string, number>
+    }>('tags/status', {}, signal),
   tags: (params: {
     site?: string
     category?: string
@@ -505,15 +598,26 @@ export const onlineApi = {
     onlineCall<{
       items?: OnlineTagItem[]
       more?: boolean
+      catalogRevision?: number
       errors?: Array<{ site: string; error: string }>
     }>('tags', params as Record<string, unknown>, signal),
-  refreshTags: () => onlineCall<{ ok: boolean }>('tags/refresh', {}),
-  tagCovers: (items: Array<OnlineTagItem & { key: string }>, site: string, signal?: AbortSignal) =>
-    onlineCall<{ covers: Record<string, TagCover>; misses?: string[] }>('tags/covers', { items, site }, signal),
+  refreshTags: () => onlineCall<{ ok: boolean; catalogRevision?: number }>('tags/refresh', {}),
+  tagCovers: (
+    items: Array<OnlineTagItem & { key: string }>,
+    site: string,
+    signal?: AbortSignal,
+    exprFingerprint?: string
+  ) =>
+    onlineCall<{ covers: Record<string, TagCover>; misses?: string[] }>(
+      'tags/covers',
+      { items, site, ...(exprFingerprint ? { exprFingerprint } : {}) },
+      signal
+    ),
   tasteEvent: (payload: Record<string, unknown>) =>
     onlineCall<{ ok: boolean }>('taste/event', payload),
   pixivBookmark: (remote: string, value: boolean) =>
     onlineCall<{ ok: boolean }>('pixiv/bookmark', { remote, value }),
+  refreshPixivProfile: () => onlineCall<OnlineConfig>('pixiv/refresh-profile', {}),
   listDownloads: async (): Promise<{ tasks: OnlineDownloadTask[] }> => {
     const res = await onlineCall<{ tasks?: OnlineDownloadTask[]; items?: OnlineDownloadTask[] }>(
       'downloads/list',

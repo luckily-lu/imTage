@@ -315,6 +315,24 @@ impl Engine {
                         "无效的页序"
                     );
                     let (tags, tag_ids) = site_tags(row);
+                    let tag_refs: Vec<Value> = row["tags"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|tag| {
+                            let raw = tag.as_str().unwrap_or_else(|| field(tag, "raw")).trim();
+                            if raw.is_empty() {
+                                return None;
+                            }
+                            let cid = field(tag, "cid").trim();
+                            Some(json!({
+                                "raw": raw,
+                                "cid": cid,
+                                "site": field(row, "site"),
+                            }))
+                        })
+                        .collect();
+                    let catalog_ver = self.catalog.base_revision();
                     let mut pending = vec![];
                     for n in items {
                         let page = n.as_u64().context("页码无效")?;
@@ -328,7 +346,7 @@ impl Engine {
                       "title":field(row,"title"),"author":field(row,"author"),"heart":data["heart"]==true,
                       "selected":data["selected"]==true,"redownload":data["redownload"]==true,
                       "rating":field(row,"rating"),"gore":row["gore"]==true,"ai":row["ai"]==true,
-                      "siteTags":tags,"siteTagIds":tag_ids});
+                      "siteTags":tags,"siteTagIds":tag_ids,"tagRefs":tag_refs,"catalogVersion":catalog_ver});
                         let id = coordinate(&meta)?;
                         pending.push((id, meta, key.to_owned()));
                     }
@@ -471,7 +489,7 @@ impl Engine {
         q.persist()?;
         Ok(snapshot)
     }
-    async fn transfer(&self, id: &str, seq: u64) -> Result<Value> {
+    async fn transfer(self: &Arc<Self>, id: &str, seq: u64) -> Result<Value> {
         let _permit = self.workers.acquire().await?;
         let job = self.state(id, seq, "downloading", None)?;
         let root = self.settings().root;
