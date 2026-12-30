@@ -525,6 +525,10 @@ export const onlineApi = {
       serverTagLimit?: number
       siteStatus?: OnlineSiteFeedStatusKind
       siteReason?: string
+      matchedGroups?: number
+      totalGroups?: number
+      coverageReason?: string
+      filteredBy?: string[]
       conflicts?: string[]
       missingCids?: string[]
       executedBranches?: string[]
@@ -575,6 +579,8 @@ export const onlineApi = {
       catalogRevision: number
       errors: string[]
     }>('tags/verify', { cid, site, ...(opts || {}) }, signal),
+  mappingStatus: (site: OnlineSite, missingCids: string[], signal?: AbortSignal) =>
+    onlineCall<{ pending: boolean; resolved: boolean }>('tags/status', { site, missingCids }, signal),
   tagsStatus: (signal?: AbortSignal) =>
     onlineCall<{
       loaded: boolean

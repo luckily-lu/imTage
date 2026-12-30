@@ -14,7 +14,6 @@ import type {
   OnlineConfig,
   OnlineQueryExpr,
   OnlineSite,
-  OnlineSiteFeedStatusKind,
   OnlineSiteStatusEntry,
   OnlineWork,
   TagChip,
@@ -23,26 +22,15 @@ import { OnlineRelatedIndex } from '@/modules/search/onlineRelatedTags'
 import { normTagKey, randomKey } from '@/lib/utils'
 import { resolveOnlineBadges } from '@/lib/onlineMotion'
 import { useAppStore } from '@/store/appStore'
+import {
+  applyPage, changedCoverage, failPage, fetchable, newBucket, noteYield, takeWeighted, workUid,
+  type SiteFeedBucket,
+} from './onlineFeed'
 import { useDownloadQueue } from './useDownloadQueue'
 import { markLocalDirtyFromOnline } from './useLocalGallery'
 
 const ALL_SITES: OnlineSite[] = ['pixiv', 'danbooru', 'yandere', 'safebooru']
 const ONLINE_FEED_LIMIT = 30
-
-interface SiteFeedBucket {
-  site: OnlineSite
-  page: number
-  cursor: string | number | null
-  done: boolean
-  status: OnlineSiteFeedStatusKind
-  reason?: string
-  missingCids?: string[]
-  executedBranches?: string[]
-  incompletePending?: number
-  failStreak?: number
-  nextRetryAt?: number
-  error?: string
-}
 
 function buildOnlineQueryExpr(
   groups: Array<{ items: TagChip[] }>,
@@ -85,7 +73,11 @@ function toSiteStatusEntries(buckets: SiteFeedBucket[]): OnlineSiteStatusEntry[]
   return buckets.map((b) => ({
     site: b.site,
     status: b.status,
-    reason: b.reason || b.error,
+    reason: b.reason,
+    matchedGroups: b.matchedGroups,
+    totalGroups: b.totalGroups,
+    coverageReason: b.coverageReason,
+    filteredBy: b.filteredBy,
     missingCids: b.missingCids,
     executedBranches: b.executedBranches,
     incompletePending: b.incompletePending,
@@ -97,7 +89,6 @@ interface OnlineScopeCacheEntry {
   items: OnlineWork[]
   buckets: SiteFeedBucket[]
   hasMore: boolean
-  canDeepScanMore: boolean
   clientFilteredSites: OnlineSite[]
   seed: string
   period: string
@@ -110,10 +101,6 @@ const MAX_ONLINE_SCOPE_CACHE = 16
 interface BatchBucket {
   site: OnlineSite
   items: OnlineWork[]
-}
-
-function workUid(w: { site: string; remote: string }): string {
-  return `${w.site}-${w.remote}`
 }
 
 function archiveFields(st: LocalArtworkStatusEntry | null): Partial<OnlineWork> {
@@ -276,8 +263,6 @@ export function useOnlineGallery(enabled: boolean) {
   const [clientFilteredSites, setClientFilteredSites] = useState<OnlineSite[]>([])
   const [siteStatuses, setSiteStatuses] = useState<OnlineSiteStatusEntry[]>([])
   const [exprFingerprint, setExprFingerprint] = useState('')
-  const [catalogRevision, setCatalogRevision] = useState(0)
-  const [canDeepScanMore, setCanDeepScanMore] = useState(false)
   const [settledScopeKey, setSettledScopeKey] = useState<string>('')
   const [itemsScopeKey, setItemsScopeKey] = useState<string>('')
   const [itemsViewGroupKey, setItemsViewGroupKey] = useState<string>('')
@@ -290,7 +275,8 @@ export function useOnlineGallery(enabled: boolean) {
   const committedScope = useRef('')
   const requestScope = useRef('')
   const lastRefreshTickRef = useRef(onlineRefreshTick)
-  const emptyMoreStreakRef = useRef(0)
+  const pagingRequest = useRef<AbortController | null>(null)
+  const [wakeTime, setWakeTime] = useState(0)
   const scopeCacheRef = useRef<Map<string, OnlineScopeCacheEntry>>(new Map())
   itemsRef.current = items
 
@@ -708,7 +694,6 @@ export function useOnlineGallery(enabled: boolean) {
       list: OnlineWork[],
       buckets: SiteFeedBucket[],
       moreFlag: boolean,
-      deepScanFlag: boolean,
       cfSites: OnlineSite[],
       vgKey: string,
       periodVal: string
@@ -720,7 +705,6 @@ export function useOnlineGallery(enabled: boolean) {
         items: list,
         buckets: buckets.map((b) => ({ ...b })),
         hasMore: moreFlag,
-        canDeepScanMore: deepScanFlag,
         clientFilteredSites: [...cfSites],
         seed: seedRef.current,
         period: periodVal,
@@ -736,10 +720,50 @@ export function useOnlineGallery(enabled: boolean) {
     [contentConfigKey]
   )
 
+  const weighted = (activeQueryExpr?.requiredGroups.length || 0) > 1 && activeSites.length > 1
+  const mode = onlineRelated ? 'related' : effectiveQuery || onlineArtistId > 0 || onlineArtistTag ? 'search' : onlineTab
+  const requestPage = useCallback(async (
+    bucket: SiteFeedBucket, signal: AbortSignal, filteredSites: Set<OnlineSite>
+  ): Promise<BatchBucket> => {
+    try {
+      const res = await onlineApi.feed({
+        site: bucket.site,
+        mode,
+        sort: mode === 'search' ? onlineSort || undefined : undefined,
+        page: bucket.page,
+        cursor: bucket.cursor ?? undefined,
+        limit: ONLINE_FEED_LIMIT,
+        period: onlineTab === 'rank' ? onlinePeriod : undefined,
+        q: effectiveQuery || undefined,
+        expr: activeQueryExpr,
+        artistId: onlineArtistId || undefined,
+        artistTag: onlineArtistTag || undefined,
+        relatedRemote: onlineRelated?.remote || undefined,
+        parentId: onlineRelated?.parentId || undefined,
+        hasChildren: onlineRelated?.hasChildren || undefined,
+        relatedTags: onlineRelated?.relatedTags || undefined,
+        seed: seedRef.current,
+      }, signal)
+      if (signal.aborted) return { site: bucket.site, items: [] }
+      if (res.clientFiltered) filteredSites.add(bucket.site)
+      if (res.exprFingerprint) setExprFingerprint(res.exprFingerprint)
+      applyPage(bucket, res, Boolean(cfg.pixiv))
+      return { site: bucket.site, items: filterExcluded(res.items || []) }
+    } catch (err) {
+      if (!signal.aborted) failPage(bucket, err)
+      return { site: bucket.site, items: [] }
+    }
+  }, [mode, onlineSort, onlineTab, onlinePeriod, effectiveQuery, activeQueryExpr,
+    onlineArtistId, onlineArtistTag, onlineRelated, cfg.pixiv, filterExcluded])
+
   // Fetch initial feed, scope change, or background manual refresh
   useEffect(() => {
     // History is a separate in-memory projection. Keep the loaded feed, its
     // scope and pagination together so returning can take the same-scope path.
+    pagingRequest.current?.abort()
+    pagingRequest.current = null
+    loadingMoreRef.current = false
+    setLoadingMore(false)
     if (!enabled || !started || onlineTab === 'history') return
     const ac = new AbortController()
     const isManualRefresh =
@@ -763,7 +787,6 @@ export function useOnlineGallery(enabled: boolean) {
     if (!isManualRefresh && onlineTab !== 'favorites') {
       const cached = scopeCacheRef.current.get(feedScopeKey)
       if (cached && cached.configKey === contentConfigKey && cached.items.length > 0) {
-        emptyMoreStreakRef.current = 0
         seedRef.current = cached.seed
         bucketsRef.current = cached.buckets.map((b) => ({ ...b }))
         committedScope.current = feedScopeKey
@@ -773,7 +796,6 @@ export function useOnlineGallery(enabled: boolean) {
         setItemsPeriod(cached.period)
         setSettledScopeKey(feedScopeKey)
         setHasMore(cached.hasMore)
-        setCanDeepScanMore(cached.canDeepScanMore)
         setClientFilteredSites(cached.clientFilteredSites)
         setSiteStatuses(toSiteStatusEntries(cached.buckets))
         setError('')
@@ -783,8 +805,10 @@ export function useOnlineGallery(enabled: boolean) {
       }
     }
 
-    emptyMoreStreakRef.current = 0
-    setCanDeepScanMore(false)
+    if (!isManualRefresh) {
+      setSiteStatuses([])
+      setHasMore(false)
+    }
     if (isManualRefresh) {
       setLoading(false)
       setRefreshing(true)
@@ -863,7 +887,6 @@ export function useOnlineGallery(enabled: boolean) {
             filteredRows,
             [],
             false,
-            false,
             [],
             viewGroupKey,
             onlinePeriod
@@ -889,23 +912,8 @@ export function useOnlineGallery(enabled: boolean) {
       return () => ac.abort()
     }
 
-    const mode = onlineRelated
-      ? 'related'
-      : effectiveQuery || onlineArtistId > 0 || onlineArtistTag
-        ? 'search'
-        : onlineTab
-    const effectiveSort = mode === 'search' ? onlineSort || undefined : undefined
-    const sitesSnapshot = activeSites
-
     ;(async () => {
-      const freshBuckets: SiteFeedBucket[] = sitesSnapshot.map((site) => ({
-        site,
-        page: 1,
-        cursor: null,
-        done: false,
-        status: 'active',
-      }))
-
+      const freshBuckets = activeSites.map(newBucket)
       const filteredSitesSet = new Set<OnlineSite>()
       const partialReady: BatchBucket[] = []
       let earlyCommitted = false
@@ -925,7 +933,8 @@ export function useOnlineGallery(enabled: boolean) {
         if (ac.signal.aborted || isManualRefresh || earlyCommitted || partialReady.length === 0) {
           return
         }
-        const mergedPartial = mergeFeedBatch(partialReady, mode)
+        const early = mergeFeedBatch(partialReady, mode)
+        const mergedPartial = weighted ? early.slice(0, 8) : early
         if (mergedPartial.length === 0) return
         earlyCommitted = true
         loadingMoreRef.current = true
@@ -949,79 +958,16 @@ export function useOnlineGallery(enabled: boolean) {
 
       const batchResults: BatchBucket[] = await Promise.all(
         freshBuckets.map(async (bucket) => {
-          try {
-            const res = await onlineApi.feed(
-              {
-                site: bucket.site,
-                mode,
-                sort: effectiveSort,
-                page: 1,
-                limit: ONLINE_FEED_LIMIT,
-                period: onlineTab === 'rank' ? onlinePeriod : undefined,
-                q: effectiveQuery || undefined,
-                expr: activeQueryExpr,
-                artistId: onlineArtistId || undefined,
-                artistTag: onlineArtistTag || undefined,
-                relatedRemote: onlineRelated?.remote || undefined,
-                parentId: onlineRelated?.parentId || undefined,
-                hasChildren: onlineRelated?.hasChildren || undefined,
-                relatedTags: onlineRelated?.relatedTags || undefined,
-                seed: seedRef.current,
-              },
-              ac.signal
-            )
-            const filtered = filterExcluded(res.items || [])
-            bucket.page =
-              typeof res.nextPage === 'number' && res.nextPage > 1 ? res.nextPage : 2
-            bucket.cursor = res.nextCursor ?? null
-            if (res.clientFiltered) filteredSitesSet.add(bucket.site)
-            if (res.exprFingerprint) setExprFingerprint(res.exprFingerprint)
-            if (typeof res.catalogRevision === 'number' && res.catalogRevision > 0) {
-              setCatalogRevision((prev) => Math.max(prev, res.catalogRevision!))
-            }
-            const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
-            bucket.status =
-              res.siteStatus ||
-              (res.unsupported ? 'restricted' : !canMore ? 'exhausted' : 'active')
-            bucket.reason = res.siteReason || undefined
-            bucket.missingCids = res.missingCids
-            bucket.executedBranches = res.executedBranches
-            bucket.incompletePending = res.incompletePending
-            bucket.nextRetryAt = res.nextRetryAt ? res.nextRetryAt * 1000 : undefined
-            bucket.done = Boolean(
-              res.done ||
-                res.unsupported ||
-                bucket.status === 'conflict' ||
-                bucket.status === 'verifying_missing_tag' ||
-                bucket.status === 'duplicate_cursor_paused' ||
-                (!canMore && bucket.status !== 'cooling')
-            )
-            bucket.error =
-              res.error ||
-              res.siteReason ||
-              (res.unsupported && bucket.site === 'pixiv' && !cfg.pixiv
-                ? '此功能需要登录 Pixiv。未登录时可浏览公开日榜、周榜和月榜，以及全年龄标签搜索。'
-                : undefined)
-            const result = { site: bucket.site, items: filtered }
-            if (!isManualRefresh && freshBuckets.length > 1 && filtered.length > 0 && !earlyCommitted) {
-              partialReady.push(result)
-              if (!earlyTimer) {
-                earlyTimer = window.setTimeout(commitEarlyIfReady, 450)
-              }
-            }
-            return result
-          } catch (err) {
-            if (!ac.signal.aborted) {
-              const msg = (err as Error).message || '请求失败'
-              const isCooling = /冷却|429|503/.test(msg)
-              bucket.status = isCooling ? 'cooling' : 'error'
-              bucket.done = !isCooling
-              bucket.nextRetryAt = isCooling ? Date.now() + 8000 : undefined
-              bucket.reason = msg
-              bucket.error = msg
-            }
-            return { site: bucket.site, items: [] }
+          const result = await requestPage(bucket, ac.signal, filteredSitesSet)
+          if (ac.signal.aborted) return result
+          noteYield(bucket, result.items.length)
+          // A fast partial site must not claim the entire first screen.
+          const fullMatch = bucket.totalGroups && bucket.matchedGroups === bucket.totalGroups
+          if ((!weighted || fullMatch) && !isManualRefresh && freshBuckets.length > 1 && result.items.length && !earlyCommitted) {
+            partialReady.push(result)
+            if (!earlyTimer) earlyTimer = window.setTimeout(commitEarlyIfReady, 450)
           }
+          return result
         })
       )
       window.clearTimeout(earlyTimer)
@@ -1029,116 +975,68 @@ export function useOnlineGallery(enabled: boolean) {
       if (earlyCommitted) loadingMoreRef.current = false
       if (ac.signal.aborted) return
       setClientFilteredSites(Array.from(filteredSitesSet))
-      setSiteStatuses(toSiteStatusEntries(freshBuckets))
-
-      const freshBatch = await overlayLocalStatus(mergeFeedBatch(batchResults, mode))
+      const reset = isManualRefresh ? changedCoverage(bucketsRef.current, freshBuckets) : new Set<OnlineSite>()
+      const previous = isManualRefresh ? itemsRef.current.filter((w) => !reset.has(w.site)) : []
+      if (isManualRefresh && mode !== 'discover') {
+        for (const b of freshBuckets) {
+          const old = bucketsRef.current.find((o) => o.site === b.site)
+          if (old && !old.done && (b.status === 'cooling' || b.status === 'error') && !reset.has(b.site)) {
+            b.page = old.page
+            b.cursor = old.cursor
+            b.matchedGroups ??= old.matchedGroups
+            b.totalGroups ??= old.totalGroups
+            b.coverageReason ??= old.coverageReason
+            b.buffered = old.buffered
+          }
+          if (old && old.page > 2 && !old.done && old.matchedGroups === b.matchedGroups &&
+              (b.status === 'active' || b.status === 'exhausted' || b.status === 'paused_budget')) {
+            b.page = old.page
+            b.cursor = old.cursor
+            b.done = false
+            b.status = 'active'
+            b.buffered = old.buffered
+          }
+        }
+      }
+      const merged = weighted ? takeWeighted(freshBuckets, batchResults, previous) : mergeFeedBatch(batchResults, mode)
+      const freshBatch = await overlayLocalStatus(merged)
       if (ac.signal.aborted) return
 
+      bucketsRef.current = freshBuckets
+      committedScope.current = feedScopeKey
+      setSiteStatuses(toSiteStatusEntries(freshBuckets))
+      const nextMore = fetchable(freshBuckets, [...previous, ...freshBatch]).length > 0
+      setHasMore(nextMore)
+      const freshByKey = new Map(freshBatch.map((w) => [workUid(w), w]))
       if (isManualRefresh) {
-        // Background manual refresh: never collapse or scramble already displayed items.
-        // Preserve relative order of existing items and place brand-new works at the top
-        // (VirtualMasonry compensates scroll offset when scrolled down to keep viewport anchored).
-        const prevKeys = new Set(itemsRef.current.map(workUid))
-        const addedCount = freshBatch.filter((w) => !prevKeys.has(workUid(w))).length
-        const failures = freshBuckets.filter((b) => b.error)
-        if (!freshBatch.length && failures.length) {
-          showToast(failures.map((b) => b.error).join(' · '))
-          setRefreshing(false)
-          return
-        }
-        setItems((prev) => {
-          const freshByKey = new Map(freshBatch.map((w) => [workUid(w), w]))
-          const prevKeys = new Set(prev.map(workUid))
-          const freshNew = freshBatch.filter((w) => !prevKeys.has(workUid(w)))
-          const updatedPrev = filterExcluded(
-            prev.map((old) => {
-              const updated = freshByKey.get(workUid(old))
-              return updated ? mergeRefreshedItem(old, updated) : old
-            })
-          )
-          const merged = freshNew.length > 0 ? [...freshNew, ...updatedPrev] : updatedPrev
-          saveCurrentScopeSnapshot(
-            feedScopeKey,
-            merged,
-            bucketsRef.current,
-            bucketsRef.current.some((b) => !b.done),
-            false,
-            Array.from(filteredSitesSet),
-            viewGroupKey,
-            onlinePeriod
-          )
-          return merged
-        })
-
-        // Keep deeper pagination progress for chronological/rank/search feeds; reset for discover new seed
-        if (mode === 'discover' || bucketsRef.current.length !== freshBuckets.length) {
-          bucketsRef.current = freshBuckets
-        } else {
-          const prevBySite = new Map(bucketsRef.current.map((b) => [b.site, b]))
-          bucketsRef.current = freshBuckets.map((fb) => {
-            const old = prevBySite.get(fb.site)
-            if (old && !old.done && !old.error && old.page > 2) return old
-            return fb
-          })
-        }
-        setHasMore(bucketsRef.current.some((b) => !b.done))
-        if (addedCount > 0) {
-          showToast(`已刷新，新增 ${addedCount} 张作品`)
-        } else {
-          showToast('已是最新内容')
-        }
-        setRefreshing(false)
-      } else if (earlyCommitted) {
-        // Append late-arriving site results strictly to the tail so early-rendered tiles stay 100% still!
-        bucketsRef.current = freshBuckets
-        const nextMore = freshBuckets.some((b) => !b.done)
-        const lateAdditions = freshBatch.filter((w) => !earlyKeys.has(workUid(w)))
-        setItems((prev) => {
-          const seen = new Set(prev.map(workUid))
-          const tail = lateAdditions.filter((w) => !seen.has(workUid(w)))
-          const next = tail.length > 0 ? [...prev, ...tail] : prev
-          saveCurrentScopeSnapshot(
-            feedScopeKey,
-            next,
-            freshBuckets,
-            nextMore,
-            false,
-            Array.from(filteredSitesSet),
-            viewGroupKey,
-            onlinePeriod
-          )
-          return next
-        })
-        setHasMore(nextMore)
-        setLoading(false)
-      } else {
-        bucketsRef.current = freshBuckets
-        committedScope.current = feedScopeKey
-        const nextMore = freshBuckets.some((b) => !b.done)
-        setItems(freshBatch)
-        setItemsScopeKey(feedScopeKey)
-        setItemsViewGroupKey(viewGroupKey)
-        setItemsPeriod(onlinePeriod)
-        setSettledScopeKey(feedScopeKey)
-        setHasMore(nextMore)
-        saveCurrentScopeSnapshot(
-          feedScopeKey,
-          freshBatch,
-          freshBuckets,
-          nextMore,
-          false,
-          Array.from(filteredSitesSet),
-          viewGroupKey,
-          onlinePeriod
-        )
-        if (freshBatch.length === 0) {
-          const errs = freshBuckets
-            .filter((b) => b.error)
-            .map((b) => `${ONLINE_SITES[b.site]}: ${b.error}`)
-          if (errs.length > 0) setError(errs.join(' · '))
-        }
-        setLoading(false)
+        const prevKeys = new Set(previous.map(workUid))
+        const added = freshBatch.filter((w) => !prevKeys.has(workUid(w))).length
+        if (added) showToast(`已刷新，新增 ${added} 张作品`)
+        else if (freshBuckets.every((b) => b.status === 'active' || b.status === 'exhausted')) showToast('已是最新内容')
       }
+      setItems((prev) => {
+        let next = freshBatch
+        if (isManualRefresh) {
+          const retained = prev.filter((w) => !reset.has(w.site))
+          const keys = new Set(retained.map(workUid))
+          const refreshed = retained.map((w) => {
+            const incoming = freshByKey.get(workUid(w))
+            return incoming ? mergeRefreshedItem(w, incoming) : w
+          })
+          next = [...freshBatch.filter((w) => !keys.has(workUid(w))), ...filterExcluded(refreshed)]
+        } else if (earlyCommitted) {
+          next = [...prev, ...freshBatch.filter((w) => !earlyKeys.has(workUid(w)))]
+        }
+        saveCurrentScopeSnapshot(feedScopeKey, next, freshBuckets, nextMore,
+          Array.from(filteredSitesSet), viewGroupKey, onlinePeriod)
+        return next
+      })
+      setItemsScopeKey(feedScopeKey)
+      setItemsViewGroupKey(viewGroupKey)
+      setItemsPeriod(onlinePeriod)
+      setSettledScopeKey(feedScopeKey)
+      setRefreshing(false)
+      setLoading(false)
     })()
 
     return () => ac.abort()
@@ -1155,6 +1053,9 @@ export function useOnlineGallery(enabled: boolean) {
     onlineArtistTag,
     onlineRelated,
     activeSites,
+    requestPage,
+    mode,
+    weighted,
     feedScopeKey,
     viewGroupKey,
     contentConfigKey,
@@ -1165,162 +1066,99 @@ export function useOnlineGallery(enabled: boolean) {
     showToast,
   ])
 
-  const loadMore = useCallback(async (opts?: { force?: boolean }) => {
-    if (onlineTab === 'favorites' || onlineTab === 'history' || loadingMoreRef.current) return
-    const active = bucketsRef.current.filter((b) => !b.done)
-    if (active.length === 0) {
-      setHasMore(false)
-      setCanDeepScanMore(false)
-      return
+  const loadMore = useCallback(async (opts?: { site?: OnlineSite }) => {
+    if (!enabled || loading || refreshing || onlineTab === 'favorites' || onlineTab === 'history' ||
+        loadingMoreRef.current || requestScope.current !== feedScopeKey || committedScope.current !== feedScopeKey) return
+    const original = bucketsRef.current
+    const next = original.map((b) => ({ ...b }))
+    const eligible = opts?.site ? next.filter((b) => b.site === opts.site) : fetchable(next, itemsRef.current)
+    const ready = eligible.filter((b) => !b.nextRetryAt || b.nextRetryAt <= Date.now())
+    if (!ready.length) return
+    if (opts?.site && ready[0].done) {
+      const b = ready[0]
+      if (b.status === 'duplicate_cursor_paused' || b.status === 'missing_mapping') {
+        Object.assign(b, newBucket(b.site))
+      }
+      b.emptyPages = 0
+      b.failStreak = 0
     }
-    if (opts?.force) {
-      emptyMoreStreakRef.current = 0
-      setCanDeepScanMore(false)
-    }
-    const reqScope = requestScope.current
-    const reqBuckets = bucketsRef.current
+    const ac = new AbortController()
+    pagingRequest.current = ac
     loadingMoreRef.current = true
     setLoadingMore(true)
-    const now = Date.now()
-    let readyBuckets = opts?.force
-      ? active
-      : active.filter((b) => !b.nextRetryAt || b.nextRetryAt <= now)
-    if (readyBuckets.length === 0) {
-      const soonest = Math.min(...active.map((b) => b.nextRetryAt || now))
-      const waitMs = Math.max(200, Math.min(1800, soonest - now))
-      await new Promise<void>((resolve) => window.setTimeout(resolve, waitMs))
-      if (requestScope.current !== reqScope || bucketsRef.current !== reqBuckets) {
+    const valid = () => !ac.signal.aborted && bucketsRef.current === original && requestScope.current === feedScopeKey
+    try {
+      const cf = new Set(clientFilteredSites)
+      const results = await Promise.all(ready.map((b) => requestPage(b, ac.signal, cf)))
+      if (!valid()) return
+      const reset = changedCoverage(original, next)
+      const retained = reset.size ? itemsRef.current.filter((w) => !reset.has(w.site)) : itemsRef.current
+      const seen = new Set(retained.map(workUid))
+      for (const [i, result] of results.entries()) {
+        result.items = result.items.filter((w) => !seen.has(workUid(w)))
+        noteYield(ready[i], result.items.length)
+      }
+      const batch = weighted ? takeWeighted(next, results, retained) : mergeFeedBatch(results, mode)
+      const appended = await overlayLocalStatus(batch)
+      if (!valid()) return
+      bucketsRef.current = next
+      const more = fetchable(next, [...retained, ...appended]).length > 0
+      setHasMore(more)
+      setSiteStatuses(toSiteStatusEntries(next))
+      if (cf.size !== clientFilteredSites.length) setClientFilteredSites([...cf])
+      setItems((prev) => {
+        const current = reset.size ? prev.filter((w) => !reset.has(w.site)) : prev
+        const list = appended.length ? [...current, ...appended] : current
+        saveCurrentScopeSnapshot(feedScopeKey, list, next, more, [...cf], viewGroupKey, onlinePeriod)
+        return list
+      })
+    } finally {
+      if (pagingRequest.current === ac) {
+        pagingRequest.current = null
         loadingMoreRef.current = false
         setLoadingMore(false)
+      }
+    }
+  }, [enabled, loading, refreshing, onlineTab, feedScopeKey, clientFilteredSites, requestPage,
+    weighted, mode, overlayLocalStatus, saveCurrentScopeSnapshot, viewGroupKey, onlinePeriod])
+
+  useEffect(() => () => pagingRequest.current?.abort(), [])
+  const retrySite = useCallback((site: OnlineSite) => loadMore({ site }), [loadMore])
+
+  // A fully filtered page has no masonry sentinel. Keep scanning even at zero
+  // results, and arm just one timer for delayed sites instead of polling them.
+  const canPage = enabled && started && !loading && !refreshing && !loadingMore &&
+    onlineTab !== 'history' && onlineTab !== 'favorites' && feedScopeKey === settledScopeKey
+  const pending = useMemo(() => canPage && hasMore ? fetchable(bucketsRef.current, items) : [],
+    [canPage, hasMore, siteStatuses, items, wakeTime])
+  const readyNow = pending.some((b) => !b.nextRetryAt || b.nextRetryAt <= Date.now())
+  useEffect(() => {
+    if (!canPage || !pending.length) return
+    const now = Date.now()
+    const delayed = pending.filter((b) => b.nextRetryAt)
+    const due = delayed.find((b) => b.nextRetryAt! <= now && b.status !== 'paused_budget')
+    if (due) {
+      if (due.status === 'cooling' && (due.failStreak || 0) >= 5) {
+        due.status = 'error'
+        due.done = true
+        due.nextRetryAt = undefined
+        due.reason = '多次等待后仍无法访问，已暂停自动重试'
+        setSiteStatuses(toSiteStatusEntries(bucketsRef.current))
+        setHasMore(fetchable(bucketsRef.current, items).length > 0)
         return
       }
-      const afterWait = Date.now()
-      readyBuckets = active.filter((b) => !b.done && (!b.nextRetryAt || b.nextRetryAt <= afterWait))
-      if (readyBuckets.length === 0) {
-        readyBuckets = active.filter((b) => !b.done)
-      }
+      void loadMore({ site: due.site })
+      return
     }
-    const mode = onlineRelated
-      ? 'related'
-      : effectiveQuery || onlineArtistId > 0 || onlineArtistTag
-        ? 'search'
-        : onlineTab
-    const effectiveSort = mode === 'search' ? onlineSort || undefined : undefined
-    try {
-      const batchResults: BatchBucket[] = await Promise.all(
-        readyBuckets.map(async (bucket) => {
-          try {
-            const res = await onlineApi.feed({
-              site: bucket.site,
-              mode,
-              sort: effectiveSort,
-              page: bucket.page,
-              limit: ONLINE_FEED_LIMIT,
-              period: onlineTab === 'rank' ? onlinePeriod : undefined,
-              q: effectiveQuery || undefined,
-              expr: activeQueryExpr,
-              artistId: onlineArtistId || undefined,
-              artistTag: onlineArtistTag || undefined,
-              relatedRemote: onlineRelated?.remote || undefined,
-              parentId: onlineRelated?.parentId || undefined,
-              hasChildren: onlineRelated?.hasChildren || undefined,
-              relatedTags: onlineRelated?.relatedTags || undefined,
-              cursor: bucket.cursor ?? undefined,
-              seed: seedRef.current,
-            })
-            const nextItems = filterExcluded(res.items || [])
-            bucket.page =
-              typeof res.nextPage === 'number' && res.nextPage > bucket.page
-                ? res.nextPage
-                : bucket.page + 1
-            bucket.cursor = res.nextCursor ?? null
-            const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
-            bucket.failStreak = 0
-            bucket.status =
-              res.siteStatus ||
-              (res.unsupported ? 'restricted' : !canMore ? 'exhausted' : 'active')
-            bucket.reason = res.siteReason || undefined
-            bucket.incompletePending = res.incompletePending
-            bucket.nextRetryAt = res.nextRetryAt ? res.nextRetryAt * 1000 : undefined
-            // Never mark a bucket done purely because client-side filters dropped all items on one page;
-            // only stop when the upstream source genuinely reports no more pages.
-            bucket.done = Boolean(
-              res.done ||
-                res.unsupported ||
-                bucket.status === 'duplicate_cursor_paused' ||
-                (!canMore && bucket.status !== 'cooling')
-            )
-            return { site: bucket.site, items: nextItems }
-          } catch (err) {
-            const msg = String((err as Error)?.message || '')
-            const permanent = /\b(403|404|422)\b/.test(msg)
-            bucket.failStreak = (bucket.failStreak || 0) + 1
-            bucket.nextRetryAt = Date.now() + Math.min(3200, 1100 * bucket.failStreak)
-            if (permanent || bucket.failStreak >= 4) {
-              bucket.done = true
-            }
-            return { site: bucket.site, items: [] }
-          }
-        })
-      )
-      if (requestScope.current !== reqScope || bucketsRef.current !== reqBuckets) return
-      setSiteStatuses(toSiteStatusEntries(bucketsRef.current))
-
-      // Merge & sort ONLY the newly fetched batch, then append strictly to the tail
-      const newBatch = mergeFeedBatch(batchResults, mode)
-      const existingKeys = new Set(itemsRef.current.map(workUid))
-      const unseenOnly = newBatch.filter((w) => !existingKeys.has(workUid(w)))
-      const overlaid = await overlayLocalStatus(unseenOnly)
-      if (requestScope.current !== reqScope || bucketsRef.current !== reqBuckets) return
-      setSiteStatuses(toSiteStatusEntries(bucketsRef.current))
-
-      if (overlaid.length > 0) {
-        emptyMoreStreakRef.current = 0
-      } else {
-        emptyMoreStreakRef.current += 1
-      }
-      const anyUpstreamMore = bucketsRef.current.some((b) => !b.done)
-      const pausedForEmptyStreak = anyUpstreamMore && emptyMoreStreakRef.current >= 8
-      setCanDeepScanMore(pausedForEmptyStreak)
-      setHasMore(anyUpstreamMore && !pausedForEmptyStreak)
-
-      if (overlaid.length > 0) {
-        setItems((prev) => {
-          const seen = new Set(prev.map(workUid))
-          const appended = overlaid.filter((m) => !seen.has(workUid(m)))
-          const next = appended.length > 0 ? [...prev, ...appended] : prev
-          saveCurrentScopeSnapshot(
-            reqScope,
-            next,
-            bucketsRef.current,
-            anyUpstreamMore && !pausedForEmptyStreak,
-            pausedForEmptyStreak,
-            clientFilteredSites,
-            viewGroupKey,
-            onlinePeriod
-          )
-          return next
-        })
-      }
-    } finally {
-      loadingMoreRef.current = false
-      setLoadingMore(false)
+    if (readyNow && !items.length) {
+      const timer = window.setTimeout(() => void loadMore(), 350)
+      return () => window.clearTimeout(timer)
     }
-  }, [
-    onlineTab,
-    onlinePeriod,
-    onlineSort,
-    effectiveQuery,
-    activeQueryExpr,
-    onlineArtistId,
-    onlineArtistTag,
-    onlineRelated,
-    filterExcluded,
-    overlayLocalStatus,
-    clientFilteredSites,
-    viewGroupKey,
-    saveCurrentScopeSnapshot,
-  ])
+    const delay = Math.min(...delayed.map((b) => b.nextRetryAt! - now).filter((ms) => ms > 0))
+    if (!Number.isFinite(delay)) return
+    const timer = window.setTimeout(() => setWakeTime(Date.now()), Math.min(delay + 30, 2_147_000_000))
+    return () => window.clearTimeout(timer)
+  }, [canPage, pending, readyNow, loadMore, items.length])
 
   const resolveForDownload = useCallback(async (work: OnlineWork): Promise<OnlineWork> => {
     const total = getWorkPageCount(work)
@@ -1458,116 +1296,39 @@ export function useOnlineGallery(enabled: boolean) {
             : 'filter'
         : 'idle'
 
-  // Recover a single cooling / error / missing-tag site without disturbing normal sites' scroll or items (§5.3 / §8.2 #8)
-  const retrySite = useCallback(
-    async (targetSite: OnlineSite) => {
-      const reqScope = requestScope.current
-      const bucket = bucketsRef.current.find((b) => b.site === targetSite)
-      if (!bucket) return
-      const mode = onlineRelated
-        ? 'related'
-        : effectiveQuery || onlineArtistId > 0 || onlineArtistTag
-          ? 'search'
-          : onlineTab
-      const effectiveSort = mode === 'search' ? onlineSort || undefined : undefined
-      try {
-        const res = await onlineApi.feed({
-          site: targetSite,
-          mode,
-          sort: effectiveSort,
-          page: bucket.status === 'verifying_missing_tag' ? 1 : bucket.page,
-          limit: ONLINE_FEED_LIMIT,
-          period: onlineTab === 'rank' ? onlinePeriod : undefined,
-          q: effectiveQuery || undefined,
-          expr: activeQueryExpr,
-          artistId: onlineArtistId || undefined,
-          artistTag: onlineArtistTag || undefined,
-          cursor: bucket.status === 'verifying_missing_tag' ? undefined : bucket.cursor ?? undefined,
-          seed: seedRef.current,
-        })
-        if (requestScope.current !== reqScope) return
-        const filtered = filterExcluded(res.items || [])
-        const canMore = res.more !== undefined ? Boolean(res.more) : Boolean(res.nextCursor)
-        bucket.page = typeof res.nextPage === 'number' ? res.nextPage : bucket.page + 1
-        bucket.cursor = res.nextCursor ?? null
-        bucket.status = res.siteStatus || (canMore ? 'active' : 'exhausted')
-        bucket.reason = res.siteReason || undefined
-        bucket.missingCids = res.missingCids
-        bucket.nextRetryAt = res.nextRetryAt ? res.nextRetryAt * 1000 : undefined
-        bucket.done = Boolean(res.done || res.unsupported || (!canMore && bucket.status !== 'cooling'))
-        bucket.error = res.error
-        if (typeof res.catalogRevision === 'number') {
-          setCatalogRevision((prev) => Math.max(prev, res.catalogRevision!))
-        }
-        setSiteStatuses(toSiteStatusEntries(bucketsRef.current))
-        setHasMore(bucketsRef.current.some((b) => !b.done))
-        if (filtered.length > 0) {
-          const existing = new Set(itemsRef.current.map(workUid))
-          const fresh = filtered.filter((w) => !existing.has(workUid(w)))
-          const overlaid = await overlayLocalStatus(fresh)
-          if (requestScope.current !== reqScope) return
-          if (overlaid.length > 0) {
-            setItems((prev) => {
-              const seen = new Set(prev.map(workUid))
-              const add = overlaid.filter((w) => !seen.has(workUid(w)))
-              return add.length > 0 ? [...prev, ...add] : prev
-            })
-          }
-        }
-      } catch (err) {
-        bucket.reason = (err as Error).message || '重试失败'
-        setSiteStatuses(toSiteStatusEntries(bucketsRef.current))
-      }
-    },
-    [
-      onlineRelated,
-      effectiveQuery,
-      activeQueryExpr,
-      onlineArtistId,
-      onlineArtistTag,
-      onlineTab,
-      onlineSort,
-      onlinePeriod,
-      filterExcluded,
-      overlayLocalStatus,
-    ]
-  )
-
-  // Reactive Stage 3 watcher: when any site is `verifying_missing_tag`, watch `catalogRevision`
-  // and automatically re-query ONLY the resolved site without disturbing other sites!
-  const verifyingSitesKey = useMemo(
-    () =>
-      siteStatuses
-        .filter((s) => s.status === 'verifying_missing_tag')
-        .map((s) => s.site)
-        .join(','),
-    [siteStatuses]
-  )
+  // Missing mappings are terminal for this request. Only retry if a specific
+  // missing concept becomes usable, never on unrelated catalog revisions.
+  const missingKey = JSON.stringify(siteStatuses
+    .filter((s) => s.status === 'missing_mapping' && s.missingCids?.length)
+    .map((s) => [s.site, s.missingCids]))
   useEffect(() => {
-    if (!enabled || !started || !verifyingSitesKey) return
-    const sitesToWatch = verifyingSitesKey.split(',').filter(Boolean) as OnlineSite[]
-    let polls = 0
-    const timer = window.setInterval(async () => {
-      polls += 1
-      if (polls > 8) {
-        window.clearInterval(timer)
-        return
-      }
-      try {
-        const st = await onlineApi.tagsStatus()
-        if (st.catalogRevision > catalogRevision) {
-          setCatalogRevision(st.catalogRevision)
-          for (const s of sitesToWatch) {
-            void retrySite(s)
+    if (!enabled || !started || missingKey === '[]' || onlineTab === 'history' || onlineTab === 'favorites') return
+    const ac = new AbortController()
+    const timers: number[] = []
+    for (const [site, cids] of JSON.parse(missingKey) as [OnlineSite, string[]][]) {
+      let attempts = 0
+      const probe = async () => {
+        if (ac.signal.aborted || ++attempts > 15) return
+        try {
+          const result = await onlineApi.mappingStatus(site, cids, ac.signal)
+          if (ac.signal.aborted) return
+          if (result.resolved && !loadingMoreRef.current && !loading && !refreshing) {
+            await retrySite(site)
+            return
           }
-          window.clearInterval(timer)
+          if (!result.pending && !result.resolved) return
+        } catch {
+          if (ac.signal.aborted) return
         }
-      } catch {
-        // ignore transient poll error
+        timers.push(window.setTimeout(probe, 1800))
       }
-    }, 1800)
-    return () => window.clearInterval(timer)
-  }, [enabled, started, verifyingSitesKey, catalogRevision, retrySite])
+      timers.push(window.setTimeout(probe, 1000))
+    }
+    return () => {
+      ac.abort()
+      timers.forEach((timer) => window.clearTimeout(timer))
+    }
+  }, [enabled, started, onlineTab, feedScopeKey, missingKey, retrySite, loading, refreshing])
 
   const relatedIndexRef = useRef<OnlineRelatedIndex | null>(null)
   if (!relatedIndexRef.current) {
@@ -1602,10 +1363,10 @@ export function useOnlineGallery(enabled: boolean) {
     loadingKind,
     refreshing: isHistoryTab ? false : refreshing,
     loadingMore: isHistoryTab ? false : loadingMore,
-    hasMore: isHistoryTab || isCrossTabLoading ? false : useWarmScope ? warmScopeHit!.hasMore : hasMore,
-    canDeepScanMore: isHistoryTab || isCrossTabLoading ? false : useWarmScope ? warmScopeHit!.canDeepScanMore : canDeepScanMore,
+    hasMore: !isHistoryTab && !isCrossTabLoading && (useWarmScope ? warmScopeHit!.hasMore : readyNow),
     clientFilteredSites: useWarmScope ? warmScopeHit!.clientFilteredSites : clientFilteredSites,
-    siteStatuses: isHistoryTab ? [] : siteStatuses,
+    siteStatuses: isHistoryTab || onlineTab === 'favorites' || isCrossTabLoading ? [] : siteStatuses,
+    limitedByCoverage: weighted && bucketsRef.current.some((b) => b.buffered?.length),
     retrySite,
     exprFingerprint,
     activeQueryExpr,

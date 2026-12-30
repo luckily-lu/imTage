@@ -254,13 +254,47 @@ struct Limit {
     slots: Semaphore,
     next: AsyncMutex<Instant>,
 }
+
+fn retry_delay(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    value.parse::<u64>().map(Duration::from_secs).ok().or_else(|| {
+        httpdate::parse_http_date(value).ok()?.duration_since(std::time::SystemTime::now()).ok()
+    })
+}
+
+#[derive(Default)]
+struct HostCooldown {
+    until: Option<Instant>,
+    strikes: u32,
+}
+
+impl HostCooldown {
+    fn remaining(&self) -> Option<u64> {
+        let left = self.until?.checked_duration_since(Instant::now())?;
+        Some(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+    }
+
+    fn extend(&mut self, delay: Duration) {
+        let now = Instant::now();
+        let until = now + delay.min(Duration::from_secs(86400 * 365));
+        self.until = Some(self.until.unwrap_or(now).max(until));
+    }
+
+    fn limited(&mut self, retry: Option<Duration>, base_secs: u64) {
+        if self.remaining().is_none() {
+            self.strikes = (self.strikes + 1).min(6);
+        }
+        let fallback = (base_secs << self.strikes.saturating_sub(1)).min(300);
+        self.extend(retry.unwrap_or(Duration::from_secs(fallback)).max(Duration::from_secs(1)));
+    }
+}
 pub struct Engine {
     dir: PathBuf,
     settings: RwLock<Settings>,
     network: RwLock<Network>,
     cache: Mutex<Cache>,
     limits: Mutex<HashMap<String, Arc<Limit>>>,
-    cool: Mutex<HashMap<String, Instant>>,
+    cool: Mutex<HashMap<String, HostCooldown>>,
     token: AsyncMutex<Option<(String, Instant)>>,
     epoch: watch::Sender<u64>,
     queue: Mutex<downloads::Queue>,
@@ -352,15 +386,35 @@ impl Engine {
             _ => return None,
         };
         let key = format!("{host}:api");
-        let now = Instant::now();
         let cool = self.cool.lock().unwrap();
-        let rem = cool.get(&key).filter(|&&t| t > now).map(|&t| (t - now).as_secs().max(1));
-        if rem.is_some() || site != "pixiv" {
-            return rem;
+        let rem = cool.get(&key).and_then(HostCooldown::remaining);
+        if site == "pixiv" {
+            rem.max(cool.get("www.pixiv.net:api").and_then(HostCooldown::remaining))
+        } else {
+            rem
         }
-        cool.get("www.pixiv.net:api")
-            .filter(|&&t| t > now)
-            .map(|&t| (t - now).as_secs().max(1))
+    }
+    fn check_cooldown(&self, key: &str) -> Result<()> {
+        if let Some(secs) = self.cool.lock().unwrap().get(key).and_then(HostCooldown::remaining) {
+            bail!("图源冷却中，{secs} 秒后可重试");
+        }
+        Ok(())
+    }
+    fn pause_host(&self, key: &str, secs: u64) {
+        self.cool.lock().unwrap().entry(key.into()).or_default().extend(Duration::from_secs(secs));
+    }
+    fn note_response(&self, key: &str, res: &reqwest::Response, fallback: u64) {
+        let mut cool = self.cool.lock().unwrap();
+        let status = res.status();
+        if status.is_success() {
+            if cool.get(key).is_some_and(|c| c.remaining().is_none()) {
+                cool.remove(key);
+            }
+        } else if status.as_u16() == 429 || status.is_server_error() {
+            let retry = res.headers().get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()).and_then(retry_delay);
+            cool.entry(key.into()).or_default().limited(retry, fallback);
+        }
     }
     pub fn catalog(&self) -> &Arc<catalog::UnifiedCatalog> {
         &self.catalog
@@ -462,7 +516,7 @@ impl Engine {
         self.cancel();
         *self.cache.lock().unwrap() = Cache::default();
         self.clear_session_tag_cache();
-        self.cool.lock().unwrap().clear();
+        // Changing a filter or account setting does not cancel a server's Retry-After.
         if data["clearDan"] == true || data["key"].is_string() || data["login"].is_string() {
             self.danbooru_tag_cap.store(0, Ordering::Release);
         }
@@ -682,15 +736,8 @@ impl Engine {
     ) -> Result<Value> {
         let settings = self.settings();
         ensure!(!settings.disabled.iter().any(|v| v == "pixiv"), "已停用 Pixiv");
-        let target = "app-api.pixiv.net".to_owned();
-        ensure!(
-            self.cool
-                .lock()
-                .unwrap()
-                .get(&target)
-                .is_none_or(|t| *t <= Instant::now()),
-            "Pixiv 冷却中，请稍后重试"
-        );
+        let target = "app-api.pixiv.net:api".to_owned();
+        self.check_cooldown(&target)?;
         let limiter = self
             .limits
             .lock()
@@ -712,6 +759,7 @@ impl Engine {
                 tokio::time::sleep_until((*tick).into()).await;
                 *tick = Instant::now() + Duration::from_millis(450);
             }
+            self.check_cooldown(&target)?;
             let token = self.pixiv_token(None).await?;
             let (ts, hash) = pixiv_client_headers();
             let url = Url::parse(&format!("https://app-api.pixiv.net{path}"))?;
@@ -729,10 +777,7 @@ impl Engine {
                 .bearer_auth(token)
                 .form(form);
             let res = network.send(request).await.inspect_err(|_| {
-                self.cool
-                    .lock()
-                    .unwrap()
-                    .insert(target.clone(), Instant::now() + Duration::from_secs(5));
+                self.pause_host(&target, 5);
             })?;
             let status = res.status().as_u16();
             if status == 401 && !retried_auth {
@@ -740,12 +785,7 @@ impl Engine {
                 self.invalidate_pixiv_token().await;
                 continue;
             }
-            if status == 429 || res.status().is_server_error() {
-                self.cool
-                    .lock()
-                    .unwrap()
-                    .insert(target, Instant::now() + Duration::from_secs(45));
-            }
+            self.note_response(&target, &res, 45);
             let bytes = read_body(res, 1024 * 1024).await?;
             return Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({"ok": true})));
         }
@@ -756,15 +796,8 @@ impl Engine {
         let a = config::accounts(&settings)?;
         let session = field(&a, "webSession");
         ensure!(!session.is_empty(), "缺少 Pixiv 网页会话");
-        let target = url.host_str().context("缺少主机名")?.to_owned();
-        ensure!(
-            self.cool
-                .lock()
-                .unwrap()
-                .get(&target)
-                .is_none_or(|t| *t <= Instant::now()),
-            "图源冷却中，请稍后重试"
-        );
+        let target = format!("{}:api", url.host_str().context("缺少主机名")?);
+        self.check_cooldown(&target)?;
         let limiter = self
             .limits
             .lock()
@@ -783,6 +816,7 @@ impl Engine {
             tokio::time::sleep_until((*tick).into()).await;
             *tick = Instant::now() + Duration::from_millis(450);
         }
+        self.check_cooldown(&target)?;
         let network = self.network_for("pixiv", &settings.route)?;
         let request = network.base
             .get(url)
@@ -794,17 +828,9 @@ impl Engine {
             .header("Cache-Control", "no-cache")
             .header("Cookie", format!("PHPSESSID={session}"));
         let res = network.send(request).await.inspect_err(|_| {
-            self.cool
-                .lock()
-                .unwrap()
-                .insert(target.clone(), Instant::now() + Duration::from_secs(5));
+            self.pause_host(&target, 5);
         })?;
-        if res.status().as_u16() == 429 || res.status().is_server_error() {
-            self.cool
-                .lock()
-                .unwrap()
-                .insert(target, Instant::now() + Duration::from_secs(30));
-        }
+        self.note_response(&target, &res, 30);
         read_body(res, 12 << 20).await
     }
     async fn fetch(
@@ -821,22 +847,12 @@ impl Engine {
             ensure!(!settings.disabled.iter().any(|v| v == site), "已停用该图源");
             let host = url.host_str().context("缺少主机名")?.to_owned();
             let cool_key = format!("{host}:{}", if api { "api" } else { "media" });
-            ensure!(
-                self.cool
-                    .lock()
-                    .unwrap()
-                    .get(&cool_key)
-                    .is_none_or(|t| *t <= Instant::now()),
-                "图源冷却中，请稍后重试"
-            );
+            self.check_cooldown(&cool_key)?;
             let res = handler(site, &url);
             if let Err(ref e) = res {
                 let msg = format!("{e:#}");
                 if msg.contains("HTTP 429") || msg.contains("HTTP 503") {
-                    self.cool
-                        .lock()
-                        .unwrap()
-                        .insert(cool_key, Instant::now() + Duration::from_secs(8));
+                    self.pause_host(&cool_key, 8);
                 }
             }
             return res;
@@ -853,14 +869,7 @@ impl Engine {
         // like safebooru.org never starve or ban thumbnails behind API errors (and
         // one bad/transient image fetch never poisons the entire feed or tag covers).
         let cool_key = format!("{target}:{}", if api { "api" } else { "media" });
-        ensure!(
-            self.cool
-                .lock()
-                .unwrap()
-                .get(&cool_key)
-                .is_none_or(|t| *t <= Instant::now()),
-            "图源冷却中，请稍后重试"
-        );
+        self.check_cooldown(&cool_key)?;
         let limiter = self
             .limits
             .lock()
@@ -889,6 +898,8 @@ impl Engine {
                 };
                 *tick = Instant::now() + Duration::from_millis(gap_ms);
             }
+            // The previous in-flight request may have hit a limit while we waited.
+            self.check_cooldown(&cool_key)?;
             let network = self.network_for(site, &settings.route)?;
             let mut request = network.base
                 .get(url.clone())
@@ -937,46 +948,24 @@ impl Engine {
                         continue;
                     }
                     if api {
-                        self.cool
-                            .lock()
-                            .unwrap()
-                            .insert(cool_key.clone(), Instant::now() + Duration::from_secs(3));
+                        self.pause_host(&cool_key, 3);
                     }
                     return Err(err);
                 }
             };
             let code = res.status().as_u16();
-            let transient_http = code == 429 || matches!(code, 502 | 503 | 504);
-            if transient_http && attempt + 1 < max_attempts {
-                let retry_after_ms = res
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|secs| secs.saturating_mul(1000));
-                let wait_ms = if api {
-                    retry_after_ms.unwrap_or(1100).clamp(600, 3000)
-                } else {
-                    retry_after_ms.unwrap_or(700).clamp(400, 2200)
-                };
+            if matches!(code, 502 | 503 | 504) && attempt + 1 < max_attempts
+                && !res.headers().contains_key(reqwest::header::RETRY_AFTER)
+            {
+                let wait_ms = if api { 1100 } else { 700 };
                 drop(res);
                 drop(_permit);
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 last_err = Some(anyhow!("站点返回 HTTP {code}"));
                 continue;
             }
-            if code == 429 || res.status().is_server_error() {
-                if api {
-                    self.cool
-                        .lock()
-                        .unwrap()
-                        .insert(cool_key.clone(), Instant::now() + Duration::from_secs(8));
-                } else if code == 429 {
-                    self.cool
-                        .lock()
-                        .unwrap()
-                        .insert(cool_key.clone(), Instant::now() + Duration::from_secs(2));
-                }
+            if api || code == 429 || res.status().is_success() {
+                self.note_response(&cool_key, &res, if api { 8 } else { 2 });
             }
             if let Some(file) = partial {
                 return file.read(res, max).await;
@@ -1308,6 +1297,17 @@ impl Engine {
             "tags/verify" => {
                 tokio::select! {r=self.verify_tag_gap_api(&data)=>r,_=rx.changed()=>bail!("已取消")}
             }
+            "tags/status" if data["missingCids"].is_array() => {
+                // A cheap, query-specific probe. Unrelated catalog updates do not imply a match.
+                let id = catalog::SiteId::parse(site(&data)?).context("图源不存在")?;
+                let mut pending = false;
+                let mut resolved = false;
+                for cid in data["missingCids"].as_array().unwrap().iter().filter_map(Value::as_str) {
+                    pending |= self.mapping_pending(cid, id);
+                    resolved |= !self.catalog.forward_terms(cid, id, false).all_terms.is_empty();
+                }
+                Ok(json!({"pending":pending, "resolved":resolved}))
+            }
             "tags/status" => Ok(self.tags_status_api()),
             "tags/related" => Ok(self.related_tags_api(&data)),
             "tags/refresh" => {
@@ -1360,11 +1360,25 @@ impl Engine {
                     && number(&data["artistId"]) <= 0
                     && field(&data, "artistTag").trim().is_empty()
                     && field(&data, "sort").trim().is_empty();
-                if is_discover {
+                let response = if is_discover {
                     tokio::select! {r=self.discover_feed(&data)=>r,_=rx.changed()=>bail!("已取消")}
                 } else {
                     tokio::select! {r=self.source(&data,op=="detail")=>r,_=rx.changed()=>bail!("已取消")}
+                };
+                // Rank, related and discovery feeds also need the actual server deadline.
+                if op == "feed" && let Err(err) = &response
+                    && let Some(secs) = self.cool_remaining_secs(site(&data)?)
+                {
+                    return Ok(json!({
+                        "items": [], "more": true, "siteStatus": "cooling",
+                        "siteReason": if err.to_string().contains("429") {
+                            "请求过于频繁（HTTP 429）"
+                        } else { "图源暂时不可用" },
+                        "nextPage": number(&data["page"]).max(1), "nextCursor": data["cursor"],
+                        "nextRetryAt": time::OffsetDateTime::now_utc().unix_timestamp() + secs as i64 + 1,
+                    }));
                 }
+                response
             }
             _ if op.starts_with("downloads/") => self.jobs(op, &data).await,
             _ => bail!("未知在线请求"),

@@ -110,7 +110,8 @@ export interface OnlineQueryExpr {
 
 export type OnlineSiteFeedStatusKind =
   | 'active'
-  | 'verifying_missing_tag'
+  | 'missing_mapping'
+  | 'scan_paused'
   | 'restricted'
   | 'cooling'
   | 'paused_budget'
@@ -122,6 +123,10 @@ export type OnlineSiteFeedStatusKind =
 export interface OnlineSiteStatusEntry {
   site: OnlineSite
   status: OnlineSiteFeedStatusKind
+  matchedGroups?: number
+  totalGroups?: number
+  coverageReason?: string
+  filteredBy?: string[]
   reason?: string
   missingCids?: string[]
   executedBranches?: string[]

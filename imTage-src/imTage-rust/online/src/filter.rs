@@ -126,12 +126,22 @@ pub struct QueryBranch {
 #[serde(rename_all = "camelCase")]
 pub struct SiteQueryPlan {
     pub site: SiteId,
+    /// Groups with native terms, including those over the server token budget.
+    pub matched_groups: Vec<usize>,
     pub status: SitePlanStatus,
     pub reason: String,
     pub branches: Vec<QueryBranch>,
     pub missing_cids: Vec<String>,
     pub missing_exclusion_cids: Vec<String>,
     pub server_tag_budget: usize,
+}
+
+impl SiteQueryPlan {
+    pub fn signature(&self, fingerprint: &str, sort: &str) -> String {
+        let tokens: Vec<_> = self.branches.iter().map(|b| &b.server_tokens).collect();
+        let bytes = serde_json::to_vec(&(fingerprint, sort, &self.matched_groups, tokens)).unwrap();
+        hex::encode(&Sha256::digest(bytes)[..12])
+    }
 }
 
 impl QueryExpr {
@@ -522,6 +532,7 @@ impl CanonicalQuery {
             return SiteQueryPlan {
                 site,
                 status: SitePlanStatus::Restricted,
+                matched_groups: vec![],
                 reason,
                 branches: Vec::new(),
                 missing_cids: Vec::new(),
@@ -533,6 +544,7 @@ impl CanonicalQuery {
             return SiteQueryPlan {
                 site,
                 status: SitePlanStatus::Conflict,
+                matched_groups: vec![],
                 reason: self.conflicts[0].clone(),
                 branches: Vec::new(),
                 missing_cids: Vec::new(),
@@ -566,6 +578,7 @@ impl CanonicalQuery {
             return SiteQueryPlan {
                 site,
                 status: SitePlanStatus::Executable,
+                matched_groups: vec![],
                 reason: String::new(),
                 branches: vec![QueryBranch {
                     branch_id: format!("{}:b0", site.as_str()),
@@ -583,6 +596,7 @@ impl CanonicalQuery {
         let mut group_terms: Vec<(usize, Vec<String>, i64)> = Vec::new(); // (group_idx, terms, min_count)
         let mut missing_cids: Vec<String> = Vec::new();
         let mut partial_or = false;
+        let mut missing_names = Vec::new();
 
         for (gidx, grp) in self.required_groups.iter().enumerate() {
             let mut terms_for_group: Vec<String> = Vec::new();
@@ -603,7 +617,9 @@ impl CanonicalQuery {
                             group_missing.push(cid.clone());
                         }
                     } else {
-                        if let Some(c) = catalog.concept(cid) {
+                        if fwd.post_count > 0 {
+                            best_min_count = best_min_count.min(fwd.post_count);
+                        } else if let Some(c) = catalog.concept(cid) {
                             best_min_count = best_min_count.min(c.rank_score.max(1));
                         }
                         for t in fwd.all_terms {
@@ -621,23 +637,6 @@ impl CanonicalQuery {
                 }
             }
 
-            if terms_for_group.is_empty() {
-                // Entire required group lacks verified mapping on `site` -> cannot fabricate query; trigger completion!
-                for mc in group_missing {
-                    if !missing_cids.contains(&mc) {
-                        missing_cids.push(mc);
-                    }
-                }
-                return SiteQueryPlan {
-                    site,
-                    status: SitePlanStatus::MissingMapping,
-                    reason: format!("{} 正在查证当前筛选条件对应的站内标签", site.as_str()),
-                    branches: Vec::new(),
-                    missing_cids,
-                    missing_exclusion_cids,
-                    server_tag_budget,
-                };
-            }
             if !group_missing.is_empty() {
                 partial_or = true;
                 for mc in group_missing {
@@ -646,7 +645,25 @@ impl CanonicalQuery {
                     }
                 }
             }
-            group_terms.push((gidx, terms_for_group, best_min_count));
+            if terms_for_group.is_empty() {
+                missing_names.push(grp.iter().map(|r| r.display_name.as_str()).collect::<Vec<_>>().join(" 或 "));
+            } else {
+                group_terms.push((gidx, terms_for_group, best_min_count));
+            }
+        }
+
+        let matched_groups: Vec<_> = group_terms.iter().map(|g| g.0).collect();
+        if matched_groups.is_empty() {
+            return SiteQueryPlan {
+                site,
+                matched_groups,
+                status: SitePlanStatus::MissingMapping,
+                reason: format!("没有可用的对应标签（{}），本次已跳过", missing_names.join("、")),
+                branches: Vec::new(),
+                missing_cids,
+                missing_exclusion_cids,
+                server_tag_budget,
+            };
         }
 
         // Order groups by: single-term groups first (rarest first), then multi-term (OR / multi-synonym / hyponym) groups
@@ -670,7 +687,7 @@ impl CanonicalQuery {
                 toks.push(terms[0].clone());
                 covered.push(*gidx);
             }
-            let needs_client = covered.len() < self.required_groups.len() || !self.excluded.is_empty();
+            let needs_client = covered.len() < matched_groups.len() || !self.excluded.is_empty();
             branches.push(QueryBranch {
                 branch_id: format!("{}:b0", site.as_str()),
                 server_tokens: toks,
@@ -722,7 +739,7 @@ impl CanonicalQuery {
                         covered.push(*ag);
                     }
                     let needs_client =
-                        covered.len() < self.required_groups.len() || !self.excluded.is_empty() || !self.free_terms.is_empty();
+                        covered.len() < matched_groups.len() || !self.excluded.is_empty() || !self.free_terms.is_empty();
                     branches.push(QueryBranch {
                         branch_id: format!("{}:b{b_idx}", site.as_str()),
                         server_tokens: toks,
@@ -768,13 +785,16 @@ impl CanonicalQuery {
 
         SiteQueryPlan {
             site,
-            status: if partial_or {
+            matched_groups,
+            status: if partial_or || !missing_names.is_empty() {
                 SitePlanStatus::PartialOrCoverage
             } else {
                 SitePlanStatus::Executable
             },
-            reason: if partial_or {
-                format!("{} 部分任选分支正在补查，已按可用分支搜索", site.as_str())
+            reason: if !missing_names.is_empty() {
+                format!("按可用的 {}/{} 组条件筛选，缺少「{}」", group_terms.len(), self.required_groups.len(), missing_names.join("、"))
+            } else if partial_or {
+                "部分任选标签在本站不可用，已搜索其余选项".into()
             } else {
                 String::new()
             },
@@ -810,7 +830,9 @@ pub struct SitePaginationState {
     pub next_branch_idx: usize,
     pub seen_remotes: HashSet<String>,
     pub pending_detail_ids: VecDeque<String>,
-    pub status: String, // "active" | "paused_budget" | "cooling" | "exhausted" | "duplicate_cursor_paused" | "restricted" | "verifying_missing_tag"
+    #[serde(default)]
+    pub filtered_by: BTreeSet<String>,
+    pub status: String,
     pub reason: String,
     pub next_retry_at: Option<i64>,
 }
@@ -839,7 +861,7 @@ impl SitePaginationState {
                     "active"
                 }
             }
-            SitePlanStatus::MissingMapping => "verifying_missing_tag",
+            SitePlanStatus::MissingMapping => "missing_mapping",
             SitePlanStatus::Restricted => "restricted",
             SitePlanStatus::Conflict => "exhausted",
         };
@@ -851,6 +873,7 @@ impl SitePaginationState {
             next_branch_idx: 0,
             seen_remotes: HashSet::new(),
             pending_detail_ids: VecDeque::new(),
+            filtered_by: BTreeSet::new(),
             status: status.to_owned(),
             reason: plan.reason.clone(),
             next_retry_at: None,

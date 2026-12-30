@@ -10,7 +10,6 @@ import {
   GitBranch,
   Minus,
   MoreHorizontal,
-  RefreshCw,
   Search,
   X,
 } from 'lucide-react'
@@ -30,7 +29,7 @@ import {
   WinRestoreIcon,
 } from './WindowControlIcons'
 import { resolveLocalTagMeta } from '@/lib/api/local'
-import { ONLINE_SITES } from '@/lib/api/online'
+import { SourceNotices } from './SourceNotices'
 import type { OnlineSite, OnlineSiteStatusEntry, TagChip } from '@/lib/api/types'
 import { desktopWindow } from '@/lib/ipc'
 import { useWindowControlsCapsuleDrag, useWindowDragHandlers } from '@/lib/hooks/useWindowDrag'
@@ -58,6 +57,8 @@ export interface TopBarProps {
   onFlipActiveTag?: (tag: TagChip, currentlyExcluded: boolean) => void
   onToggleActiveTagHyponyms?: (id: string) => void
   siteStatuses?: OnlineSiteStatusEntry[]
+  noticeScope?: string
+  retryBusy?: boolean
   onRetrySite?: (site: OnlineSite) => void
   onBookmarkActiveTag?: (tag: TagChip, resolvedMeta?: { id: string; version: number; bookmarked: boolean } | null) => Promise<void> | void
   isActiveTagBookmarked?: (tag: TagChip) => boolean
@@ -124,6 +125,8 @@ export function TopBar({
   onFlipActiveTag,
   onToggleActiveTagHyponyms,
   siteStatuses = [],
+  noticeScope,
+  retryBusy,
   onRetrySite,
   onBookmarkActiveTag,
   isActiveTagBookmarked,
@@ -683,61 +686,11 @@ export function TopBar({
                   </TooltipGlass>
                 )}
 
-                {mode === 'online' &&
-                  siteStatuses
-                    .filter((st) =>
-                      st.status === 'verifying_missing_tag' ||
-                      st.status === 'cooling' ||
-                      st.status === 'restricted' ||
-                      st.status === 'conflict' ||
-                      st.status === 'duplicate_cursor_paused'
-                    )
-                    .slice(0, 2)
-                    .map((st) => {
-                      const label =
-                        st.status === 'verifying_missing_tag'
-                          ? `${ONLINE_SITES[st.site]} 查证中`
-                          : st.status === 'cooling'
-                            ? `${ONLINE_SITES[st.site]} 冷却`
-                            : st.status === 'restricted'
-                              ? `${ONLINE_SITES[st.site]} 受限`
-                              : st.status === 'conflict'
-                                ? '条件冲突'
-                                : `${ONLINE_SITES[st.site]} 已暂停`
-                      const retryable =
-                        st.status === 'cooling' ||
-                        st.status === 'verifying_missing_tag' ||
-                        st.status === 'duplicate_cursor_paused'
-                      return (
-                        <TooltipGlass
-                          key={`st-${st.site}`}
-                          disabled={tipsDisabled}
-                          content={st.reason || label}
-                          hint={retryable ? '点击仅重试该图源' : undefined}
-                        >
-                          <button
-                            type="button"
-                            data-site-status-pill={st.site}
-                            data-site-status-kind={st.status}
-                            disabled={!retryable || !onRetrySite}
-                            onClick={() => retryable && onRetrySite?.(st.site)}
-                            className={cn(
-                              'inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full px-2 text-[10.5px] font-medium transition-colors',
-                              st.status === 'conflict'
-                                ? 'bg-rose-500/15 text-rose-700'
-                                : st.status === 'verifying_missing_tag'
-                                  ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/20'
-                                  : 'bg-amber-500/14 text-amber-800 hover:bg-amber-500/22'
-                            )}
-                          >
-                            <span>{label}</span>
-                            {retryable && <RefreshCw className="size-2.5 opacity-75" />}
-                          </button>
-                        </TooltipGlass>
-                      )
-                    })}
               </div>
             )}
+
+            <SourceNotices entries={mode === 'online' && !selectMode ? siteStatuses : []}
+              scope={noticeScope} onRetry={onRetrySite} busy={retryBusy} />
 
             {!selectMode && countText && (
               <span

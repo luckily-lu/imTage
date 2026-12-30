@@ -74,6 +74,7 @@ import { LocalPhotoCard } from '@/modules/gallery/LocalPhotoCard'
 import { OnlineMasonrySkeleton } from '@/modules/gallery/OnlineMasonrySkeleton'
 import { OnlineWorkCard } from '@/modules/gallery/OnlineWorkCard'
 import { notifyLocalTagBookmarkChanged, useLocalGallery } from '@/modules/gallery/useLocalGallery'
+import { emptyFeedMessage, isRetryable } from '@/modules/gallery/onlineFeed'
 import { useOnlineGallery, type OnlineLoadingKind } from '@/modules/gallery/useOnlineGallery'
 import {
   VirtualMasonry,
@@ -924,9 +925,9 @@ export function App() {
   const isLocalGrid =
     mode === 'local' && (localPage === 'photos' || localPage === 'favorites' || localPage === 'trash')
   const isOnlineGrid = mode === 'online'
-  // A fully filtered page has no masonry sentinel to request the next one.
-  const canContinueEmptyFeed = (onlineTab === 'rank' || onlineTab === 'discover') &&
-    onlineGallery.items.length === 0 && (onlineGallery.hasMore || onlineGallery.canDeepScanMore)
+  const retryableSite = onlineGallery.siteStatuses.find(isRetryable)
+  const hasSearch = Boolean(onlineGallery.activeQueryExpr)
+  const onlineNotices = onlineGallery.siteStatuses
   const onlineAwaitingConsent =
     mode === 'online' &&
     (onlineGallery.needsConsent || (!onlineGallery.started && onlineGallery.cfg.consent === false))
@@ -1531,7 +1532,9 @@ export function App() {
           mode === 'local' ? flipLocalTagFilter(tag, isExc) : flipOnlineTagFilter(tag, isExc)
         }
         onToggleActiveTagHyponyms={mode === 'online' ? toggleOnlineTagHyponyms : undefined}
-        siteStatuses={mode === 'online' ? onlineGallery.siteStatuses : undefined}
+        siteStatuses={mode === 'online' ? onlineNotices : undefined}
+        noticeScope={onlineGallery.feedScopeKey}
+        retryBusy={onlineGallery.loadingMore || onlineGallery.refreshing}
         onRetrySite={mode === 'online' ? (site) => void onlineGallery.retrySite(site) : undefined}
         onBookmarkActiveTag={async (tag, resolvedMeta) => {
           if (mode === 'local') {
@@ -1761,7 +1764,7 @@ export function App() {
                   <Globe className="size-6" />
                 )}
               </div>
-              <p className="max-w-md text-sm font-medium text-slate-700">
+              <p role="status" className="max-w-md text-sm font-medium text-slate-700">
                 {onlineGallery.error
                   ? onlineGallery.error
                   : onlineTab === 'history'
@@ -1772,37 +1775,23 @@ export function App() {
                       ? '当前图源不提供排行，请切换至已启用的 Pixiv、Danbooru 或 Yande.re'
                       : onlineTab === 'favorites'
                         ? '暂无已归档的在线收藏作品'
-                        : canContinueEmptyFeed
-                          ? '本页没有符合筛选条件的作品，可以继续查看下一页'
-                          : '暂无在线作品，可尝试刷新或检查图源与网络设置'}
+                        : emptyFeedMessage(onlineNotices, hasSearch)}
               </p>
-              {onlineTab === 'rank' && onlineGallery.noRankingSource ? (
-                <ButtonGlass variant="secondary" size="sm" onClick={() => openSettings('online')}>
-                  图源与筛选
-                </ButtonGlass>
-              ) : canContinueEmptyFeed ? (
+              {onlineTab !== 'history' && (
                 <div className="flex items-center gap-2">
-                  <ButtonGlass
-                    variant="secondary"
-                    size="sm"
-                    loading={onlineGallery.loadingMore}
-                    disabled={onlineGallery.refreshing}
-                    onClick={() => void onlineGallery.loadMore({ force: true })}
-                  >
-                    继续查看下一页
-                  </ButtonGlass>
-                  <ButtonGlass variant="ghost" size="sm" disabled={onlineGallery.loadingMore} onClick={bumpOnlineRefresh}>
-                    重试刷新
-                  </ButtonGlass>
-                </div>
-              ) : onlineTab !== 'history' && (
-                <div className="flex items-center gap-2">
-                  <ButtonGlass variant="secondary" size="sm" onClick={bumpOnlineRefresh}>
-                    重试刷新
-                  </ButtonGlass>
-                  <ButtonGlass variant="ghost" size="sm" onClick={() => openSettings('network')}>
-                    检查账号与网络
-                  </ButtonGlass>
+                  {retryableSite && (
+                    <ButtonGlass variant="secondary" size="sm" disabled={onlineGallery.loadingMore}
+                      onClick={() => void onlineGallery.retrySite(retryableSite.site)}>
+                      {retryableSite.status === 'scan_paused' ? '继续搜索' : '重试'} {ONLINE_SITES[retryableSite.site]}
+                    </ButtonGlass>
+                  )}
+                  {hasSearch && <ButtonGlass variant="secondary" size="sm" onClick={clearOnlineFilters}>清空筛选</ButtonGlass>}
+                  {onlineGallery.error && <ButtonGlass variant="secondary" size="sm" onClick={bumpOnlineRefresh}>重试</ButtonGlass>}
+                  {(onlineGallery.error || onlineNotices.some((s) => s.status === 'error')) ? (
+                    <ButtonGlass variant="ghost" size="sm" onClick={() => openSettings('network')}>账号与网络</ButtonGlass>
+                  ) : onlineTab !== 'favorites' && !onlineGallery.hasMore && !onlineGallery.loadingMore && (
+                    <ButtonGlass variant="ghost" size="sm" onClick={() => openSettings('online')}>图源与筛选</ButtonGlass>
+                  )}
                 </div>
               )}
             </m.div>
@@ -1849,19 +1838,22 @@ export function App() {
           )
         )}
 
-        {mode === 'online' && isOnlineGrid && onlineGallery.canDeepScanMore && !canContinueEmptyFeed && (
-          <div
-            style={{ paddingRight: tagPanelActive ? totalTagCanvasWidth : 0 }}
-            className="flex justify-center pb-[86px]"
-          >
-            <ButtonGlass
-              variant="secondary"
-              size="sm"
-              loading={onlineGallery.loadingMore}
-              onClick={() => void onlineGallery.loadMore({ force: true })}
-            >
-              继续扫描更早作品
-            </ButtonGlass>
+        {isOnlineGrid && onlineGallery.items.length > 0 && (onlineGallery.loadingMore || !onlineGallery.hasMore) &&
+          onlineTab !== 'favorites' && onlineTab !== 'history' && !onlineGallery.loading && !onlineGallery.refreshing && (
+          <div role="status" style={{ paddingRight: tagPanelActive ? totalTagCanvasWidth : 0 }}
+            className="flex items-center justify-center gap-2 pb-[86px] text-xs text-slate-500">
+            {onlineGallery.loadingMore ? '正在查找更多作品…'
+              : onlineNotices.some((s) => s.nextRetryAt && s.status !== 'paused_budget') ? '正在等待图源恢复，将自动继续'
+              : onlineNotices.some((s) => s.status === 'paused_budget' && s.nextRetryAt) ? '暂未找到新匹配，稍后自动继续…'
+              : retryableSite ? (
+                <>
+                  <span>{retryableSite.status === 'scan_paused' ? '连续多轮没有新匹配，已暂停' : '部分图源未能继续加载'}</span>
+                  <button type="button" className="py-1 text-sky-700 hover:underline"
+                    onClick={() => void onlineGallery.retrySite(retryableSite.site)}>
+                    {retryableSite.status === 'scan_paused' ? '继续搜索' : '重试'} {ONLINE_SITES[retryableSite.site]}
+                  </button>
+                </>
+              ) : onlineGallery.limitedByCoverage ? '已按标签匹配比例展示，减少条件可查看更多作品' : '没有更多作品了'}
           </div>
         )}
       </main>
@@ -1915,7 +1907,7 @@ export function App() {
         onlineLoadedCount={mode === 'online' ? onlineGallery.items.length : 0}
         onlineHasMoreWorks={mode === 'online' ? onlineGallery.hasMore : false}
         onLoadMoreOnlineWorks={
-          mode === 'online' ? () => void onlineGallery.loadMore({ force: true }) : undefined
+          mode === 'online' ? () => void onlineGallery.loadMore() : undefined
         }
         onAddOnlineOrBranch={
           mode === 'online'

@@ -19,7 +19,6 @@ import {
   Minus,
   Sparkles,
   Tags,
-  X,
 } from 'lucide-react'
 import {
   DropdownMenuGlass,
@@ -27,6 +26,7 @@ import {
   DropdownMenuGlassItem,
   DropdownMenuGlassTrigger,
   TooltipGlass,
+  TooltipGlassProvider,
 } from '@/components/glass'
 import { applyBookmarkTag, fetchLocalTags, thumbUrl } from '@/lib/api/local'
 import { ONLINE_SITES, onlineApi } from '@/lib/api/online'
@@ -160,23 +160,13 @@ function toUnifiedTagChip(tag: VisualTagRow): TagChip {
   }
 }
 
-function formatOnlineTagTooltip(tag: VisualTagRow): string {
-  const parts: string[] = []
-  if (tag.qualifier) parts.push(`限定：${tag.qualifier}`)
-  const terms = tag.siteTerms || tag.onlineTag?.siteTerms
-  if (terms && Object.keys(terms).length > 0) {
-    const entries = Object.entries(terms)
-      .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
-      .map(([s, arr]) => `${ONLINE_SITES[s as OnlineSite] || s}: ${arr.slice(0, 2).join(' / ')}`)
-    if (entries.length > 0) parts.push(entries.join(' · '))
-  }
-  if (tag.resultSites && tag.resultSites.length > 0) {
-    parts.push(`当前结果命中：${tag.resultSites.map((s) => ONLINE_SITES[s] || s).join('、')}`)
-  }
-  if (tag.hyponymCount && tag.hyponymCount > 0) {
-    parts.push(`含 ${tag.hyponymCount} 个已核准下位标签（可在已选条件中展开）`)
-  }
-  return parts.join('\n') || tag.raw || tag.name
+function formatOnlineTagTooltip(tag: VisualTagRow, siteLabel: string): string {
+  const terms = Object.values(tag.siteTerms || tag.onlineTag?.siteTerms || {})
+    .flatMap((names) => names.slice(0, 1))
+  const words = [...new Set([tag.qualifier, tag.raw, ...terms])]
+    .filter((word) => word && word !== tag.name && !word.startsWith('c_'))
+  return [words.slice(0, 3).join(' / '), siteLabel,
+    tag.hyponymCount ? `${tag.hyponymCount} 个下位标签` : ''].filter(Boolean).join(' · ')
 }
 
 /** Smooth horizontal wheel scroll + dynamic dual-edge fade mask hook (scrollbar-free!) */
@@ -278,7 +268,7 @@ const VisualTagCard = memo(function VisualTagCard({
   const displaySiteLabel =
     mode === 'online'
       ? verifiedSites.length > 1
-        ? verifiedSites.map((s) => SITE_SHORT[s] || s).join('·')
+        ? verifiedSites.map((s) => ONLINE_SITES[s as OnlineSite] || s).join('、')
         : displaySiteKey
           ? ONLINE_SITES[displaySiteKey as OnlineSite] || displaySiteKey
           : ''
@@ -402,7 +392,7 @@ const VisualTagCard = memo(function VisualTagCard({
         </div>
       )}
 
-      {/* Bottom: Tag Name + Qualifier + Count / Site */}
+      {/* Keep the online caption to one line. */}
       <div className="pointer-events-none absolute inset-x-0 bottom-0 px-2 pb-1.5">
         <div
           className={cn(
@@ -414,13 +404,9 @@ const VisualTagCard = memo(function VisualTagCard({
         >
           {tag.name}
         </div>
-        {(hasCount || tag.qualifier || (mode === 'online' && verifiedSites.length <= 1 && displaySiteLabel)) && (
-          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] leading-[12px] tabular-nums text-white/75 [text-shadow:0_1px_2px_rgba(0,0,0,0.72)]">
-            {hasCount && <span>{fmtTagNum(tag.count!)} 张</span>}
-            {tag.qualifier && <span className="truncate text-amber-200/90">{tag.qualifier}</span>}
-            {mode === 'online' && verifiedSites.length <= 1 && displaySiteLabel && (
-              <span className="truncate">{displaySiteLabel}</span>
-            )}
+        {hasCount && (
+          <div className="mt-0.5 text-[10px] leading-[12px] tabular-nums text-white/75">
+            {fmtTagNum(tag.count!)} 张
           </div>
         )}
       </div>
@@ -431,9 +417,9 @@ const VisualTagCard = memo(function VisualTagCard({
     return (
       <TooltipGlass
         side="left"
-        delayDuration={520}
+        delayDuration={900}
         content={tag.name}
-        hint={formatOnlineTagTooltip(tag)}
+        hint={formatOnlineTagTooltip(tag, displaySiteLabel)}
       >
         {cardEl}
       </TooltipGlass>
@@ -485,12 +471,6 @@ const CategoryRailTile = memo(function CategoryRailTile({
   )
 
   return (
-    <TooltipGlass
-      side="left"
-      delayDuration={420}
-      content={active ? `取消筛选「${label}」` : `按「${label}」筛选标签`}
-      hint={active ? '点击恢复全部标签' : undefined}
-    >
       <button
         type="button"
         data-tag-category-card={label}
@@ -564,43 +544,12 @@ const CategoryRailTile = memo(function CategoryRailTile({
           />
         )}
 
-        {/* Active Hover-Only Cancel Cue: invisible at rest for pure artwork, whispers in on hover */}
-        {active && (
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute top-1.5 right-1.5 z-20 flex size-[16px] items-center justify-center rounded-full bg-black/40 text-white/90 opacity-0 backdrop-blur-[4px] transition-opacity duration-150 group-hover:opacity-100"
-          >
-            <X className="size-2.5 stroke-[2.5]" />
-          </span>
-        )}
-
-        {/* Editorial Bottom Typography: expands smoothly with whisper '筛选中' cue when active */}
         <div
           className={cn(
             'pointer-events-none absolute inset-x-0 bottom-0 z-10',
             active ? 'px-2 pb-[7px]' : 'px-1.5 pb-1.5'
           )}
         >
-          <AnimatePresence initial={false}>
-            {active && (
-              <m.div
-                key="cat-active-cue"
-                initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 3 }}
-                transition={
-                  reduceMotion
-                    ? { duration: 0 }
-                    : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }
-                }
-                className="mb-[2px] flex items-center gap-1 text-[9.5px] leading-none font-medium tracking-[0.03em] text-white/80 [text-shadow:0_1px_2.5px_rgba(0,0,0,0.85)]"
-              >
-                <span className="size-[5px] shrink-0 rounded-full bg-white shadow-[0_0_6px_rgba(255,255,255,0.95)]" />
-                <span>筛选中</span>
-              </m.div>
-            )}
-          </AnimatePresence>
-
           <div
             className={cn(
               'flex items-center gap-1 truncate transition-[color] duration-150',
@@ -643,7 +592,6 @@ const CategoryRailTile = memo(function CategoryRailTile({
           </div>
         </div>
       </button>
-    </TooltipGlass>
   )
 })
 
@@ -1701,7 +1649,8 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
     const menuIsGloballyExcluded = tagMenu ? isTagGloballyExcluded(tagMenu.tag) : false
 
     return (
-      <AnimatePresence>
+      <TooltipGlassProvider skipDelayDuration={0} delayDuration={900}>
+        <AnimatePresence>
         {open && (
           <m.aside
             ref={asideRef}
@@ -1811,6 +1760,7 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
                               key={`rec-${tag.id}`}
                               side="bottom"
                               content={tag.name}
+                              delayDuration={900}
                               hint="左键包含 · 右键排除"
                             >
                               <button
@@ -2051,7 +2001,8 @@ export const TagFilterPanel = forwardRef<TagFilterPanelHandle, TagFilterPanelPro
               )}
           </m.aside>
         )}
-      </AnimatePresence>
+        </AnimatePresence>
+      </TooltipGlassProvider>
     )
   }
 )

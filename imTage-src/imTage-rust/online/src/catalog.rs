@@ -150,6 +150,9 @@ pub struct CatalogTagView {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForwardResolution {
+    /// Planning estimate from this site only, never a displayed result count.
+    #[serde(skip)]
+    pub(crate) post_count: i64,
     pub cid: String,
     pub site: String,
     pub primary_terms: Vec<String>,
@@ -1315,11 +1318,9 @@ impl UnifiedCatalog {
     ) -> ForwardResolution {
         let mem = self.mem.read().unwrap();
         let root = mem.resolve_cid(cid).to_owned();
-        let primary_terms: Vec<String> = mem
-            .forward
-            .get(&(root.clone(), site))
-            .map(|v| v.iter().map(|t| t.raw.clone()).collect())
-            .unwrap_or_default();
+        let terms = mem.forward.get(&(root.clone(), site)).map(Vec::as_slice).unwrap_or_default();
+        let mut post_count = terms.iter().map(|t| t.post_count).max().unwrap_or_default();
+        let primary_terms: Vec<String> = terms.iter().map(|t| t.raw.clone()).collect();
         let mut all_terms = primary_terms.clone();
         let mut hyponym_terms = Vec::new();
         let mut expanded_cids = Vec::new();
@@ -1330,6 +1331,7 @@ impl UnifiedCatalog {
                 if let Some(terms) = mem.forward.get(&(ch, site)) {
                     for t in terms {
                         if seen.insert(t.raw.clone()) {
+                            post_count = post_count.max(t.post_count);
                             hyponym_terms.push(t.raw.clone());
                             all_terms.push(t.raw.clone());
                         }
@@ -1338,6 +1340,7 @@ impl UnifiedCatalog {
             }
         }
         ForwardResolution {
+            post_count,
             cid: root,
             site: site.as_str().to_owned(),
             primary_terms,

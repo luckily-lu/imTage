@@ -17,6 +17,8 @@ const { OnlineRelatedIndex, buildRelatedTagsSnapshot } = await vite.ssrLoadModul
   '/src/modules/search/onlineRelatedTags.ts'
 )
 const { createThumbnailQueue } = await vite.ssrLoadModule('/src/modules/gallery/thumbnailQueue.ts')
+const { newBucket, applyPage, noteYield, failPage, emptyFeedMessage, takeWeighted, fetchable, isRetryable, changedCoverage } =
+  await vite.ssrLoadModule('/src/modules/gallery/onlineFeed.ts')
 const { layoutMasonry, visibleMasonryBoxes, masonryTransition, anchoredScrollTop } =
   await vite.ssrLoadModule('/src/modules/gallery/masonryLayout.ts')
 const state = useAppStore.getState
@@ -24,6 +26,93 @@ beforeEach(() => useAppStore.setState(useAppStore.getInitialState(), true))
 
 const a = { site: 'safebooru', remote: '4673360', width: 1080, height: 1440 }
 const b = { ...a, site: 'danbooru' }
+
+const sources = ['pixiv', 'danbooru', 'yandere', 'safebooru']
+const bucketsFor = (...weights) =>
+  weights.map((matchedGroups, i) => ({ ...newBucket(sources[i]), matchedGroups }))
+const pageOf = ({ site }, n, start = 1) => ({
+  site, items: Array.from({ length: n }, (_, i) => ({ site, remote: String(i + start) })),
+})
+const totals = (items) => sources.map((site) => items.filter((item) => item.site === site).length)
+
+test('four, three, two, one matched groups share the wall by coverage across pages', () => {
+  const buckets = bucketsFor(4, 3, 2, 1)
+  const first = takeWeighted(buckets, buckets.map((b) => pageOf(b, 12)).reverse(), [])
+  assert.deepEqual(totals(first), [12, 9, 6, 3])
+  assert.deepEqual(fetchable(buckets, first).map((b) => b.site), ['pixiv'])
+  const next = takeWeighted(buckets, [pageOf(buckets[0], 5, 12)], first)
+  assert.deepEqual(totals([...first, ...next]), [16, 12, 8, 4])
+  assert.deepEqual(next.filter((w) => w.site === 'danbooru').map((w) => w.remote), ['10', '11', '12'])
+})
+
+test('one shared partial tier cannot crowd out full matches, and zero matches never appear', () => {
+  const buckets = bucketsFor(2, 1, 1, 0)
+  const rows = takeWeighted(buckets, buckets.map((b) => pageOf(b, 8)), [])
+  assert.deepEqual(totals(rows), [8, 2, 2, 0])
+  buckets[0].done = true
+  assert.equal(fetchable(buckets, rows).length, 0)
+})
+
+test('a short empty first scan holds partial matches until the leading source settles', () => {
+  const buckets = bucketsFor(2, 1)
+  applyPage(buckets[0], { siteStatus: 'paused_budget', more: true, nextCursor: 'next' })
+  const rows = takeWeighted(buckets, [pageOf(buckets[1], 8)], [])
+  assert.deepEqual(rows, [])
+  assert.deepEqual(fetchable(buckets, rows).map((b) => b.site), ['pixiv'])
+  assert.deepEqual(totals(takeWeighted(buckets, [pageOf(buckets[0], 4)], [])), [4, 2, 0, 0])
+  const fallback = bucketsFor(2, 1)
+  applyPage(fallback[0], { siteStatus: 'exhausted', more: false })
+  assert.equal(takeWeighted(fallback, [pageOf(fallback[1], 3)], []).length, 3)
+})
+
+test('only real empty pages consume the per-site automatic scan budget', () => {
+  const [slow, ordinary] = bucketsFor(2, 2)
+  slow.page = 8
+  slow.cursor = 'resume'
+  const retryAt = Math.floor(Date.now() / 1000) + 60
+  applyPage(slow, { siteStatus: 'cooling', nextRetryAt: retryAt, more: true })
+  for (let i = 0; i < 20; i++) noteYield(slow, 0)
+  assert.equal(slow.done, false)
+  assert.equal(slow.nextRetryAt, retryAt * 1000)
+  assert.equal(slow.page, 8)
+  assert.equal(slow.cursor, 'resume')
+  assert.equal(isRetryable(slow), false)
+  for (let i = 0; i < 12; i++) {
+    applyPage(ordinary, { more: true, items: [] })
+    noteYield(ordinary, 0)
+    assert.equal(ordinary.done, i === 11)
+  }
+  assert.equal(ordinary.status, 'scan_paused')
+  assert.equal(isRetryable(ordinary), true)
+  applyPage(slow, { more: false, siteStatus: 'exhausted' })
+  assert.equal(slow.nextRetryAt, undefined)
+  assert.equal(slow.reason, undefined)
+})
+
+test('verified mappings invalidate only the affected partial tier and its buffer', () => {
+  const old = bucketsFor(2, 1, 1)
+  const next = bucketsFor(2, 2, 1)
+  next[1].buffered = pageOf(next[1], 4).items
+  next[2].buffered = pageOf(next[2], 4).items
+  assert.deepEqual([...changedCoverage(old, next)], ['danbooru'])
+  assert.equal(next[1].buffered.length, 0)
+  assert.equal(next[2].buffered.length, 4)
+})
+
+test('filter outcomes take precedence over unrelated skipped sites and restrictions', () => {
+  const skipped = { site: 'yandere', status: 'missing_mapping' }
+  const restricted = { site: 'safebooru', status: 'restricted' }
+  const exhausted = { site: 'pixiv', status: 'exhausted' }
+  assert.match(emptyFeedMessage([skipped, restricted, exhausted], true), /没有符合当前条件/)
+  assert.match(emptyFeedMessage([skipped, restricted], true), /缺少对应标签/)
+  assert.match(emptyFeedMessage([{ ...exhausted, filteredBy: ['内容分级'] }], true), /内容分级/)
+  assert.match(emptyFeedMessage([{ ...exhausted, status: 'conflict' }, restricted], true), /冲突/)
+  const failed = newBucket('pixiv')
+  for (let i = 0; i < 3; i++) failPage(failed, new Error('timeout'))
+  assert.equal(failed.done, true)
+  assert.equal(isRetryable(failed), true)
+  assert.match(emptyFeedMessage([failed, restricted], false), /超时/)
+})
 
 test('viewing history is read-only, archive updates preserve order and source', () => {
   state().recordOnlineHistory(a)

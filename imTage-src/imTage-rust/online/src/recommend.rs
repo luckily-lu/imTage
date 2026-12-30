@@ -678,6 +678,11 @@ impl Engine {
             }
         };
 
+        if s == "pixiv" && public && rating_set.adult_only() {
+            return Ok(json!({"items": [], "more": false, "unsupported": true,
+                "siteStatus": "restricted", "siteReason": "当前分级需要登录 Pixiv"}));
+        }
+
         // Deduplicate, score, and apply diversity re-ranking.
         let mut seen_batch = HashSet::new();
         let deduped: Vec<Value> = raw_items

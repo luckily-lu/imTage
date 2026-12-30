@@ -55,6 +55,11 @@ pub(crate) struct VerifiedSiteProbe {
 }
 
 impl Engine {
+    pub(crate) fn mapping_pending(&self, cid: &str, site: SiteId) -> bool {
+        let key = format!("{}|{}", self.catalog.resolve_cid(cid), site.as_str());
+        self.completion.inflight_keys.lock().unwrap().contains(&key)
+    }
+
     /// Schedule non-blocking background completion for missing `(cid, site)` pairs (§4.2).
     pub(crate) fn schedule_missing_completions(
         self: &Arc<Self>,
@@ -62,7 +67,7 @@ impl Engine {
         site: SiteId,
         reason: &str,
     ) {
-        if missing_cids.is_empty() {
+        if missing_cids.is_empty() || self.cool_remaining_secs(site.as_str()).is_some() {
             return;
         }
         let settings = self.settings();
